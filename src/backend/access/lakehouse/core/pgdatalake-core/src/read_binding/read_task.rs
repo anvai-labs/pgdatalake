@@ -783,22 +783,34 @@ impl PreparedReadPlan {
         // column by column -- what a file lacking the column reads for it.
         let needs_columns = self.reads_column_schema();
         // Declare the debit first so the map drops before its refund.
-        // This covers only the string payloads copied by materialize_default.
+        // Both builders copy every schema name, even for required or
+        // unprojected fields. A scoped map also copies private delete keys.
         #[cfg(feature = "host-integration")]
-        let _default_credit = if needs_columns && front::on_helper() && front::enabled() {
-            let bytes = self
+        let _column_map_credit = if needs_columns && front::on_helper() && front::enabled() {
+            let names = self
+                .schema
+                .fields
+                .iter()
+                .map(|field| &field.name)
+                .chain(scope.into_iter().flat_map(|scope| scope.dropped.keys()));
+            let defaults = self
                 .schema
                 .fields
                 .iter()
                 .filter(|field| {
                     !field.required && field.r#type == crate::catalog::metadata::IcebergType::String
                 })
-                .filter_map(|field| field.initial_default.as_ref()?.as_str())
+                .filter_map(|field| field.initial_default.as_ref()?.as_str());
+            let bytes = names
+                .map(String::as_str)
+                .chain(defaults)
                 .try_fold(0_u64, |total, text| {
                     total.checked_add(u64::try_from(text.len()).ok()?)
                 })
                 .ok_or_else(|| {
-                    StorageError::MemoryBudgetExhausted("helper string defaults too large".into())
+                    StorageError::MemoryBudgetExhausted(
+                        "helper column map strings too large".into(),
+                    )
                 })?;
             front::ExecutionPermit::take(bytes)?
         } else {
@@ -1186,7 +1198,7 @@ mod v3_position_tests {
     }
 
     #[test]
-    fn helper_funds_string_defaults_before_file_resolution() {
+    fn helper_map_funds_names_and_string_defaults_before_file_resolution() {
         use crate::memory::read::ReadBudget;
 
         let mut prepared = plan();
@@ -1194,7 +1206,7 @@ mod v3_position_tests {
             "type": "struct", "schema-id": 0, "fields": [
                 {"id": 1, "name": "note", "type": "string", "required": false,
                  "initial-default": "été"},
-                {"id": 2, "name": "tag", "type": "string", "required": true,
+                {"id": 2, "name": "clé", "type": "string", "required": true,
                  "initial-default": "ignored"},
                 {"id": 3, "name": "grade", "type": "long", "required": false,
                  "initial-default": "17"},
@@ -1210,7 +1222,8 @@ mod v3_position_tests {
         let read = prepared.helper_read(&ReadCancellation::default()).unwrap();
         std::thread::spawn(move || {
             let open = || read.open_task(0, &[], ReadTaskOptions::default());
-            let bytes = ("été".len() + "東京".len()) as u64;
+            let names = "note".len() + "clé".len() + "grade".len() + "city".len();
+            let bytes = (names + "été".len() + "東京".len()) as u64;
             let credit = ReadBudget::for_test(bytes);
             front::install_helper(Some(credit.clone()));
 
@@ -1222,7 +1235,7 @@ mod v3_position_tests {
                         _
                     )))
                 ),
-                "file resolution began one UTF-8 default byte short"
+                "file resolution began one UTF-8 column map byte short"
             );
             drop(held);
             assert_eq!(credit.free(), bytes);
@@ -1238,7 +1251,67 @@ mod v3_position_tests {
     }
 
     #[test]
-    fn helper_map_default_overlaps_parquet_open_and_refunds_before_pull() {
+    fn helper_map_funds_scoped_names_only_when_needed_and_after_projection_checks() {
+        use crate::catalog::metadata::IcebergType;
+        use crate::memory::read::ReadBudget;
+
+        let mut prepared = scoped_plan(BTreeSet::new());
+        prepared.direct_managed = true;
+        prepared.schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "type": "long", "required": true}
+            ]
+        }))
+        .unwrap();
+        let tasks = &mut Arc::get_mut(&mut prepared.inventory).unwrap().plan.tasks;
+        tasks[0].entry.data_file.file_format = "ORC".into();
+        let unchanged = prepared.helper_read(&ReadCancellation::default()).unwrap();
+        let scope = prepared.scope.as_mut().unwrap();
+        scope.absent.insert(3);
+        scope.dropped.insert("privé".into(), (3, IcebergType::Long));
+        scope.fields = scoped_fields(&prepared.schema, &scope.dropped);
+        let evolved = prepared.helper_read(&ReadCancellation::default()).unwrap();
+        std::thread::spawn(move || {
+            let bytes = ("id".len() + "privé".len()) as u64;
+            let credit = ReadBudget::for_test(bytes);
+            front::install_helper(Some(credit.clone()));
+            let all = front::ExecutionPermit::take(bytes).unwrap();
+            assert!(matches!(
+                unchanged.open_task(0, &[], ReadTaskOptions::default()),
+                Err(TaskOpenError::Storage(StorageError::Decode(message)))
+                    if message.contains("unsupported Iceberg row file format (ORC)")
+            ));
+            assert!(matches!(
+                evolved.open_task(0, &["privé"], ReadTaskOptions::default()),
+                Err(TaskOpenError::Storage(StorageError::Decode(message)))
+                    if message == "column \"privé\" is absent from the pinned schema"
+            ));
+            drop(all);
+            let held = front::ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(
+                    evolved.open_task(0, &[], ReadTaskOptions::default()),
+                    Err(TaskOpenError::Storage(StorageError::MemoryBudgetExhausted(
+                        _
+                    )))
+                ),
+                "file resolution began one scoped name byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), bytes);
+            assert!(matches!(
+                evolved.open_task(0, &[], ReadTaskOptions::default()),
+                Err(TaskOpenError::Storage(StorageError::Decode(message)))
+                    if message.contains("unsupported Iceberg row file format (ORC)")
+            ));
+            assert_eq!(credit.free(), bytes);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn helper_map_overlaps_parquet_open_and_refunds_before_pull() {
         use crate::memory::read::ReadBudget;
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
@@ -1271,19 +1344,23 @@ mod v3_position_tests {
             crate::storage::test_allow_local_stores();
             let open = || read.open_task(0, &[], ReadTaskOptions::default());
             // A zero-column read needs one logical name, one mask entry
-            // and the original group list while the map still owns tag.
+            // and the original group list while the map still owns both
+            // column names and the default for tag.
             let scratch = size_of::<&str>() + size_of::<bool>() + size_of::<usize>();
-            let extra = (scratch + "été".len()) as u64;
+            let extra = (scratch + "id".len() + "tag".len() + "été".len()) as u64;
             let total = front::MINIMUM_WINDOW + extra;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
             let held = front::ExecutionPermit::take(1).unwrap();
-            assert!(matches!(
-                open(),
-                Err(TaskOpenError::Storage(StorageError::MemoryBudgetExhausted(
-                    _
-                )))
-            ));
+            assert!(
+                matches!(
+                    open(),
+                    Err(TaskOpenError::Storage(StorageError::MemoryBudgetExhausted(
+                        _
+                    )))
+                ),
+                "Parquet opened one overlapping column map byte short"
+            );
             drop(held);
             assert_eq!(credit.free(), total);
             let mut rows = open().unwrap();

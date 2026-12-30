@@ -1645,6 +1645,25 @@ Keep real budgeted helpers disabled.
 
 [field-life]: 06h-lake-io-frame.md#reader-vectors
 
+### Fund column map names
+
+When file open needs a column map, both builders copy every pinned
+field name. Count required and unprojected fields even for an empty
+output. A scoped map also copies each dropped name for private delete
+keys. Apply the existing projection checks first. A scoped read that
+needs no map spends no map credit.
+
+On a funded helper, add the UTF-8 byte lengths of these names and the
+eligible string defaults with checked arithmetic. Reserve the sum
+before building the map. Keep it through file open until the map drops.
+Tests withhold one byte, check the original format error at exact
+credit and verify the overlap with Parquet scratch. Successful open
+returns this credit before the first pull.
+
+This covers string contents only. Tree nodes, allocation overhead,
+escaping fields, plans and decoder storage still need bounds. Keep
+real budgeted helpers disabled.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

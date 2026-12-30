@@ -533,6 +533,14 @@ facts, preferences, host decisions or 08d gates.
 
 [refs06o]: 06m-scan-helpers.md#fund-augmented-schema-references
 
+**2026-12-30 · Column map names.** The [helper tests][map06o]
+cover the UTF-8 bytes of every copied name, including dropped
+private keys. They check refusal before file resolution and release
+before the first pull. No change to 06l evidence, preferences,
+host decisions or 08d gates.
+
+[map06o]: 06m-scan-helpers.md#fund-column-map-names
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require
