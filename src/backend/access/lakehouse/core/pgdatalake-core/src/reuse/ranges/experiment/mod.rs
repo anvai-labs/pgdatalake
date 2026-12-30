@@ -1,8 +1,10 @@
 //! Isolated owner experiments. No production entry point, lease or provider.
 mod capacity;
 mod copies;
+mod drain;
 mod funding;
 mod grants;
+mod hosted;
 mod identity;
 mod links;
 mod oracle;
@@ -184,6 +186,48 @@ impl Owner {
         if slots == 0 || Self::control_bytes(slots)? > control {
             return None;
         }
+        Self::with_books(
+            slots,
+            Book::pair(total, slots),
+            CopyBudget::Separate(Book::new(total, 0, slots)),
+        )
+    }
+
+    fn hosted_control_bytes(slots: usize) -> Option<usize> {
+        Self::control_bytes(slots)?.checked_add(Book::hosted_bytes(slots)?)
+    }
+
+    fn hosted(total: u64, slots: usize, reserve_percent: u8) -> Option<Self> {
+        Self::try_hosted(
+            total,
+            slots,
+            reserve_percent,
+            Self::hosted_control_bytes(slots)?,
+        )
+    }
+
+    fn try_hosted(total: u64, slots: usize, reserve_percent: u8, control: usize) -> Option<Self> {
+        if reserve_percent > 100 || Self::hosted_control_bytes(slots)? > control {
+            return None;
+        }
+        let books = Book::hosted_pair(total, slots)?;
+        let mut owner = Self::with_books(slots, books, CopyBudget::Combined { reserve_percent })?;
+        owner.resize(total);
+        Some(owner)
+    }
+
+    fn drain(&self, bytes: u64) -> Option<Metadata> {
+        Some(Metadata {
+            _logical: self.logical.drain(bytes)?,
+            _physical: self.physical.drain(bytes)?,
+        })
+    }
+
+    fn with_books(
+        slots: usize,
+        (logical, physical): (Book, Book),
+        copies: CopyBudget,
+    ) -> Option<Self> {
         let mut objects = Vec::new();
         let mut order = VecDeque::new();
         objects.try_reserve_exact(slots).ok()?;
@@ -191,7 +235,6 @@ impl Owner {
         if objects.capacity() > slots || order.capacity() > slots.min(256) {
             return None;
         }
-        let (logical, physical) = Book::pair(total, slots);
         Some(Self {
             limit: None,
             epoch: Arc::new(()),
@@ -204,7 +247,7 @@ impl Owner {
                 closed: false,
             })),
             pins: Book::new(slots as u64, 0, slots),
-            copies: CopyBudget::Separate(Book::new(total, 0, slots)),
+            copies,
             order,
             logical,
             physical,
@@ -239,6 +282,8 @@ impl Owner {
     }
 
     fn restart(&mut self) {
+        self.logical.reattach();
+        self.physical.reattach();
         self.epoch = Arc::new(());
         self.files.clear();
         self.order.clear();

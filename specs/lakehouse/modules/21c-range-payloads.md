@@ -699,6 +699,45 @@ prove discovery or fencing of a real grant, or satisfy the remaining
 [owner and host gates](06o-portable-advice.md#order-of-work-and-stop-conditions).
 
 
+### Host records and fixed costs
+
+C2e repeats [combined admission](21e-cache-sizing.md#combined-admission-control)
+through [two private host tables](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding/table.rs).
+Both tables consume fixed storage in this test process even though
+they check the same demand. For S records per view, add
+`2 * (table_bytes(S) + align_of(AtomicU64) - 1)` to the fixture
+control floor. Check the sum before allocating. Refuse excess vector
+capacity. Bound S to 1 through 1,024 in the fixture. Keep the extra
+logical table out of production estimates unless that design actually
+uses one. Charge any live quota index by its own measured capacity.
+
+Count **all occupied records** before each new grant, including held
+releases and execution. The host applies these limits in each view.
+
+```text
+   S = 1,024 with one-byte grants and sufficient byte headroom
+   0                    991                    1,023  1,024
+   |---------------------|-----------------------|------|
+   retention can grow    execution can still grow   drain
+   ordinary execution can use any of the first 1,023
+```
+
+For S slots, ordinary execution stops at S - 1. Retention stops
+`min(S - 1, clamp(floor(S / 16), 1, 32))` records earlier.
+A drain may enter earlier and then counts against ordinary requests.
+It still needs execution bytes and a fresh grant. Raising T cannot
+restore an occupied record. At 25% reserve, T = 5,471 supports
+4,104 retained bytes plus 1,367 execution bytes. A linked arm that
+holds only 4,100 physically must refuse a 1,368-byte drain too.
+
+Keep the percentage proportional to T. Keep record counts, table
+bytes and the fixed control floor independent of a byte resize.
+For sizing, observe peak concurrent records by class alongside
+bytes and debt. Include the transient comparison record, cancelled
+copies awaiting settlement and the receiver's overlap at handoff.
+The test rebuilds indexes on attach and omits their allocation cost.
+It establishes neither a memory high-water mark nor a latency bound.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition
