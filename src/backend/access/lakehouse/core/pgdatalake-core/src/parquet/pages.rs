@@ -1288,7 +1288,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::single_range_in_vec_init)]
     fn a_page_of_two_windows_is_read_once() {
         let content: Vec<u8> = (0..400_000_u32).map(|at| (at / 7) as u8).collect();
         let fixture = RangeFixture::new(content.clone());
@@ -1298,12 +1297,13 @@ mod tests {
         let mut asked = 0;
         // Alive to the end, so that no address is used again.
         let mut all: Vec<Vec<Bytes>> = Vec::new();
+        let dictionary = 10..20;
         for (due, reads) in [
             (vec![10..20, 100_000..100_500, 300_000..300_100], 3),
             // The dictionary and the last page stay, the page between goes.
             (vec![10..20, 200_000..200_500, 300_000..300_100], 1),
             (vec![10..20, 100_000..100_500], 1),
-            (vec![10..20], 0),
+            (vec![dictionary.clone()], 0),
         ] {
             let parts = pages(&ranged, &mut held, &due).unwrap();
             for (range, part) in due.iter().zip(&parts) {
@@ -1676,9 +1676,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::single_range_in_vec_init)]
     fn a_window_keeps_its_limits() {
         const MIB: u64 = 1024 * 1024;
+        // One window, of all the rows that were wanted.
+        let whole = |rows: Range<u64>| Some(vec![rows]);
         let sized = |sizes: &[u64], dictionary: u64, wanted: Range<u64>, ceiling: u64| {
             let pages: Vec<_> = sizes.iter().map(|&size| (size, 10)).collect();
             let columns = laid_out(&[(dictionary, &pages)]);
@@ -1692,18 +1693,15 @@ mod tests {
             .map(|windows| windows.concat())
         };
         // A page or a dictionary beyond a read of the host, if it is wanted.
-        assert_eq!(sized(&[MIB; 3], 0, 10..30, MIB), Some(vec![10..30]));
+        assert_eq!(sized(&[MIB; 3], 0, 10..30, MIB), whole(10..30));
         assert_eq!(sized(&[1, MIB, MIB + 1], 0, 10..30, MIB), None);
-        assert_eq!(
-            sized(&[MIB + 1, MIB, MIB], 0, 10..30, MIB),
-            Some(vec![10..30])
-        );
-        assert_eq!(sized(&[MIB; 3], MIB, 10..30, MIB), Some(vec![10..30]));
+        assert_eq!(sized(&[MIB + 1, MIB, MIB], 0, 10..30, MIB), whole(10..30));
+        assert_eq!(sized(&[MIB; 3], MIB, 10..30, MIB), whole(10..30));
         assert_eq!(sized(&[MIB; 3], MIB + 1, 10..30, MIB), None);
         // More than the limit takes two windows, a page beyond it none.
         let halves = sized(&[MIB, 8 * MIB, 8 * MIB + 1], 0, 10..30, u64::MAX);
         assert_eq!(halves, Some(vec![10..20, 20..30]));
-        assert_eq!(sized(&[MAX_WINDOW], 0, 0..10, u64::MAX), Some(vec![0..10]));
+        assert_eq!(sized(&[MAX_WINDOW], 0, 0..10, u64::MAX), whole(0..10));
         assert_eq!(sized(&[MAX_WINDOW + 1], 0, 0..10, u64::MAX), None);
         // The dictionary is held with the page, and so are the bytes between.
         assert_eq!(sized(&[MAX_WINDOW - 5], 6, 0..10, u64::MAX), None);
