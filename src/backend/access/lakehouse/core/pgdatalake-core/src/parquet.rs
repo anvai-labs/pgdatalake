@@ -53,7 +53,11 @@ pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, Di
 pub use direct::{DirectParquet, DirectSetReader};
 #[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+#[path = "parquet/footer_types_tests.rs"]
+mod footer_types_tests;
 mod group_ranges;
+mod int96;
 #[cfg(all(test, feature = "host-integration"))]
 mod publication_tests;
 
@@ -3401,16 +3405,24 @@ impl PhysicalProjection {
 // One physical byte decoder for whole objects. Each adapter binds its
 // projection and visibility before handing us physical column ordinals.
 fn file_batches(
+    bytes: Bytes,
     builder: ParquetRecordBatchReaderBuilder<Bytes>,
     columns: &PhysicalProjection,
     cancellation: Option<&crate::storage::ReadCancellation>,
 ) -> Result<BatchReader, StorageError> {
     let projection = columns.single_file_mask(builder.metadata())?;
-    let builder = builder.with_projection(projection);
-    let mut reader = builder
-        .build()
-        .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
-        .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}"))));
+    let scalars = int96::count(&builder, columns);
+    let mut reader: BatchReader = if scalars > 0 {
+        int96::open(builder, bytes, columns, scalars, None)?
+    } else {
+        Box::new(
+            builder
+                .with_projection(projection)
+                .build()
+                .map_err(|e| StorageError::Decode(format!("parquet reader: {e}")))?
+                .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}")))),
+        )
+    };
     let batches: BatchReader = if let Some(token) = cancellation.cloned() {
         // Check cancellation on demand, including the pull that observes EOF.
         Box::new(std::iter::from_fn(move || {
@@ -3603,6 +3615,67 @@ fn helper_projection_bytes(
     u64::try_from(bytes).ok()
 }
 
+/// Decode data and delete files in the units of their Parquet statistics.
+/// An embedded Arrow schema can describe a DATE in days as Date64 in
+/// milliseconds. Applying that hint would make pruning and decoding disagree.
+fn footer_types_only(metadata: &ParquetMetaData) -> Result<ArrowReaderOptions, ParquetError> {
+    use arrow::datatypes::{DataType, TimeUnit};
+    use parquet::basic::Type::INT96;
+
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let desc = metadata.file_metadata().schema_descr();
+    let roots = desc.root_schema().get_fields();
+    // Only top-level primitive columns can be projected. Walk roots, not
+    // leaves, so an unprojected nested field cannot shift column positions.
+    let legacy = |field: &parquet::schema::types::Type| {
+        field.is_primitive() && field.get_physical_type() == INT96
+    };
+    if !roots.iter().any(|field| legacy(field)) {
+        return Ok(options);
+    }
+
+    // INT96 stores a Julian day and nanos within the day. Converting the
+    // entire instant to i64 nanos first wraps dates outside 1677..2262.
+    // Declare the output unit here. The scalar cursor in int96.rs
+    // computes signed microseconds before discarding any precision.
+    let mut schema = parquet::arrow::parquet_to_arrow_schema(desc, None)?;
+    let mut fields = schema.fields.to_vec();
+    for (field, root) in fields.iter_mut().zip(roots) {
+        // Repeated INT96 is a list and an UNKNOWN annotation denotes Null.
+        // Neither is a scalar timestamp, even in an unprojected column.
+        if legacy(root)
+            && matches!(
+                field.data_type(),
+                DataType::Timestamp(TimeUnit::Nanosecond, None)
+            )
+        {
+            *field = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Timestamp(TimeUnit::Microsecond, None)),
+            );
+        }
+    }
+    schema.fields = fields.into();
+    Ok(options.with_schema(Arc::new(schema)))
+}
+
+fn decoder_metadata(metadata: Arc<ParquetMetaData>) -> Result<ArrowReaderMetadata, ParquetError> {
+    let options = footer_types_only(&metadata)?;
+    ArrowReaderMetadata::try_new(metadata, options)
+}
+
+fn file_reader<T: ChunkReader + 'static>(
+    source: T,
+) -> Result<ParquetRecordBatchReaderBuilder<T>, ParquetError> {
+    let physical = ParquetMetaDataReader::new().parse_and_finish(&source)?;
+    let metadata = decoder_metadata(Arc::new(physical))?;
+    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+        source, metadata,
+    ))
+}
+
 impl ParquetRows {
     #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn delete_first_row(&mut self) {
@@ -3727,9 +3800,9 @@ impl ParquetRows {
         )
     }
 
-    /// Ordinary SQL interprets embedded Arrow type hints. Rewriting from
-    /// physical IDs is safe only if the same footer yields the same SQL
-    /// column names and types. Field metadata alone need not be identical.
+    /// Decode physical types as in an ordinary scan. For a rewrite, also
+    /// reject ambiguous field names or types in an embedded Arrow schema.
+    /// Field metadata alone need not be identical.
     #[cfg(feature = "host-integration")]
     pub(crate) fn open_for_rewrite(
         io: &StorageIo,
@@ -3740,17 +3813,23 @@ impl ParquetRows {
     ) -> Result<Self, StorageError> {
         let mut ranged = RangedReader::new(io, crate::cache::global(), key, file_len);
         ranged.read_budget = ReadBudget::start(io.read_interrupt())?;
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let builder = ranged.finish_read(
-            ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
-            "parquet rewrite open",
-        )?;
+        let builder = ranged.finish_read(file_reader(ranged.clone()), "parquet rewrite open")?;
         let physical = builder.schema();
-        let hinted = parquet::arrow::parquet_to_arrow_schema(
-            builder.parquet_schema(),
-            builder.metadata().file_metadata().key_value_metadata(),
-        )
-        .map_err(|e| StorageError::Decode(e.to_string()))?;
+        // Without an embedded schema the library would infer nanoseconds
+        // for INT96. That default is not a second schema to validate.
+        let metadata = builder.metadata().file_metadata().key_value_metadata();
+        let hinted = if metadata.is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry.key == parquet::arrow::ARROW_SCHEMA_META_KEY && entry.value.is_some()
+            })
+        }) {
+            Arc::new(
+                parquet::arrow::parquet_to_arrow_schema(builder.parquet_schema(), metadata)
+                    .map_err(|e| StorageError::Decode(e.to_string()))?,
+            )
+        } else {
+            Arc::clone(physical)
+        };
         let names = logical_parquet_names(builder.parquet_schema(), physical, Some(binding))?;
         if hinted.fields().len() != physical.fields().len()
             || physical
@@ -3799,7 +3878,7 @@ impl ParquetRows {
         } = footer;
         let ranged = RangedReader::new(&io, crate::cache::global(), &key, footer.file_len);
         ranged.observe_declared_footer(&footer);
-        let metadata = Self::parse_footer(&ranged, &footer, binding)?;
+        let metadata = Self::parse_footer(&ranged, &footer)?;
         // The slot guards the retained footer bytes: released once parsed.
         drop(footer);
         drop(slot);
@@ -3812,7 +3891,6 @@ impl ParquetRows {
     fn parse_footer(
         ranged: &RangedReader,
         footer: &crate::read_parallel::ParquetFooter,
-        binding: Option<ScopedFields<'_>>,
     ) -> Result<ParsedFooter, StorageError> {
         use crate::cache::descriptors::Lookup;
 
@@ -3860,10 +3938,7 @@ impl ParquetRows {
                 (metadata, pin)
             }
         };
-        // An embedded Arrow schema is a hint, so read scoped types from the
-        // physical Parquet schema instead of accepting reinterpretations.
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        ArrowReaderMetadata::try_new(metadata, options)
+        decoder_metadata(metadata)
             .map(|metadata| ParsedFooter { metadata, pin })
             .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))
     }
@@ -3942,13 +4017,7 @@ impl ParquetRows {
             };
             let mut ranged = RangedReader::new(io, cache, key, file_len);
             ranged.read_budget = read_budget;
-            // An embedded Arrow schema is a hint, so read scoped types from the
-            // physical Parquet schema instead of accepting reinterpretations.
-            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-            let builder = ranged.finish_read(
-                ParquetRecordBatchReaderBuilder::try_new_with_options(ranged.clone(), options),
-                "parquet open",
-            )?;
+            let builder = ranged.finish_read(file_reader(ranged.clone()), "parquet open")?;
             return Self::open_projected(
                 ranged, builder, projection, deletes, predicate, binding, columns, guarded,
             );
@@ -3973,7 +4042,7 @@ impl ParquetRows {
             })?;
         let ranged = RangedReader::new(io, cache, key, footer.file_len);
         ranged.observe_declared_footer(&footer);
-        let metadata = Self::parse_footer(&ranged, &footer, binding)?;
+        let metadata = Self::parse_footer(&ranged, &footer)?;
         Self::open_with_metadata(
             ranged, metadata, projection, deletes, predicate, binding, columns, guarded,
         )
@@ -4302,7 +4371,12 @@ impl ParquetRows {
             .as_ref()
             .filter(|_| predicate.is_some())
             .map(|prefix| (prefix.start, prefix.bytes.clone()));
-        let page_projection = predicate.filter(|_| !budgeted).map(|_| proj_mask.clone());
+        // INT96 must be decoded before row selection. Keep file and group
+        // pruning, but skip alternate decoders that round within the day.
+        let scalars = int96::count(&builder, &physical);
+        let legacy = scalars > 0;
+        let alternate = !budgeted && !legacy;
+        let page_projection = predicate.filter(|_| alternate).map(|_| proj_mask.clone());
         let mut page_choice = None;
         if (io.continued_file || io.read_window_growth == ReadWindowGrowth::Bulk)
             && io.read_coalescing
@@ -4338,9 +4412,9 @@ impl ParquetRows {
         if let Some(budget) = budget.filter(|_| promote_at_open) {
             let _ = ranged.ahead.growth.set(budget);
         }
-        let coalescing_projection = (!budgeted && (io.read_coalescing || io.parallel_small_ranges))
+        let coalescing_projection = (alternate && (io.read_coalescing || io.parallel_small_ranges))
             .then(|| proj_mask.clone());
-        let continued_projection = (!budgeted
+        let continued_projection = (alternate
             && io.group_read_policy.enabled(io.read_coalescing)
             && deletes.positions.is_empty()
             && deletes.equality.is_empty()
@@ -4348,6 +4422,7 @@ impl ParquetRows {
             && builder.metadata().num_row_groups() > 1)
             .then(|| proj_mask.clone());
         let mut kept_groups = None;
+        let mut legacy_group_credit = None;
         // parquet 60.1 builds a default list of all groups when we omit
         // with_row_groups. Reserve one full list before either allocation.
         // Budgeted reads use the ordinary reader and no Arrow row filters.
@@ -4446,9 +4521,9 @@ impl ParquetRows {
                     )?;
                 }
                 if let Some(mask) = &page_projection {
-                    let options =
-                        ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
                     let question = pages::Question::new(md, mask, names, pred, &keep);
+                    let options = footer_types_only(md)
+                        .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
                     page_choice = question.choose(&ranged, options, tail)?;
                     if let Some(choice) = &page_choice {
                         keep.clone_from(&choice.groups);
@@ -4464,7 +4539,16 @@ impl ParquetRows {
                     builder.with_row_groups(keep)
                 } else if row_groups_pruned > 0 {
                     selected_rows = Some(row_positions::SelectedRows::from_groups(md, &keep)?);
-                    if !budgeted {
+                    if legacy {
+                        let bytes = keep
+                            .len()
+                            .checked_mul(std::mem::size_of::<usize>())
+                            .ok_or_else(|| {
+                                StorageError::Decode("INT96 row group list overflow".into())
+                            })?;
+                        legacy_group_credit = Some(BufferPermit::exact(bytes as u64)?);
+                    }
+                    if !budgeted || legacy {
                         kept_groups = Some(keep.clone());
                     }
                     builder.with_row_groups(keep)
@@ -4487,8 +4571,7 @@ impl ParquetRows {
         let all_or =
             |kept: Option<Vec<usize>>| kept.unwrap_or_else(|| (0..row_groups_total).collect());
         let mut continued = continued_projection.and_then(|mask| {
-            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-            let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
+            let metadata = decoder_metadata(builder.metadata().clone());
             let kept = all_or(kept_groups.clone());
             group_ranges::continued_groups(&ranged, metadata.ok()?, mask, kept)
         });
@@ -4503,7 +4586,6 @@ impl ParquetRows {
                         &ranged,
                         builder.metadata(),
                         mask,
-                        binding.is_some(),
                         io.parallel_small_ranges,
                         group_index,
                     )
@@ -4511,7 +4593,7 @@ impl ParquetRows {
         let decode_rows_skipped = Arc::<std::sync::atomic::AtomicU64>::default();
         let mut placed = None;
         if let Some(pred) = predicate.filter(|_| {
-            !budgeted && page_choice.is_none() && coalesced.is_none() && row_groups_total > 0
+            alternate && page_choice.is_none() && coalesced.is_none() && row_groups_total > 0
         }) {
             // The columns of the file that the filter asks, by their place among
             // those that are read. One the file lacks stays with the host.
@@ -4525,8 +4607,7 @@ impl ParquetRows {
             asked.dedup_by_key(|(place, _)| *place);
             let names: Vec<&str> = asked.iter().map(|(_, name)| *name).collect();
             let filter = RowFilter::compile_all(pred, &names);
-            let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-            let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
+            let metadata = decoder_metadata(builder.metadata().clone());
             if let Some(metadata) = metadata.ok().filter(|_| !filter.is_empty()) {
                 let source = Box::new(filter_first::Source {
                     ranged: ranged.clone(),
@@ -4534,7 +4615,7 @@ impl ParquetRows {
                     roots: physical.roots.clone(),
                     asked: asked.into_iter().map(|(place, _)| place).collect(),
                     filter,
-                    kept: all_or(kept_groups),
+                    kept: all_or(kept_groups.take()),
                     continued: continued.take(),
                     growth: budget.filter(|_| !promote_at_open),
                     skipped: decode_rows_skipped.clone(),
@@ -4564,13 +4645,29 @@ impl ParquetRows {
                 } else {
                     helper_group_indices(row_groups_total - row_groups_pruned, leaves)?
                 };
-                let reader = ranged.finish_read(builder.build(), "parquet reader")?;
-                Box::new(OrdinaryBatches {
-                    reader,
-                    ranged: ranged.clone(),
-                    #[cfg(feature = "host-integration")]
-                    _indices: indices,
-                })
+                if legacy {
+                    let mut reader =
+                        int96::open(builder, ranged.clone(), &physical, scalars, kept_groups)?;
+                    let handle = ranged.clone();
+                    Box::new(std::iter::from_fn(move || {
+                        #[cfg(feature = "host-integration")]
+                        let _indices = &indices;
+                        let _groups = &legacy_group_credit;
+                        let next = reader.next();
+                        match handle.ahead.storage_failure.get() {
+                            Some(err) => Some(Err(err.clone())),
+                            None => next,
+                        }
+                    }))
+                } else {
+                    let reader = ranged.finish_read(builder.build(), "parquet reader")?;
+                    Box::new(OrdinaryBatches {
+                        reader,
+                        ranged: ranged.clone(),
+                        #[cfg(feature = "host-integration")]
+                        _indices: indices,
+                    })
+                }
             };
             // Off has no budget. Every non-promoted budget waits for demand.
             let deferred_budget = budget.filter(|_| !promote_at_open);
@@ -4773,8 +4870,7 @@ impl ParquetRows {
         if let Some(token) = cancellation {
             token.check()?;
         }
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
-        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(raw, options)
+        let builder = file_reader(raw.clone())
             .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), builder.schema(), binding)?;
@@ -4797,7 +4893,12 @@ impl ParquetRows {
             columns.push(i);
         }
         let indices: Vec<usize> = (0..names.len()).collect();
-        let batches = file_batches(builder, &PhysicalProjection::new(columns), cancellation)?;
+        let batches = file_batches(
+            raw,
+            builder,
+            &PhysicalProjection::new(columns),
+            cancellation,
+        )?;
         Ok(Self {
             footer_pin: None,
             num_rows_in_current: 0,
@@ -6636,7 +6737,7 @@ mod tests {
             ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding).unwrap();
         assert!(rows.next().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-02".into()));
-        // An unscoped Arrow hint exposes raw milliseconds on both APIs.
+        // The writer stored Date64 as plain INT64. Both APIs return that integer.
         let open = || ParquetRows::open(&io, "hint.parquet", &["old_date"]).unwrap();
         let mut row = open();
         assert!(row.next().unwrap());
@@ -13552,9 +13653,7 @@ mod pos_delete_applicability_tests {
         assert_eq!(chunks[1].end, file_len);
         assert!(chunks[1].end > *ranged.ahead.footer_start.get().unwrap());
         ranged.ahead.projected_chunks.set(chunks).unwrap();
-        assert!(
-            coalescing::CoalescedRead::prepare(&ranged, &overlong, mask, false, false, 0).is_none()
-        );
+        assert!(coalescing::CoalescedRead::prepare(&ranged, &overlong, mask, false, 0).is_none());
         let io = fixture
             .io
             .clone()
@@ -13620,18 +13719,10 @@ mod pos_delete_applicability_tests {
             .projected_chunks
             .set(projected_chunks(metadata, &mask, file_len))
             .unwrap();
-        assert!(coalescing::CoalescedRead::prepare(
-            &ranged,
-            metadata,
-            mask.clone(),
-            false,
-            false,
-            0
-        )
-        .is_some());
         assert!(
-            coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false, false, 0).is_none()
+            coalescing::CoalescedRead::prepare(&ranged, metadata, mask.clone(), false, 0).is_some()
         );
+        assert!(coalescing::CoalescedRead::prepare(&ranged, &indexed, mask, false, 0).is_none());
         assert_eq!(fixture.ranges().len(), 0);
     }
 
@@ -14859,7 +14950,7 @@ mod pos_delete_applicability_tests {
             .unwrap();
         let ranged = RangedReader::new(io, cache, "data", len);
         crate::read_profile::set_enabled(true);
-        let parsed = ParquetRows::parse_footer(&ranged, &bytes, None).unwrap();
+        let parsed = ParquetRows::parse_footer(&ranged, &bytes).unwrap();
         assert!(
             parsed.pin.is_none(),
             "HEAD-derived bytes entered descriptor retention"

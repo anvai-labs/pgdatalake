@@ -256,6 +256,30 @@ and [residual fixture](../../../src/test/lakehouse/fixtures/managed-rls-residual
 in private clusters. Keep the measured query results separate from the
 tests of the reader and from release approval.
 
+## 2026-12-30 UTC · Decode Parquet dates in days
+
+Every reader of a Parquet data file or delete file takes each column's type
+from the footer, in an ordinary scan as in a scoped one
+([rule](02-iceberg-reader.md#physical-field-binding)). An embedded Arrow
+schema that called a DATE column `date64` had ordinary scans read its days
+as milliseconds against statistics in days, so a condition on a column declared
+as a whole number lost rows, and a column declared as a date failed the scan.
+Rust tests check the declared-length footer, continued groups, page reads,
+coalescing, filter-first reads, deletes and the row interface. The `hinted`
+tables of `date-pushdown-check.py` check direct projection and predicates.
+Legacy INT96 checks cover years 1 through 9999 with and without stored
+Arrow schemas. The Rust mixed-file case checks dates beside INT96 values
+in ordinary, coalesced and eager reads. A second projection skips repeated
+and null INT96 fields. Where supported, exact rewrite dry runs check both
+the presence and absence of the embedded schema. The INT96 cursor test
+crosses pruned and retained groups with nullable columns and a short last
+batch. SQL checks compare INT96 and nanosecond INT64 on both sides of
+1970, including exact equality at the epoch.
+The page-skipping fixture checks helper plans for each installed interface,
+including PostgreSQL 19 with only the FDW. Typed comparisons, the evidence
+a condition reads, the 06l input, the 08d gates, scheduling and the
+preferences wire are unchanged.
+
 ## 2026-12-30 UTC · Reader setting audit
 
 The [operator guide](02j-settings-guide.md) records which controls combine,

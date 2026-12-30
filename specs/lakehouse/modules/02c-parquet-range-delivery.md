@@ -26,9 +26,25 @@ anything else (a value outside `int64`, a declared precision above 18, another
 scale, a value the precision excludes) is rendered and goes through
 `numeric_in`, so rounding and the `22003` error stay those of the text path.
 *(Superseded 2026-12-23: every row of the batch counted, live or not.)*
-For unscoped reads an Arrow `Date64` hint yields raw milliseconds in both
-row and batch decoding, including equality-delete matching. A hint on a
-physical INT64 remains insufficient to bind an Iceberg date by field ID.
+Row, batch and equality-delete readers use the
+[Parquet type policy](02-iceberg-reader.md#physical-field-binding).
+A Parquet `DATE` stays in days even with a `Date64` hint. An unannotated
+INT64 stays an integer, including when a writer stored milliseconds in it.
+An embedded hint cannot bind that integer to an Iceberg date by field ID.
+The reader truncates the full signed INT96 instant toward zero to obtain
+microseconds, including before 1970.
+
+When the projection or an equality delete needs a scalar INT96 column,
+keep file and group pruning. Leave that column out of the ordinary Arrow
+mask. A cursor over the same permitted chunks decodes it once with the
+Parquet page and dictionary readers. The ordinary batch supplies the row
+count even if its mask is empty. Advance each cursor by that count,
+including nulls, and restore physical column order before filtering and
+delete matching. Retain the existing guards and charge the kept-group
+copy, cursor storage and reusable value and level scratch. This path
+bypasses optional page selection, filter-first, coalesced first batches
+and continued-group decoders that would apply different rounding.
+Projecting only other types keeps those optimizations available.
 
 The reader hoists Arrow array downcasts out of per-row loops, and the scan
 fills its slot with `ExecStoreVirtualTuple` over the compact list of the columns
