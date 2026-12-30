@@ -460,6 +460,8 @@ class PublicationAgeTests(unittest.TestCase):
         found = judge_publication_age({"t0": age_table(start_ages=[90.004])}, 90)
         self.assertEqual(len(found), 1)
         self.assertIn("over the bound of 90s", found[0])
+        # shown as measured, not as the 90.00 the bound allows
+        self.assertIn("a publication started 90.004s after", found[0])
 
     def test_one_table_of_two_fails(self):
         found = judge_publication_age(
