@@ -11,7 +11,7 @@ the tested revision and the evidence before closing a phase.
 | P0 Contract | Managed visibility and capture binding | Reviewed | Review scope, controls, alternatives and heap oracle. |
 | P1 Fork opt-in | P0 | Merged, fixture passed | Verify default refusal, both controls, native executor enforcement and counts on the fork. |
 | P2 Visibility | P1 | Passed for tested fork shapes | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
-| P3 Operations | P2 | Synthetic recovery passed, measurements and deployment open | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
+| P3 Operations | P2 | Synthetic recovery and paired canary passed, deployment open | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
 | P4 Optimization | P3 and measured need | Deferred | Decide whether to qualify pruning separately with the same policy and visibility checks. |
 
 [PR #789](https://github.com/anvai-labs/pgdatalake/pull/789) landed as
@@ -102,9 +102,16 @@ recovery, declared budgets and deployment review. Use the
 [sampler](modules/03c-managed-rls.md#resource-observations) for the
 PostgreSQL workload. Trino remains an independent verification fixture.
 Synthetic byte counts grant no capacity credit.
-The [paired canary](modules/03c-managed-rls.md#paired-postgresql-canary)
-starts untimed. A reserved Linux run is still required for CPU,
-client latency and whole-cluster memory observations.
+
+[PR #810](https://github.com/anvai-labs/pgdatalake/pull/810) records
+the [paired canary](modules/fixtures/memory-budget/protected-reads-20261230.md)
+at `33abef39c97e255b1d42a2b439d11884ab7d96cb`. All 24 timed queries
+matched the synthetic oracle. Fresh-session managed medians ranged from
+104 to 117 ms across the four cases, versus 3 to 17 ms on heap.
+Background work remained active. This establishes a baseline only.
+Next separate first-use overhead from repeated reads in the same
+session while rechecking authorization and the cut. Keep the heap as
+the reference and retain the scale and recovery gates.
 
 ## Stock package provenance
 
