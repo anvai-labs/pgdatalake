@@ -644,7 +644,7 @@ fn a_dropped_consumer_is_neither_asked_nor_kept() {
     envelope.assert_settled();
     assert_eq!(owner.evict(10), 0);
     let kept = Cache::with(&owner, &[10]);
-    assert_eq!(owner.consumers.len(), 1);
+    assert_eq!(owner.consumers.registration_owners(), [1]);
     assert_eq!(owner.evict(10), 10);
     assert_eq!(kept.asked(), [10]);
 }
@@ -729,6 +729,7 @@ fn a_panicking_consumer_leaves_the_admission_usable() {
     assert!(asked.is_err());
     assert_eq!(owner.reserved_bytes(Retention), 10);
     assert!(!owner.consumers.poisoned());
+    assert_eq!(owner.consumers.list_owners(), 1);
     drop(broken);
     assert_eq!(owner.evict(10), 10);
     assert_eq!(cache.asked(), [10]);
@@ -745,7 +746,7 @@ fn two_threads_can_ask_at_once() {
         doors: Mutex<Vec<Receiver<()>>>,
         entries: Mutex<Vec<Credit>>,
     }
-    let envelope = Envelope::new(20);
+    let envelope = Envelope::new(30);
     let owner = envelope.owner(true);
     let (arrived, arrivals) = channel();
     let (doors, waits): (Vec<_>, Vec<_>) = [(); 2].map(|()| channel()).into_iter().unzip();
@@ -764,20 +765,36 @@ fn two_threads_can_ask_at_once() {
         let entry = meeting.entries.lock().unwrap().pop().unwrap();
         entry.bytes()
     });
+    let early = Cache::with(&owner, &[10]);
+    let weak = Arc::downgrade(&early);
     std::thread::scope(|scope| {
-        let askers = [(); 2].map(|()| scope.spawn(|| owner.evict(1)));
+        let askers = [(); 2].map(|()| scope.spawn(|| owner.evict(21)));
         for _ in &askers {
             arrivals.recv_timeout(STUCK).unwrap();
         }
-        // Nobody else waits for the consumer either.
+        // Both evictions share one list, without cloning its entries.
+        assert_eq!(owner.consumers.list_owners(), 3);
+        let before = owner.consumers.registration_owners();
         drop(owner.reserve(Output, 0).unwrap());
-        let _late = Cache::with(&owner, &[]);
+        // Neither snapshot keeps the next target alive. A registration on
+        // this thread must not change either call's remaining consumers.
+        drop(early);
+        assert!(weak.upgrade().is_none());
+        let late = Cache::with(&owner, &[10]);
+        let during = owner.consumers.registration_owners();
         for door in &doors {
             door.send(()).unwrap();
         }
         let mut answers = askers.map(|asker| asker.join().unwrap());
         answers.sort_unstable();
         assert_eq!(answers, [7, 13]);
+        assert_eq!(before, [1, 1]);
+        assert_eq!(during, [2, 1]);
+        assert_eq!(owner.consumers.registration_owners(), [1, 1]);
+        assert_eq!(late.asked(), [] as [usize; 0]);
+        drop(meeting);
+        assert_eq!(owner.evict(1), 10);
+        assert_eq!(late.asked(), [1]);
     });
     assert_idle(&owner);
     envelope.assert_settled();

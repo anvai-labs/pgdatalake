@@ -899,6 +899,18 @@ cached bytes.
   either if the host evicts, and nobody reserves while holding a lock that
   a consumer takes.
 
+**2026-12-30 · Eviction snapshots.** In the Rust admission port,
+create the list on first registration. Skip the lock for zero bytes.
+For other requests share the current list under the lock, then
+visit live targets oldest first after releasing it. Registration
+copies the list only while another reference still holds it.
+
+Exercise two concurrent evictions in the same callback. Neither
+snapshot keeps a later target alive. A replacement registered
+during those evictions joins the next round. Check that a panic
+releases its snapshot and leaves admission usable. This does not
+enable a consumer or change the host's eviction policy.
+
 Until a host funds them, `Execution` and `Retention` refuse every request
 for more than zero bytes. Nothing in the Reader reserves these two classes
 yet. Once it does, it maps a refusal to `Unavailable` for its caller.

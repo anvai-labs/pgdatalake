@@ -846,6 +846,10 @@ on each open. No change to 06l facts, preferences or 08d gates.
 distinguishes a pinned field from a later field with its old name.
 Keep the same 06l facts, preferences and 08d gates.
 
+**2026-12-30 · Eviction snapshots.** The [admission port](06h-lake-io-frame.md#admission-port)
+shares a list across calls while retaining weak targets. No change
+to host policy, 06l facts, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

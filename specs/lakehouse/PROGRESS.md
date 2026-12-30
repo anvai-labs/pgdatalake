@@ -268,6 +268,10 @@ This adds no executor.
 and hint on a pinned snapshot before payload reads. This covers
 the Rust host fixture.
 
+2026-12-30 UTC · [Rust admission](modules/06h-lake-io-frame.md#admission-port)
+shares eviction snapshots and keeps callbacks outside the lock.
+The host still chooses when to evict.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
