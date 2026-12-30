@@ -43,8 +43,11 @@ intervals as well as the delivered bytes. Keep traces test-only.
 Use N independent permitted grants within the fanout limit, each reading
 one complete B-byte interval once. Give them room for independent copies
 and simultaneous transfers. For three receipts per independent file,
-require the same 3N logical slots even when 2N + 1 suffice physically. Repeat with one grant, two, the limit and
-one beyond it. Track requests and bytes independently.
+require the same 3N logical slots even when 2N + 1 suffice physically.
+Repeat with one grant, two, the limit and one beyond it. At the limit,
+test that a further independently admissible fill remains independent.
+Compare both modes under slot pressure after unlinking a pinned edge
+and while a comparison is suspended. Track requests and bytes independently.
 
 | ID | Injection | Required observation |
 |---|---|---|

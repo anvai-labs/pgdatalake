@@ -43,8 +43,9 @@ observations from 14 steps, in bytes except for entries, follow.
 | Drop and recreate mapping | 2,887,776 | 0 | 24 | 5,864,640 |
 | Repeat with replacement | 12 | 2,887,776 | 24 | 5,864,640 |
 
-One-byte probes explain the 12. The added charge exceeds the second
-transfer by 47,104 bytes. It includes bookkeeping. At most 2,887,776
+One-byte probes explain the 12. The second fill added 2,929,760 charged
+bytes (5,864,640 minus 2,934,880). That exceeds the second transfer by
+41,984 bytes. Owner charges include bookkeeping. At most 2,887,776
 of those newly transferred bytes could match earlier bodies. The record
 has no pairwise byte comparison, interval inventory or domain proof.
 The proven recoverable lower bound is zero. Added metadata can make
@@ -332,8 +333,10 @@ capacity, metadata and slack to estimate net retention. Peak execution
 can increase during comparison. With independent bodies count N × b.
 Bound per-grant and domain logical bytes, files, edges and total records,
 aliases per body, pending work and comparisons per operation even for
-one-byte ranges. Reject additions at any limit. No unbounded candidate
-chains. Choose finite limits before a trial and test both boundaries.
+one-byte ranges. A full reference list stops linking. Keep an
+separate funded copy when the ordinary policy would admit it. Never
+reveal a match by refusing only the would-be alias. No unbounded candidate chains.
+Choose finite limits before a trial and test both boundaries.
 
 The [host ledger](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
 has 1,024 records, leaving one for drain and 32 for execution at this
@@ -347,6 +350,10 @@ Use full independent logical prices for **both** admission and victim
 selection. Charge the same worst-case slots and capacity against quotas
 whether or not comparison succeeds. Maintain that logical constraint
 alongside actual funded bytes and slots, including for execution headroom.
+When a scoped reference retires during a copy, keep its logical body
+charge through its last copy pin even if another grant retains the body.
+Reserve identical headroom for a comparison that could retain a retired
+body in both arms until the pending operation settles.
 Do not spend the difference on extra hits or grants in the first design.
 If that constraint cannot cover all competing allocations, do not share.
 This trades usable capacity for lower resident memory. Pre-fund additional
@@ -397,7 +404,7 @@ across [#830](https://github.com/anvai-labs/pgdatalake/pull/830).
 Use the names actually registered after loading the module. All five
 numeric settings below use kB (1,024 bytes) for bare values.
 
-| At #828 | At #830 candidate | Preserve |
+| At #828 | At #830 | Preserve |
 |---|---|---|
 | `cache_enabled` and `cache_max_bytes` | `cache_max_bytes_kb` | Off wins and becomes zero. Otherwise carry the size. Zero evicts blocks, bypasses validated ranges and automatic metadata reuse. Independent budgets remain. Explicit validation may still probe |
 | `cross_execution_cache` | `range_cache_memory_kb` | Zero purges both private tiers and bypasses shared ranges |
