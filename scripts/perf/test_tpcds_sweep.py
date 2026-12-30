@@ -225,7 +225,7 @@ class ArmSpecTests(unittest.TestCase):
                     "file_open_concurrency", "file_open_server_limit", "transport_pool",
                     "read_window_growth", "read_coalescing", "decode_batch_rows", "parallel_small_ranges",
                     "range_prefetch_concurrency", "parquet_range_gap_bytes", "parquet_whole_group_threshold_bps",
-                    "validation_age_shadow", "catalog_config_ttl"):
+                    "validation_age_shadow", "catalog_config_max_age", "catalog_config_ttl"):
             self.assertIn("lakehouse." + key, SETTINGS)
         for name in ("max_worker_processes", "min_parallel_table_scan_size", "parallel_leader_participation",
                      "shared_buffers", "temp_file_limit"):

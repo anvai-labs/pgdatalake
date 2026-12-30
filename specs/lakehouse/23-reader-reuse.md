@@ -889,7 +889,7 @@ same handles and the same validation (§6).
 **When answers are kept at all.** Only in a statement that shares
 (`lakehouse.reuse_scope = statement`; with `off` every scan asks, as before)
 and only while the backend keeps the catalog's configuration
-(`lakehouse.cache_catalog_config` on and `lakehouse.catalog_config_ttl`
+(`lakehouse.cache_catalog_config` on and `lakehouse.catalog_config_max_age`
 above zero). An answer carries the storage options merged from that
 configuration, so it ends when that configuration may no longer be used or
 the setting's age has passed, whichever comes first; any change of either
@@ -1432,7 +1432,7 @@ A check of the other objects counts only while all of these hold.
   serve; a
   change of
   `lakehouse.validation_max_age`, of `lakehouse.cache_catalog_config` or of
-  `lakehouse.catalog_config_ttl`. A change of `lakehouse.table_max_age` drops
+  `lakehouse.catalog_config_max_age`. A change of `lakehouse.table_max_age` drops
   the kept answers (§4) and no check.
 
 The catalog's answer still decides which metadata is read, so a new pointer
@@ -2972,11 +2972,11 @@ visible batches keep their own compaction and admission accounting.
 
 ## REST configuration lifetime (2026-12-20)
 
-Use `lakehouse.catalog_config_ttl` to control retention of configuration
-responses (USERSET, milliseconds, 0 through 600000, default 600000).
-Keep the existing USERSET `lakehouse.cache_catalog_config` switch for
-compatibility. The Rust owner resolves one effective lifetime. Off forces
-zero, and on restores the requested TTL with the same ten-minute ceiling.
+Use `lakehouse.catalog_config_max_age` to control retention of configuration
+responses (USERSET, 0 through 600 seconds, default 600). The existing
+USERSET `lakehouse.cache_catalog_config` switch remains an independent
+compatibility veto. Leave it on and use age zero to disable retention.
+Anvai Lake I/O resolves one duration in seconds. There is no second TTL.
 Zero prevents retaining the configuration and any table answer derived
 from it across statements. A server default, session SET and
 transaction SET LOCAL follow PostgreSQL precedence. A changed lifetime
@@ -2998,3 +2998,33 @@ and storage binding look up the needed keys directly, preferring catalog
 overrides to defaults and preserving explicit client storage options.
 See [23a](modules/23a-published-inventory.md) for the separate
 published inventory owner and the ten-second qualification policy.
+
+### Catalog age migration (2026-12-30)
+
+The PostgreSQL adapter no longer registers `lakehouse.catalog_config_ttl`.
+At shared preload only, it reads an old startup placeholder as PostgreSQL
+integer milliseconds and imports it as a dynamic default for the new name.
+It rounds to the nearest second, with ties upward. Zero remains zero.
+An invalid or out-of-range value supplies a zero fallback. An explicit
+new value wins over the fallback. No configuration file is rewritten.
+An old placeholder present at late module load instead gives a zero
+fallback, so a temporary session value cannot become a lasting default.
+See the [restart fixture](../../src/test/lakehouse/fixtures/catalog-config-age.py).
+
+Replace old entries in files and startup arguments before a reload.
+The import is a startup transition. Remove the old name even when the
+new one is also present. Restart to discard the imported fallback.
+Update role, database, connection and session settings separately
+before upgrading. They are outside the preload conversion. After the
+extension loads, the fork rejects a new SET of the old name. A stock
+server can accept a custom placeholder without activating it. Check
+`pg_settings` in the actual backend. A placeholder returned by
+`current_setting` does not prove the extension is using it.
+
+## Superseded · 2026-12-30 · REST configuration units
+
+The original configuration lifetime was an integer number of milliseconds
+in `lakehouse.catalog_config_ttl`. One duration in seconds replaces it
+so operators can compare all four ages without unit conversions.
+[Migration](#catalog-age-migration-2026-12-30) describes the startup
+fallback and rounding. The previous ten-minute ceiling remains in force.

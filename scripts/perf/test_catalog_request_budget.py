@@ -103,8 +103,9 @@ class FakeCursor:
     """Answers the runner's statements: the ledger is (1, 2) after every
     window, and the query returns ``rows``."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, duration="lakehouse.catalog_config_max_age"):
         self.rows, self.last = rows, None
+        self.duration = duration
 
     def execute(self, text, params=None):
         self.last = text
@@ -120,7 +121,7 @@ class FakeCursor:
 
     def fetchall(self):
         if "FROM pg_settings" in self.last:
-            values = {"lakehouse.cache_catalog_config": "on", "lakehouse.catalog_config_ttl": "0"}
+            values = {self.duration: "60", "lakehouse.cache_catalog_config": "on"}
             return [(name, value) for name, value in values.items() if name in self.requested]
         return self.rows
 
@@ -130,12 +131,13 @@ class MeasureTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return measure_database(FakeCursor(rows), "sf1", "smoke", [96], 2, repr)["queries"][0]
 
-    def test_captures_both_catalog_controls_after_module_load(self):
-        cur = FakeCursor([(1,)])
-        with contextlib.redirect_stdout(io.StringIO()):
-            record = measure_database(cur, "sf1", "smoke", [96], 1, repr)
-        self.assertEqual(record["settings"]["lakehouse.cache_catalog_config"], "on")
-        self.assertEqual(record["settings"]["lakehouse.catalog_config_ttl"], "0")
+    def test_captures_registered_catalog_duration_after_module_load(self):
+        for name in ("lakehouse.catalog_config_ttl", "lakehouse.catalog_config_max_age"):
+            with self.subTest(name=name), contextlib.redirect_stdout(io.StringIO()):
+                cur = FakeCursor([(1,)], name)
+                record = measure_database(cur, "sf1", "smoke", [96], 1, repr)
+                self.assertEqual(record["settings"],
+                                 {"lakehouse.cache_catalog_config": "on", name: "60"})
 
     def test_a_result_of_nulls_only_is_marked(self):
         record = self.measured([(None, None)])
