@@ -164,6 +164,11 @@ last. This covers idle workers only. Budgeted helpers stay off.
 
 [scope]: modules/06h-lake-io-frame.md#internal-ports
 
+2026-12-30 UTC · The [F2 controls][rv] bind the offset and length of
+a Puffin delete range. Inventory mismatches
+stop before tile checks. Executor refusal before object access
+and host qualification remain open.
+
 2026-12-29 UTC · The [Reader checks][rv] now compare the F2 record
 with a planned manifest inventory. Recorded Rust opens reject stale
 Arrow projections before delete reads. Cancellation during a delete

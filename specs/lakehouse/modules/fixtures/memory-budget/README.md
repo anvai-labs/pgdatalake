@@ -157,3 +157,7 @@ Disabling growth alone reproduced the cold request count but left a
 with credit held for all overlapping buffers. Trace the additional bytes
 separately. Repeat on a quiet host with controlled origin latency,
 disjoint hot sets and owner service timings before considering defaults.
+
+## Protected reads
+
+The [paired canary](protected-reads-20261230.md) reports fresh-session heap and managed reads under narrow and broad policies.
