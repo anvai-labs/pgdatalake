@@ -1,5 +1,12 @@
 # Lakehouse progress and release gates
 
+## PostgreSQL membership observation
+
+2026-12-30 · [Pinned foreign and managed inputs](modules/06o-grouped-controls.md#pinned-membership-in-shadow)
+now share the PostgreSQL shape checks and producer cost comparison in
+shadow. The fork fixture checks mixed queries and unchanged serving
+plans. Serving grouped plans for managed inputs remains gated.
+
 ## Capture-bound row security
 
 [03c requirements and qualification](modules/03c-managed-rls.md) · 2026-12-29.

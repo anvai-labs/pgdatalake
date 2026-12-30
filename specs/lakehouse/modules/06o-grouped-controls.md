@@ -1,5 +1,23 @@
 # 06o · Grouped PostgreSQL observations
 
+## Pinned membership in shadow
+
+**2026-12-30 · PostgreSQL only.** Reuse the existing integer membership
+matcher and cost comparison across foreign and managed inputs. A managed
+input confines the entire candidate to observation. The admission rule
+and limits are in [spec 19](../19-query-shape-taxonomy-and-cost-model.md#managed-membership-in-shadow).
+
+[The fork fixture](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+uses identical pinned files with position deletes. Before implementation
+the dense managed case emitted no choice. It now favors grouping while
+the unique key favors pairs. The original plans, answers and planning
+requests agree with shadow disabled. Both mixed directions are covered.
+The original query 99 checks plan and answer stability even under force.
+No new timings or managed serving qualification. The earlier grouped
+aggregation fixtures stay closed.
+
+## Grouped aggregation controls
+
 **2026-12-27 · Owner decision.** Only the projected producer group
 count entered the [06f aggregation assessment](06f-portable-planning.md#filtered-references-to-a-grouped-producer).
 The membership diagnostics never changed the hash-versus-sort decision.
