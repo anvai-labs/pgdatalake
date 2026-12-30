@@ -176,6 +176,31 @@ A missing published input must still fail a full scan. Reuse only
 [physical metadata](21b-parquet-metadata.md), never the selection
 or mask from a previous query.
 
+## Scalar conversion parity
+
+*(Superseded 2026-12-30: the original mixed mask allowlist stopped at
+Boolean. Exact float and double transfers are total. Decimal metadata
+alone was also treated as proof that converted values would fit.)*
+
+Use the same scope and typed tree as [mixed v2 masks](#mixed-v2-masks).
+Preserve all existing visibility, file retention and recheck requirements.
+
+| Declared type | Allowed on an ordinary proven v2 cut | What must still reach PostgreSQL |
+| --- | --- | --- |
+| Exact float or double | Arrow validity masks and masks on other eligible fields | Every floating comparison, including NaN, infinities and signed zeros |
+| Numeric | Keep the numeric column in the projection. Withhold the host descriptor for v2 pruning | Conversion of every required numeric value, even on a rejected row |
+
+A disjunction or conjunction with an unsupported floating comparison
+cannot supply a partial cut predicate. Compare SQL results against
+pruning disabled on published and mixed inputs. Verify signed zeros
+using PostgreSQL binary output. This does not enable protected masks.
+
+A malformed Decimal128 value may exceed the declared precision even
+when the field tags agree. A projected-away column or a skipped region
+can then hide SQLSTATE `22003`. Check both failures independently with
+a value of 100.00 under decimal(4,2), plus valid boundary controls.
+Removing this restriction requires a payload-level proof before omission.
+
 ## Interface and alternatives
 
 Keep C expression admission in `lakehouse_build_predicate_json`. Preserve
