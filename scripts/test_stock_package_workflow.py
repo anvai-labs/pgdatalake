@@ -2,9 +2,12 @@
 """A tripwire for review on the signing path of the package workflow.
 
 The attest path of .github/workflows/stock-package.yml does not run on a pull
-request. Purpose: a change to the workflow's signing-related jobs or
-top-level settings is meant to turn the majors job red until the copies held
-in this file are changed in the same diff, which is where a reviewer looks.
+request, and neither do the two jobs that publish: release-draft, on the push
+of a tag v*, and image, on a manual run on such a tag with the input
+push_image. Purpose: a change to the workflow's signing-related or publishing
+jobs or top-level settings is meant to turn the majors job red until the
+copies held in this file are changed in the same diff, which is where a
+reviewer looks.
 
 The rules are the code of problems() and of Loader below; this text does not
 restate them. Read the code.
@@ -30,6 +33,19 @@ Known not to be covered, without claim of completeness:
   or that a copy below is a good job.
 - An action or a command that signs or verifies under a name or a spelling
   the code does not look for.
+- A token handed over under a name the code does not look for: it looks for
+  "token" in the env of a step and of the two publishing jobs, in the "with"
+  of their actions, and for "secrets." anywhere.
+- That the push refuses an existing tag, that the draft step checks the tag's
+  commit, or anything else the scripts of the two publishing jobs do: only
+  the copies hold those, and a copy changed with its job says nothing.
+- A command that makes a release or pushes an image under a spelling the
+  code does not look for (it looks for "gh release", "docker push" and
+  "docker login" in a script), and what the scripts of release-draft and
+  image do beyond what their copies below show.
+- Whether the registry, the release or the tag behave as the jobs assume: no
+  tag has been pushed and no image has been pushed from this workflow when
+  this was written.
 """
 import copy
 import json
@@ -42,9 +58,17 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKFLOW = os.path.join(ROOT, ".github/workflows/stock-package.yml")
 
-GUARD = "github.event_name == 'workflow_dispatch' && inputs.attest == true"
-GROUP = ("stock-package-${{ github.event_name == 'workflow_dispatch' && inputs.attest == true"
-         " && github.run_id || github.ref }}")
+TAG = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+TAGS = ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+"]
+SHAPE = "grep -Eqx 'v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?'"
+# the steps that may be given the token, with what they are given
+TOKEN_STEPS = {("release-draft", "Create the draft release for the tag"): {"GH_TOKEN": "${{ github.token }}"},
+               ("image", "Log in to the registry"): {"REGISTRY_TOKEN": "${{ github.token }}"}}
+GUARD = "(github.event_name == 'workflow_dispatch' && inputs.attest == true) || (" + TAG + ")"
+IMAGE_GUARD = ("github.event_name == 'workflow_dispatch' && inputs.push_image == true"
+               " && startsWith(github.ref, 'refs/tags/v')")
+GROUP = ("stock-package-${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch'"
+         " && (inputs.attest == true || inputs.push_image == true))) && github.run_id || github.ref }}")
 TOP = {"name", "on", "concurrency", "permissions", "env", "jobs"}
 ENV = {"COMPOSE_FILE": "src/backend/access/lakehouse/stock/docker/compose.yml"}
 
@@ -88,7 +112,7 @@ VERIFY_ARTIFACTS = {'name': 'verify-artifacts (pg${{ matrix.major }})',
 
 ATTEST = {'name': 'attest (pg${{ matrix.major }})',
  'needs': ['majors', 'verify-artifacts'],
- 'if': "github.event_name == 'workflow_dispatch' && inputs.attest == true",
+ 'if': GUARD,
  'runs-on': 'ubuntu-24.04',
  'timeout-minutes': 10,
  'permissions': {'contents': 'read', 'id-token': 'write', 'attestations': 'write'},
@@ -120,7 +144,7 @@ ATTEST = {'name': 'attest (pg${{ matrix.major }})',
 
 VERIFY_ATTESTATIONS = {'name': 'verify-attestations (pg${{ matrix.major }})',
  'needs': ['majors', 'attest'],
- 'if': "github.event_name == 'workflow_dispatch' && inputs.attest == true",
+ 'if': GUARD,
  'runs-on': 'ubuntu-24.04',
  'timeout-minutes': 10,
  'permissions': {'contents': 'read', 'attestations': 'read'},
@@ -234,8 +258,145 @@ VERIFY_ATTESTATIONS = {'name': 'verify-attestations (pg${{ matrix.major }})',
                    'signer and digest asked for"\n'}]}
 
 
+# The held copies of the two jobs that publish.
+RELEASE_DRAFT = {'needs': ['majors', 'verify-artifacts', 'verify-attestations'],
+ 'if': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+ 'runs-on': 'ubuntu-24.04',
+ 'timeout-minutes': 10,
+ 'permissions': {'contents': 'write'},
+ 'env': {'MAJORS': '${{ needs.majors.outputs.list }}'},
+ 'steps': [{'name': 'Download the package files of every major',
+            'uses': 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093',
+            'with': {'pattern': 'stock-package-pg*', 'path': '${{ runner.temp }}/packages'}},
+           {'name': 'Gather the release files',
+            'run': 'printf \'%s\\n\' "$GITHUB_REF_NAME" | grep -Eqx \'v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?\' \\\n'
+                   '    || { echo "FAIL: the tag $GITHUB_REF_NAME is not v<n>.<n>.<n> or v<n>.<n>.<n>-rc.<n>" >&2; '
+                   'exit 1; }\n'
+                   'majors=$(printf \'%s\' "$MAJORS" | tr -d \'[] "\' | tr \',\' \' \') || exit 1\n'
+                   '[ -n "$majors" ] || { echo "FAIL: no major is named" >&2; exit 1; }\n'
+                   'cd "$RUNNER_TEMP/packages" || exit 1\n'
+                   'for m in $majors; do echo "stock-package-pg$m"; done | sort > "$RUNNER_TEMP/expected" || exit 1\n'
+                   'ls -A | sort > "$RUNNER_TEMP/present" || exit 1\n'
+                   'cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/present" \\\n'
+                   '    || { echo "FAIL: the artifacts are not exactly one for each major" >&2; exit 1; }\n'
+                   'mkdir "$RUNNER_TEMP/release" || exit 1\n'
+                   'source="anvai-lake-fdw-$GITHUB_REF_NAME-source.zip"\n'
+                   'for m in $majors; do\n'
+                   '    d="stock-package-pg$m/dist"\n'
+                   '    [ "$(ls -A "$d" | grep -c .)" = 3 ] \\\n'
+                   '        || { echo "FAIL: pg$m: expected a tarball, a source archive and SHA256SUMS" >&2; exit 1; '
+                   '}\n'
+                   '    tarball=$(cd "$d" && ls anvai-lake-fdw-"$GITHUB_REF_NAME"-pg"$m"-*.tar.gz) \\\n'
+                   '        || { echo "FAIL: pg$m: no tarball carries the tag and the major in its name" >&2; exit '
+                   '1; }\n'
+                   '    [ "$(printf \'%s\\n\' "$tarball" | grep -c .)" = 1 ] \\\n'
+                   '        || { echo "FAIL: pg$m: more than one tarball" >&2; exit 1; }\n'
+                   '    [ -f "$d/$source" ] || { echo "FAIL: pg$m: $source is missing" >&2; exit 1; }\n'
+                   '    (cd "$d" && sha256sum -c --strict SHA256SUMS) || exit 1\n'
+                   '    cp "$d/$tarball" "$RUNNER_TEMP/release/$tarball" || exit 1\n'
+                   '    if [ -e "$RUNNER_TEMP/release/$source" ]; then\n'
+                   '        cmp "$d/$source" "$RUNNER_TEMP/release/$source" \\\n'
+                   '            || { echo "FAIL: pg$m: the source archive differs from another major\'s" >&2; exit '
+                   '1; }\n'
+                   '    else\n'
+                   '        cp "$d/$source" "$RUNNER_TEMP/release/$source" || exit 1\n'
+                   '    fi\n'
+                   '    cp "$d/SHA256SUMS" "$RUNNER_TEMP/release/anvai-lake-fdw-$GITHUB_REF_NAME-pg$m.SHA256SUMS" || '
+                   'exit 1\n'
+                   'done\n'
+                   '# each checksums file, under its new name, still fits the files beside it\n'
+                   'cd "$RUNNER_TEMP/release" || exit 1\n'
+                   'for sums in anvai-lake-fdw-*.SHA256SUMS; do\n'
+                   '    sha256sum -c --strict "$sums" || exit 1\n'
+                   'done\n'
+                   'ls -l\n'
+                   'sha256sum ./*\n'},
+           {'name': 'Create the draft release for the tag',
+            'env': {'GH_TOKEN': '${{ github.token }}'},
+            'run': 'cd "$RUNNER_TEMP/release" || exit 1\n'
+                   'at=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq .sha) \\\n'
+                   '    || { echo "FAIL: the commit of the tag $GITHUB_REF_NAME could not be read" >&2; exit 1; }\n'
+                   '[ "$at" = "$GITHUB_SHA" ] \\\n'
+                   '    || { echo "FAIL: the tag $GITHUB_REF_NAME names $at now, and the files are of $GITHUB_SHA" '
+                   '>&2; exit 1; }\n'
+                   'if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then\n'
+                   '    echo "FAIL: the tag $GITHUB_REF_NAME already has a release; delete it first if it is a stale '
+                   'draft" >&2\n'
+                   '    exit 1\n'
+                   'fi\n'
+                   'expected="draft=true assets=$(ls -A | grep -c .)"\n'
+                   '{\n'
+                   '    echo "Draft made by the package workflow for the tag $GITHUB_REF_NAME, at commit '
+                   '$GITHUB_SHA"\n'
+                   '    echo "(run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."\n'
+                   '    echo\n'
+                   '    echo "Replace this text before publishing. The notes for operators are"\n'
+                   '    echo "src/backend/access/lakehouse/RELEASE-NOTES.md at the tag; how to check a"\n'
+                   '    echo "file is in src/backend/access/lakehouse/stock/README.md."\n'
+                   '} > "$RUNNER_TEMP/notes.md" || exit 1\n'
+                   'set -- --draft --verify-tag\n'
+                   'case "$GITHUB_REF_NAME" in\n'
+                   '    *-*) set -- "$@" --prerelease ;;\n'
+                   'esac\n'
+                   'gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$@" \\\n'
+                   '    --title "Anvai Lake $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" ./* \\\n'
+                   '    || { echo "FAIL: the draft release could not be created" >&2; exit 1; }\n'
+                   'made=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \\\n'
+                   '    --jq \'"draft=\\(.isDraft) assets=\\(.assets | length)"\') || made="not read"\n'
+                   'echo "$made"\n'
+                   '[ "$made" = "$expected" ] \\\n'
+                   '    || { echo "FAIL: expected $expected; a draft may exist, look before running this job again" '
+                   '>&2; exit 1; }\n'}]}
+
+IMAGE = {'name': 'image (pg${{ matrix.major }})',
+ 'needs': ['majors', 'verify-artifacts'],
+ 'if': "github.event_name == 'workflow_dispatch' && inputs.push_image == true && startsWith(github.ref, "
+       "'refs/tags/v')",
+ 'runs-on': 'ubuntu-24.04',
+ 'timeout-minutes': 60,
+ 'permissions': {'contents': 'read', 'packages': 'write'},
+ 'strategy': {'fail-fast': False, 'matrix': {'major': '${{ fromJSON(needs.majors.outputs.list) }}'}},
+ 'concurrency': {'group': 'stock-package-image-${{ github.ref }}-pg${{ matrix.major }}', 'cancel-in-progress': False},
+ 'env': {'MAJOR': '${{ matrix.major }}', 'IMAGE': 'ghcr.io/anvai-labs/anvai-lake'},
+ 'steps': [{'name': 'Check out the tag',
+            'uses': 'actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955',
+            'with': {'persist-credentials': False}},
+           {'name': 'Build the image of this major',
+            'run': 'printf \'%s\\n\' "$GITHUB_REF_NAME" | grep -Eqx \'v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?\' \\\n'
+                   '    || { echo "FAIL: the tag $GITHUB_REF_NAME is not v<n>.<n>.<n> or v<n>.<n>.<n>-rc.<n>" >&2; '
+                   'exit 1; }\n'
+                   'selected=$(sh scripts/stock_package.sh compose-env "$MAJOR") || exit 1\n'
+                   'base=$(printf \'%s\\n\' "$selected" | sed -n \'s/^PG_IMAGE=//p\') || exit 1\n'
+                   '[ -n "$base" ] || { echo "FAIL: no base image for PostgreSQL $MAJOR" >&2; exit 1; }\n'
+                   'name="$IMAGE:${GITHUB_REF_NAME#v}-pg$MAJOR"\n'
+                   'docker build -f src/backend/access/lakehouse/stock/docker/Dockerfile \\\n'
+                   '    --build-arg "PG_IMAGE=$base" -t "$name" . || exit 1\n'
+                   'built=$(docker run --rm --entrypoint sh "$name" -c \'echo "$PG_MAJOR"\') || exit 1\n'
+                   '[ "$built" = "$MAJOR" ] || { echo "FAIL: the image is PostgreSQL \'$built\', expected $MAJOR" '
+                   '>&2; exit 1; }\n'
+                   'echo "$name" > "$RUNNER_TEMP/image-name" || exit 1\n'},
+           {'name': 'Log in to the registry',
+            'env': {'REGISTRY_TOKEN': '${{ github.token }}'},
+            'run': 'printf \'%s\' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin || '
+                   'exit 1\n'},
+           {'name': 'Push the one tag, only if the registry says it is absent',
+            'run': 'name=$(cat "$RUNNER_TEMP/image-name") || exit 1\n'
+                   'if docker manifest inspect "$name" >/dev/null 2>"$RUNNER_TEMP/inspect.err"; then\n'
+                   '    echo "FAIL: $name is already in the registry" >&2; exit 1\n'
+                   'fi\n'
+                   'grep -Eqi \'manifest unknown|name unknown|no such manifest\' "$RUNNER_TEMP/inspect.err" \\\n'
+                   '    || { echo "FAIL: the registry did not answer that $name is absent:" >&2\n'
+                   '         cat "$RUNNER_TEMP/inspect.err" >&2; exit 1; }\n'
+                   'docker push "$name" || exit 1\n'
+                   '# the image is pushed: nothing after this line fails the job\n'
+                   'docker image inspect --format \'{{index .RepoDigests 0}}\' "$name" || echo "no digest to show '
+                   'for $name"\n'
+                   'docker logout ghcr.io || echo "the logout failed"\n'}]}
+
 SIGNING = ("attest", "verify-attestations")
-HELD = {"verify-artifacts": VERIFY_ARTIFACTS, "attest": ATTEST, "verify-attestations": VERIFY_ATTESTATIONS}
+PUBLISHING = ("release-draft", "image")
+HELD = {"verify-artifacts": VERIFY_ARTIFACTS, "attest": ATTEST, "verify-attestations": VERIFY_ATTESTATIONS,
+        "release-draft": RELEASE_DRAFT, "image": IMAGE}
 JOBS = {"majors", "quickstart-major", "quickstart"} | set(HELD)
 
 
@@ -329,28 +490,32 @@ def problems(doc):
     if not same(doc["env"], ENV):
         out.append("the workflow's own env differs from the one written in this test")
     events = doc["on"]
-    if not isinstance(events, dict) or set(events) != {"pull_request", "workflow_dispatch"}:
-        out.append("the workflow starts on something other than pull_request and workflow_dispatch")
+    if not isinstance(events, dict) or set(events) != {"pull_request", "workflow_dispatch", "push"}:
+        out.append("the workflow starts on something other than pull_request, workflow_dispatch and push")
         return out
+    if not same(events["push"], {"tags": TAGS}):
+        out.append("a push starts the workflow for something other than the two shapes of a release tag")
     dispatch = events["workflow_dispatch"] or {}
     inputs = dispatch.get("inputs") or {}
-    if set(dispatch) != {"inputs"} or set(inputs) != {"attest"}:
-        out.append("workflow_dispatch has something other than the one input attest")
-    attest_input = inputs.get("attest") or {}
-    if not isinstance(attest_input, dict) or set(attest_input) != {"description", "type", "default"}:
-        out.append("the input attest has keys other than description, type, default")
+    if set(dispatch) != {"inputs"} or set(inputs) != {"attest", "push_image"}:
+        out.append("workflow_dispatch has something other than the two inputs attest and push_image")
         return out
-    if not same(attest_input["type"], "boolean") or not same(attest_input["default"], False):
-        out.append("the input attest is not a boolean whose default is the boolean false")
+    for name in ("attest", "push_image"):
+        one = inputs.get(name) or {}
+        if not isinstance(one, dict) or set(one) != {"description", "type", "default"}:
+            out.append("the input %s has keys other than description, type, default" % name)
+            return out
+        if not same(one["type"], "boolean") or not same(one["default"], False):
+            out.append("the input %s is not a boolean whose default is the boolean false" % name)
     if not same(doc["permissions"], {"contents": "read"}):
         out.append("the workflow's own permissions differ from contents: read")
     if not same(doc["concurrency"], {"group": GROUP, "cancel-in-progress": True}):
-        out.append("the concurrency setting is not the one that keeps a signing run apart")
+        out.append("the concurrency setting is not the one that keeps a signing or publishing run apart")
 
     jobs = doc["jobs"]
     if not isinstance(jobs, dict) or set(jobs) != JOBS:
         out.append("the job names differ from majors, quickstart-major, verify-artifacts, quickstart, "
-                   "attest, verify-attestations")
+                   "attest, verify-attestations, release-draft, image")
     if out:
         return out
 
@@ -358,18 +523,26 @@ def problems(doc):
         if not same(jobs[name], held):
             out.append("the job %s differs from the copy this test holds" % name)
 
-    for name in SIGNING:
+    guards = {"attest": GUARD, "verify-attestations": GUARD, "release-draft": TAG, "image": IMAGE_GUARD}
+    for name in SIGNING + PUBLISHING:
         job = jobs[name]
-        if not same(job.get("if"), GUARD):
-            out.append("%s is not limited to a manual run with the input set" % name)
+        if not same(job.get("if"), guards[name]):
+            out.append("%s is not limited to the runs this test names for it" % name)
         for step in job.get("steps", []):
             if "uses" in step and not USES.fullmatch(str(step["uses"])):
                 out.append("%s names an action otherwise than by commit" % name)
             if "${{" in str(step.get("run", "")):
                 out.append("%s writes an expression into a shell" % name)
-            if set(step) - {"name", "uses", "with", "run"}:
+            allowed = {"name", "uses", "with", "run"}
+            given = TOKEN_STEPS.get((name, step.get("name")))
+            if given is not None:
+                allowed = allowed | {"env"}
+                if not same(step.get("env"), given):
+                    out.append("the step of %s that gets the token is given something else" % name)
+            if set(step) - allowed:
                 out.append("a step of %s has a key other than name, uses, with, run" % name)
-        if set(job) - {"name", "needs", "if", "runs-on", "timeout-minutes", "permissions", "strategy", "env", "steps"}:
+        keys = {"name", "needs", "if", "runs-on", "timeout-minutes", "permissions", "strategy", "env", "steps"}
+        if set(job) - (keys | ({"concurrency"} if name == "image" else set())):
             out.append("%s has a key this test does not know" % name)
         if not same(job.get("runs-on"), "ubuntu-24.04"):
             out.append("%s does not run on the hosted runner named" % name)
@@ -377,9 +550,46 @@ def problems(doc):
         out.append("attest's permissions differ from contents: read, id-token: write, attestations: write")
     if not same(jobs["verify-attestations"].get("permissions"), {"contents": "read", "attestations": "read"}):
         out.append("verify-attestations' permissions differ from contents: read, attestations: read")
+    if not same(jobs["release-draft"].get("permissions"), {"contents": "write"}):
+        out.append("release-draft's permissions differ from contents: write")
+    if not same(jobs["image"].get("permissions"), {"contents": "read", "packages": "write"}):
+        out.append("image's permissions differ from contents: read, packages: write")
+    if not same(needs(jobs["release-draft"]), ["majors", "verify-artifacts", "verify-attestations"]):
+        out.append("release-draft does not wait for majors, verify-artifacts and verify-attestations")
+    if not same(needs(jobs["image"]), ["majors", "verify-artifacts"]):
+        out.append("image does not wait for majors and verify-artifacts")
+    token = [(n, s.get("name")) for n, j in jobs.items() for s in j.get("steps", [])
+             if "token" in str(s.get("env", "")).lower()]
+    if sorted(token) != sorted(TOKEN_STEPS):
+        out.append("the token is given to steps other than the one that creates the draft and the one that logs in")
+    for name in PUBLISHING:
+        if "token" in str(jobs[name].get("env", "")).lower() or "secrets" in str(jobs[name].get("env", "")):
+            out.append("the token is given to every step of the job %s" % name)
+        for one in jobs[name].get("steps", []):
+            if "uses" in one and "token" in str(one.get("with", "")).lower():
+                out.append("an action of the job %s is given a token" % name)
+            if SHAPE not in str(one.get("run", "")) and one.get("name") in (
+                    "Gather the release files", "Build the image of this major"):
+                out.append("the job %s does not check the shape of the tag" % name)
+    if "secrets." in str(doc):
+        out.append("the workflow names a secret")
+    checkout = [s for s in jobs["image"].get("steps", []) if str(s.get("uses", "")).startswith("actions/checkout@")]
+    if len(checkout) != 1 or not same(checkout[0].get("with"), {"persist-credentials": False}):
+        out.append("the image job's checkout is not the one that keeps no credentials")
+    if not same(jobs["image"].get("concurrency"), {
+            "group": "stock-package-image-${{ github.ref }}-pg${{ matrix.major }}", "cancel-in-progress": False}):
+        out.append("two image runs for one tag and major do not wait for each other")
 
     for name, job in jobs.items():
         if name in SIGNING:
+            continue
+        for step in job.get("steps", []):
+            run = str(step.get("run", ""))
+            if name != "release-draft" and ("gh release" in run or "contents: write" in run):
+                out.append("a script of the job %s holds the text gh release" % name)
+            if name != "image" and ("docker push" in run or "docker login" in run):
+                out.append("a script of the job %s pushes or logs in to a registry" % name)
+        if name in PUBLISHING:
             continue
         if "permissions" in job:
             out.append("the job %s sets permissions of its own" % name)
@@ -430,6 +640,13 @@ def rerun(doc, job, text, old, new):
     s["run"] = s["run"].replace(old, new)
 
 
+def attest_default(source, new):
+    """The source with the attest input's default line replaced."""
+    old = "        default: false\n      push_image:\n"
+    assert source.count(old) == 1, old
+    return source.replace(old, new + "      push_image:\n")
+
+
 def swap(source, old, new):
     assert source.count(old) == 1, old
     return source.replace(old, new)
@@ -441,7 +658,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(problems_of(text()), [])
 
     def test_the_copies_meet_the_rules_on_their_own(self):
-        # a workflow whose three jobs are the copies themselves has no problem
+        # a workflow whose five jobs are the copies themselves has no problem
         doc = load()
         for name, held in HELD.items():
             doc["jobs"][name] = copy.deepcopy(held)
@@ -454,7 +671,99 @@ class Workflow(unittest.TestCase):
         kept = "kept as a file"
         cases = {
             # what starts it, and with what
-            "a tag starts it": lambda d: d["on"].update(push={"tags": ["v*"]}),
+            "every tag starts it": lambda d: d["on"].update(push={"tags": ["*"]}),
+            "every tag v* starts it": lambda d: d["on"].update(push={"tags": ["v*"]}),
+            "a source checkpoint's tag starts it": lambda d: d["on"]["push"]["tags"].append("v[0-9]+.[0-9]+.[0-9]+-*"),
+            "a branch push starts it": lambda d: d["on"].update(push={"branches": ["lakehouse-dev"]}),
+            "a tag and a branch start it": lambda d: d["on"]["push"].update(branches=["main"]),
+            "no tag starts it": lambda d: d["on"].pop("push"),
+            "a release starts it": lambda d: d["on"].update(release={"types": ["published"]}),
+            "push_image defaults to true": lambda d: d["on"]["workflow_dispatch"]["inputs"]["push_image"].update(
+                default=True),
+            "push_image is a string": lambda d: d["on"]["workflow_dispatch"]["inputs"]["push_image"].update(
+                type="string"),
+            "no push_image": lambda d: d["on"]["workflow_dispatch"]["inputs"].pop("push_image"),
+            # the draft release
+            "a draft on a manual run": lambda d: d["jobs"]["release-draft"].update({"if": GUARD}),
+            "a draft on every run": lambda d: d["jobs"]["release-draft"].pop("if"),
+            "a draft on always()": lambda d: d["jobs"]["release-draft"].update({"if": "always() && " + TAG}),
+            "a draft before the signatures are checked": lambda d: d["jobs"]["release-draft"].update(
+                needs=["majors", "verify-artifacts"]),
+            "the draft job may write packages": lambda d: d["jobs"]["release-draft"]["permissions"].update(
+                packages="write"),
+            "the draft job may sign": lambda d: d["jobs"]["release-draft"]["permissions"].update(
+                {"id-token": "write"}),
+            "the release is not a draft": lambda d: rerun(
+                d, "release-draft", "gh release create", "set -- --draft --verify-tag", "set -- --verify-tag"),
+            "the release may make its tag": lambda d: rerun(
+                d, "release-draft", "gh release create", "set -- --draft --verify-tag", "set -- --draft"),
+            "the checksums are not checked again": lambda d: rerun(
+                d, "release-draft", "Gather", "(cd \"$d\" && sha256sum -c --strict SHA256SUMS) || exit 1", "true"),
+            "the source archives may differ": lambda d: rerun(d, "release-draft", "Gather", "cmp \"$d/$source\"", "true \"$d/$source\""),
+            "the draft job checks out": lambda d: d["jobs"]["release-draft"]["steps"].insert(
+                0, {"uses": "actions/checkout@" + "2" * 40}),
+            "the draft's download by tag": lambda d: step(d, "release-draft", "actions/download-artifact@").update(
+                uses="actions/download-artifact@v4"),
+            "an expression in the draft's shell": lambda d: rerun(
+                d, "release-draft", "gh release create", '"$GITHUB_REF_NAME" --repo', "${{ github.ref_name }} --repo"),
+            "the draft job on a self-hosted runner": lambda d: d["jobs"]["release-draft"].update(
+                {"runs-on": "self-hosted"}),
+            "the draft job may fail quietly": lambda d: d["jobs"]["release-draft"].update({"continue-on-error": True}),
+            "another job makes a release": lambda d: d["jobs"]["quickstart"]["steps"].append(
+                {"run": "gh release create v1 --repo x"}),
+            # the image
+            "an image without the input": lambda d: d["jobs"]["image"].update(
+                {"if": "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')"}),
+            "an image on any ref": lambda d: d["jobs"]["image"].update(
+                {"if": "github.event_name == 'workflow_dispatch' && inputs.push_image == true"}),
+            "an image on a tag's push": lambda d: d["jobs"]["image"].update({"if": TAG}),
+            "an image on every run": lambda d: d["jobs"]["image"].pop("if"),
+            "an image before the package is verified": lambda d: d["jobs"]["image"].update(needs=["majors"]),
+            "the image job may write contents": lambda d: d["jobs"]["image"]["permissions"].update(contents="write"),
+            "the image job may sign": lambda d: d["jobs"]["image"]["permissions"].update({"id-token": "write"}),
+            "the image's checkout by tag": lambda d: step(d, "image", "actions/checkout@").update(
+                uses="actions/checkout@v4"),
+            "the token for the whole image job": lambda d: d["jobs"]["image"]["env"].update(
+                REGISTRY_TOKEN="${{ github.token }}"),
+            "the token for the build step": lambda d: step(d, "image", "docker build").update(
+                env={"REGISTRY_TOKEN": "${{ github.token }}"}),
+            "an existing tag is overwritten": lambda d: rerun(
+                d, "image", "docker push", 'if docker manifest inspect "$name" >/dev/null 2>"$RUNNER_TEMP/inspect.err"; then',
+                "if false; then"),
+            "a second tag is pushed": lambda d: rerun(
+                d, "image", "docker push", 'docker push "$name" || exit 1',
+                'docker push "$name" || exit 1\ndocker tag "$name" "$IMAGE:latest"\ndocker push "$IMAGE:latest"'),
+            "another registry": lambda d: d["jobs"]["image"]["env"].update(IMAGE="docker.io/someone/x"),
+            "an expression in the image's shell": lambda d: rerun(
+                d, "image", "docker build", '"$MAJOR"', "${{ matrix.major }}"),
+            "the image job on a self-hosted runner": lambda d: d["jobs"]["image"].update({"runs-on": "self-hosted"}),
+            "the token by its secret's name": lambda d: d["jobs"]["image"]["env"].update(
+                X="${{ secrets.GITHUB_TOKEN }}"),
+            "a second step holds the text docker login": lambda d: d["jobs"]["image"]["steps"][1].update(
+                run="# docker login\n" + d["jobs"]["image"]["steps"][1]["run"],
+                env={"REGISTRY_TOKEN": "${{ github.token }}"}),
+            "the login step is given more": lambda d: d["jobs"]["image"]["steps"][2]["env"].update(X="1"),
+            "the image's checkout keeps credentials": lambda d: d["jobs"]["image"]["steps"][0]["with"].update(
+                {"persist-credentials": True}),
+            "the image's checkout is given a token": lambda d: d["jobs"]["image"]["steps"][0]["with"].update(
+                token="${{ github.token }}"),
+            "the token for the whole draft job": lambda d: d["jobs"]["release-draft"]["env"].update(
+                GH_TOKEN="${{ github.token }}"),
+            "the token for the gathering step": lambda d: d["jobs"]["release-draft"]["steps"][1].update(
+                env={"GH_TOKEN": "${{ github.token }}"}),
+            "the draft's download is given a token": lambda d: d["jobs"]["release-draft"]["steps"][0]["with"].update(
+                {"github-token": "${{ github.token }}"}),
+            "the draft job takes any tag": lambda d: rerun(d, "release-draft", "Gather", "grep -Eqx", "grep -Eq"),
+            "the image job takes any tag": lambda d: rerun(d, "image", "docker build", "(-rc\\.[0-9]+)?", "(-.*)?"),
+            "two image runs for one tag at once": lambda d: d["jobs"]["image"].pop("concurrency"),
+            "a newer image run cancels an older one": lambda d: d["jobs"]["image"]["concurrency"].update(
+                {"cancel-in-progress": True}),
+            "the build job pushes": lambda d: d["jobs"]["quickstart-major"]["steps"].append(
+                {"run": "docker push ghcr.io/anvai-labs/anvai-lake:x"}),
+            "a publishing run shares the ref's group": lambda d: d["concurrency"].update(
+                group=GROUP.replace(" || inputs.push_image == true", "")),
+            "a tag's run shares the ref's group": lambda d: d["concurrency"].update(
+                group=GROUP.replace("github.event_name == 'push' || ", "")),
             "pull_request_target starts it": lambda d: d["on"].update(pull_request_target={}),
             "the input defaults to true": lambda d: d["on"]["workflow_dispatch"]["inputs"]["attest"].update(default=True),
             "the input defaults to a word": lambda d: d["on"]["workflow_dispatch"]["inputs"]["attest"].update(default="off"),
@@ -526,6 +835,10 @@ class Workflow(unittest.TestCase):
                 step(d, C, "from-tarball")),
             # the guard and the permissions
             "attest by input alone": lambda d: d["jobs"][A].update({"if": "inputs.attest == true"}),
+            "attest on any push": lambda d: d["jobs"][A].update(
+                {"if": GUARD.replace(" && startsWith(github.ref, 'refs/tags/v')", "")}),
+            "attest on the image input": lambda d: d["jobs"][A].update(
+                {"if": GUARD.replace("inputs.attest", "inputs.push_image")}),
             "attest by event alone": lambda d: d["jobs"][A].update({"if": "github.event_name == 'workflow_dispatch'"}),
             "attest has no condition": lambda d: d["jobs"][A].pop("if"),
             "attest on always()": lambda d: d["jobs"][A].update({"if": "always() && " + GUARD}),
@@ -612,7 +925,7 @@ class Workflow(unittest.TestCase):
         for name in ('anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz', "anvai-lake-fdw-*-source.zip", "SHA256SUMS; do"):
             cases["verify skips " + name] = (
                 lambda n: lambda d: rerun(d, V, "Each file has", n, "nothing"))(name)
-        self.assertGreater(len(cases), 100)
+        self.assertGreater(len(cases), 160)
         for name, change in cases.items():
             with self.subTest(name):
                 self.assertNotEqual(broken(change), [], name + " was not caught")
@@ -620,7 +933,9 @@ class Workflow(unittest.TestCase):
     def test_a_text_read_two_ways_is_named(self):
         source = text()
         good = ("  pull_request:\n    branches: [lakehouse-dev, main]\n  workflow_dispatch:\n"
-                "    inputs:\n      attest: {description: x, type: boolean, default: false}\n")
+                "    inputs:\n      attest: {description: x, type: boolean, default: false}\n"
+                "      push_image: {description: x, type: boolean, default: false}\n"
+                "  push:\n    tags: ['v*']\n")
 
         def in_attest(old, new):
             # the first occurrence after the attest job begins
@@ -643,17 +958,17 @@ class Workflow(unittest.TestCase):
                 source, "\non:\n  pull_request:\n", "\non:\n  push:\n  pull_request:\n") + "\ntrue:\n" + good,
             "the events under true alone": swap(source, "\non:\n  pull_request:\n", "\ntrue:\n  pull_request:\n"),
             "the events under yes": swap(source, "\non:\n  pull_request:\n", "\nyes:\n  pull_request:\n"),
-            "the default is off": swap(source, "        default: false\n", "        default: off\n"),
-            "the default is no": swap(source, "        default: false\n", "        default: no\n"),
-            "the default is the word false": swap(source, "        default: false\n", "        default: 'false'\n"),
+            "the default is off": attest_default(source, "        default: off\n"),
+            "the default is no": attest_default(source, "        default: no\n"),
+            "the default is the word false": attest_default(source, "        default: 'false'\n"),
             "a merge key in attest": swap(
                 source, "\n  attest:\n    name: attest", "\n  attest:\n    <<: {continue-on-error: true}\n    name: attest"),
             "continue-on-error is on in verify-attestations": swap(
                 source, "    needs: [majors, attest]\n", "    needs: [majors, attest]\n    continue-on-error: on\n"),
             # spellings of booleans and numbers
-            "the default is !!bool off": swap(source, "        default: false\n", "        default: !!bool off\n"),
-            "the default is !!bool no": swap(source, "        default: false\n", "        default: !!bool no\n"),
-            "the default is 0": swap(source, "        default: false\n", "        default: 0\n"),
+            "the default is !!bool off": attest_default(source, "        default: !!bool off\n"),
+            "the default is !!bool no": attest_default(source, "        default: !!bool no\n"),
+            "the default is 0": attest_default(source, "        default: 0\n"),
             "attest's timeout is 012": in_attest("    timeout-minutes: 10\n", "    timeout-minutes: 012\n"),
             "attest's timeout is 0xA": in_attest("    timeout-minutes: 10\n", "    timeout-minutes: 0xA\n"),
             "attest's timeout is 1_0": in_attest("    timeout-minutes: 10\n", "    timeout-minutes: 1_0\n"),
@@ -667,13 +982,12 @@ class Workflow(unittest.TestCase):
             "cancel-in-progress is !!bool yes": swap(
                 source, "  cancel-in-progress: true\n", "  cancel-in-progress: !!bool yes\n"),
             # a tag on a scalar that is not plain, and the tag "!"
-            "the default is !!bool \"true\\n\"": swap(source, "        default: false\n", '        default: !!bool "true\\n"\n'),
-            "the default is !!bool \"TRUE\\n\"": swap(source, "        default: false\n", '        default: !!bool "TRUE\\n"\n'),
-            "the default is a tagged block": swap(
-                source, "        default: false\n", "        default: !!bool |\n          true\n"),
-            "the default is ! \"true\\n\"": swap(source, "        default: false\n", '        default: ! "true\\n"\n'),
-            "the default is ! \"false\"": swap(source, "        default: false\n", '        default: ! "false"\n'),
-            "the default is ! false": swap(source, "        default: false\n", "        default: ! false\n"),
+            "the default is !!bool \"true\\n\"": attest_default(source, '        default: !!bool "true\\n"\n'),
+            "the default is !!bool \"TRUE\\n\"": attest_default(source, '        default: !!bool "TRUE\\n"\n'),
+            "the default is a tagged block": attest_default(source, "        default: !!bool |\n          true\n"),
+            "the default is ! \"true\\n\"": attest_default(source, '        default: ! "true\\n"\n'),
+            "the default is ! \"false\"": attest_default(source, '        default: ! "false"\n'),
+            "the default is ! false": attest_default(source, "        default: ! false\n"),
             "attest's timeout is !!int \"10\\n\"": in_attest("    timeout-minutes: 10\n", '    timeout-minutes: !!int "10\\n"\n'),
             "attest's fail-fast is !!bool \"false\\n\"": in_attest("      fail-fast: false\n", '      fail-fast: !!bool "false\\n"\n'),
             # other shapes
@@ -684,10 +998,9 @@ class Workflow(unittest.TestCase):
             "quickstart's needs is a mapping": swap(
                 source, "    needs: [majors, quickstart-major, verify-artifacts]\n",
                 "    needs: {majors: , quickstart-major: , verify-artifacts: }\n"),
-            "a seventh job": source + "\n  extra:\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n",
-            "the input is required": swap(source, "        default: false\n", "        default: false\n        required: true\n"),
-            "a second default in another case": swap(
-                source, "        default: false\n", "        default: false\n        Default: true\n"),
+            "a ninth job": source + "\n  extra:\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n",
+            "the input is required": attest_default(source, "        default: false\n        required: true\n"),
+            "a second default in another case": attest_default(source, "        default: false\n        Default: true\n"),
         }
         for name, changed in cases.items():
             with self.subTest(name):
@@ -729,6 +1042,53 @@ class Workflow(unittest.TestCase):
             "verify-artifacts beside the build": lambda d: d["jobs"]["verify-artifacts"].update(needs=["majors"]),
             "verify-artifacts' needs is a mapping": lambda d: d["jobs"]["verify-artifacts"].update(
                 needs={"majors": None, "quickstart-major": None}),
+            # the jobs that publish
+            "a draft on every run": lambda d: d["jobs"]["release-draft"].pop("if"),
+            "a draft on a manual run": lambda d: d["jobs"]["release-draft"].update({"if": GUARD}),
+            "a draft before the signatures are checked": lambda d: d["jobs"]["release-draft"].update(
+                needs=["majors", "verify-artifacts"]),
+            "the draft job may write packages": lambda d: d["jobs"]["release-draft"]["permissions"].update(
+                packages="write"),
+            "the draft's download by tag": lambda d: d["jobs"]["release-draft"]["steps"][0].update(
+                uses="actions/download-artifact@v4"),
+            "an expression in the draft's shell": lambda d: rerun(
+                d, "release-draft", "gh release create", '"$GITHUB_REF_NAME" --repo', "${{ github.ref_name }} --repo"),
+            "a skipped step of the draft job": lambda d: d["jobs"]["release-draft"]["steps"][1].update({"if": False}),
+            "the draft job in a container": lambda d: d["jobs"]["release-draft"].update(container="ubuntu:24.04"),
+            "an image on any ref": lambda d: d["jobs"]["image"].update(
+                {"if": "github.event_name == 'workflow_dispatch' && inputs.push_image == true"}),
+            "an image on a tag's push": lambda d: d["jobs"]["image"].update({"if": TAG}),
+            "an image before the package is verified": lambda d: d["jobs"]["image"].update(needs=["majors"]),
+            "the image job may write contents": lambda d: d["jobs"]["image"]["permissions"].update(contents="write"),
+            "the image's checkout by tag": lambda d: d["jobs"]["image"]["steps"][0].update(uses="actions/checkout@v4"),
+            "the token for the whole image job": lambda d: d["jobs"]["image"]["env"].update(
+                REGISTRY_TOKEN="${{ github.token }}"),
+            "the token for the build step": lambda d: d["jobs"]["image"]["steps"][1].update(
+                env={"REGISTRY_TOKEN": "${{ github.token }}"}),
+            "an expression in the image's shell": lambda d: rerun(
+                d, "image", "docker build", '"$MAJOR"', "${{ matrix.major }}"),
+            "the image job on a self-hosted runner": lambda d: d["jobs"]["image"].update({"runs-on": "self-hosted"}),
+            "the token by its secret's name": lambda d: d["jobs"]["image"]["env"].update(
+                X="${{ secrets.GITHUB_TOKEN }}"),
+            "a second step holds the text docker login": lambda d: d["jobs"]["image"]["steps"][1].update(
+                run="# docker login\n" + d["jobs"]["image"]["steps"][1]["run"],
+                env={"REGISTRY_TOKEN": "${{ github.token }}"}),
+            "the login step is given more": lambda d: d["jobs"]["image"]["steps"][2]["env"].update(X="1"),
+            "the image's checkout keeps credentials": lambda d: d["jobs"]["image"]["steps"][0]["with"].update(
+                {"persist-credentials": True}),
+            "the image's checkout is given a token": lambda d: d["jobs"]["image"]["steps"][0]["with"].update(
+                token="${{ github.token }}"),
+            "the token for the whole draft job": lambda d: d["jobs"]["release-draft"]["env"].update(
+                GH_TOKEN="${{ github.token }}"),
+            "the token for the gathering step": lambda d: d["jobs"]["release-draft"]["steps"][1].update(
+                env={"GH_TOKEN": "${{ github.token }}"}),
+            "the draft's download is given a token": lambda d: d["jobs"]["release-draft"]["steps"][0]["with"].update(
+                {"github-token": "${{ github.token }}"}),
+            "the draft job takes any tag": lambda d: rerun(d, "release-draft", "Gather", "grep -Eqx", "grep -Eq"),
+            "the image job takes any tag": lambda d: rerun(d, "image", "docker build", "(-rc\\.[0-9]+)?", "(-.*)?"),
+            "two image runs for one tag at once": lambda d: d["jobs"]["image"].pop("concurrency"),
+            "a newer image run cancels an older one": lambda d: d["jobs"]["image"]["concurrency"].update(
+                {"cancel-in-progress": True}),
         }
         for name, change in cases.items():
             with self.subTest(name):

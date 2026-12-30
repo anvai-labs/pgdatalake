@@ -119,13 +119,25 @@ whose entry cannot be removed. Both sets of jobs require the event
 `workflow_dispatch` and are not part of the `quickstart` check, so a
 skipped attest on a pull request means only that nothing was signed; the
 `attest` jobs alone hold the permissions that sign.
+*(Superseded 2026-12-30 for "require the event `workflow_dispatch`": the
+push of a release tag signs and verifies too.)* The push of a release
+tag (`v<n>.<n>.<n>` or `v<n>.<n>.<n>-rc.<n>`; the fork's
+`v0.1.0-reader.<n>` checkpoints start nothing) is a release build:
+after the signatures are checked, `release-draft` creates a draft release for the tag with each major's tarball and checksums file
+and the source archive. A manual run on such a tag with the input
+`push_image` also pushes each major's image (`image (pg<major>)`) to
+`ghcr.io/anvai-labs/anvai-lake` as `<version>-pg<major>` and no other
+tag. Neither job runs on a pull request, so no run has yet shown them
+working; the
+[stock README](../../src/backend/access/lakehouse/stock/README.md#releases)
+has the details.
 `scripts/test_stock_package_workflow.py` is a tripwire for review, not a
-security boundary: a change to the workflow's signing-related jobs or
-top-level settings is meant to turn the `majors` job red until the copies
+security boundary: a change to the workflow's signing-related or
+publishing jobs or top-level settings is meant to turn the `majors` job red until the copies
 held in that file are changed in the same diff, which is where a reviewer
 looks. Its rules are its code; this text does not restate them. The
-boundary is the `attest` job's permissions and the event guard as GitHub
-enforces them, and no test here shows how GitHub reads or enforces a
+boundary is the permissions and the event guards of the `attest`,
+`release-draft` and `image` jobs as GitHub enforces them, and no test here shows how GitHub reads or enforces a
 workflow; the loader is the test's own. Its docstring lists what is known
 not to be covered, the jobs that build among them.
 The same shell matrix in `scripts/test_stock_package.py` checks
