@@ -1023,6 +1023,39 @@ This test covers the mapping after planning. It does not read a
 Puffin payload, execute a unit or establish a request count for
 executor refusal.
 
+**2026-12-30 · F2 data sequences.** Changing the first data
+sequence from 1 to 2 preserves all eleven tile ends in both Rust
+profiles. Require inventory refusal before consuming the first end.
+
+In the host fixture, the same change to a copy of the plan places
+the file at the equality delete's sequence. Only strictly older
+data qualifies for that delete. The pin, two files and six recorded
+rows stay fixed. Reject the changed inventory while the request log
+still contains only catalog and metadata reads, including manifests.
+The original plan passes and the ordinary Reader returns the five
+expected keys in order. These checks exercise the record contract.
+ScanUnit execution remains unqualified.
+
+**2026-12-30 · F2 evidence and schema.** In the host fixture
+use a typed pruning hint as synthetic evidence. A trailing space
+changes the digest while preserving the predicate on the parent
+schema. The original bytes match the record, but the hint cannot
+bind on the pin that dropped field 11. Projecting that field also
+fails there. Check both before any payload request. The ordinary
+Reader can still use field 11 for an equality delete and return
+the five visible keys from field 17. These separate checks define
+no evidence encoding or executor.
+
+**2026-12-30 · F5 and F6 local acquisition.** In both Linux Rust
+profiles cancel a recorded open inside the directory callback while
+it holds the only stream slot. Return an acquisition failure from
+that callback. Interruption must win and the slot must be available
+to a fresh attempt. Without cancellation, require the same callback
+failure to reach the caller. Both opens must leave an independent
+output reservation of one batch and eleven bytes intact through its
+own release. This fixture opens no directory and exercises no host
+runtime dispatch.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the

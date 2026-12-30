@@ -161,6 +161,16 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · [Reader helpers][batch06p] reuse exact physical
+Arrow batches without an augmented schema and release private arrays
+before output waits. The [F2 fixtures][sequence06p] reject changed
+data sequences with stable tile boundaries. The same suite of Reader
+checks covers stream release on cancelled Linux directory acquisition.
+No ScanUnit executor or change to helper admission.
+
+[batch06p]: modules/06m-scan-helpers.md#transfer-the-projected-batch
+[sequence06p]: modules/06h-lake-io-frame.md#reader-vectors
+
 2026-12-30 UTC · [Reader helpers][inputs06p] share both prepared
 predicates. The private missing field tests check the Arrow field body
 and name through cursor drop. The [admission fixture][retry06p]

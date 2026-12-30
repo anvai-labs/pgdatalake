@@ -5355,6 +5355,21 @@ impl ParquetRows {
         Ok(cols)
     }
 
+    /// The converted views borrow only projected arrays. Release the cursor's
+    /// other arrays before the worker can wait for output credit. Keep the
+    /// augmented schema local to the cursor even for an identity projection.
+    #[cfg(any(test, feature = "host-integration"))]
+    fn take_projected_batch(&mut self) -> Result<RecordBatch, StorageError> {
+        let batch = self.current.take().expect("current batch");
+        let indices = &self.column_indices[..self.projection_len];
+        if self.null_schema.is_none() && indices.iter().copied().eq(0..batch.num_columns()) {
+            return Ok(batch);
+        }
+        batch
+            .project(indices)
+            .map_err(|error| self.stop_after_error(StorageError::Decode(error.to_string())))
+    }
+
     /// Keep the SQL cursor's deletion, predicate and conversion checks, but
     /// send only owned projected arrays. Private equality keys stay here.
     /// `reserve` funds the row index before it is filled, one slot per physical
@@ -5378,12 +5393,7 @@ impl ParquetRows {
         let view = self.current_view(live.rows)?;
         let converted = (!crate::memory::front::enabled()).then_some(view.cols);
         drop(credit);
-        let data = self
-            .current
-            .as_ref()
-            .expect("current batch")
-            .project(&self.column_indices[..self.projection_len])
-            .map_err(|error| StorageError::Decode(error.to_string()))?;
+        let data = self.take_projected_batch()?;
         Ok(Some(BatchParts {
             start_abs: view.start_abs,
             live_idx: view.live_idx,
@@ -5824,6 +5834,30 @@ mod tests {
         assert_eq!(windows.chunks.len(), 1);
         assert_eq!(windows.chunks[0].0, 40957);
         assert!(END_PROBES.get() <= 48, "{} probes", END_PROBES.get());
+    }
+
+    #[test]
+    fn owned_projection_matches_arrow_and_releases_the_cursor_batch() {
+        let mut batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+            ("b", Arc::new(Int64Array::from(vec![3, 4])) as ArrayRef),
+        ])
+        .unwrap();
+        batch.schema_metadata_mut().insert("key", "value");
+        for indices in [vec![0, 1], vec![1, 0], vec![1, 1], vec![0], vec![]] {
+            let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch.clone())));
+            rows.projection_len = indices.len();
+            rows.column_indices = indices.clone();
+            assert!(rows.advance_batch().unwrap());
+            let data = rows.take_projected_batch().unwrap();
+            assert!(rows.current.is_none());
+            assert_eq!(data, batch.project(&indices).unwrap());
+            assert_eq!(data.num_rows(), 2);
+            assert_eq!(
+                Arc::ptr_eq(&data.schema(), &batch.schema()),
+                indices == [0, 1]
+            );
+        }
     }
 
     #[test]

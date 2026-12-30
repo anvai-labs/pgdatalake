@@ -35,6 +35,7 @@ fn release_batch_without_invalidating_held_projection() {
     let ids = Arc::new(Int32Array::from(vec![11]));
     let key = Arc::new(UInt32Array::from(vec![7]));
     let projected = Arc::downgrade(&ids);
+    let during_wait = Arc::downgrade(&key);
     let private = Arc::downgrade(&key);
     let batch =
         RecordBatch::try_from_iter([("s", ids as ArrayRef), ("key", key as ArrayRef)]).unwrap();
@@ -49,12 +50,105 @@ fn release_batch_without_invalidating_held_projection() {
     ));
     rows.column_indices.push(1);
     let held = rows.next_batch_parts(index_credit).unwrap().unwrap();
+    assert!(
+        during_wait.upgrade().is_none(),
+        "private array retained after projection"
+    );
     assert!(rows.next_batch_parts(index_credit).unwrap().is_none());
     drop(rows);
     assert_eq!(held.data.num_columns(), 1);
     assert_eq!(projected.upgrade().unwrap().value(0), 11);
     drop(held);
     assert!(projected.upgrade().is_none());
+}
+
+#[test]
+fn helper_identity_moves_the_batch_and_keeps_text_and_positions() {
+    use arrow::array::StringArray;
+    let batch = |values: Vec<&str>| {
+        RecordBatch::try_from_iter([("s", Arc::new(StringArray::from(values)) as ArrayRef)])
+            .unwrap()
+    };
+    let first = batch(vec!["deleted", "été"]);
+    let schema = first.schema();
+    let columns = first.columns().as_ptr();
+    let second = batch(vec!["next", "deleted"]);
+    let mut rows = ParquetRows::from_test_batches([Ok(first), Ok(second)].into_iter());
+    rows.deletes.positions.extend([0, 3]);
+    let held = rows.next_batch_parts(index_credit).unwrap().unwrap();
+    let next = rows.next_batch_parts(index_credit).unwrap().unwrap();
+    assert!(rows.next_batch_parts(index_credit).unwrap().is_none());
+    drop(rows);
+
+    assert_eq!((held.start_abs, held.live_idx), (0, vec![1]));
+    assert_eq!((next.start_abs, next.live_idx), (2, vec![0]));
+    let text = held
+        .data
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(1);
+    let span = held.cols.as_ref().unwrap()[0].spans[1];
+    assert_eq!(text, "été");
+    assert_eq!((span.ptr, span.len), (text.as_ptr(), text.len() as u64));
+    assert!(
+        Arc::ptr_eq(&schema, &held.data.schema()),
+        "identity rebuilt the schema"
+    );
+    assert_eq!(
+        columns,
+        held.data.columns().as_ptr(),
+        "identity rebuilt the column vector"
+    );
+}
+
+#[test]
+fn helper_identity_preserves_zero_column_rows() {
+    use arrow::datatypes::Schema;
+    use arrow::record_batch::RecordBatchOptions;
+
+    let schema = Arc::new(Schema::empty());
+    let batch = RecordBatch::try_new_with_options(
+        schema.clone(),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(2)),
+    )
+    .unwrap();
+    let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+    rows.column_names.clear();
+    rows.column_indices.clear();
+    rows.projection_len = 0;
+    rows.deletes.positions.insert(1);
+    let parts = rows.next_batch_parts(index_credit).unwrap().unwrap();
+    assert_eq!(parts.live_idx, [0]);
+    assert_eq!((parts.data.num_rows(), parts.data.num_columns()), (2, 0));
+    assert!(
+        Arc::ptr_eq(&schema, &parts.data.schema()),
+        "empty identity rebuilt the schema"
+    );
+}
+
+#[test]
+fn helper_identity_keeps_the_augmented_schema_private() {
+    let mut rows = numeric_defaults(false);
+    rows.column_indices.truncate(1);
+    rows.column_names.truncate(1);
+    rows.projection_len = 1;
+    let schema = rows.null_schema.as_ref().unwrap();
+    let augmented = Arc::downgrade(schema);
+    let field = Arc::downgrade(&schema.fields()[0]);
+    let held = rows.next_batch_parts(index_credit).unwrap().unwrap();
+    drop(rows);
+    assert!(augmented.upgrade().is_none());
+    assert!(Arc::ptr_eq(
+        &field.upgrade().unwrap(),
+        &held.data.schema().fields()[0]
+    ));
+    assert_eq!(
+        super::cell_from_arrow(held.data.column(0), 1),
+        super::CellValue::Int64(-7)
+    );
 }
 
 #[test]

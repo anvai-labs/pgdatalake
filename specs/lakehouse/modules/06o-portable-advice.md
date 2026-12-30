@@ -633,6 +633,18 @@ No change to 06l evidence, preferences, host decisions or 08d gates.
 [private06o]: 06m-scan-helpers.md#fund-private-missing-fields
 [retry06o]: 06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
+**2026-12-30 · Helper batches.** The [helper][batch06o] moves an
+unchanged physical Arrow batch and releases its source references
+after other projections. [F2 checks][grant06o] reject a changed data
+sequence with unchanged tile boundaries. Matching evidence bytes alone
+cannot make a dropped field available for pruning or projection.
+In both Linux Rust profiles a cancelled local open returns its stream
+slot while preserving a separate output reservation. These checks
+add no 06l facts or 08d qualification. Preferences, visibility,
+costing, join decisions and host scheduling are unchanged.
+
+[batch06o]: 06m-scan-helpers.md#transfer-the-projected-batch
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

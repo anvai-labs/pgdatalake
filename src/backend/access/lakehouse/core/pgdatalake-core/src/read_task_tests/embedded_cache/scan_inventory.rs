@@ -10,7 +10,12 @@ use anvai_io_contracts::scan_unit::{
 
 // Derive the expected record from the writer's inputs, independently of
 // the manifest decoder, planner and statistics head.
-fn expected(objects: &BTreeMap<&str, Vec<u8>>, witness: &str) -> ScanUnit {
+fn expected(
+    objects: &BTreeMap<&str, Vec<u8>>,
+    witness: &str,
+    later_sequence: i64,
+    predicate: Option<[u8; 32]>,
+) -> ScanUnit {
     let (_, record) = assignment(1, witness, &[17]);
     let first = format!("{ROOT}/{FIRST}");
     let later = format!("{ROOT}/{LATER}");
@@ -29,7 +34,7 @@ fn expected(objects: &BTreeMap<&str, Vec<u8>>, witness: &str) -> ScanUnit {
             InventoryFile {
                 path: &later,
                 size: Some(objects[LATER].len() as i64),
-                sequence_number: 2,
+                sequence_number: later_sequence,
             },
         ],
         [InventoryDelete {
@@ -50,7 +55,7 @@ fn expected(objects: &BTreeMap<&str, Vec<u8>>, witness: &str) -> ScanUnit {
         epoch: 1,
         partition: 0,
         input: record.inputs()["events"].clone(),
-        predicate: None,
+        predicate,
         inventory: sha256(&bytes),
         tasks: 2,
         max_files: 2,
@@ -62,13 +67,8 @@ fn expected(objects: &BTreeMap<&str, Vec<u8>>, witness: &str) -> ScanUnit {
     .unwrap()
 }
 
-#[test]
-fn plan_matches_the_record_before_loading_deletes() {
-    let objects = fixture_objects(Some(7));
-    let witness = hex_digest(sha256(&objects["list.avro"]));
-    let unit = expected(&objects, &witness);
-    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
-    let binding = ReadBinding::new(
+fn binding(fixture: &SignedFixture) -> ReadBinding {
+    ReadBinding::new(
         UUID,
         ROOT.into(),
         "site".into(),
@@ -76,7 +76,16 @@ fn plan_matches_the_record_before_loading_deletes() {
         &fixture.endpoint,
         "fixture".into(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn plan_matches_the_record_before_loading_deletes() {
+    let objects = fixture_objects(Some(7));
+    let witness = hex_digest(sha256(&objects["list.avro"]));
+    let unit = expected(&objects, &witness, 2, None);
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let binding = binding(&fixture);
     let bound = binding
         .observe(&["ns"], "events", fixture.client(), None)
         .unwrap()
@@ -128,11 +137,64 @@ fn plan_matches_the_record_before_loading_deletes() {
     swapped.tasks.swap(0, 1);
     let mut changed = bound.inventory().clone();
     changed.delete_tasks[0].sequence_number += 1;
-    for altered in [&swapped, &changed] {
+    // An equality delete applies only to strictly older data. Move
+    // the first data task to the delete's sequence without moving the delete.
+    let mut same_sequence = bound.inventory().clone();
+    let delete_sequence = same_sequence.delete_tasks[0].sequence_number;
+    assert_eq!(
+        (same_sequence.tasks[0].sequence_number, delete_sequence),
+        (1, 2)
+    );
+    same_sequence.tasks[0].sequence_number = delete_sequence;
+    for altered in [&swapped, &changed, &same_sequence] {
         assert_eq!(check(altered), Err(ScanUnitRefusal::InventoryMismatch));
     }
     check(bound.inventory()).unwrap();
 
+    check_ordinary_read(&fixture, bound, &fields);
+}
+
+#[test]
+fn a_matching_digest_does_not_bind_a_dropped_delete_key() {
+    use crate::published_reader::transport_schema;
+    use anvai_io_contracts::predicate::bind_typed_pruning;
+
+    let objects = dropped_key_objects();
+    let witness = hex_digest(sha256(&objects["list.avro"]));
+    // Use an existing typed hint as synthetic evidence, without defining a wire format.
+    let hint = r#"{"and":[{"field":"label","type":"string","op":"is_null","value":null}]}"#;
+    let unit = expected(&objects, &witness, 1, Some(sha256(hint.as_bytes())));
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let observed = binding(&fixture)
+        .observe(&["ns"], "events", fixture.client(), None)
+        .unwrap();
+    let metadata = observed.metadata();
+    let parent = metadata.snapshot(PIN).unwrap().parent_snapshot_id.unwrap();
+    let schema_id = metadata.snapshot(parent).unwrap().schema_id.unwrap();
+    let earlier = metadata.schema_by_id(schema_id).unwrap();
+    transport_schema(earlier, &[17, 11]).unwrap();
+    let original = bind_typed_pruning(earlier, hint).unwrap();
+    let changed = format!("{hint} ");
+    assert_eq!(bind_typed_pruning(earlier, &changed), Some(original));
+    assert_eq!(
+        unit.check_evidence(Some(sha256(changed.as_bytes()))),
+        Err(ScanUnitRefusal::EvidenceMismatch)
+    );
+
+    let bound = observed
+        .plan_recorded(PIN, 0, Some(&witness), None)
+        .unwrap();
+    unit.check_evidence(Some(sha256(hint.as_bytes()))).unwrap();
+    assert!(bind_typed_pruning(bound.schema(), hint).is_none());
+    assert!(matches!(
+        transport_schema(bound.schema(), &[17, 11]),
+        Err(VisibleReadError::Unsupported(_))
+    ));
+    transport_schema(bound.schema(), &[17]).unwrap();
+    check_ordinary_read(&fixture, bound, &[17]);
+}
+
+fn check_ordinary_read(fixture: &SignedFixture, bound: BoundSnapshotPlan, fields: &[i64]) {
     let requests = fixture.requests();
     assert_eq!(
         requests
@@ -151,7 +213,7 @@ fn plan_matches_the_record_before_loading_deletes() {
     // Positive control on the same bound plan, through the ordinary Reader.
     let mut stream = bound
         .into_visible_stream(
-            &fields,
+            fields,
             1,
             BYTE_BUDGET,
             ReadCancellation::default(),
