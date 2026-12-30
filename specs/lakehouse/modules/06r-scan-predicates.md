@@ -1,0 +1,112 @@
+# 06r · Shared scan predicates
+
+Proposed design. The [delivery ledger](06o-portable-advice.md#predicate-delivery)
+owns implementation state. A shared interface alone establishes no host support.
+
+## Requirements and dependencies
+
+| Requirement | Input contract | Required result |
+| --- | --- | --- |
+| Preserve row identity, duplicates, errors and snapshot | [Managed visibility](03-managed-visibility.md) | Validate the capture, field mapping, deletes and overlay before narrowing work |
+| Preserve authority | [Protected reads](03c-managed-rls.md) | PostgreSQL checks permissions and RLS on each execution, including cached plans |
+| Share portable work | [Embedded reader](02d-embedded-published-reader.md) | One predicate vocabulary across the fork and stock FDW and managed reads |
+| Measure actual savings | [Scan evidence](06l-scan-controls.md#scan-evidence) | Distinguish unavailable, attempted and observed savings by stage |
+| Bound dynamic work | [Join gates](08d-join-cardinality.md#implementation-gates) | Consume a complete eligible build once, preserve the exact join |
+
+## Proposed execution
+
+```text
+ PostgreSQL adapter
+    FDW (stock / fork)    managed published + cut    protected managed
+           |                        |                       |
+    scan clauses             pinned capture          policy + quals
+           +------------------------+-----------------------+
+                                    |
+                     admit complete safe expressions
+                                    |
+ Anvai Lake I/O                     v
+           ordinary decode     OR     strict schema-bound hint
+                                    |
+                           ScanPredicate tree
+                                    |
+                +-------------------+-------------------+
+                |                   |                   |
+           file bounds       Parquet groups       required fields
+                              pages / Bloom       + conversions
+                +-------------------+-------------------+
+                                    |
+                  Arrow masks only on eligible paths
+                                    |
+ PostgreSQL adapter                 v
+                 reconcile staged rows and visibility
+                     exact quals, RLS and joins
+```
+
+The boxes describe capabilities. No scan must use every box. Retain
+existing exact execution proofs separately. A pruning hint never grants
+authority to remove a host check. A missing mandatory object, invalid
+capture or revoked grant fails even if no row could qualify.
+
+## Interface and alternatives
+
+Keep C expression admission in `lakehouse_build_predicate_json`. Preserve
+the existing wire, ownership and FFI errors. In `anvai_io_contracts::predicate`
+expose `ScanPredicate::from_json` for the ordinary expression vocabulary.
+Keep the reader's existing function as a compatibility entry point.
+Use `bind_typed_pruning` for pinned typed hints and `bind_integer_pruning`
+for the narrower integer contract. Share comparison construction. Parse
+typed hints directly from bytes so duplicate members cannot disappear
+through a JSON value round trip. A decoded expression alone proves
+neither schema compatibility nor permission to execute a mask.
+
+| Choice | Benefit | Cost and decision |
+| --- | --- | --- |
+| One permissive decoder for all paths | Less surface area | Loses units and duplicate-key checks. Reject |
+| Separate engine per host or datatype | Local control | Divergent semantics and duplicate tests. Reject |
+| Shared tree with explicit admission and exhaustive type matching | Reuse without virtual dispatch per row | Maintain adapter-specific refusal tests. Adopt |
+| Push partial AND terms indiscriminately | More skipping | Can hide errors in a sibling. Require a complete safe tree for bound hints |
+
+Compare signed widths with checked narrowing. Keep decimal scale, epoch,
+timezone and timestamp precision explicit. Require byte-compatible string
+semantics. Preserve PostgreSQL regex errors, collation and NaN ordering.
+Keep unsupported conversions local. Test every admitted type and its
+nearest rejected representation. Include malformed tags, nested and
+unknown types. For AND a single impossible child suffices to skip. For OR
+all children must be impossible. Never negate a may-match result.
+
+## Adapter boundaries
+
+| Face | Allowed optimization after proof | Required control |
+| --- | --- | --- |
+| Stock and fork FDW | Ordinary predicates and eligible dynamic coverage | Compare both builds with hints disabled, inspect files and exact results |
+| Managed published | Only the selected snapshot and supported schema | Disjoint bounds, schema drift, absent metrics and error-producing siblings |
+| Managed cut | Apply eligible bounds to published inputs | Validate all retained inputs and compare mixed and published-only results |
+| Protected managed | Opt-in safe projection and group coverage on eligible v2 reads | Keep every required footer and exact policy. No Arrow row mask or metadata count. Preserve v3 fallback |
+
+For count(*) retain all policy, filter and conversion dependencies. With
+none, read a safe narrow field and include NULL rows. Whole-row targets,
+filtered aggregates and count(column) need their own dependency checks.
+Static bounds come from literals. Dynamic bounds come from a completed
+build. Both require eligible types, safe operators and useful statistics.
+
+## Acceptance and rollback
+
+Use sorted and overlapping layouts with identical logical rows. Compare
+heap results, errors and multiplicity with each optimization off and on.
+Count manifest exclusions, footer reads, group and page ranges, fetched
+columns and rows rejected by Arrow separately. A group skip cannot prove
+a page skip. Test missing metadata, missing objects, concurrent opens,
+revocation and rescans. Never log policy literals or identity values.
+
+For positive strict semi joins retain key pairs together. Exercise 64/65
+non-NULL observations and 999/1000/1001 distinct tuples with duplicates,
+NULLs and independent-list false positives. A proposed 1,000-tuple ceiling
+also requires an accounted byte and work limit. On overflow discard the
+prefix and use complete bounds or the normal scan. Never rerun a correlated
+inner query to build the hint. Exclude anti joins from this optimization.
+
+Keep protected hints off by default. Withdraw a hint on uncertain evidence,
+keep the pinned read and rerun the exact host checks. A rollback must
+restore the baseline result and error surface. Require separate evidence
+for resource costs, recovery and rollout. No change to the preferences
+wire, planner costs or other consumer pins follows from this design.

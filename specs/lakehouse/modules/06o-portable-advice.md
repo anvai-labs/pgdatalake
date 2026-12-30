@@ -14,6 +14,24 @@
     authorized batches  --------->  join, filter, spool and schedule
 ```
 
+## Predicate delivery
+
+[Specification and design](06r-scan-predicates.md) · Update this table in
+each implementation slice. Local means synthetic checks passed for the
+stated subset. Open means the acceptance proof is outstanding. Neither
+means rollout approval. Record a failing example before each fix and
+retain an enabled and disabled control.
+
+| ID | Depends on | Acceptance evidence | State |
+| --- | --- | --- | --- |
+| SP1 | 06l, 03 | Preserve visibility, read preferences and authority boundary in one design | Proposed |
+| SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests | Open |
+| SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Open |
+| SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Open |
+| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Open |
+| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Open |
+| SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Open |
+
 ## 2026-12-30 UTC · Reader setting audit
 
 The [operator guide](02j-settings-guide.md) records which controls combine,

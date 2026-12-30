@@ -1,5 +1,8 @@
 # 12 — Roadmap (M0 → M5)
 
+Follow the [predicate delivery ledger](modules/06o-portable-advice.md#predicate-delivery)
+for shared scan work. Qualify each adapter separately before enabling it.
+
 The [release trains](#release-trains) set the order of work. The milestones keep each item's scope, gate and status.
 
 The [capture-bound row security contract](modules/03c-managed-rls.md)
