@@ -18,7 +18,8 @@
 
 **2026-12-30 · Design restart.** [Decision](21c-range-payloads.md) ·
 [Acceptance cases](21d-payload-tests.md) ·
-[Ownership and sizing audit](21e-cache-sizing.md). Update the evidence and open
+[Ownership and sizing audit](21e-cache-sizing.md) ·
+[Opener controls](21d-payload-tests.md#opener-and-request-counts). Update the evidence and open
 gates in each slice. A cache match supplies no additional scan fact.
 Keep the existing 06l input and preferences wire, uncertainty, 08d gates
 and host ownership of policy, joins, visibility, costing and scheduling.

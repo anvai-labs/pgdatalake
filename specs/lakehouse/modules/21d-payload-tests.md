@@ -41,6 +41,34 @@ These are deterministic model cases. The implementation still needs an
 independent event trace for actual reservations, multiple gaps, pressure
 and cancellation inside the owner. No PostgreSQL or release credit.
 
+## Opener and request counts
+
+Qualify the [dispatch decision](21c-range-payloads.md#one-dispatch-point-per-file)
+before changing an opener. These are future integration controls, outside
+the offline model.
+
+1. Record SQL admission, catalog loads, part grants, lease creation,
+   validation probes, actual GET intervals, bytes, cache deliveries and
+   cancellations independently. Hold the cut and projection fixed.
+   Replay the [three demands](21c-range-payloads.md#count-requests-per-lease)
+   across same-handle aliases, fresh leases and replacement mappings.
+   Force a footer read and a resumed read. Assert no per-block catalog
+   calls, no extra cold probe, and conditional misses after eviction.
+2. Let two users share storage credentials. Deny the second user's
+   filtered column, change a policy on re-execution and reject a
+   protected view. Check against authorized visible rows and the
+   corresponding uncached refusals. A denied operation cannot consume
+   another user's decoded rows, raw bytes or owner reference.
+3. Allow catalog resolution and the manifest, then deny one sibling
+   object under the same prefix. Repeat with a delete file, version
+   change and expired credentials. Keep provider errors and request
+   order. Never try the direct API after a denial.
+4. Read identical physical Parquet as an independently authorized file
+   and as a table with deletes. Expect different row bags. Reject a
+   changed digest and revoke the next part on reopen. Confirm no
+   Iceberg traffic for the direct inventory. Keep cache ownership
+   independent of the chosen source and reject cross-route lookups.
+
 ## Authority and equality
 
 | ID | Change one input at a time | Required observation |

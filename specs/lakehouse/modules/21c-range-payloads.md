@@ -176,6 +176,125 @@ credentials, reusable tokens or public IDs. Keep the existing 512-byte
 request header, 8 MiB body and 16 KiB status bounds. Negotiate support
 before use. Unknown peers keep the independent protocol.
 
+## Decide access at open, reuse the pin on reads
+
+**2026-12-30 · Design refinement.** Put the strategy choice in the
+trusted opener. Keep catalog code, SQL identity and permission evaluation
+out of block lookup. The current scoped lookup still takes an opaque file
+identity. An object-only lookup exposed to callers would discard the
+binding that makes this safe.
+
+```text
+ [1] host admits the operation (09, 03b, 03c) -----------------> deny
+                   |
+ [2] resolve declared source and membership (06b, 06e, 09c)
+           |                                      |
+     Iceberg snapshot                    independent plain files
+     schema, manifests, deletes          exact pin or closed inventory
+           |                                      |
+ [3] bind an authorized object (23, 21c)          | authorize each part
+           |                               verify complete file today
+     choose one lease or ordinary I/O             |
+           |                                      |
+ [4] eligible lease, first demand                 |
+     cold GET / scoped validation                 |
+           |                                      |
+ [5] pinned ranges (21a, 21b, 21e)               |
+     hit -> copy   gap -> conditional GET         |
+           |                                      |
+ [6] decode Parquet in Anvai Lake I/O <-----------+
+           |
+     table visibility on table path only
+     host policy and permitted output
+           |
+ [7] qualify against 21d and record in 06o
+```
+
+### Which permission can be reused
+
+- **Operation.** Authorize each execution, including columns used by
+  filters, check-as role and policy. Keep row security and masks at their
+  enforcement points. A trusted reader may need a footer, dictionary,
+  delete key or coalesced range spanning unselected columns. A column
+  grant alone cannot authorize raw file delivery. If only a provider
+  can enforce the policy, use its [governed route](06c-governed-published-read.md)
+  or refuse. No access to the underlying shared file from that result.
+- **Membership.** [Catalog loading](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/table_reader.rs)
+  can reuse an eligible table answer within its existing clock.
+  [Snapshot planning](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan.rs)
+  binds the authorized cut and applicable deletes. Each [metadata check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate.rs)
+  has its own scope. A confirmed list can satisfy its statement check.
+  Success for a manifest cannot authorize its data or delete objects.
+- **Storage.** An [S3 policy](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-policy-language-overview.html)
+  can cover many keys under a prefix. An allowed [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+  proves the provider accepted that request at that time. A sibling
+  can have an explicit deny. A version can require a different action.
+  The signing principal can be a service acting for many SQL users.
+  A conditional range response can supply both that storage check and
+  validator evidence. It cannot establish table membership, other
+  readers' rights or the publisher's intended version on its own.
+- **Reuse.** Separate permission to use an already retained representation
+  from permission to fetch. For the first profile require independent
+  acquisition and keep a private grant history per scope. Physical
+  storage may omit user identity only **behind** an admitted reference
+  inside the approved domain. Apply revocation, expiry, cancellation,
+  quotas and delivery fences to that reference. Never search by bare
+  path and byte offset, even on a warm system.
+
+### One dispatch point per file
+
+Use the existing [handle strategy](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/authority.rs)
+and [task opener](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs).
+Factor the eligible Parquet binding decision into one internal helper
+there if another strategy is added. Accept the trusted task, opened
+handle, generation requirements and owner policy. Return a bound reader
+or an error. No caller-supplied authorization Boolean or new SQL switch.
+
+| Trusted input | Work selected at open | Work avoided |
+|---|---|---|
+| Ordinary Iceberg task with eligible explicit static mapping and its own statement handle | Select `bind` and one range owner. Same-handle aliases can reuse an existing lease | No catalog or ACL call inside the range loop |
+| Enrolled recorded task with required generation | Select `bind_embedded` with its own task lease, even with retention disabled. Preserve validation grant checks on both sides of the eligible hit | No second cache implementation or speculative footer bypass |
+| Other table task | Keep its existing handle and checks. A bound scan does not inherit the ordinary PostgreSQL sharing grant. Missing mandatory evidence fails | No new enrollment or comparison work |
+| [Direct Parquet](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct.rs) | Host grants all physical rows and authenticates the whole object. For a [published dataset](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/publication.rs), authorize the generation and every part on open or reopen | No Iceberg catalog calls or shared range lease. A whole-file digest requires verification of the entire object before use |
+| Future [plain dataset](09c-parquet-resolution.md) with a range-capable grant | Bind its own inventory, object and authenticated version or verified chunks under [06e](06e-lake-io-transition.md#generation-evidence). Use a distinct domain and the same range machinery only after qualification | No invented snapshot or table fallback. An already authenticated inventory needs no discovery |
+
+Keep source selection independent of retention. A named dataset may be
+plain Parquet. A pinned Iceberg read still has table semantics. Never
+retry a denied table through the direct reader. Carry the same bound
+handle through footer, index, lookahead, prefetch and data reads or
+decline the optimization before I/O. Do not pass an unbound key to the
+range owner. Keep the opener and typed state private to the process.
+Crossing IPC still requires the trusted registration described above.
+
+### Count requests per lease
+
+[`Lease::read_pinned`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges.rs)
+initializes the ordinary pin lazily. For one eligible object, a new
+lease, three disjoint demanded intervals and a qualifying validator,
+assume no retries, coalescing, prefetch or age exemption. Exclude
+catalog and metadata traffic from these data GET counts.
+
+| Starting state | Validation GETs | Data GETs |
+|---|---:|---:|
+| Cold for this grant, even if another grant is warm | 0 | 3 including the first demand |
+| Own scoped candidate covers all intervals | 1 | 0 |
+| Own candidate covers two intervals | 1 | 1 conditional |
+| Already pinned lease, all covered | 0 | 0 |
+
+Keep the initial scoped candidate check separate from delivery. A
+validation refusal ends the read. A hit after pinning still checks
+object bounds, current cache eligibility and any required local fences.
+Perform provider I/O for uncovered demand under the pin. Never repeat a
+remote policy call solely because the decoder moved to another block.
+A profile requiring fresher evidence must keep that obligation or stay
+out. The [alternative serving decision](#alternative-requiring-new-serving-authority)
+retains its own proof requirement. Skipping even that probe on the
+strength of a catalog-issued grant would require a separately approved
+contract explicitly authorizing cached delivery for these exact
+generations, with expiry, revocation and enforcement evidence. No such
+grant is assumed here.
+
+
 ## Open and delivery
 
 ```text
@@ -183,7 +302,8 @@ before use. Unknown peers keep the independent protocol.
  A admits, cold    ->  GET A, check, retain A    ->  same, install A -> P
  B admits, cold    ->  GET B, check, retain B    ->  same GET B, compare
                                                     equal: install B -> P
-                                                    else: independent B
+                                                    no match: separate B
+                                                    conflict: fail and fence
  B opens again     ->  find B's own candidate    ->  same scoped lookup
                        check B, copy B           ->  check B, copy via B
  host denies B     ->  stop before lookup        ->  same
