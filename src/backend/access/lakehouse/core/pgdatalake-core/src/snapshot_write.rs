@@ -802,11 +802,11 @@ mod tests {
         let (rio, rkey) =
             crate::scan::open_for(&plan.tasks[0].entry.data_file.file_path, None).unwrap();
         let mut rows = crate::parquet::ParquetRows::open(&rio, &rkey, &["id"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(1));
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(2));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
     /// The written manifest parses back through OUR reader with the
@@ -1043,13 +1043,13 @@ mod carry_tests {
         // A's data file bytes: still row 1 (not overwritten by B)
         let a_key = file_a.file_path.trim_start_matches(&format!("{location}/"));
         let mut rows = crate::parquet::ParquetRows::open(&io, a_key, &["id"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(
             rows.value(0),
             crate::parquet::CellValue::Int64(1),
             "A's file intact"
         );
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
 
         // pinned read of A vs current: plan_scan per snapshot
         let mut md = one_col_metadata(&location);
@@ -1079,9 +1079,9 @@ mod carry_tests {
         let (io_a, key_a) =
             crate::scan::open_for(&plan_a.tasks[0].entry.data_file.file_path, None).unwrap();
         let mut rows = crate::parquet::ParquetRows::open(&io_a, &key_a, &["id"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(1));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
         let _ = written_b.written_keys;
     }
 
@@ -1454,9 +1454,9 @@ mod carry_tests {
         // read the rewrite back
         let b_key = file_b_path.trim_start_matches(&format!("{location}/"));
         let mut rows = crate::parquet::ParquetRows::open(&io, b_key, &["id"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(2));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 }
 

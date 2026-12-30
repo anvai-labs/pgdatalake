@@ -706,7 +706,7 @@ mod tests {
         w.push(&[CellValue::Str("123.45".into())]).unwrap();
         let wf = w.write_file(&io, "table/data", 0).unwrap();
         let mut rows = crate::parquet::ParquetRows::open(&io, &wf.key, &["amt"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         match rows.value(0) {
             CellValue::Str(txt) => {
                 assert_eq!(txt, "123.450", "value must land at scale 3");
@@ -758,12 +758,12 @@ mod tests {
         assert_eq!(wf.record_count, 2, "failed row contributes nothing");
         let mut rows =
             crate::parquet::ParquetRows::open(&io, &wf.key, &["id", "name", "at"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(1));
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(3));
         assert_eq!(rows.value(1), CellValue::Str("after".into()));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
     /// Perf ground truth (13-review robustness question: is row-JSON the
@@ -886,16 +886,16 @@ mod tests {
 
         let mut rows =
             crate::parquet::ParquetRows::open(&io, &wf.key, &["id", "name", "at"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(1));
         assert_eq!(rows.value(1), CellValue::Str("alpha".into()));
         assert_eq!(
             rows.value(2),
             CellValue::TimestampMicros(1_700_000_000_000_000)
         );
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(1), CellValue::Null);
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
     /// Type-matrix round trip: bool/int32/float/date/time/decimal/uuid/
@@ -1009,7 +1009,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Bool(true));
         assert_eq!(rows.value(1), CellValue::Int64(-42));
         assert_eq!(rows.value(3), CellValue::Float64(-2.25));
@@ -1029,7 +1029,7 @@ mod tests {
             rows.value(10),
             CellValue::TimestampMicros(1_700_000_000_000_000)
         );
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
 
         // #183: a second row at the BC/AD boundary, read back through the
         // PER-ROW renderer (cell_from_arrow) — the path the UPDATE
@@ -1060,11 +1060,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(4), CellValue::Str("0100-01-01 BC".into()));
         assert_eq!(rows.value(9), CellValue::TimestampMicros(bc_instant));
         assert_eq!(rows.value(10), CellValue::TimestampMicros(bc_instant));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
     /// Regression (pilot, 2026-12): a `timestamptz` column could never
@@ -1320,7 +1320,7 @@ mod tests {
         assert_eq!(wf.record_count, 1000);
         let mut rows = crate::parquet::ParquetRows::open(&io, &wf.key, &["id"]).unwrap();
         let mut seen = 0;
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             seen += 1;
         }
         assert_eq!(seen, 1000);

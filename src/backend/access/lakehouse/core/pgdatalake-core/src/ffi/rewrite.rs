@@ -303,7 +303,7 @@ impl Report {
                 binding,
             )?;
             let mut count = 0;
-            while rows.next()? {
+            while rows.advance()? {
                 if count % 1024 == 0 {
                     if let Some(probe) = ws.io.read_interrupt() {
                         probe.check()?;

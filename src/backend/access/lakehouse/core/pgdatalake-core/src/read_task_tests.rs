@@ -1002,7 +1002,7 @@ fn footer_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
 
 fn scores(rows: &mut crate::parquet::ParquetRows) -> Vec<i64> {
     let mut seen = Vec::new();
-    while rows.next().unwrap() {
+    while rows.advance().unwrap() {
         match rows.value(0) {
             crate::parquet::CellValue::Int64(value) => seen.push(value),
             other => panic!("score is {other:?}"),
@@ -1469,7 +1469,7 @@ fn open_and_read(read: &PreparedReadPlan) -> Vec<crate::parquet::CellValue> {
         .open_task(0, &["score"], ReadTaskOptions::default())
         .unwrap();
     let mut values = Vec::new();
-    while rows.next().unwrap() {
+    while rows.advance().unwrap() {
         values.push(rows.value(0));
     }
     values
@@ -1510,7 +1510,7 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
             .unwrap();
         assert_eq!(rows.column_names(), projection);
         for row in 1..=2 {
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             for (index, &name) in projection.iter().enumerate() {
                 let expected = match name {
                     "score" => CellValue::Int64(20),
@@ -1522,7 +1522,7 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
                 assert_eq!(rows.value(index), expected, "projection {projection:?}");
             }
         }
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
 
         let mut batches = read
             .open_task(0, projection, ReadTaskOptions::default())
@@ -2227,7 +2227,7 @@ fn scoped_scan_opens_one_handle_for_all_its_files_in_a_sharing_statement() {
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
             let mut file = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 file.push(rows.value(0));
             }
             scores.push(file);
@@ -2380,7 +2380,7 @@ fn scoped_scan_decides_its_handle_when_prepared_not_when_a_file_opens() {
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
             let mut file = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 file.push(rows.value(0));
             }
             scores.push(file);
@@ -2438,7 +2438,7 @@ fn a_bound_scan_prepared_under_a_paused_cursor_shares_within_itself_only() {
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
             let mut file = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 file.push(rows.value(0));
             }
             scores.push(file);
@@ -2502,7 +2502,7 @@ fn a_bound_scan_follows_the_statement_taken_up_last() {
             let mut rows = read
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 rows_seen += 1;
             }
         }
@@ -2557,7 +2557,7 @@ fn two_bound_scans_of_one_pinned_table_share_the_statement_handle() {
             let mut rows = read
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 rows_seen += 1;
             }
         }
@@ -3178,7 +3178,7 @@ fn scoped_name_mapping_requires_physical_ids_for_data_and_equality_keys() {
             );
         } else {
             let mut file = task.unwrap();
-            assert!(file.next().unwrap());
+            assert!(file.advance().unwrap());
             assert_eq!(file.value(0), CellValue::Int64(20));
             assert_eq!(
                 long_column(batch.unwrap().unwrap().record_batch(), 0).values(),
@@ -3580,7 +3580,7 @@ fn a_bound_read_deletes_by_a_column_the_pinned_schema_dropped() {
             .open_task(task, &["score"], ReadTaskOptions::default())
             .unwrap();
         let mut values = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             values.push(rows.value(0));
         }
         assert_eq!(values, expected, "task {task}");

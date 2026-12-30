@@ -323,10 +323,10 @@ fn mixed_int96_and_date_keep_independent_units() {
         assert_eq!(pairs, expected);
         let mut rows = ParquetRows::open_eager_with_field_ids(&io, "mixed.parquet", None).unwrap();
         for (_, us) in expected {
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(1), CellValue::TimestampMicros(us));
         }
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 }
 
@@ -457,10 +457,10 @@ fn a_delete_file_gives_its_date() {
     let io = origin(dir.path());
     let mut rows = ParquetRows::open_eager_with_field_ids(&io, "small.parquet", None).unwrap();
     for date in DATES {
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str(date.into()));
     }
-    assert!(!rows.next().unwrap());
+    assert!(!rows.advance().unwrap());
 }
 
 /// The row interface gives the date itself.
@@ -471,10 +471,10 @@ fn a_date_column_gives_its_date() {
     let io = origin(dir.path());
     let mut rows = ParquetRows::open(&io, "small.parquet", &["d"]).unwrap();
     for date in DATES {
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str(date.into()));
     }
-    assert!(!rows.next().unwrap());
+    assert!(!rows.advance().unwrap());
 }
 
 /// Project two nullable INT96 columns around the group-pruning key. A

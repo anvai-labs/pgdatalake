@@ -2157,7 +2157,7 @@ impl RowsHandle {
             |h| {
                 if !h
                     .rows
-                    .next()
+                    .advance()
                     .map_err(|error| RowsFailure::storage(&error))?
                 {
                     h.complete_file();

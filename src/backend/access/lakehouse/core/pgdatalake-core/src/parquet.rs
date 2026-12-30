@@ -5203,8 +5203,7 @@ impl ParquetRows {
     /// `StorageError::Decode` when a row group does not decode or a batch has
     /// other columns than the file's schema promised. The same error is
     /// returned again on every later call.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<bool, StorageError> {
+    pub fn advance(&mut self) -> Result<bool, StorageError> {
         loop {
             if self.current.is_some() && self.row + 1 < self.num_rows_in_current {
                 self.row += 1;
@@ -5369,7 +5368,7 @@ impl ParquetRows {
     /// (M3-R1, 13-review perf #3): one pass per column instead of one
     /// `CString` per cell. Skips batches whose every row is dead. The views
     /// borrow `current`'s buffers — valid until the following
-    /// `next_batch`/`next` call or drop. Deletes/DVs are already applied
+    /// `next_batch`/`advance` call or drop. Deletes/DVs are already applied
     /// via `live_idx`; the C consumer never sees dead rows.
     /// An error terminates the cursor and is returned on subsequent advances.
     ///
@@ -5784,7 +5783,7 @@ impl ParquetRows {
     }
 
     /// Cell `col_idx` of the current row. Out-of-range column or a call
-    /// before `next()` returns Null (the FDW drives `next()` first).
+    /// before `advance()` returns Null (the FDW drives `advance()` first).
     #[must_use]
     pub fn value(&self, col_idx: usize) -> CellValue {
         use arrow::array::Array as _;
@@ -6975,12 +6974,12 @@ mod tests {
         });
         let mut rows =
             ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-02".into()));
         // The writer stored Date64 as plain INT64. Both APIs return that integer.
         let open = || ParquetRows::open(&io, "hint.parquet", &["old_date"]).unwrap();
         let mut row = open();
-        assert!(row.next().unwrap());
+        assert!(row.advance().unwrap());
         assert_eq!(row.value(0), CellValue::Int64(86_400_000));
         let mut batches = open();
         let batch = batches.next_batch().unwrap().unwrap();
@@ -7523,7 +7522,7 @@ mod tests {
             let mut rows = open().unwrap();
             let retained = size_of::<String>() + size_of::<usize>() + 2;
             assert_eq!(credit.free(), (read_set + mask + list - retained) as u64);
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(0), CellValue::Int64(42));
             drop(rows);
             assert_eq!(credit.free(), total);
@@ -7595,15 +7594,15 @@ mod tests {
                 let mut rows = open(&pred).unwrap();
                 assert_eq!((rows.row_groups_total, rows.row_groups_pruned), (20, 18));
                 assert_eq!(credit.free(), original + read_set - retained);
-                assert!(rows.next().unwrap());
+                assert!(rows.advance().unwrap());
                 assert_eq!(rows.value(1), CellValue::Int64(19));
                 assert_eq!(credit.free(), original + read_set - retained);
                 if discard {
                     rows.discard_batches();
                 } else {
-                    assert!(rows.next().unwrap());
+                    assert!(rows.advance().unwrap());
                     assert_eq!(rows.value(2), CellValue::Int64(40));
-                    assert!(!rows.next().unwrap());
+                    assert!(!rows.advance().unwrap());
                 }
                 assert_eq!(credit.free(), total - retained);
                 drop(rows);
@@ -7627,7 +7626,7 @@ mod tests {
             assert_eq!(credit.free(), total);
             let mut rows = open(&last).unwrap();
             assert_eq!(rows.row_groups_pruned, 19);
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(0), CellValue::Int64(20));
             drop(rows);
             assert_eq!(credit.free(), total);
@@ -7796,7 +7795,7 @@ mod tests {
             let schema = rows.null_schema.as_ref().unwrap();
             let hidden = [3, 4].map(|i| Arc::downgrade(&schema.fields()[i]));
             // Allow the separately funded Arrow buffers during decode.
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(2), CellValue::Str("été".into()));
             rows.discard_batches();
             assert_eq!(credit.free(), total - retained);
@@ -7976,7 +7975,7 @@ mod tests {
                 assert_eq!(schema.field(0).name(), "id");
                 assert_eq!(schema.field(1).name(), "val");
                 assert_eq!(schema.field(2).name(), "extra");
-                assert!(rows.next().unwrap());
+                assert!(rows.advance().unwrap());
                 assert_eq!(rows.value(1), CellValue::Int64(9));
                 assert_eq!(rows.value(2), CellValue::Str("a".into()));
                 assert_eq!(rows.value(id_column), CellValue::Int64(1));
@@ -7986,7 +7985,7 @@ mod tests {
                     (excluded.row_groups_total, excluded.row_groups_pruned),
                     (1, 1)
                 );
-                assert!(!excluded.next().unwrap());
+                assert!(!excluded.advance().unwrap());
                 drop(excluded);
                 drop(held);
                 assert_eq!(credit.free(), total);
@@ -8040,9 +8039,9 @@ mod tests {
             assert_eq!(&*rows.eq_col_indices[0].indices, &[1, 0]);
             assert_eq!(&*rows.eq_col_indices[1].indices, &[0]);
             assert_eq!(rows.column_names(), &[] as &[String]);
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.row, 1);
-            assert!(!rows.next().unwrap());
+            assert!(!rows.advance().unwrap());
             assert_eq!(
                 credit.free(),
                 front::MINIMUM_WINDOW + copies + map + read_set + roots
@@ -8186,7 +8185,7 @@ mod tests {
             )
             .unwrap();
             let mut seen = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 seen.push(rows.value(1));
             }
             seen
@@ -8236,7 +8235,7 @@ mod tests {
         )
         .unwrap();
         let mut seen = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             seen.push(rows.value(0));
         }
         assert_eq!(
@@ -8355,7 +8354,7 @@ mod tests {
                 columns,
             )?;
             let mut seen = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 let CellValue::Int64(id) = rows.value(0) else {
                     panic!("id");
                 };
@@ -8489,12 +8488,12 @@ mod tests {
         )
         .unwrap();
         for (row, (id, val)) in [(1, "a"), (2, "b"), (3, "c")].into_iter().enumerate() {
-            assert!(rows.next().unwrap(), "row {}", row + 1);
+            assert!(rows.advance().unwrap(), "row {}", row + 1);
             assert_eq!(rows.value(0), CellValue::Int64(id));
             assert_eq!(rows.value(1), CellValue::Str(val.into()));
             assert_eq!(rows.value(2), CellValue::Null);
         }
-        assert!(!rows.next().unwrap(), "exhausted");
+        assert!(!rows.advance().unwrap(), "exhausted");
 
         // a file written after the field was added carries it
         let mut rows = ParquetRows::open_with_field_ids(
@@ -8511,7 +8510,7 @@ mod tests {
             Some(&columns),
         )
         .unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(2), CellValue::Str("x".into()));
 
         // COUNT over the old file is admitted
@@ -8658,7 +8657,7 @@ mod tests {
         )
         .unwrap();
         for (row, (id, val)) in [(1, "a"), (2, "b"), (3, "c")].into_iter().enumerate() {
-            assert!(rows.next().unwrap(), "row {}", row + 1);
+            assert!(rows.advance().unwrap(), "row {}", row + 1);
             assert_eq!(rows.value(0), CellValue::Int64(id));
             assert_eq!(rows.value(1), CellValue::Str(val.into()));
             assert_eq!(rows.value(2), CellValue::Int64(7));
@@ -8666,7 +8665,7 @@ mod tests {
             assert_eq!(rows.value(4), CellValue::Float64(0.5));
             assert_eq!(rows.value(5), CellValue::Str("none".into()));
         }
-        assert!(!rows.next().unwrap(), "exhausted");
+        assert!(!rows.advance().unwrap(), "exhausted");
 
         // a file written after carries its own values
         let mut rows = ParquetRows::open_with_field_ids(
@@ -8679,7 +8678,7 @@ mod tests {
             Some(&defaulted),
         )
         .unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(2), CellValue::Str("x".into()));
 
         // COUNT is admitted
@@ -8714,11 +8713,11 @@ mod tests {
         )
         .unwrap();
         for id in [1, 2, 3] {
-            assert!(rows.next().unwrap(), "row {id}");
+            assert!(rows.advance().unwrap(), "row {id}");
             assert_eq!(rows.value(0), CellValue::Int64(id));
             assert_eq!(rows.value(1), CellValue::Int64(7));
         }
-        assert!(!rows.next().unwrap(), "exhausted");
+        assert!(!rows.advance().unwrap(), "exhausted");
 
         // a stored value wins over the default, a stored NULL included
         let field = |name: &str, id: i64| {
@@ -8749,7 +8748,7 @@ mod tests {
         )
         .unwrap();
         for (id, grade) in [(1, 5), (2, 0), (3, 6)] {
-            assert!(rows.next().unwrap(), "row {id}");
+            assert!(rows.advance().unwrap(), "row {id}");
             assert_eq!(rows.value(0), CellValue::Int64(id));
             if id == 2 {
                 assert_eq!(rows.value(1), CellValue::Null);
@@ -8757,7 +8756,7 @@ mod tests {
                 assert_eq!(rows.value(1), CellValue::Int64(grade));
             }
         }
-        assert!(!rows.next().unwrap(), "exhausted");
+        assert!(!rows.advance().unwrap(), "exhausted");
 
         // the same file with numeric values under the dropped ID: its
         // statistics (9..9) are not the column's, so a predicate on the
@@ -8796,11 +8795,11 @@ mod tests {
             )
             .unwrap();
             for id in [1, 2, 3] {
-                assert!(rows.next().unwrap(), "row {id} under {predicate:?}");
+                assert!(rows.advance().unwrap(), "row {id} under {predicate:?}");
                 assert_eq!(rows.value(0), CellValue::Int64(id));
                 assert_eq!(rows.value(1), CellValue::Int64(7));
             }
-            assert!(!rows.next().unwrap(), "exhausted under {predicate:?}");
+            assert!(!rows.advance().unwrap(), "exhausted under {predicate:?}");
         }
 
         // a predicate on a column the file carries under its own ID still
@@ -8837,7 +8836,7 @@ mod tests {
             rows.row_groups_pruned, 1,
             "the column's own statistics prune"
         );
-        assert!(!rows.next().unwrap(), "every row was pruned");
+        assert!(!rows.advance().unwrap(), "every row was pruned");
 
         // a file without field IDs is pruned by name, as it always was:
         // there is no ID to hold the field to, and the read resolves the
@@ -8866,7 +8865,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows.row_groups_pruned, 1, "pruned by name: no IDs here");
-        assert!(!rows.next().unwrap(), "every row was pruned");
+        assert!(!rows.advance().unwrap(), "every row was pruned");
 
         // an equality delete keyed on the column meets the default
         let remaining = |key: CellValue| {
@@ -8887,7 +8886,7 @@ mod tests {
             )
             .unwrap();
             let mut seen = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 let CellValue::Int64(id) = rows.value(0) else {
                     panic!("id");
                 };
@@ -8926,7 +8925,7 @@ mod tests {
             Some(&uncarried),
         )
         .unwrap();
-        let Err(error) = rows.next() else {
+        let Err(error) = rows.advance() else {
             panic!("a default the reader does not carry read as NULL");
         };
         assert!(
@@ -8990,12 +8989,12 @@ mod tests {
         )
         .unwrap();
         for id in [1, 2, 3] {
-            assert!(rows.next().unwrap(), "row {id}");
+            assert!(rows.advance().unwrap(), "row {id}");
             assert_eq!(rows.value(0), CellValue::Int64(id));
             assert_eq!(rows.value(1), CellValue::Int64(-3), "the int default");
             assert_eq!(rows.value(2), CellValue::Float64(0.25), "the float default");
         }
-        assert!(!rows.next().unwrap(), "exhausted");
+        assert!(!rows.advance().unwrap(), "exhausted");
     }
 
     /// Spec 05 §4: the constant-column builder carries the pairs the column
@@ -9084,7 +9083,7 @@ mod tests {
 
         let mut rows = open();
         for (i, val) in ["a", "b", "c"].into_iter().enumerate() {
-            assert!(rows.next().unwrap(), "row {i}");
+            assert!(rows.advance().unwrap(), "row {i}");
             assert_eq!(rows.value(0), CellValue::Int64(i as i64 + 1));
             assert_eq!(
                 rows.value(1),
@@ -9093,7 +9092,7 @@ mod tests {
             );
             assert_eq!(rows.value(2), CellValue::Str(val.into()));
         }
-        assert!(!rows.next().unwrap(), "exhausted");
+        assert!(!rows.advance().unwrap(), "exhausted");
 
         let view = open().next_batch().unwrap().unwrap();
         assert_eq!(view.rows, 3);
@@ -9140,11 +9139,11 @@ mod tests {
         .unwrap();
         assert_eq!(rows.column_names(), ["extra", "extra"]);
         for _ in 1..=3 {
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(0), CellValue::Null);
             assert_eq!(rows.value(1), CellValue::Null);
         }
-        assert!(!rows.next().unwrap(), "exhausted");
+        assert!(!rows.advance().unwrap(), "exhausted");
     }
 
     /// The NULL is proven, never assumed: without the table's optional
@@ -9261,7 +9260,7 @@ mod tests {
             )
             .unwrap();
             let mut seen = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 seen.push(rows.value(1));
             }
             seen
@@ -9395,7 +9394,7 @@ mod tests {
                 )
                 .unwrap();
                 let mut seen = Vec::new();
-                while rows.next().unwrap() {
+                while rows.advance().unwrap() {
                     let CellValue::Int64(id) = rows.value(0) else {
                         panic!("id");
                     };
@@ -9486,7 +9485,7 @@ mod tests {
         let mut rows = ParquetRows::open(&io, "a.parquet", &["id", "name", "at"]).unwrap();
         assert_eq!(rows.column_names(), ["id", "name", "at"]);
 
-        assert!(rows.next().unwrap(), "row 0");
+        assert!(rows.advance().unwrap(), "row 0");
         assert_eq!(rows.value(0), CellValue::Int64(1));
         assert_eq!(rows.value(1), CellValue::Str("alpha".into()));
         assert_eq!(
@@ -9495,12 +9494,12 @@ mod tests {
             "timestamp micros decode (slice 12 regression)"
         );
 
-        assert!(rows.next().unwrap(), "row 1");
+        assert!(rows.advance().unwrap(), "row 1");
         assert_eq!(rows.value(0), CellValue::Int64(2));
         assert_eq!(rows.value(1), CellValue::Null);
         assert_eq!(rows.value(2), CellValue::Null);
 
-        assert!(rows.next().unwrap(), "row 2");
+        assert!(rows.advance().unwrap(), "row 2");
         assert_eq!(rows.value(0), CellValue::Int64(3));
         assert_eq!(rows.value(1), CellValue::Str("gamma".into()));
         assert_eq!(
@@ -9512,7 +9511,7 @@ mod tests {
             "2023-11-14 22:13:20.000000+00"
         );
 
-        assert!(!rows.next().unwrap(), "exhausted");
+        assert!(!rows.advance().unwrap(), "exhausted");
     }
 
     #[test]
@@ -9572,7 +9571,7 @@ mod tests {
                 );
                 match (result, failure) {
                     (Ok(mut rows), None) => {
-                        assert!(rows.next().unwrap());
+                        assert!(rows.advance().unwrap());
                         assert_eq!(rows.value(0), CellValue::Int64(1));
                     }
                     (Err(error), Some(message)) => {
@@ -9653,7 +9652,7 @@ mod tests {
 
         let mut rows = ParquetRows::open(&io, "a.parquet", &["name", "id"]).unwrap();
         assert_eq!(rows.column_names(), ["name", "id"]);
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("alpha".into()));
         assert_eq!(rows.value(1), CellValue::Int64(1));
     }
@@ -9714,7 +9713,7 @@ mod tests {
         let mut rows =
             ParquetRows::open_with_deletes(&io, "a.parquet", &["id"], deletes, None).unwrap();
         let mut seen = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             match rows.value(0) {
                 CellValue::Int64(v) => seen.push(v),
                 other => panic!("unexpected {other:?}"),
@@ -9776,7 +9775,7 @@ mod tests {
             ParquetRows::open_with_deletes(&io, "data.parquet", &["name"], deletes, None).unwrap();
         assert_eq!(rows.eq_col_indices.len(), 1);
         let mut seen = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             match rows.value(0) {
                 CellValue::Str(v) => seen.push(v),
                 other => panic!("unexpected {other:?}"),
@@ -9833,13 +9832,13 @@ mod tests {
         .unwrap();
 
         let mut rows = ParquetRows::open(&io, "d.parquet", &["amount"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("123.45".into()));
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("-5.00".into()));
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Null);
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
     /// TDD anchor (M1 slice 21, conformance gate): uuid columns (parquet
@@ -9876,15 +9875,15 @@ mod tests {
         .unwrap();
 
         let mut rows = ParquetRows::open(&io, "u.parquet", &["uid"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         // 16 zero bytes with 0x12 at offset 6 -> group3 = 1200
         assert_eq!(
             rows.value(0),
             CellValue::Str("00000000-0000-1200-0000-000000000000".into())
         );
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Null);
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
     #[test]
@@ -10622,7 +10621,7 @@ mod tests {
             assert_eq!(rows.row_groups_pruned, 1, "group 1 (ids 1..=50) pruned");
 
             let mut got = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 match rows.value(0) {
                     CellValue::Int64(v) => got.push(v),
                     other => panic!("unexpected {other:?}"),
@@ -10691,15 +10690,15 @@ mod tests {
         .unwrap();
 
         let mut rows = ParquetRows::open(&io, "dtb.parquet", &["d", "t", "b"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-01".into()));
         assert_eq!(rows.value(1), CellValue::Str("10:10:10.000000".into()));
         assert_eq!(rows.value(2), CellValue::Str("\\xdeadbeef".into()));
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("2024-01-01".into()));
         assert_eq!(rows.value(1), CellValue::Str("00:00:00.000000".into()));
         assert_eq!(rows.value(2), CellValue::Null);
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 }
 
@@ -10847,7 +10846,7 @@ mod pos_delete_applicability_tests {
 
     /// Empty-projection scans must still apply position deletes: the old
     /// `open_all` branch in `rows_open` silently counted deleted rows. This
-    /// exercises `open_with_deletes` with an empty projection: `next()`
+    /// exercises `open_with_deletes` with an empty projection: `advance()`
     /// skips deleted absolute rows even though no columns are read.
     #[test]
     fn empty_projection_still_applies_positions() {
@@ -10894,7 +10893,7 @@ mod pos_delete_applicability_tests {
         let rows = ParquetRows::open_with_deletes(&io, &key, &[], rd, None).unwrap();
         let mut seen = 0;
         let mut r = rows;
-        while r.next().unwrap() {
+        while r.advance().unwrap() {
             seen += 1;
         }
         assert_eq!(seen, 2, "deleted row 11 skipped even with empty projection");
@@ -10961,7 +10960,7 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let mut count = 0;
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             count += 1;
         }
         assert_eq!(count, n);
@@ -10984,7 +10983,7 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let mut count2 = 0;
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             count2 += 1;
         }
         assert_eq!(count2, n);
@@ -11055,7 +11054,7 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let mut got: Vec<(i64, Option<String>)> = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             let id = match rows.value(0) {
                 CellValue::Int64(v) => v,
                 other => panic!("id cell wrong: {other:?}"),
@@ -11501,7 +11500,7 @@ mod pos_delete_applicability_tests {
             )
             .unwrap();
             for row in 0..rows.min(1024) {
-                assert!(deletes.next().unwrap());
+                assert!(deletes.advance().unwrap());
                 assert_eq!(deletes.value(0), CellValue::Int64(row as i64));
                 if row == 0 {
                     // Model cancellation while the caller builds delete membership
@@ -11510,7 +11509,10 @@ mod pos_delete_applicability_tests {
                 }
             }
             for _ in 0..2 {
-                assert!(matches!(deletes.next(), Err(StorageError::ReadInterrupted)));
+                assert!(matches!(
+                    deletes.advance(),
+                    Err(StorageError::ReadInterrupted)
+                ));
             }
             if corrupt_later_batch {
                 assert!(matches!(
@@ -11571,7 +11573,7 @@ mod pos_delete_applicability_tests {
                     assert_eq!(first.cols[0].i64s, (0..1024).collect::<Vec<_>>());
                 } else {
                     for value in 0..1024 {
-                        assert!(rows.next().unwrap());
+                        assert!(rows.advance().unwrap());
                         assert_eq!(rows.value(0), CellValue::Int64(value));
                     }
                 }
@@ -11582,7 +11584,7 @@ mod pos_delete_applicability_tests {
                 let error = if by_batch {
                     rows.next_batch().unwrap_err()
                 } else {
-                    rows.next().unwrap_err()
+                    rows.advance().unwrap_err()
                 };
                 let message = match &error {
                     StorageError::ReadDenied(message) if denied => message,
@@ -11594,7 +11596,7 @@ mod pos_delete_applicability_tests {
                 assert!(failed_reads.len() > prefix_reads);
                 assert!(failed_reads[prefix_reads].start as u64 >= late_start);
                 assert_eq!(pulls.load(Ordering::Relaxed), 2);
-                assert_eq!(rows.next().unwrap_err().to_string(), error.to_string());
+                assert_eq!(rows.advance().unwrap_err().to_string(), error.to_string());
                 assert_eq!(
                     rows.next_batch().unwrap_err().to_string(),
                     error.to_string()
@@ -11643,14 +11645,14 @@ mod pos_delete_applicability_tests {
 
         assert_eq!(independent.next_batch().unwrap().unwrap().rows, 1024);
         let independent_reads = fixture.ranges();
-        assert!(matches!(rows.next(), Err(StorageError::ReadDenied(_))));
+        assert!(matches!(rows.advance(), Err(StorageError::ReadDenied(_))));
         assert_eq!(fixture.ranges(), independent_reads);
 
         let mut fresh = open();
         assert_eq!(fresh.next_batch().unwrap().unwrap().rows, 1024);
         assert!(fresh.next_batch().unwrap().is_none());
         let eof_reads = fixture.ranges();
-        assert!(!fresh.next().unwrap());
+        assert!(!fresh.advance().unwrap());
         assert!(fresh.next_batch().unwrap().is_none());
         assert_eq!(fixture.ranges(), eof_reads);
     }
@@ -11784,7 +11786,7 @@ mod pos_delete_applicability_tests {
             assert!(started.swap(false, Ordering::AcqRel));
             let failed_ranges = fixture.ranges();
             assert_eq!(failed_ranges.len(), prefix + 1);
-            assert!(matches!(rows.next(), Err(StorageError::ReadInterrupted)));
+            assert!(matches!(rows.advance(), Err(StorageError::ReadInterrupted)));
             assert!(matches!(
                 rows.next_batch(),
                 Err(StorageError::ReadInterrupted)
@@ -11853,12 +11855,12 @@ mod pos_delete_applicability_tests {
         });
 
         let after_cancel = fixture.ranges();
-        assert!(matches!(rows.next(), Err(StorageError::ReadInterrupted)));
+        assert!(matches!(rows.advance(), Err(StorageError::ReadInterrupted)));
         assert_eq!(fixture.ranges(), after_cancel);
 
         let mut retry = open_advance_fixture(&io, &["score", "id"], cache).unwrap();
         let mut count = 0;
-        while retry.next().unwrap() {
+        while retry.advance().unwrap() {
             assert_eq!(retry.value(0), CellValue::Int64(count + 100));
             assert_eq!(retry.value(1), CellValue::Int64(count));
             count += 1;
@@ -12197,7 +12199,7 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let mut got = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             got.push(rows.value(0));
         }
         assert_eq!(
@@ -12317,7 +12319,7 @@ mod pos_delete_applicability_tests {
                 let after_footer = fixture.ranges().len();
                 let offset = if columns[1] == 1 { 10 } else { 20 };
                 for row in 0..1024 {
-                    assert!(current.next().unwrap());
+                    assert!(current.advance().unwrap());
                     assert_eq!(current.value(0), CellValue::Int64(row));
                     assert_eq!(current.value(1), CellValue::Int64(row + offset));
                 }
@@ -12452,7 +12454,7 @@ mod pos_delete_applicability_tests {
                         None,
                     )
                     .unwrap();
-                    assert!(enabled.next().unwrap());
+                    assert!(enabled.advance().unwrap());
                     assert_eq!(enabled.value(0), CellValue::Int64(0));
                     assert_eq!(enabled.value(1), CellValue::Int64(offset));
                     drop(enabled);
@@ -12497,7 +12499,7 @@ mod pos_delete_applicability_tests {
             )
             .unwrap();
             for row in 0..rows_to_read {
-                assert!(rows.next().unwrap());
+                assert!(rows.advance().unwrap());
                 assert_eq!(rows.value(0), CellValue::Int64(row));
                 assert_eq!(rows.value(1), CellValue::Int64(row));
             }
@@ -13523,7 +13525,7 @@ mod pos_delete_applicability_tests {
                 None,
             )
             .unwrap();
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(0), CellValue::Int64(0));
             assert_eq!(rows.value(1), CellValue::Int64(0));
             fixture.ranges()[before..].to_vec()
@@ -13751,7 +13753,7 @@ mod pos_delete_applicability_tests {
                 let footer_requests = fixture.ranges().len();
                 let offset = if projection[1] == "score" { 10 } else { 20 };
                 for row in 0..1024 {
-                    assert!(reader.next().unwrap());
+                    assert!(reader.advance().unwrap());
                     assert_eq!(reader.value(0), CellValue::Int64(row));
                     assert_eq!(reader.value(1), CellValue::Int64(row + offset));
                 }
@@ -13847,7 +13849,7 @@ mod pos_delete_applicability_tests {
             let (mut rows, ahead) = open([1, 0]).unwrap();
             assert_eq!(ahead.chunk_groups.get().unwrap(), &[1, 0]);
             assert_eq!(ahead.projected_chunks.get().unwrap().len(), 2);
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(0), CellValue::Int64(1024));
             drop(rows);
             assert_eq!(credit.free(), full - map);
@@ -14061,10 +14063,10 @@ mod pos_delete_applicability_tests {
                     .unwrap();
             let footer_requests = fixture.ranges().len();
             for expected in ["a", "d", "e"] {
-                assert!(rows.next().unwrap());
+                assert!(rows.advance().unwrap());
                 assert_eq!(rows.value(0), CellValue::Str(expected.into()));
             }
-            assert!(!rows.next().unwrap());
+            assert!(!rows.advance().unwrap());
             let ranges = fixture.ranges();
             let data = &ranges[footer_requests..];
             reads.push((
@@ -14459,7 +14461,7 @@ mod pos_delete_applicability_tests {
             let footer = fixture.ranges();
             let footer_count = footer.len();
             open_requests.push(footer);
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             let first = fixture.ranges();
             assert!(first.len() > footer_count);
             assert!(first[footer_count..]
@@ -14471,10 +14473,10 @@ mod pos_delete_applicability_tests {
                 if [1, 3, group_rows].contains(&pos) {
                     continue;
                 }
-                assert!(rows.next().unwrap());
+                assert!(rows.advance().unwrap());
                 assert_eq!(rows.value(0), CellValue::Str(expected.clone()));
             }
-            assert!(!rows.next().unwrap());
+            assert!(!rows.advance().unwrap());
             let all_ranges = fixture.ranges();
             requests.push((
                 all_ranges.len(),
@@ -14542,7 +14544,7 @@ mod pos_delete_applicability_tests {
                 None,
             )
             .unwrap();
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(5), CellValue::Str("0".repeat(64)));
             assert_eq!(
                 rows.current.as_ref().unwrap().columns(),
@@ -14670,7 +14672,7 @@ mod pos_delete_applicability_tests {
                     None,
                 )
                 .unwrap();
-                assert!(rows.next().unwrap());
+                assert!(rows.advance().unwrap());
                 assert_eq!(rows.value(ncols - 1), CellValue::Str("0".repeat(128)));
                 assert_eq!(
                     rows.current.as_ref().unwrap().columns(),
@@ -14772,7 +14774,7 @@ mod pos_delete_applicability_tests {
         };
         {
             let mut stopped = open(&fixture.io);
-            assert!(stopped.next().unwrap());
+            assert!(stopped.advance().unwrap());
             assert_eq!(stopped.value(0), CellValue::Str("0".repeat(192)));
         }
         let prefix = fixture.ranges();
@@ -14978,14 +14980,14 @@ mod pos_delete_applicability_tests {
             .with_read_window_growth(ReadWindowGrowth::Budgeted);
         {
             let mut limit = open(&io);
-            assert!(limit.next().unwrap());
+            assert!(limit.advance().unwrap());
             assert_eq!(limit.value(0), CellValue::Str("0".repeat(416)));
         }
         let prefix = fixture.ranges();
         io.read_coalescing = true;
         {
             let mut limit = open(&io);
-            assert!(limit.next().unwrap());
+            assert!(limit.advance().unwrap());
         }
         assert_eq!(&fixture.ranges()[prefix.len()..], prefix);
         io.continued_file = true;

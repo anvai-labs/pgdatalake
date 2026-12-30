@@ -1611,7 +1611,7 @@ fn load_row_deletes_from_files(
                         t.entry.data_file.file_path
                     ))
                 })?;
-                while rows.next()? {
+                while rows.advance()? {
                     let fp = match rows.value(fp_i) {
                         CellValue::Str(s) => s,
                         v => {
@@ -1777,7 +1777,7 @@ fn load_row_deletes_from_files(
                     // Legacy unscoped manifests can still use their all-column key.
                     None => names.iter().cloned().enumerate().collect(),
                 };
-                while rows.next()? {
+                while rows.advance()? {
                     let values: Vec<CellValue> =
                         key_cols.iter().map(|(i, _)| rows.value(*i)).collect();
                     loaded.equality.push(EqDeleteMatch {
@@ -6534,9 +6534,9 @@ mod eq_delete_binding_tests {
                 None,
             )
             .unwrap();
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(0), CellValue::Str("kept".into()));
-            assert!(!rows.next().unwrap());
+            assert!(!rows.advance().unwrap());
         }
         let legacy_rows = legacy
             .for_task(&plan.tasks[0].entry.data_file.file_path, 2, false)
@@ -6549,9 +6549,9 @@ mod eq_delete_binding_tests {
             None,
         )
         .unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("kept".into()));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
 
         // an unresolvable equality_id is a loud error
         let md_bad_schema = {
@@ -6685,7 +6685,7 @@ mod dv_fixture_tests {
             crate::parquet::ParquetRows::open_with_deletes(&io, &key, &["id"], row_deletes, None)
                 .expect("open rows");
         let mut ids = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             match rows.value(0) {
                 crate::parquet::CellValue::Int64(v) => ids.push(v),
                 other => panic!("unexpected id cell: {other:?}"),
@@ -6987,7 +6987,7 @@ mod dv_trino_fixture_tests {
             crate::parquet::ParquetRows::open_with_deletes(&io, &key, &["id"], row_deletes, None)
                 .expect("open rows");
         let mut ids = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             match rows.value(0) {
                 crate::parquet::CellValue::Int64(v) => ids.push(v),
                 other => panic!("unexpected id cell: {other:?}"),

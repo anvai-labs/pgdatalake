@@ -233,7 +233,7 @@ data, sticky EOF or a terminal error. On error the source iterator is dropped.
 A subsequent row or batch advance repeats the diagnostic without decoding or
 contacting storage again. PostgreSQL keeps its existing status codes and catches
 unexpected panics at the C ABI. Its borrowed views expire on the next advance.
-Rust source callers of `ParquetRows::next` must now handle
+Rust source callers of `ParquetRows::advance` must now handle
 `Result<bool, StorageError>`; `Ok(false)` is EOF. The external Rust host uses
 the owned stream described below. The Python adapter still needs the Arrow
 C Stream export and an independent release-callback test.
