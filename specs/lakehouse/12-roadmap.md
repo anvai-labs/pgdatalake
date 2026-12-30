@@ -388,6 +388,13 @@ aggregate prerequisite.
 [rt12]: modules/06e-lake-io-transition.md#reader-delivery-tracker
 [a12]: modules/06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
 
+**2026-12-30 · Isolated cache ownership.** The
+[Reader experiment](modules/21c-range-payloads.md#isolated-ram-ownership)
+exercises the multi-extent oracle, independent grants and exact matches.
+Continue [C2 qualification](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)
+before PostgreSQL shadow work. Host replay, authority, capacity,
+privacy and separate approval still gate adoption.
+
 **2026-12-30 · Scoped cache accounting.** [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
 uses the existing Reader owner and independent scope boundaries.
 Follow the [dependency order](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)

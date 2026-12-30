@@ -29,9 +29,9 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | Stage | Depends on | Exit evidence | State |
 |---|---|---|---|
 | C0 Scope | 21a, 21b, 23, 06e | Separate access from immutable retention and quantify the limits of the churn example | Design only. No approved domain |
-| C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | [Offline fixture](fixtures/range-payloads/README.md) covers synthetic single-interval cases. Eighteen tests include three-grant removal orders, pressure and a changing reference limit, and retirement with live copies. Five more [sizing cases](fixtures/range-payloads/sizing.rs) check arithmetic only. [Drain replay](21e-cache-sizing.md#where-headroom-stops-today) remains a host concern. Multi-extent, real provider and host controls remain open |
+| C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | [Offline fixture](fixtures/range-payloads/README.md) covers synthetic single-interval cases. Eighteen tests include three-grant removal orders, pressure and a changing reference limit, and retirement with live copies. Five more [sizing cases](fixtures/range-payloads/sizing.rs) check arithmetic only. [Drain replay](21e-cache-sizing.md#where-headroom-stops-today) remains a host concern. See C1b below for multi-extent checks. Real provider and host controls remain open |
 | C2a Scoped publication | C1 cases and 21a | [One charge calculation](21c-range-payloads.md#c2a--pricing-a-scoped-fill) for estimate and commit. Preserve independent file ownership and provider behavior | [Rust owner cases](21d-payload-tests.md#c2a-partitioned-owner-cases) cover maximum offset, competing fills, every interval in a small byte map and malformed input |
-| C2 Owner | C2a, C1b, C2b, C2c | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | Open |
+| C2 Owner | C2a, C1b, C2b, C2c | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
 | C3 PostgreSQL shadow | C2, 03b, 03c, 06b, 06c, 06e | Establish trusted scope and private protocol, qualify owner service limits and compare fork and stock adapters with observation off. A1–A9, R1–R6 and H1–H4 | Open, requires approved observation scope |
 | C4 RAM decision | C3, 06a | Require explicit domain, privacy and revocation decisions, provider proof, measured net benefit, rollback and independent authorization for any serving trial | Blocked |
 | Disk | C4, R7–R8 | Qualify scoped spill first, then any new durable format and crash recovery separately | Deferred |
@@ -68,10 +68,18 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 
 | Stage | Evidence needed to advance | Hold or fallback |
 |---|---|---|
-| C1b · Open | Extend the independent [event oracle](21d-payload-tests.md#how-to-compare) to holes, partial overlaps, competing publishers, held copies, spill retries and replacement. Recompute all logical and physical debits after each event | A coverage oracle alone cannot verify a pin or a grant. Keep the offline model independent of Reader internals |
-| C2b · Open | In isolated Rust tests fund the file, each scoped extent and each physical allocation separately. Compare live receipts against C1b through refusal at each reservation, cancellation and final release. Keep bodies independent | No splitting existing live receipts. Decline on missing headroom or unbounded candidate state. Retain the partitioned control |
-| C2c · Open | Exercise [owner transitions](21c-range-payloads.md#owner-transitions) using synthetic approved bindings and exact RAM fills. Compare tag, bytes, representation, scope, victim order and quota outcomes across interleavings. Include conflict fencing, fanout shrink, pressure and restart | Any unauthorized lookup, observable difference outside the agreement, lost receipt or partial install blocks C3. No live registrations |
+| C1b · Synthetic traces | The [flat oracle](21d-payload-tests.md#multi-extent-controls) handles holes, partial overlaps, held copies and replacement. Recompute independent committed and pinned receipts after competition, simulated spill and retry. Pending reservations use explicit vectors | A coverage oracle alone cannot verify a pin or a grant. Keep the offline model independent of Reader internals |
+| C2b · Isolated | Two test ledgers fund files, extents and payloads. Compare independent receipts against C1b. Check failed reservation, cancellation, shrink, stale release and last pin. Still need actual capacity and replay through owner loss | No splitting existing live receipts. Decline on missing headroom or unbounded candidate state. Retain the partitioned control |
+| C2c · Isolated | [Synthetic bindings](21c-range-payloads.md#isolated-ram-ownership) exercise tag, bytes, representation, scope, victim order and quota outcomes. Test retirement during comparison, conflict fencing, fanout shrink and simulated RAM restart | Any unauthorized lookup, observable difference outside the agreement, lost receipt or partial install blocks C3. No live registrations |
 | C3 · Open | Shadow only after approval. Compare with observation disabled and verify [each adapter](21c-range-payloads.md#one-implementation-in-anvai-lake-io) separately, including negative controls. Exercise ledger loss, peer authentication, revocation and cancellation | Preserve the current owner protocol for unsupported peers. No serving from shadow results |
+
+**2026-12-30 · Next C2 checks.** Keep the experiment test-only.
+Replay allocator and acknowledgement failures, grant deadlines and
+epoch loss with the host book. Bound directory, registration and
+copy capacity in bytes. Compare simultaneous delivery, interrupted
+spill and peer pressure with the partitioned owner. Require the
+[remaining A and R controls](21d-payload-tests.md#authority-and-equality)
+before requesting C3. A synthetic binding cannot authorize a registration.
 
 The [sizing proposal](21e-cache-sizing.md#delivery-gates) and local
 metadata experiment can use independent files. Hold each change to

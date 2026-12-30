@@ -1,5 +1,16 @@
 # Lakehouse progress and release gates
 
+## Isolated range lifetimes
+
+2026-12-30 · [C1b through C2c](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)
+exercise a flat byte oracle, separate admission receipts and
+[exact RAM links](modules/21c-range-payloads.md#isolated-ram-ownership)
+in the Anvai Lake I/O test build. Two independently supplied responses
+can retain one equal backing with distinct logical debits. Keep the
+[remaining tests](modules/21d-payload-tests.md#linked-ram-controls)
+and [real capacity work](modules/21e-cache-sizing.md#isolated-receipt-evidence)
+open. No policy, live lookup, grant, release or adapter change.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
