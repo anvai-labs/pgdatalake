@@ -131,6 +131,13 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · [Reader helper tests][abs06p] cover absent field
+names, copied defaults and shared delete indices in Parquet. The
+augmented schema, plans and decoder still need bounds before real
+budgeted helpers can run.
+
+[abs06p]: modules/06m-scan-helpers.md#fund-absent-parquet-fields-on-a-helper
+
 2026-12-29 UTC · [Reader helper tests][ids06p] cover Parquet field
 IDs and string defaults copied into each file's column map. Remaining
 metadata, plan and decoder bounds keep real budgeted helpers off.

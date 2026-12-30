@@ -1319,7 +1319,9 @@ decoded inputs and decoder scratch remain separate.
 ### Reserve the equality-delete index map (S4x)
 
 On a funded helper the projected cursor reserves the outer vector of
-equality keys and one index vector per key in the same debit as S4v.
+equality layouts and one index slice per layout in the same debit as
+S4v. Count the layouts used by the shared Parquet reader. Tuples
+that share one set of indices pay for those indices once.
 Check each allocation layout and the total before allocating any of
 these vectors. Count each column occurrence, including private keys
 outside the output projection. Hold the debit after batch disposal
@@ -1472,7 +1474,8 @@ borrows names from the projection and equality-delete keys while it
 resolves fields. For each distinct matched name it keeps one reference
 and one file ordinal. A root has only one logical name. The number of
 slots therefore cannot exceed either the number of roots or the total
-number of requested columns, including every private key occurrence.
+number of requested columns, including each private key occurrence
+within each layout.
 
 A funded helper takes the smaller capacity, checks both vector layouts
 and their sum, and reserves that storage before allocating either vector.
@@ -1575,8 +1578,8 @@ When a file needs a column map, first reserve the combined UTF-8
 payload of the optional string defaults it copies. Include fields
 outside the projection. Skip required fields and numeric defaults
 written as strings. The debit overlaps the projected open and lasts
-until the map drops. Later copies of absent values in the cursor
-need separate bounds.
+until the map drops. Account separately for copies of absent values
+in the cursor.
 
 Tests withhold one byte for lookup, shared predicate checks and
 pruning. Exact credit covers repeated names and mixed IDs. A
@@ -1587,6 +1590,32 @@ columns and checks the refund before the first batch.
 Tree nodes, field names, scoped ID maps, diagnostics, plan copies
 and decoder storage still need bounds. Keep real helpers disabled
 when the memory budget is on.
+
+### Fund absent Parquet fields on a helper
+
+An old file can lack more fields than it has physical roots. At
+the first proven absence, reserve a vector of borrowed names before
+allocating it. Cap the number of slots at the smaller of the table
+column count and the total output and delete column occurrences.
+Count each delete layout once, as for the matched read set. Every
+absent name needs an entry in the column map. Store it once, even
+if several outputs and a delete key use it. Free the vector before
+returning credit after the last index lookup or on error.
+
+Before cloning defaults, reserve one `Absence` slot per distinct
+missing name and the string or byte payload it copies. Charge these
+with the projection through cursor drop, including after batch
+disposal. This overlaps the name vector and any file column map.
+Arrow batch buffers keep their own lifetimes.
+
+Helper tests cover one byte short, exact credit, a later rename
+error and unwinding with only a private delete key. The shared
+Arrow reader and the Rust batch adapter agree on survivors with
+repeated outputs and with no outputs in both build profiles.
+Only host helper tests exercise the debit. No wrapper gains a new
+execution path. The augmented Arrow schema, field names, nested
+type storage, map nodes, plans and decoder still need bounds.
+Real budgeted helpers stay disabled.
 
 ### Decision evidence
 
@@ -1606,6 +1635,11 @@ switching all scans. Keep distributed exchanges behind the independent
 [01k gates](01k-execution-decision.md#decision-gates).
 
 ## Superseded
+
+2026-12-30 · S4x and the read set counted each delete tuple because
+each had its own indices. Since #784 the shared reader can group
+tuples by column layout. Counting every tuple can now reject a
+cursor with enough credit for the actual vectors.
 
 2026-12-22 · The helper pool (S2) gave each worker a private share of the
 queue and delivered files in inventory order. [S4c](#file-opens-and-outstanding-helper-requests-s4c) opened the next files
