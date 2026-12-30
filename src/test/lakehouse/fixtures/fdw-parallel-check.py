@@ -271,12 +271,12 @@ def exercise(db, directory):
         assert len(one_load) == 1, ("one leader loadTable for two scans of one table"
                                     " under the defaults", one_load)
         # With the scope off each scan asks for its table, whatever
-        # lakehouse.table_max_age says: a statement that shares nothing keeps
+        # lakehouse.catalog_table_ttl_sec says: a statement that shares nothing keeps
         # no table answer either (spec 23 §4).
         scope_off = PARALLEL + hash_only + "SET lakehouse.reuse_scope = off; "
         for age, loads in (("0", 2), ("'5min'", 2)):
             n_before = len(calls)
-            assert sql(db, scope_off + f"SET lakehouse.table_max_age = {age}; " + two) == str(total)
+            assert sql(db, scope_off + f"SET lakehouse.catalog_table_ttl_sec = {age}; " + two) == str(total)
             got = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
             assert len(got) == loads, ("leader loadTable requests with the scope off", age, got)
         # Rescan: the Gather over the foreign scan is the INNER side of a
@@ -430,7 +430,7 @@ def exercise(db, directory):
         metadata = tuple(f"/{location.removeprefix('s3://')}/{name}"
                          for name in ("metadata.json", "snap.avro", "data.avro"))
         validate = ("SET lakehouse.reuse_metadata = 'validate'; "
-                    "SET lakehouse.validation_max_age = 0; ")
+                    "SET lakehouse.metadata_validation_ttl_sec = 0; ")
         n0 = len(calls)
         analyzed_validate = sql(db, SERIAL + validate + skip_head + "; " + PARALLEL + validate +
                                 "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + skip_head)

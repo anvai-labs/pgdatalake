@@ -29,6 +29,11 @@ class SharedReaders(unittest.TestCase):
         for client in clients:
             client.fetchall.return_value = list(expected.items())
         self.assertEqual(bench.client_settings(clients), expected)
+        old = expected.copy()
+        old["lakehouse.data_validation_max_age"] = old.pop("lakehouse.parquet_validation_ttl_sec")
+        clients[0].fetchall.return_value = list(old.items())
+        self.assertEqual(bench.client_settings(clients), expected)
+        clients[0].fetchall.return_value = list(expected.items())
         clients[1].fetchall.return_value = list(dict(expected, work_mem="128").items())
         with self.assertRaisesRegex(ValueError, "work_mem"):
             bench.client_settings(clients)

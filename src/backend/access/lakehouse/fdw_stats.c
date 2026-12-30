@@ -2218,7 +2218,7 @@ lakehouse_stats_provider_init(void)
 
 	DefineCustomEnumVariable("lakehouse.stats_source",
 							 "Planner statistics of lakehouse foreign and managed tables.",
-							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at one load-table request per table" LAKEHOUSE_IF_ANSWERS_KEPT(" (none for a table whose answer the backend kept, lakehouse.table_max_age)") " and the catalog's configuration once per plan or, kept by the backend, at most once per ten minutes, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
+							 "\"dynamic\" reads the snapshot's manifest metrics while planning, at one load-table request per table" LAKEHOUSE_IF_ANSWERS_KEPT(" (none for a table whose answer the backend kept, lakehouse.catalog_table_ttl_sec)") " and the catalog's configuration once per plan or, kept by the backend, at most once per ten minutes, and falls back to recorded statistics for what they cannot supply; \"recorded\" uses pg_statistic as ANALYZE wrote it and makes no request while planning.",
 							 &lakehouse_stats_source,
 							 LAKEHOUSE_STATS_DYNAMIC,
 							 stats_source_options,

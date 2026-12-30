@@ -59,7 +59,7 @@ def main():
             """)
             receipt = {"case": "table-answers-hold"}
             with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
-                run("SET lakehouse.table_max_age = '5min'")
+                run("SET lakehouse.catalog_table_ttl_sec = '5min'")
 
                 def statement(query):
                     """One statement's rows and its (config, load-table) requests and

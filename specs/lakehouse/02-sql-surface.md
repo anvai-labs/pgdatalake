@@ -28,9 +28,8 @@ Rules:
 - Catalog names are unique per server. A table's catalog is fixed at creation.
 - `type => 'rest'` profiles are auto-detected from `GET /v1/config` (server
   capabilities header) and validated against the REST spec conformance list.
-- Unnamed catalog: `SET lakehouse.default_catalog = 'prod'` or GUC chain fallback;
-  `location`-only managed tables use the built-in `sql` catalog if configured with
-  `lakehouse.sql_catalog_dsn` (v2 feature; v1 requires an explicit catalog).
+- Specify a catalog explicitly. The proposed default catalog and SQL
+  catalog DSN settings are unimplemented.
 
 ## 2. External tables (attach)
 
@@ -247,11 +246,9 @@ key but a `NOT ENFORCED` one (`0A000`), also through a partitioned parent. Use a
 `AFTER ... FOR EACH STATEMENT` trigger, which gets the changed rows with
 `REFERENCING OLD TABLE` and `NEW TABLE`. [Rules](22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04), follow-up 11.
 
-DROP: `DROP TABLE` on managed tables deletes catalog entry and (async) removes the
-Iceberg table from the catalog with `purge` semantics — governed by
-`lakehouse.drop_purge = true|false` (default: unpurge — table removed from catalog,
-files left for orphan GC; explicit `SELECT lakehouse.purge_table(...)` does hard
-delete).
+For DROP and TRUNCATE see the [current lifecycle rules](22-managed-vs-fdw-shapes.md).
+The earlier `lakehouse.drop_purge` proposal is unimplemented. Do not rely
+on a SET to delete or retain remote data.
 
 ## 4. Time travel & refs (both table kinds)
 
@@ -598,7 +595,7 @@ errors are absent from the local query tree.
 ## 5. GUCs
 
 **[Every setting, with its default, limits and who may set it](modules/02i-settings-reference.md)**
-(2026-12-25).
+· **[Which settings work together](modules/02j-settings-guide.md)**
 
 **[TPC-DS SF100 configuration and verification](../../scripts/perf/sf100.md)**
 (2026-12-15). Both `reuse_metadata` and `manifest_validation_concurrency`
@@ -620,10 +617,9 @@ Disk space is claimed only as data is evicted from RAM.
 | join_key_pruning | on | Completed-build bounds for eligible inner and semi hash joins |
 | cache_enabled | on | Statement blocks and automatic cross-statement data and metadata |
 | cache_max_bytes | 256 MiB | Existing handle-scoped block LRU |
-| cache_catalog_config | on | A backend keeps each catalog's configuration response across its statements; never one that carries storage keys. [spec 23 §4](23-reader-reuse.md#the-catalogs-configuration-across-planning-and-statements--2026-12-17) |
-| catalog_config_max_age | 600 s | Maximum REST config age, 0 to 600 seconds. Zero bypasses retention. SET LOCAL and RESET clear retained answers when the value changes. [spec 23](23-reader-reuse.md#rest-configuration-lifetime-2026-12-20) |
+| catalog_config_ttl_sec | 600 s | Maximum REST config age, 0 to 600 seconds. Zero bypasses retention. SET LOCAL and RESET clear retained answers when the value changes. [spec 23](23-reader-reuse.md#rest-configuration-lifetime-2026-12-20) |
 | catalog_concurrency | 8 | Table lookups one statement has in flight at once, 1 to 32. When a query level over two or more lakehouse tables is planned under `dynamic`, the lookups its statistics walks would make are sent together; each walk takes its table's answer, a refusal included. The requests are the walks' own. When the plan then runs, the checks of its tables' stored manifest lists are sent together too ([spec 23](23-reader-reuse.md#the-manifest-lists-of-one-statement--2026-12-25)). 1 sends them one after another. [spec 23](23-reader-reuse.md#concurrent-table-lookups--2026-12-22) |
-| table_max_age | 300 s | How long a backend uses a table's catalog answer across statements, 0 to 600 s. Within it a statement asks the catalog nothing for that table. Any commit or table creation this instance sends to a catalog ends every kept answer at once; another engine's commit is unseen by a read for up to this long; every statement but a plain `SELECT` asks, and so do every read of a transaction after it wrote a managed table and `SELECT count(*)` alone on a managed table. Kept only while the statement shares (`reuse_scope`) and the catalog configuration is kept (`cache_catalog_config`, `catalog_config_max_age`), for the shorter age. A commit of unknown outcome holds every answer off for 600 s, or until the server restarts. Never kept: a catalog that vends storage credentials. 0 asks on every statement. Not on PostgreSQL 17 and 18, where nothing is kept ([module 06n](modules/06n-pg-compat.md)). [spec 23](23-reader-reuse.md#table-answers-across-statements--2026-12-22) |
+| catalog_table_ttl_sec | 300 s | How long a backend uses a table's catalog answer across statements, 0 to 600 s. Within it a statement asks the catalog nothing for that table. Any commit or table creation this instance sends to a catalog ends every kept answer at once; another engine's commit is unseen by a read for up to this long; every statement but a plain `SELECT` asks, and so do every read of a transaction after it wrote a managed table and `SELECT count(*)` alone on a managed table. Kept only while the statement shares (`reuse_scope`) and the catalog configuration is kept (`catalog_config_ttl_sec`), for the shorter age. A commit of unknown outcome holds every answer off for 600 s, or until the server restarts. Never kept: a catalog that vends storage credentials. 0 asks on every statement. Not on PostgreSQL 17 and 18, where nothing is kept ([module 06n](modules/06n-pg-compat.md)). [spec 23](23-reader-reuse.md#table-answers-across-statements--2026-12-22) |
 | cross_execution_cache | 64 MiB | Independently validated Parquet ranges, zero purges memory and spill |
 | range_validation_prefix | off | Administrator (SUSET) option to validate retained eligible S3 data objects larger than 2,048 bytes with a 2 KiB prefix. Objects up to 2,048 bytes keep one byte. Metadata has a separate policy |
 | disk_cache_max_bytes | 4 GiB | Maximum Linux backend-private spill, zero closes the file |
@@ -641,25 +637,9 @@ describe which accesses can hit. The host must protect the OS temporary
 volume as table data. Use zero disk capacity where local spill is forbidden.
 
 
-The [writer settings](#writer-options-on-managed-and-foreign-tables) apply on both packages. The larger configuration block below includes proposals.
-
-```ini
-lakehouse.default_catalog = 'prod'          -- unset = error on unqualified USING
-lakehouse.enable = on
-lakehouse.max_open_files_per_scan = 64
-lakehouse.scan_task_target_size = '128MB'
-lakehouse.commit_retries = 8
-lakehouse.commit_retry_backoff = '100ms..10s'
-lakehouse.orphan_grace_period = '3d'
-lakehouse.maintenance_queue_concurrency = 2
-lakehouse.s3.max_connections, lakehouse.s3.anonymous, lakehouse.s3.endpoint_style
-lakehouse.adls.account_url, lakehouse.gcs.endpoint
-lakehouse.log_scan_planning = off           -- EXPLAIN-friendly planning trace
-lakehouse.statement_snapshot = 'latest'     -- | snapshot id | 'tag:NAME'
-```
-
-All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials are
-**never** GUC values (references only) — [09-security.md](09-security.md).
+The [writer settings](#writer-options-on-managed-and-foreign-tables) apply on both packages. Use the reference above to check scope. Some settings need a server
+restart or configuration reload. Internal values are read-only. Storage
+credentials never belong in settings ([security](09-security.md)).
 
 | Reader performance setting | Defaults and scope |
 |---|---|
@@ -668,9 +648,9 @@ All GUCs are `PGC_SUSET`-or-lower with per-role overrides; storage credentials a
 
 ### Validation max age
 
-`lakehouse.validation_max_age` is a user-settable duration in seconds.
+`lakehouse.metadata_validation_ttl_sec` is a user-settable duration from 0 through 600 seconds.
 The shared reader supplies the 300-second default. For example,
-`SET LOCAL lakehouse.validation_max_age = '60s'` scopes a preference to
+`SET LOCAL lakehouse.metadata_validation_ttl_sec = '60s'` scopes a preference to
 a transaction and `RESET` restores the inherited value. Zero requests fresh
 validation. On PostgreSQL 19 and in the fork, a plain `SELECT` within the age
 reads stored manifests, and a `metadata.json` with a UUID in its name,
@@ -686,7 +666,7 @@ new study. [Lease admission and host overrides](23-reader-reuse.md#host-validati
 
 ### Data validation max age
 
-`lakehouse.data_validation_max_age` (seconds, 0 to 600, default 0, superuser)
+`lakehouse.parquet_validation_ttl_sec` (seconds, 0 to 600, default 0, superuser)
 does the same for the data files, whose checks are always sent at the default.
 On PostgreSQL 19 and in the fork, a plain `SELECT` within the age reads cached
 ranges of a data file that any process of the server checked, without asking
@@ -696,7 +676,7 @@ An operator who sets it accepts this: for at most the age, a statement may
 answer from cached ranges of a data file that was deleted, or that its storage
 credentials may no longer read. A revoked grant that covers the table's
 manifest list is still refused in the next statement. For one role:
-`ALTER ROLE reports SET lakehouse.data_validation_max_age = '5min'`
+`ALTER ROLE reports SET lakehouse.parquet_validation_ttl_sec = '5min'`
 ([rule](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).
 
 ## 6. Metadata views (`pg_lakehouse` schema)
@@ -773,3 +753,11 @@ A session bypass leaves other readers warm.
 The earlier table assigned all retained data to individual backends.
 It describes private operation. Instance ownership avoids reloading
 the same projected data after a new connection or parallel worker starts.
+
+## Superseded · 2026-12-30 · Proposed configuration
+
+The old example mixed the real append retry control (default three retries)
+with proposals for a default catalog, enable switch, file and task sizes,
+retry backoff, orphan cleanup, maintenance queue, storage endpoints,
+planning traces and a statement snapshot. They were never a usable
+configuration block. Use the registered settings and explicit bindings.

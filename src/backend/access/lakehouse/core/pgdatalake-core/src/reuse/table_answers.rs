@@ -3,7 +3,7 @@
 //! statements"): the metadata pointer the catalog named for one table, under
 //! one catalog and token, one set of storage credentials, and the storage
 //! options its configuration merged, kept from one statement to the next for
-//! at most `lakehouse.table_max_age`.
+//! at most `lakehouse.catalog_table_ttl_sec`.
 //!
 //! A kept answer replaces the walk's load-table request (and its
 //! configuration request): the walk then reads the metadata at the kept
@@ -46,7 +46,7 @@
 //!
 //! An answer is kept and used only while the statement shares (`lakehouse.
 //! reuse_scope`), and only while the catalog's configuration may be kept
-//! (`lakehouse.cache_catalog_config`, `lakehouse.catalog_config_max_age`), for
+//! (`lakehouse.catalog_config_ttl_sec`), for
 //! the shorter of the two ages: the answer carries the storage options that
 //! configuration merged.
 //!
@@ -64,12 +64,12 @@ use std::time::{Duration, Instant};
 use crate::catalog::types::{CatalogConfig, LoadTableResult};
 use crate::storage::S3Options;
 
-/// The ceiling of `lakehouse.table_max_age`, the same ten minutes the
+/// The ceiling of `lakehouse.catalog_table_ttl_sec`, the same ten minutes the
 /// catalog configuration may be kept: it bounds how long a commit by another
 /// engine, or a revoked catalog grant, can go unseen.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(600);
 
-/// The default of `lakehouse.table_max_age`.
+/// The default of `lakehouse.catalog_table_ttl_sec`.
 pub(crate) const DEFAULT_AGE: Duration = Duration::from_secs(300);
 
 /// The most table answers per thread. Evict expired entries first.

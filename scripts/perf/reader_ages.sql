@@ -1,39 +1,31 @@
--- Check the four reuse ages from one settings snapshot.
--- Run after loading lakehouse. Missing values remain NULL.
--- On an older build the catalog row previews the rounded upgrade value.
+-- After loading the module, show current seconds or preview a legacy upgrade.
+-- A missing registration is unknown. No legacy switch can override a new key.
 WITH settings AS MATERIALIZED (
     SELECT name, setting, unit, source, context
-    FROM pg_catalog.pg_settings
-    WHERE name IN ('lakehouse.data_validation_max_age',
-                   'lakehouse.validation_max_age', 'lakehouse.table_max_age',
-                   'lakehouse.catalog_config_max_age', 'lakehouse.catalog_config_ttl',
-                   'lakehouse.cache_catalog_config')
-), ages(name) AS (VALUES
-    ('lakehouse.data_validation_max_age'),
-    ('lakehouse.validation_max_age'),
-    ('lakehouse.table_max_age'),
-    ('lakehouse.catalog_config_max_age')
-), requested AS (
-    SELECT a.name, s.context, s.source, s.name AS source_name,
-           CASE WHEN s.unit = 's' THEN s.setting::int
-                WHEN s.unit = 'ms' THEN (s.setting::int + 500) / 1000
-           END AS seconds
-    FROM ages a
-    LEFT JOIN LATERAL (
-        SELECT * FROM settings
-        WHERE name = a.name OR
-              (a.name = 'lakehouse.catalog_config_max_age'
-               AND name = 'lakehouse.catalog_config_ttl')
-        ORDER BY name = a.name DESC LIMIT 1
-    ) s ON true
+    FROM pg_catalog.pg_settings WHERE name LIKE 'lakehouse.%'
+), controls(name, prior) AS (VALUES
+    ('lakehouse.parquet_validation_ttl_sec', 'lakehouse.data_validation_max_age'),
+    ('lakehouse.metadata_validation_ttl_sec', 'lakehouse.validation_max_age'),
+    ('lakehouse.catalog_table_ttl_sec', 'lakehouse.table_max_age'),
+    ('lakehouse.catalog_config_ttl_sec', 'lakehouse.catalog_config_max_age')
 )
-SELECT name, seconds, context, source,
-       CASE WHEN seconds IS NULL THEN 'unavailable'
-            WHEN source_name = 'lakehouse.catalog_config_ttl'
-            THEN 'upgrade preview from legacy milliseconds'
-            ELSE 'current setting' END AS basis,
-       CASE WHEN name = 'lakehouse.catalog_config_max_age'
-            THEN (SELECT setting FROM settings WHERE name = 'lakehouse.cache_catalog_config')
-            END AS compatibility_switch
-FROM requested
-ORDER BY name;
+SELECT c.name,
+       CASE WHEN s.name = 'lakehouse.cache_catalog_config' THEN 0
+            WHEN s.unit = 'ms' THEN (s.setting::int + 500) / 1000
+            WHEN s.unit = 's' THEN least(s.setting::int, 600)
+       END AS seconds,
+       s.context, s.source, s.name AS source_name,
+       CASE WHEN s.name IS NULL THEN 'unavailable'
+            WHEN s.name = c.name THEN 'current setting'
+            ELSE 'upgrade preview' END AS basis
+FROM controls c
+LEFT JOIN LATERAL (
+    SELECT * FROM settings
+    WHERE name IN (c.name, c.prior)
+       OR (c.name = 'lakehouse.catalog_config_ttl_sec' AND
+           (name = 'lakehouse.catalog_config_ttl'
+            OR (name = 'lakehouse.cache_catalog_config' AND setting = 'off')))
+    ORDER BY name = c.name DESC, name = 'lakehouse.cache_catalog_config' DESC,
+             name = c.prior DESC LIMIT 1
+) s ON true
+ORDER BY c.name;

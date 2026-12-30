@@ -34,31 +34,49 @@ SHOW lakehouse.scan_helpers;
 RESET lakehouse.scan_helpers;
 SHOW lakehouse.scan_helpers;
 -- a backend's memory of each catalog's configuration (spec 23 §4)
-SHOW lakehouse.cache_catalog_config;
-SET lakehouse.cache_catalog_config = off;
-SHOW lakehouse.cache_catalog_config;
-RESET lakehouse.cache_catalog_config;
-SHOW lakehouse.cache_catalog_config;
+DO $$
+BEGIN
+    IF current_setting('lakehouse.catalog_config_ttl_sec') <> '10min'
+       OR current_setting('lakehouse.metadata_validation_ttl_sec') <> '5min'
+       OR EXISTS (SELECT FROM pg_settings WHERE name IN
+           ('lakehouse.cache_catalog_config', 'lakehouse.validation_max_age')) THEN
+        RAISE EXCEPTION 'unexpected reader age settings';
+    END IF;
+    SET LOCAL lakehouse.catalog_config_ttl_sec = 0;
+    SET LOCAL lakehouse.metadata_validation_ttl_sec = 600;
+    IF current_setting('lakehouse.catalog_config_ttl_sec') <> '0'
+       OR current_setting('lakehouse.metadata_validation_ttl_sec') <> '10min' THEN
+        RAISE EXCEPTION 'reader age override failed';
+    END IF;
+    BEGIN
+        SET LOCAL lakehouse.metadata_validation_ttl_sec = 601;
+        RAISE EXCEPTION 'accepted an invalid metadata age';
+    EXCEPTION WHEN invalid_parameter_value THEN
+        NULL;
+    END;
+END $$;
 -- how long a backend uses a table's catalog answer (spec 23 §4); 0 asks on
 -- every statement
-SHOW lakehouse.table_max_age;
-SET lakehouse.table_max_age = 0;
-SHOW lakehouse.table_max_age;
-SET lakehouse.table_max_age = '10min';
-SHOW lakehouse.table_max_age;
-SET lakehouse.table_max_age = '601s';
-RESET lakehouse.table_max_age;
-SHOW lakehouse.table_max_age;
--- how long another process's check of a data file counts (spec 23 §6): off,
--- and only a superuser's to turn on
-SHOW lakehouse.data_validation_max_age;
-SET lakehouse.data_validation_max_age = '5min';
-SHOW lakehouse.data_validation_max_age;
-SET lakehouse.data_validation_max_age = '601s';
-RESET lakehouse.data_validation_max_age;
+DO $$
+BEGIN
+    IF current_setting('lakehouse.catalog_table_ttl_sec') <> '5min'
+       OR current_setting('lakehouse.parquet_validation_ttl_sec') <> '0' THEN
+        RAISE EXCEPTION 'unexpected table or data TTL';
+    END IF;
+    SET LOCAL lakehouse.catalog_table_ttl_sec = 0;
+    SET LOCAL lakehouse.parquet_validation_ttl_sec = '5min';
+    IF current_setting('lakehouse.catalog_table_ttl_sec') <> '0'
+       OR current_setting('lakehouse.parquet_validation_ttl_sec') <> '5min' THEN
+        RAISE EXCEPTION 'table or data TTL override failed';
+    END IF;
+END $$;
+SET lakehouse.catalog_table_ttl_sec = '10min';
+SET lakehouse.catalog_table_ttl_sec = '601s';
+RESET lakehouse.catalog_table_ttl_sec;
+SET lakehouse.parquet_validation_ttl_sec = '601s';
 CREATE ROLE regress_gucs_reader;
 SET ROLE regress_gucs_reader;
-SET lakehouse.data_validation_max_age = 1;
+SET lakehouse.parquet_validation_ttl_sec = 1;
 RESET ROLE;
 DROP ROLE regress_gucs_reader;
 -- table lookups one statement has in flight at once (spec 23 §4); 1 asks one

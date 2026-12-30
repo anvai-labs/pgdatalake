@@ -14,6 +14,14 @@
     authorized batches  --------->  join, filter, spool and schedule
 ```
 
+## 2026-12-30 UTC · Reader setting audit
+
+The [operator guide](02j-settings-guide.md) records which controls combine,
+override or bypass each other. The shared reader stores one catalog
+configuration age. PostgreSQL translates retired server defaults at load
+and exposes four scoped TTLs in seconds. No change to physical read
+preferences, visibility, planner authority, 06l evidence or 08d gates.
+
 ## 2026-12-30 UTC · Join mode and SF10 preflight
 
 [Gate 2](08d-join-cardinality.md#gate-2-shadow) now separates observation

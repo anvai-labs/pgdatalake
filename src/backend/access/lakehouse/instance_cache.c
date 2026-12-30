@@ -90,8 +90,8 @@ init_memory_table(LAKEHOUSE_SEGMENT_INIT_ARGS)
 static bool instance_cache = true;
 static bool range_validation_prefix;
 static bool validation_age_shadow;
-static int	validation_max_age = PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS;
-static int	data_validation_max_age = 0;
+static int	metadata_validation_ttl_sec = PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS;
+static int	parquet_validation_ttl_sec = 0;
 static char *validation_age_stats;
 static int	instance_memory_kb = INSTANCE_MEMORY_KB;
 static char *instance_cache_dirs;
@@ -111,19 +111,19 @@ assign_instance_cache(bool enabled, void *extra)
 static void
 assign_validation_age_shadow(bool enabled, void *extra)
 {
-	pg_datalake_validation_shadow_configure(enabled, validation_max_age);
+	pg_datalake_validation_shadow_configure(enabled, metadata_validation_ttl_sec);
 }
 
 static void
-assign_validation_max_age(int seconds, void *extra)
+assign_metadata_validation_ttl_sec(int seconds, void *extra)
 {
 	pg_datalake_metadata_max_age_set(seconds);
-	if (validation_age_shadow && seconds != validation_max_age)
+	if (validation_age_shadow && seconds != metadata_validation_ttl_sec)
 		pg_datalake_validation_shadow_configure(true, seconds);
 }
 
 static void
-assign_data_validation_max_age(int seconds, void *extra)
+assign_parquet_validation_ttl_sec(int seconds, void *extra)
 {
 	pg_datalake_data_max_age_set(seconds);
 }
@@ -239,19 +239,19 @@ lakehouse_instance_cache_guc_init(void)
 							"Zero purges private entries and bypasses all validated range retention for this backend.",
 							&data_cache_kb, PRIVATE_MEMORY_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
-	DefineCustomIntVariable("lakehouse.validation_max_age",
+	DefineCustomIntVariable("lakehouse.metadata_validation_ttl_sec",
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
 							"How long an earlier check of a table's stored metadata stands for a new one, in seconds.",
 							"Within it, for at most ten minutes, a SELECT that may use kept table answers reads stored manifests, and a metadata.json with a UUID in its name, without asking the object store. "
-							"Any commit this instance sends ends every check at once. The manifest list is always checked, and so are the data files unless lakehouse.data_validation_max_age is above zero. "
+							"Any commit this instance sends ends every check at once. The manifest list is always checked, and so are the data files unless lakehouse.parquet_validation_ttl_sec is above zero. "
 							"Zero asks for each object. The validation age study measures this window.",
 #else
 							"Maximum age of a successful retained-data validation, in seconds.",
 							"Every check is still sent: the validation age study alone measures this window.",
 #endif
-							&validation_max_age, PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
-							0, INT_MAX, PGC_USERSET, GUC_UNIT_S, NULL, assign_validation_max_age, NULL);
-	DefineCustomIntVariable("lakehouse.data_validation_max_age",
+							&metadata_validation_ttl_sec, PG_DATALAKE_VALIDATION_MAX_AGE_DEFAULT_SECONDS,
+							0, PG_DATALAKE_MAX_READER_TTL_SEC, PGC_USERSET, GUC_UNIT_S, NULL, assign_metadata_validation_ttl_sec, NULL);
+	DefineCustomIntVariable("lakehouse.parquet_validation_ttl_sec",
 							"How long a check of a cached Parquet data file, by any process of this server, stands for a new one, in seconds.",
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
 							"Zero asks the object store about every file. Within the age a plain SELECT may read cached parts of a file that was deleted, or that its credentials may no longer read. "
@@ -259,8 +259,8 @@ lakehouse_instance_cache_guc_init(void)
 #else
 							"Every check is still sent on this PostgreSQL version.",
 #endif
-							&data_validation_max_age, 0, 0, PG_DATALAKE_TABLE_MAX_AGE_MAX,
-							PGC_SUSET, GUC_UNIT_S, NULL, assign_data_validation_max_age, NULL);
+							&parquet_validation_ttl_sec, 0, 0, PG_DATALAKE_MAX_READER_TTL_SEC,
+							PGC_SUSET, GUC_UNIT_S, NULL, assign_parquet_validation_ttl_sec, NULL);
 	DefineCustomBoolVariable("lakehouse.validation_age_shadow",
 							 "Observe fixed 300- and 600-second Parquet validation windows in this backend.",
 							 "All provider checks of Parquet data still run. Assigning the setting starts or ends a study.",

@@ -68,14 +68,14 @@ VALIDATE = {"metadata_whole": "metadata_validate", "manifest_list": "manifest_li
 # workloads and the probes: their shape is "each walk that shares no scope
 # asks the catalog for its configuration and its table". `probe_config_memory`
 # turns it on and pins what it saves. Kept table answers (spec 23 §4,
-# lakehouse.table_max_age) are off for the same reason: each walk asks the
+# lakehouse.catalog_table_ttl_sec) are off for the same reason: each walk asks the
 # catalog for its table. So are checks of stored metadata that stand for later
-# ones (spec 23 §6, lakehouse.validation_max_age).
+# ones (spec 23 §6, lakehouse.metadata_validation_ttl_sec).
 SETTINGS = {
     "lakehouse.cache_enabled": "on",
-    "lakehouse.cache_catalog_config": "off",
-    "lakehouse.table_max_age": "0",
-    "lakehouse.validation_max_age": "0",
+    "lakehouse.catalog_config_ttl_sec": "0",
+    "lakehouse.catalog_table_ttl_sec": "0",
+    "lakehouse.metadata_validation_ttl_sec": "0",
     "lakehouse.read_coalescing": "off",
     "lakehouse.read_window_growth": "off",
     "lakehouse.parallel_small_ranges": "off",
@@ -1140,7 +1140,7 @@ def probe_config_memory(backend, origin, objects, relation, other, elsewhere, ar
         check_ledgers(sample)
         return (sample["requests"]["catalog_config"], sample["requests"]["catalog_load_table"])
 
-    backend.must("SET lakehouse.cache_catalog_config = on; SET lakehouse.reuse_scope = off;")
+    backend.must("SET lakehouse.catalog_config_ttl_sec = 600; SET lakehouse.reuse_scope = off;")
     try:
         one = f"SELECT count(*) FROM {relation}"
         two = one + f" UNION ALL SELECT count(*) FROM {other}"
@@ -1156,23 +1156,23 @@ def probe_config_memory(backend, origin, objects, relation, other, elsewhere, ar
         assert shape(other_warehouse) == (1, 1), other_warehouse["requests"]
         assert shape(other_again) == (0, 1), other_again["requests"]
         seconds = ("SELECT setting || '|' || unit FROM pg_settings "
-                   "WHERE name = 'lakehouse.catalog_config_max_age'")
+                   "WHERE name = 'lakehouse.catalog_config_ttl_sec'")
         assert backend.must(seconds) == "600|s"
         assert backend.must("SELECT count(*) FROM pg_settings "
                             "WHERE name = 'lakehouse.catalog_config_ttl'") == "0"
-        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_max_age = 0;")
+        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_ttl_sec = 0;")
         assert shape(measure(backend, origin, objects, one)) == (1, 1)
         assert shape(measure(backend, origin, objects, one)) == (1, 1)
         backend.must("ROLLBACK;")
         assert backend.must(seconds) == "600|s"
         assert shape(measure(backend, origin, objects, one)) == (1, 1)
         assert shape(measure(backend, origin, objects, one)) == (0, 1)
-        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_max_age = 15;")
+        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_ttl_sec = 15;")
         assert backend.must(seconds) == "15|s"
         assert shape(measure(backend, origin, objects, one)) == (1, 1)
         assert shape(measure(backend, origin, objects, one)) == (0, 1)
         backend.must("ROLLBACK;")
-        backend.must("SET lakehouse.cache_catalog_config = off;")
+        backend.must("SET lakehouse.catalog_config_ttl_sec = 0;")
         single = measure(backend, origin, objects, one)
         pair_off = measure(backend, origin, objects, two)
         assert shape(single) == (1, 1), single["requests"]
@@ -1180,7 +1180,7 @@ def probe_config_memory(backend, origin, objects, relation, other, elsewhere, ar
     finally:
         # the fixture's own settings again: the memory off, and the scope as
         # the arm means it (the default arm sets none, from the default)
-        backend.must("SET lakehouse.cache_catalog_config = off; RESET lakehouse.reuse_scope;")
+        backend.must("SET lakehouse.catalog_config_ttl_sec = 0; RESET lakehouse.reuse_scope;")
         set_arm(backend, arm)
     return {"first_statement": shape(first), "second_statement": shape(second),
             "two_tables": shape(pair), "another_warehouse": shape(other_warehouse),

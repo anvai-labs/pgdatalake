@@ -296,14 +296,13 @@ static int	manifest_validation_concurrency = 1;
 static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 
 /* Whether a backend keeps each catalog's configuration response (spec 23 §4). */
-static bool lakehouse_cache_catalog_config;
-static int	lakehouse_catalog_config_max_age;
+static int	lakehouse_catalog_config_ttl_sec;
 int			lakehouse_catalog_concurrency = PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT;
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
-static int	lakehouse_table_max_age = PG_DATALAKE_TABLE_MAX_AGE_DEFAULT;
+static int	lakehouse_catalog_table_ttl_sec = PG_DATALAKE_DEFAULT_CATALOG_TABLE_TTL_SEC;
 
 static void
-assign_table_max_age(int seconds, void *extra)
+assign_catalog_table_ttl_sec(int seconds, void *extra)
 {
 	pg_datalake_table_answers_max_age_set(seconds);
 }
@@ -403,52 +402,58 @@ assign_reuse_max_bytes(int bytes, void *extra)
 }
 
 static void
-assign_catalog_config_max_age(int seconds, void *extra)
+assign_catalog_config_ttl_sec(int seconds, void *extra)
 {
 	pg_datalake_core_catalog_config_age_set(seconds);
 }
 
 /*
- * The old integer GUC used milliseconds. Import a preloaded server's
- * placeholder as a dynamic default once, before the fork reserves its
- * prefix. An explicit new setting takes precedence. A late LOAD cannot
- * promote a transaction-local placeholder to a session default.
+ * Only the adapter knows retired PostgreSQL names. A shared-preload server
+ * can supply a fallback for the new setting. Never promote a late-load
+ * placeholder into a positive lifetime, especially for Parquet access.
+ * An explicit new setting takes precedence over a dynamic default.
  */
 static void
-import_catalog_config_age(void)
+import_reader_ttl(const char *key, const char *prior, GucContext context,
+				  bool catalog_config)
 {
-	const char *legacy = GetConfigOption("lakehouse.catalog_config_ttl", true, false);
-	int			ms;
-	int			seconds;
+	const char *old = GetConfigOption(prior, true, false);
+	const char *keep = NULL;
+	const char *millis = NULL;
+	int			seconds = 0;
+	int			amount;
+	bool		enabled;
 	char		value[16];
 
-	if (legacy == NULL)
+	if (catalog_config)
+	{
+		keep = GetConfigOption("lakehouse.cache_catalog_config", true, false);
+		millis = GetConfigOption("lakehouse.catalog_config_ttl", true, false);
+	}
+	if (!old && !keep && !millis)
 		return;
 
-	if (!process_shared_preload_libraries_in_progress ||
-		!parse_int(legacy, &ms, GUC_UNIT_MS, NULL) || ms < 0 ||
-		ms > PG_DATALAKE_CATALOG_CONFIG_MAX_SECONDS * 1000)
+	if (process_shared_preload_libraries_in_progress &&
+		(!keep || (parse_bool(keep, &enabled) && enabled)))
 	{
-		seconds = 0;
-		ereport(WARNING,
-				(errmsg("cannot import lakehouse.catalog_config_ttl, using a zero catalog configuration age as fallback"),
-				 errhint("Replace the removed setting with lakehouse.catalog_config_max_age in seconds.")));
+		if (old)
+		{
+			if (parse_int(old, &amount, GUC_UNIT_S, NULL) && amount >= 0 &&
+				(amount <= PG_DATALAKE_MAX_READER_TTL_SEC ||
+				 strcmp(prior, "lakehouse.validation_max_age") == 0))
+				seconds = Min(amount, PG_DATALAKE_MAX_READER_TTL_SEC);
+		}
+		else if (!millis)
+			seconds = PG_DATALAKE_MAX_READER_TTL_SEC;
+		else if (parse_int(millis, &amount, GUC_UNIT_MS, NULL) && amount >= 0 &&
+				 amount <= PG_DATALAKE_MAX_READER_TTL_SEC * 1000)
+			seconds = (amount + 500) / 1000;
 	}
-	else
-	{
-		seconds = (ms + 500) / 1000;
-		ereport(WARNING,
-				(errmsg("lakehouse.catalog_config_ttl has been removed"),
-				 errhint("Replace it with lakehouse.catalog_config_max_age = %d in seconds.", seconds)));
-	}
+	ereport(WARNING,
+			(errmsg("retired lakehouse cache setting found for \"%s\"", key),
+			 errhint("Set the new parameter explicitly in seconds. The fallback is %d seconds.", seconds)));
 	snprintf(value, sizeof(value), "%d", seconds);
-	SetConfigOption("lakehouse.catalog_config_max_age", value, PGC_USERSET, PGC_S_DYNAMIC_DEFAULT);
-}
-
-static void
-assign_catalog_config_cache(bool enabled, void *extra)
-{
-	pg_datalake_core_catalog_config_cache_set(enabled);
+	SetConfigOption(key, value, context, PGC_S_DYNAMIC_DEFAULT);
 }
 
 static void
@@ -633,34 +638,25 @@ lakehouse_fdw_plan_guc_init(void)
 	 * is applied by the hook. Either way the cap is the setting's now.
 	 */
 	pg_datalake_core_reuse_max_bytes_set(lakehouse_reuse_max_bytes);
-	DefineCustomBoolVariable("lakehouse.cache_catalog_config",
-							 "Whether a backend keeps each catalog's configuration response from one statement to the next.",
-							 "Off, every scan that finds no configuration in its statement's or planning cycle's scope asks the catalog for it. On, a backend asks "
-							 "once per catalog, endpoint, warehouse and bearer token and uses the answer for ten minutes at most: it does not decide "
-							 "whether a statement loads its table" LAKEHOUSE_IF_ANSWERS_KEPT(" (lakehouse.table_max_age does)") ". A configuration that carries storage keys is never kept; a load-table request "
-							 "that fails drops what was kept; when it failed under a kept or lent configuration with 404, the walk asks again at once "
-							 "and loads once more. A change of the catalog's storage settings "
-							 "is seen when the kept answer expires. Changing the setting drops everything kept.",
-							 &lakehouse_cache_catalog_config,
-							 PG_DATALAKE_CATALOG_CONFIG_DEFAULT,
-							 PGC_USERSET, 0,
-							 NULL, assign_catalog_config_cache, NULL);
-	DefineCustomIntVariable("lakehouse.catalog_config_max_age",
+	DefineCustomIntVariable("lakehouse.catalog_config_ttl_sec",
 							"Maximum REST catalog configuration age in seconds across statements.",
-							"Zero disables retention. The compatibility switch cache_catalog_config off forces zero.",
-							&lakehouse_catalog_config_max_age,
-							PG_DATALAKE_CATALOG_CONFIG_MAX_SECONDS, 0, PG_DATALAKE_CATALOG_CONFIG_MAX_SECONDS,
-							PGC_USERSET, GUC_UNIT_S, NULL, assign_catalog_config_max_age, NULL);
-	import_catalog_config_age();
+							"Zero disables retention of configuration and table answers. Changing the age drops both. Configurations containing storage credentials are never retained.",
+							&lakehouse_catalog_config_ttl_sec,
+							PG_DATALAKE_MAX_READER_TTL_SEC, 0, PG_DATALAKE_MAX_READER_TTL_SEC,
+							PGC_USERSET, GUC_UNIT_S, NULL, assign_catalog_config_ttl_sec, NULL);
+	import_reader_ttl("lakehouse.catalog_config_ttl_sec", "lakehouse.catalog_config_max_age", PGC_USERSET, true);
+	import_reader_ttl("lakehouse.metadata_validation_ttl_sec", "lakehouse.validation_max_age", PGC_USERSET, false);
+	import_reader_ttl("lakehouse.parquet_validation_ttl_sec", "lakehouse.data_validation_max_age", PGC_SUSET, false);
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
-	DefineCustomIntVariable("lakehouse.table_max_age",
+	DefineCustomIntVariable("lakehouse.catalog_table_ttl_sec",
 							"Maximum time a backend uses a table's catalog answer across statements.",
 							"Within it a statement makes no load-table request for a table it read recently. Any commit or table creation "
 							"this instance sends to a catalog ends every kept answer at once; a commit by another engine can go unseen "
 							"by a read for this long. Only a SELECT the client sent, with built-in functions and types alone and nothing volatile, that reads no system catalog and no table through another extension's code, uses a kept answer. Zero asks the catalog on every statement. Changes drop the backend's answers.",
-							&lakehouse_table_max_age,
-							PG_DATALAKE_TABLE_MAX_AGE_DEFAULT, 0, PG_DATALAKE_TABLE_MAX_AGE_MAX,
-							PGC_USERSET, GUC_UNIT_S, NULL, assign_table_max_age, NULL);
+							&lakehouse_catalog_table_ttl_sec,
+							PG_DATALAKE_DEFAULT_CATALOG_TABLE_TTL_SEC, 0, PG_DATALAKE_MAX_READER_TTL_SEC,
+							PGC_USERSET, GUC_UNIT_S, NULL, assign_catalog_table_ttl_sec, NULL);
+	import_reader_ttl("lakehouse.catalog_table_ttl_sec", "lakehouse.table_max_age", PGC_USERSET, false);
 #endif
 	DefineCustomIntVariable("lakehouse.catalog_concurrency",
 							"Maximum table lookups one statement has in flight at once.",

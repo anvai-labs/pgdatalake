@@ -11,7 +11,7 @@ records:
 - the arm's proof that it is in effect: the session's
   ``lakehouse.stats_source``, and that planning made at least one
   load-table request, or used an answer the backend kept from an earlier
-  query in its place (``lakehouse.table_max_age``, spec 23 §4), and no second
+  query in its place (``lakehouse.catalog_table_ttl_sec``, spec 23 §4), and no second
   configuration request under ``dynamic``
   (tables whose columns enter no restriction or join, such as unrestricted
   UNION ALL legs, do not invoke ``get_relation_stats_hook``; a planning
@@ -115,7 +115,9 @@ SETTINGS = (*REWRITES, *LEGACY_JOIN_SETTINGS, *MEMORY_SETTINGS, *WORKER_SETTINGS
             "lakehouse.cache_enabled", "lakehouse.transport_pool", "lakehouse.read_profile",
             "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.table_max_age",
             "lakehouse.catalog_config_max_age", "lakehouse.catalog_config_ttl",
-            "lakehouse.catalog_concurrency", "lakehouse.validation_max_age",
+            "lakehouse.catalog_concurrency", "lakehouse.metadata_validation_ttl_sec",
+            "lakehouse.parquet_validation_ttl_sec", "lakehouse.catalog_table_ttl_sec", "lakehouse.catalog_config_ttl_sec",
+            "lakehouse.validation_max_age",  # historical builds
             "lakehouse.data_validation_max_age", "lakehouse.validation_age_shadow",
             "lakehouse.skip_file_head",
             "lakehouse.stats_source", "lakehouse.stats_memo_tables",

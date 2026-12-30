@@ -234,10 +234,10 @@ def check(args, directory):
             GRANT USAGE ON SCHEMA lakehouse TO batch;
         """)
         check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected)
-        age_setting = "SELECT setting FROM pg_settings WHERE name='lakehouse.validation_max_age';"
-        assert sql(age_setting + "SET lakehouse.validation_max_age='10min';" + age_setting +
-                   "BEGIN; SET LOCAL lakehouse.validation_max_age=0;" + age_setting +
-                   "COMMIT;" + age_setting + "RESET lakehouse.validation_max_age;" + age_setting,
+        age_setting = "SELECT setting FROM pg_settings WHERE name='lakehouse.metadata_validation_ttl_sec';"
+        assert sql(age_setting + "SET lakehouse.metadata_validation_ttl_sec='10min';" + age_setting +
+                   "BEGIN; SET LOCAL lakehouse.metadata_validation_ttl_sec=0;" + age_setting +
+                   "COMMIT;" + age_setting + "RESET lakehouse.metadata_validation_ttl_sec;" + age_setting,
                    user="batch").splitlines() == ["300","600","0","600","300"]
         assert sql("SHOW lakehouse.validation_age_shadow") == "off"
         assert sql("SHOW lakehouse.validation_age_stats") == "{}"

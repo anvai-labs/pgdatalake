@@ -138,9 +138,9 @@ decode. Each of the following breaks the first condition:
    statement is a fetch or a conditional GET, even when the instance cache
    holds the bytes ([21a](modules/21a-instance-ranges.md), [spec 23 §6](23-reader-reuse.md)).
    A uniquely named `metadata.json` and manifests checked within
-   `lakehouse.validation_max_age` are the exception; the manifest list and
+   `lakehouse.metadata_validation_ttl_sec` are the exception; the manifest list and
    the data files are not, except data files checked within
-   `lakehouse.data_validation_max_age`, off by default
+   `lakehouse.parquet_validation_ttl_sec`, off by default
    ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).
    A serial rescan reuses the scan's session and handle, so this floor of
    one round trip per object is paid once per handle per statement, not
@@ -2045,7 +2045,7 @@ relsize slice grounds the cost model in Iceberg metadata:
   one load-table request per table, except for a foreign count the count
   path serves (module 06d, 2026-12-18), and at most one configuration request
   per plan, none while the backend keeps the catalog's configuration
-  (2026-12-17; before, two requests per table), and none for a table whose answer the backend kept, within `lakehouse.table_max_age` and with no commit of this instance since, for a plain `SELECT` (2026-12-22, spec 23 §4). For an
+  (2026-12-17; before, two requests per table), and none for a table whose answer the backend kept, within `lakehouse.catalog_table_ttl_sec` and with no commit of this instance since, for a plain `SELECT` (2026-12-22, spec 23 §4). For an
   isolated profile, a superuser can opt into `metadata` for an unbound
   base foreign relation checked as the same role. This resolves the
   requested snapshot and sums checked manifest row counts per plan. A
@@ -2203,7 +2203,7 @@ remains active for offline cardinality work.
 
 2026-12-22 · §6.5 said that under `dynamic` a plan makes one load-table
 request per table. A backend now keeps a table's answer within
-`lakehouse.table_max_age` (default 300 s), ended by any commit of this
+`lakehouse.catalog_table_ttl_sec` (default 300 s), ended by any commit of this
 instance: within that age a plan makes none for that table (spec 23 §4).
 
 2026-12-22 · §6.5 collected counts only through explicit refresh.

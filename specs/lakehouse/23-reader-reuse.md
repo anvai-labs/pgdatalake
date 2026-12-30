@@ -320,7 +320,7 @@ I4 (every reuse behavior is behind a GUC that defaults to today's behavior).
 The two settings of slices 1 and 2 left that default by the owner's decision
 (§9; spec 21's Superseded section has the entry), and so did
 `lakehouse.cache_catalog_config` on 2026-12-17 (§4, §9; a second entry
-there), and so did `lakehouse.table_max_age` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). `lakehouse.validation_max_age` left it for table metadata on 2026-12-24, by the owner's decision of 2026-12-22, and departs from I1 for those objects within the age ([§6](#checks-that-count-for-a-while--2026-12-24)). I4 binds every later setting. `lakehouse.data_validation_max_age` (2026-12-27) follows it: off by default, and where a superuser turns it on it departs from I1 for data files within the age ([§6](#checks-of-data-files-that-count-for-a-while--2026-12-27)).
+there), and so did `lakehouse.catalog_table_ttl_sec` on 2026-12-22 ([§4](#table-answers-across-statements--2026-12-22); a third entry there). The last alters rows, and so departs from I2 as well, for that one setting and by the same decision: a plain `SELECT` within the age does not see another engine's commit, and nothing else is altered ([§4](#table-answers-across-statements--2026-12-22), "A kept answer serves a plain `SELECT` only"). `lakehouse.metadata_validation_ttl_sec` left it for table metadata on 2026-12-24, by the owner's decision of 2026-12-22, and departs from I1 for those objects within the age ([§6](#checks-that-count-for-a-while--2026-12-24)). I4 binds every later setting. `lakehouse.parquet_validation_ttl_sec` (2026-12-27) follows it: off by default, and where a superuser turns it on it departs from I1 for data files within the age ([§6](#checks-of-data-files-that-count-for-a-while--2026-12-27)).
 
 Three rules make the reuse tiers satisfy them:
 
@@ -338,12 +338,12 @@ Three rules make the reuse tiers satisfy them:
   at any other time gets an implicit per-call scope.
 - **R3 — cross-statement reuse validates before it serves.** The catalog
   pointer is re-read every statement, except where the backend keeps the
-  table's answer within `lakehouse.table_max_age` and no commit of this
+  table's answer within `lakehouse.catalog_table_ttl_sec` and no commit of this
   instance has been sent since ([§4](#table-answers-across-statements--2026-12-22)).
   A conditional GET decides whether cached bytes may be reused; for a
   uniquely named `metadata.json` and manifests one sent within
-  `lakehouse.validation_max_age` may decide it ([§6](#checks-that-count-for-a-while--2026-12-24)),
-  and for a data file one sent within `lakehouse.data_validation_max_age`, off
+  `lakehouse.metadata_validation_ttl_sec` may decide it ([§6](#checks-that-count-for-a-while--2026-12-24)),
+  and for a data file one sent within `lakehouse.parquet_validation_ttl_sec`, off
   by default ([§6](#checks-of-data-files-that-count-for-a-while--2026-12-27)).
   A refusal fails closed.
 
@@ -361,7 +361,7 @@ and one `scope_id`, so the existing `BlockCache` serves what the statement
 already read whenever a later scan reads it again; there is no new cache.
 Scans through one catalog endpoint, warehouse and token share its config
 response and its HTTP client. (Since 2026-12-17 the walks of one planning
-cycle share it too, and with `lakehouse.cache_catalog_config` the statements
+cycle share it too, and with a positive `lakehouse.catalog_config_ttl_sec` the statements
 of one backend: [below](#the-catalogs-configuration-across-planning-and-statements--2026-12-17).) A write session takes that client too and
 always asks the catalog afresh. A selector (`FOR … AS OF`) resolves inside
 the observation.
@@ -449,9 +449,9 @@ since 2026-12-18 the load-table answer may be the one the statement's own
 planning cycle received in the same client message, moments before or, for
 a scan that opens at its first fetch, earlier; and since 2026-12-22 the
 load-table answer may be one the backend kept within
-`lakehouse.table_max_age`, "Table answers across statements"; see below;
+`lakehouse.catalog_table_ttl_sec`, "Table answers across statements"; see below;
 and since 2026-12-24 stored metadata may be served by a check made within
-`lakehouse.validation_max_age`, [§6](#checks-that-count-for-a-while--2026-12-24)), and nothing that
+`lakehouse.metadata_validation_ttl_sec`, [§6](#checks-that-count-for-a-while--2026-12-24)), and nothing that
 runs between a cursor's fetches changes what the cursor reads.
 
 **Measured.** Same drill, same origin, the reuse setting the only
@@ -523,16 +523,14 @@ statement takes only its own scope's configuration. With
 `lakehouse.reuse_scope = off` it shares nothing, as a scan outside the
 executor shares nothing.
 
-**Across the statements of one backend.** `lakehouse.cache_catalog_config`
-(`USERSET`, default `on`) lets a backend keep each catalog's configuration
+**Across the statements of one backend.** `lakehouse.catalog_config_ttl_sec`
+(`USERSET`, default 600 seconds) lets a backend keep each catalog's configuration
 response — for one catalog endpoint, warehouse and bearer token — from one
 statement to the next. A walk that finds no configuration in its
 statement's scope or its planning cycle's takes what the backend learned
 instead of asking: the first statement of a backend asks once, later
 statements of that backend do not. The memory is the backend's own: no
-other backend, and no parallel worker, reads it. Changing the setting, off
-or on, empties it: off, no walk routes by an older answer; on again, what
-it held may be old. What a statement does for itself is unchanged: its
+other backend, and no parallel worker, reads it. Changing the age empties it. Zero disables retention. What a statement does for itself is unchanged: its
 first scan of a table loads the table (or takes the answer its own
 planning cycle received, or one the backend kept, below) and reads the metadata and the manifests
 through its own handle, afresh but for what an earlier check covers ("What
@@ -864,7 +862,7 @@ times them together with the kept answers below and the checks that count for a 
 
 **Measured** (2026-12-26, [receipt](modules/fixtures/catalog-reuse-defaults-before-after.md)):
 over 103 TPC-DS queries, each repeated within minutes in one session, the defaults
-of `lakehouse.table_max_age`, `lakehouse.validation_max_age` and
+of `lakehouse.catalog_table_ttl_sec`, `lakehouse.metadata_validation_ttl_sec` and
 `lakehouse.catalog_concurrency` together took 58.2 s against 107.0 s at SF1 and 393.3 s
 against 447.9 s at SF10 (sums of medians of three), compared with 0, 0 and 1 on the same
 build. The receipt does not separate the three, and says nothing about a first query.
@@ -876,7 +874,7 @@ changes only when someone commits.
 
 **What changes.** A backend keeps each table's load-table answer, the
 metadata pointer and the storage options its configuration merged, for at
-most `lakehouse.table_max_age` (`USERSET`, seconds, 0 to 600, default 300;
+most `lakehouse.catalog_table_ttl_sec` (`USERSET`, seconds, 0 to 600, default 300;
 `reuse/table_answers.rs`). Within that age a statement's lookup of the table
 takes the kept answer and sends no request: neither the load-table request
 nor the configuration request the lookup would make. The key is the
@@ -889,11 +887,11 @@ same handles and the same validation (§6).
 **When answers are kept at all.** Only in a statement that shares
 (`lakehouse.reuse_scope = statement`; with `off` every scan asks, as before)
 and only while the backend keeps the catalog's configuration
-(`lakehouse.cache_catalog_config` on and `lakehouse.catalog_config_max_age`
+(`lakehouse.catalog_config_ttl_sec`
 above zero). An answer carries the storage options merged from that
 configuration, so it ends when that configuration may no longer be used or
-the setting's age has passed, whichever comes first; any change of either
-configuration setting drops every kept answer. Ages count from just before
+the setting's age has passed, whichever comes first; any change of the
+configuration age drops every kept answer. Ages count from just before
 the request that returned the answer was sent.
 
 **What ends a kept answer.**
@@ -1089,7 +1087,7 @@ nothing until the host has registered the instance's count.
 
 **The trade-off.** A commit by another engine (Trino, Spark, another
 PostgreSQL instance) is unseen for up to the age: a statement within it
-reads the table at the pointer kept before. `SET lakehouse.table_max_age =
+reads the table at the pointer kept before. `SET lakehouse.catalog_table_ttl_sec =
 0` gives every statement a fresh answer, as before this change. The count
 is one instance's: a streaming standby does not see its primary's commits
 in it, and is another instance in this sense. The setting grants nothing:
@@ -1172,7 +1170,7 @@ lost-reply case holds too, runs after every fixture that needs a kept
 answer.
 
 The metadata objects read at a kept pointer are validated ([§6](#checks-that-count-for-a-while--2026-12-24))
-when `lakehouse.validation_max_age` does not cover them.
+when `lakehouse.metadata_validation_ttl_sec` does not cover them.
 The executor batch is still the next step for a first statement.
 [Table answers](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/table_answers.rs) ·
 [Epoch](../../src/backend/access/lakehouse/catalog_epoch.c)
@@ -1351,9 +1349,9 @@ transaction. A count the count path serves is handed nothing and loads
 the table at its first fetch; any other count over a foreign table is a
 scan like any other, and takes that answer at executor start. A plan run
 again visits the catalog as before.)* *(Amended 2026-12-22: within
-`lakehouse.table_max_age` either may use the load-table answer the backend
+`lakehouse.catalog_table_ttl_sec` either may use the load-table answer the backend
 kept instead, §4, "Table answers across statements".)* *(Amended 2026-12-24:
-within `lakehouse.validation_max_age` a check that this backend made under
+within `lakehouse.metadata_validation_ttl_sec` a check that this backend made under
 the same credentials, planning's included, stands for a new one of a manifest
 and of a uniquely named `metadata.json`; the manifest list is asked about by
 every handle, [below](#checks-that-count-for-a-while--2026-12-24).)* Within a handle the normal block cache
@@ -1381,7 +1379,7 @@ disablement, admission and eviction policies unchanged.
 
 ### Checks that count for a while · 2026-12-24
 
-Within `lakehouse.validation_max_age` (300 seconds by default) of the last
+Within `lakehouse.metadata_validation_ttl_sec` (300 seconds by default) of the last
 request that showed a stored manifest or `metadata.json` current, a read
 serves the stored bytes and sends no request, in every mode of
 `lakehouse.reuse_metadata` that stores metadata (`off` stores none).
@@ -1410,7 +1408,7 @@ A check of the other objects counts only while all of these hold.
 
 - **It is young enough.** The age runs from the moment before the request was
   sent, a fetch or a validation. A read it saved does not renew it. The age
-  used is at most ten minutes, the ceiling of `lakehouse.table_max_age`.
+  used is at most ten minutes, the ceiling of `lakehouse.catalog_table_ttl_sec`.
 - **The instance's write epoch has not moved since** (§4, "What ends a kept
   answer"). Each commit request or table creation this instance sends moves
   it. So does a fresh catalog answer that shows another engine's commit to a
@@ -1431,8 +1429,8 @@ A check of the other objects counts only while all of these hold.
   succeeds; a kept table answer, or the one planning received, that did not
   serve; a
   change of
-  `lakehouse.validation_max_age`, of `lakehouse.cache_catalog_config` or of
-  `lakehouse.catalog_config_max_age`. A change of `lakehouse.table_max_age` drops
+  `lakehouse.metadata_validation_ttl_sec` or of
+  `lakehouse.catalog_config_ttl_sec`. A change of `lakehouse.catalog_table_ttl_sec` drops
   the kept answers (§4) and no check.
 
 The catalog's answer still decides which metadata is read, so a new pointer
@@ -1442,7 +1440,7 @@ the age has passed, and so is either object deleted alone. An engine that
 deletes a snapshot's files before its list leaves a short time in which the
 list still answers. A statement that starts then from a kept answer, or from
 the one its planning received, can fail at a deleted data file (§4), at any
-`lakehouse.table_max_age`; the next one asks.
+`lakehouse.catalog_table_ttl_sec`; the next one asks.
 
 Zero asks for each object, as before. PostgreSQL 17 and 18 have no shared
 write epoch (§4) and always ask. `validations_skipped` in
@@ -1454,7 +1452,7 @@ write epoch (§4) and always ask. `validations_skipped` in
 Before a handle serves cached ranges of a data file it asks the provider for
 one byte of it ([21a](modules/21a-instance-ranges.md)). Every process that
 opens the file does, parallel workers included, one file after another.
-`lakehouse.data_validation_max_age` lets one such check stand for later ones
+`lakehouse.parquet_validation_ttl_sec` lets one such check stand for later ones
 in every process of the server. It is **off by default (0), at most 600
 seconds, and only a superuser sets it**: it is the deployment policy that
 "Admission" below asks for, by which an operator accepts the lag described
@@ -1634,7 +1632,7 @@ still costs one request per handle that reads it (but see
 was a whole GET; the catalog walk is unchanged, and the catalog pointer is
 re-read by every statement (R3), so another engine's commit is a plain walk
 of the objects it names. *(Amended 2026-12-22: unless the backend keeps the
-table's answer within `lakehouse.table_max_age`; with that setting at zero
+table's answer within `lakehouse.catalog_table_ttl_sec`; with that setting at zero
 it is re-read by every statement.)*
 
 **The store** (`reuse/store.rs`). A bounded per-backend map of an object's
@@ -2142,7 +2140,7 @@ Rust and ProximaDB hosts can select `ValidationMaxAge::resolve(host, invocation)
 Embedded Python accepts `ReaderCache(..., validation_max_age=seconds)`,
 `cache.with_validation_max_age(seconds)`, and
 `cache.with_validation_grant(grant)`. The two view constructors share the byte
-budget. PostgreSQL exposes `lakehouse.validation_max_age` with ordinary
+budget. PostgreSQL exposes `lakehouse.metadata_validation_ttl_sec` with ordinary
 system, role, session and transaction-local settings. Its default comes from
 the same core constant. The ordinary FDW and managed adapters have no
 host-issued data access lease. On them the setting decides how long a check
@@ -2150,7 +2148,7 @@ of table metadata counts ([§6](#checks-that-count-for-a-while--2026-12-24)), an
 `hits_configured` and `conflicts_configured` window in the optional study;
 provider checks of data still run. A numeric preference alone never authorizes
 cross-statement reuse of data files. *(Amended 2026-12-27: a superuser may, for
-the whole server or a role, with `lakehouse.data_validation_max_age`, off by
+the whole server or a role, with `lakehouse.parquet_validation_ttl_sec`, off by
 default, [§6](#checks-of-data-files-that-count-for-a-while--2026-12-27).)*
 
 [Core policy and grant](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validation_lease.rs) ·
@@ -2172,7 +2170,7 @@ counters never authorize a read.
 **A commit inside the window.** For a current-head scan, the next statement
 resolves the catalog pointer even one second after the last scan. *(Amended
 2026-12-22: unless the backend kept the table's answer within
-`lakehouse.table_max_age`; with that setting at zero it always does.)* A reader
+`lakehouse.catalog_table_ttl_sec`; with that setting at zero it always does.)* A reader
 already pinned to snapshot S1 keeps S1. If the head now names S2, follow
 S2's metadata, manifest list and delete membership. An immutable manifest
 that S2 carries forward can supply cached bytes after its applicable access
@@ -2184,7 +2182,7 @@ On the current automatic S3 path, the first observation of qualified manifest
 bytes fetches the body. A later independent opening can still send a one-byte
 GET for that body. `reuse_metadata = off` turns off cross-statement metadata
 reuse and can fetch the full body again. *(Amended 2026-12-24:
-`lakehouse.validation_max_age` bounds how long a successful check is reused,
+`lakehouse.metadata_validation_ttl_sec` bounds how long a successful check is reused,
 and within it that GET is not sent, [§6](#checks-that-count-for-a-while--2026-12-24).)* The Parquet shadow
 does not change any manifest request. The [append fixture](../../src/test/lakehouse/fixtures/reader-reuse-smoke.py)
 exercises a catalog commit that carries one manifest forward and adds another.
@@ -2214,7 +2212,7 @@ request price, so on the rig the transport choice is a latency choice only.
 Cross-statement reuse validates before it serves (R3): a handle's first read
 of an object it did not read itself costs one provider request under its own
 credentials, and the stored bytes are served only on that request's answer.
-*(Amended 2026-12-24: within `lakehouse.validation_max_age` the answer to an
+*(Amended 2026-12-24: within `lakehouse.metadata_validation_ttl_sec` the answer to an
 earlier request serves for manifests and a uniquely named `metadata.json`,
 [§6](#checks-that-count-for-a-while--2026-12-24).)*
 Today that request is a one-byte ranged GET (`auto`) or a 2 KiB `If-Match`
@@ -2370,7 +2368,7 @@ observation under REPEATABLE READ.
   an identical patch before the branch's later rebases
 - The way back to the defaults and the `default` arm's premise (§9): the
   smoke's w13 and its `default` arm, both in CI;
-  for `lakehouse.cache_catalog_config`, `fdw-dynamic-stats-check.py`'s four
+  for `lakehouse.catalog_config_ttl_sec`, `fdw-dynamic-stats-check.py`'s four
   ways back, in CI
 - A table of 56 small files, scanned once and twice (§9):
   [paired receipt](modules/fixtures/reader-reuse-many-files-paired.json);
@@ -2382,14 +2380,14 @@ observation under REPEATABLE READ.
 in a session that sets neither. The owner decided this on the evidence
 below. A session that wants the earlier behavior sets one or both off.
 
-`lakehouse.cache_catalog_config` is `on` in a session that does not set it,
-by the owner's decision of 2026-12-17 on its own evidence: the
+`lakehouse.catalog_config_ttl_sec` defaults to 600 seconds, preserving the
+2026-12-17 decision based on the
 [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json) of §4,
 where 21 statements made 153 configuration requests before and none after,
 the same load-table requests and the same rows. It adds no request while a
 table's route is unchanged; a 404 under a kept configuration costs one more
 load-table request (§4). A
-session sets it off. Its ways back to the default — `RESET`,
+session disables it with zero. Its ways back to the default — `RESET`,
 `SET ... = DEFAULT`, and the end of a transaction that set it off locally,
 by a rollback or by a commit — are each held to an empty memory that is in
 use again on the next plan (`fdw-dynamic-stats-check.py`, in CI); the
@@ -2797,7 +2795,7 @@ check by any process of the server counts ([§6](#checks-of-data-files-that-coun
 
 ## Superseded · 2026-12-24
 
-Until this date `lakehouse.validation_max_age` changed no request on an
+Until this date `lakehouse.metadata_validation_ttl_sec` changed no request on an
 ordinary PostgreSQL attachment: it only chose a window of the validation-age
 study, and "A numeric preference alone never authorizes cross-statement data
 reuse" covered metadata too. §6's "one small request per handle" for every
@@ -2814,7 +2812,7 @@ reads row of [17](17-anvai-lake-product.md), “An unpinned prepared query
 follows the changed ref”, and the REST configuration lifetime's “Neither
 setting skips a new statement's table lookup” held for every statement
 until 2026-12-22. They still hold with
-`lakehouse.table_max_age = 0`, and the last still holds of the two settings
+`lakehouse.catalog_table_ttl_sec = 0`, and the last still holds of the two settings
 it names. Since then a backend uses a table's answer it kept within the
 age, when no commit of this instance has been sent since; another engine's
 commit is seen once the age has passed (§4, "Table answers across
@@ -2875,7 +2873,7 @@ module 06d, “two catalog requests per table per plan (configuration,
 load-table)”: a walk that found no configuration in its statement's scope
 asked the catalog for it. Since 2026-12-17 the walks of one planning cycle share one configuration
 response, and a backend keeps a catalog's configuration across its
-statements unless `lakehouse.cache_catalog_config` is off (§4, "The catalog's
+statements unless `lakehouse.catalog_config_ttl_sec` is zero (§4, "The catalog's
 configuration across planning and statements"). The load-table request of
 every walk is unchanged.
 
@@ -2972,17 +2970,14 @@ visible batches keep their own compaction and admission accounting.
 
 ## REST configuration lifetime (2026-12-20)
 
-Use `lakehouse.catalog_config_max_age` to control retention of configuration
-responses (USERSET, 0 through 600 seconds, default 600). The existing
-USERSET `lakehouse.cache_catalog_config` switch remains an independent
-compatibility veto. Leave it on and use age zero to disable retention.
+Use `lakehouse.catalog_config_ttl_sec` to control retention of configuration
+responses (USERSET, 0 through 600 seconds, default 600). Set zero to disable retention.
 Anvai Lake I/O resolves one duration in seconds. There is no second TTL.
 Zero prevents retaining the configuration and any table answer derived
 from it across statements. A server default, session SET and
 transaction SET LOCAL follow PostgreSQL precedence. A changed lifetime
 clears the backend's retained answers, including on rollback or RESET.
-Zero bypasses cross-statement config reuse. A positive lifetime cannot
-turn the Boolean switch on. Statement sharing is still governed by
+Statement sharing is still governed by
 lakehouse.reuse_scope. Reusing a configuration alone never skips a table
 lookup. A kept table answer also requires its own age and all the
 [statement eligibility checks](#table-answers-across-statements--2026-12-22).
@@ -3001,7 +2996,9 @@ published inventory owner and the ten-second qualification policy.
 
 ### Catalog age migration (2026-12-30)
 
-The PostgreSQL adapter no longer registers `lakehouse.catalog_config_ttl`.
+The PostgreSQL adapter accepts only the four
+[reader ages](../../src/backend/access/lakehouse/READER-AGES.md) as active settings.
+It no longer registers `lakehouse.catalog_config_ttl`.
 At shared preload only, it reads an old startup placeholder as PostgreSQL
 integer milliseconds and imports it as a dynamic default for the new name.
 It rounds to the nearest second, with ties upward. Zero remains zero.
@@ -3028,3 +3025,15 @@ in `lakehouse.catalog_config_ttl`. One duration in seconds replaces it
 so operators can compare all four ages without unit conversions.
 [Migration](#catalog-age-migration-2026-12-30) describes the startup
 fallback and rounding. The previous ten-minute ceiling remains in force.
+
+
+## Superseded · 2026-12-30 · Duplicate controls
+
+The old `cache_catalog_config` switch and four `max_age` settings
+are retired. Four explicit TTLs in seconds distinguish the object
+being checked. The [migration table](../../src/backend/access/lakehouse/READER-AGES.md#upgrade-existing-server-defaults)
+describes each mapping. The shared reader keeps one REST configuration
+duration. An old off switch wins over either legacy duration during
+startup migration. An explicit new TTL wins over that fallback. The
+PostgreSQL metadata setting is limited to the effective 600-second ceiling.
+The Python API and the shared preference wire are unchanged.

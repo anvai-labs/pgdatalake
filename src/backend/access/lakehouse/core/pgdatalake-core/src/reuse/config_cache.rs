@@ -33,7 +33,7 @@ thread_local! {
     /// Off until the host that defines the setting runs its assign hook
     /// with the boot value, as a host does before the first statement; the
     /// crate's own tests start from it.
-    static POLICY: Cell<Policy> = const { Cell::new(Policy { enabled: false, age: MAX_AGE }) };
+    static AGE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     /// What was learned, by statement key, and when.
     static KEPT: RefCell<Configurations> = RefCell::default();
 }
@@ -55,43 +55,24 @@ const CREDENTIAL_KEYS: [&str; 3] = [
     "s3.session-token",
 ];
 
-/// Preserve both PostgreSQL settings across SET LOCAL and RESET.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Policy {
-    enabled: bool,
-    age: Duration,
-}
-
-fn apply(policy: Policy) {
-    if POLICY.replace(policy) != policy {
+/// Zero disables retention. A table answer includes options from the
+/// configuration, so both stores must expire when the policy changes.
+pub(crate) fn set_max_age(age: Duration) {
+    let age = age.min(MAX_AGE);
+    if AGE.replace(age) != age {
         KEPT.with(|kept| kept.borrow_mut().clear());
-        // A table answer carries storage options merged from the response.
         crate::reuse::table_answers::clear_all();
     }
 }
 
-pub(crate) fn set_enabled(enabled: bool) {
-    apply(Policy {
-        enabled,
-        ..POLICY.get()
-    });
-}
-
-pub(crate) fn set_max_age(age: Duration) {
-    apply(Policy {
-        age: age.min(MAX_AGE),
-        ..POLICY.get()
-    });
-}
-
-/// One effective lifetime for retained configurations and table answers.
 pub(crate) fn max_age() -> Duration {
-    let policy = POLICY.get();
-    if policy.enabled {
-        policy.age
-    } else {
-        Duration::ZERO
-    }
+    AGE.get()
+}
+
+/// Fixtures that exercise retention without selecting a specific age.
+#[cfg(test)]
+pub(crate) fn set_enabled(enabled: bool) {
+    set_max_age(if enabled { MAX_AGE } else { Duration::ZERO });
 }
 
 /// Whether a configuration response may be kept: nothing in it is a
@@ -263,15 +244,11 @@ mod tests {
     }
 
     #[test]
-    fn effective_config_lifetime_respects_both_controls_in_either_order() {
-        set_enabled(false);
-        set_max_age(Duration::from_secs(45));
+    fn one_duration_controls_retention() {
         assert_eq!(max_age(), Duration::ZERO);
-        set_enabled(true);
+        set_max_age(Duration::from_secs(45));
         assert_eq!(max_age(), Duration::from_secs(45));
         set_max_age(Duration::ZERO);
-        set_enabled(false);
-        set_enabled(true);
         assert_eq!(max_age(), Duration::ZERO);
         set_max_age(Duration::MAX);
         assert_eq!(max_age(), MAX_AGE);
@@ -685,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn config_seconds_fence_old_answers_and_respect_the_switch() {
+    fn config_seconds_fence_old_answers_and_restore_reuse() {
         use crate::ffi::pg_datalake_core_catalog_config_age_set as seconds;
         let origin = Origin::start(table_objects(), METADATA);
         scope::set_mode(ReuseScope::Statement);
@@ -712,7 +689,7 @@ mod tests {
         set_enabled(false);
         seconds(30);
         assert_eq!(scan(8), catalog(1, 1));
-        assert_eq!(scan(9), catalog(1, 1));
+        assert_eq!(scan(9), catalog(0, 1));
         set_max_age(MAX_AGE);
     }
 

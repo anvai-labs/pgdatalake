@@ -108,7 +108,7 @@ class ArmDefectTests(unittest.TestCase):
 
     def test_a_kept_answer_proves_dynamic_planning(self):
         # from its second query on a backend may have every table's answer
-        # (lakehouse.table_max_age, spec 23 §4): no request, still dynamic
+        # (lakehouse.catalog_table_ttl_sec, spec 23 §4): no request, still dynamic
         kept = dict(NO_CATALOG, table_answers_used=2)
         self.assertIsNone(arm_defect("dynamic", kept, self.relations))
         self.assertIsNone(arm_defect("dynamic", kept, self.relations, scope_off=True))
@@ -117,10 +117,11 @@ class ArmDefectTests(unittest.TestCase):
 
     def test_a_receipt_shows_whether_metadata_checks_were_skipped(self):
         self.assertIn("validations_skipped", CATALOG_KEYS)
+        self.assertIn("lakehouse.metadata_validation_ttl_sec", SETTINGS)
         self.assertIn("lakehouse.validation_max_age", SETTINGS)
 
     def test_a_receipt_records_the_age_of_data_file_checks(self):
-        self.assertIn("lakehouse.data_validation_max_age", SETTINGS)
+        self.assertIn("lakehouse.parquet_validation_ttl_sec", SETTINGS)
 
     def test_dynamic_with_a_second_configuration_request_is_not_in_effect(self):
         # a planning cycle shares one configuration response (spec 23 §4)
@@ -225,7 +226,7 @@ class ArmSpecTests(unittest.TestCase):
                     "file_open_concurrency", "file_open_server_limit", "transport_pool",
                     "read_window_growth", "read_coalescing", "decode_batch_rows", "parallel_small_ranges",
                     "range_prefetch_concurrency", "parquet_range_gap_bytes", "parquet_whole_group_threshold_bps",
-                    "validation_age_shadow", "catalog_config_max_age", "catalog_config_ttl"):
+                    "validation_age_shadow", "catalog_config_ttl_sec", "catalog_config_ttl"):
             self.assertIn("lakehouse." + key, SETTINGS)
         for name in ("max_worker_processes", "min_parallel_table_scan_size", "parallel_leader_participation",
                      "shared_buffers", "temp_file_limit"):

@@ -17,6 +17,12 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Use four reader TTLs in seconds** ([migration table](READER-AGES.md#upgrade-existing-server-defaults)).
+  Replace the four age settings with `catalog_config_ttl_sec`,
+  `catalog_table_ttl_sec`, `metadata_validation_ttl_sec` and
+  `parquet_validation_ttl_sec`. The last remains privileged and defaults
+  to zero. Replace `cache_catalog_config = off` with
+  `catalog_config_ttl_sec = 0`. All four accept 0 through 600.
 - **Choose one join count mode** ([#807](https://github.com/anvai-labs/pgdatalake/pull/807)).
   On PostgreSQL 19 and the fork, `lakehouse.join_count_mode` replaces
   `join_count_estimates` and `join_count_shadow`. Choose `off` (default),
@@ -34,7 +40,7 @@ The [stock README](stock/README.md) describes the packages.
 
 - **Upgrade the REST configuration age** ([#802](https://github.com/anvai-labs/pgdatalake/pull/802)).
   Replace `lakehouse.catalog_config_ttl` in milliseconds with
-  `lakehouse.catalog_config_max_age` in seconds. Shared preload imports a
+  `lakehouse.catalog_config_ttl_sec` in seconds. Shared preload imports a
   legacy startup value once as a fallback, rounded to the nearest second
   with ties up. Replace database, role and session settings separately.
   See [upgrade instructions and the optional analytics profile](READER-AGES.md).
@@ -50,9 +56,7 @@ The [stock README](stock/README.md) describes the packages.
   change is required. The conventional untracked path is unchanged.
 - **Catalog configuration reuse** ([#799](https://github.com/anvai-labs/pgdatalake/pull/799)).
   This change originally used milliseconds. See the upgrade above.
-  Zero disables retention across statements. The compatible
-  switch `lakehouse.cache_catalog_config` still vetoes a positive lifetime
-  when off. This does not control data-file access checks.
+  Zero disables retention across statements. This does not control data-file access checks.
 - **Validation records at capacity** ([#797](https://github.com/anvai-labs/pgdatalake/pull/797)).
   New records displace the oldest recorded check when the index fills.
   The default data validation age remains zero. Invalidation on doubt

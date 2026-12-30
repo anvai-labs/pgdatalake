@@ -78,7 +78,7 @@ def check_validated(cur, traffic, size, files, denied):
     has_memory = memory(cur) is not None
     cur.execute("SET lakehouse.instance_cache=off")
     # Each stored metadata object is checked in every step (spec 23 §6).
-    cur.execute("SET lakehouse.validation_max_age=0")
+    cur.execute("SET lakehouse.metadata_validation_ttl_sec=0")
     cur.execute("SET max_parallel_workers_per_gather = 0")
     cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cross_execution_cache')), "
                 "pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')), "
@@ -230,7 +230,7 @@ def probe(db, directory, capacity, validated, split_bucket=False, control=None, 
         cur.execute("SET lakehouse.cross_execution_cache=0")
         cur.execute("SET lakehouse.reuse_metadata=off")
         # every attempt asks the catalog for its config and its table (spec 23 §4)
-        cur.execute("SET lakehouse.cache_catalog_config=off")
+        cur.execute("SET lakehouse.catalog_config_ttl_sec = 0")
         if capacity:
             return check_capacity(cur, traffic, size)
         cur.execute("SET lakehouse.scan_parallelism = 4")

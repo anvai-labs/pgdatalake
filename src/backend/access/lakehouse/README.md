@@ -1,5 +1,7 @@
 # lakehouse FDW + managed TableAM — internals, testing, troubleshooting
 
+**[Choose settings and check interactions](../../../../specs/lakehouse/modules/02j-settings-guide.md)**
+
 **[Control staged read memory and temporary files](STAGED-READS.md)**
 See how projected Arrow batches use memory, when they spill, and how
 to check a query before changing server defaults.
@@ -54,10 +56,10 @@ and opt in to ten minutes for analytics](READER-AGES.md).
 
 | Setting | Default | Affects |
 |---|---:|---|
-| `lakehouse.data_validation_max_age` | 0 s | Parquet checks. A privileged operator can allow up to 600 seconds of reuse. |
-| `lakehouse.validation_max_age` | 300 s | Eligible stored metadata checks, up to 600 seconds effective. The manifest list still needs a check. |
-| `lakehouse.table_max_age` | 300 s | Eligible catalog table answers. |
-| `lakehouse.catalog_config_max_age` | 600 s | REST service configuration. The compatibility switch can force zero. |
+| `lakehouse.parquet_validation_ttl_sec` | 0 s | Parquet checks. A privileged operator can allow up to 600 seconds of reuse. |
+| `lakehouse.metadata_validation_ttl_sec` | 300 s | Eligible stored metadata checks, up to 600 seconds effective. The manifest list still needs a check. |
+| `lakehouse.catalog_table_ttl_sec` | 300 s | Eligible catalog table answers. |
+| `lakehouse.catalog_config_ttl_sec` | 600 s | REST service configuration. Zero also prevents cross-statement table answers. |
 
 A positive data age requires the instance cache and an eligible statement.
 It can delay detection of revoked object access or deletion. A hit does

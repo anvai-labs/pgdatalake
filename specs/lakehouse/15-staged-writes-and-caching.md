@@ -1313,7 +1313,7 @@ access with the object provider on its first read of a key or range.
 *(Amended 2026-12-24: a recent check of stored metadata may stand for that
 read, [spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24).
 2026-12-27: so may one of a data file, where a superuser sets
-`lakehouse.data_validation_max_age`, [spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27).)*
+`lakehouse.parquet_validation_ttl_sec`, [spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27).)*
 PostgreSQL permission checks authorize use of a SQL relation. The object
 provider makes its own access decision for the mapped credential. The
 local filesystem test profile keys entries by its configured root.
@@ -1407,7 +1407,7 @@ it was: the handle's first read of a stored object is a one-byte
 conditional GET, and the stored bytes are served only on its 304; a 401,
 403 or 404 fails closed and drops the entry. *(Amended 2026-12-24: for a
 uniquely named `metadata.json` and manifests an earlier check counts within
-`lakehouse.validation_max_age`, spec 23 §6.)* The validated bytes are then
+`lakehouse.metadata_validation_ttl_sec`, spec 23 §6.)* The validated bytes are then
 kept under the handle in the block cache of §6.2, so the handle's later
 reads of the object are hits. The store itself does not depend on
 `lakehouse.cache_enabled`: with the cache off nothing is kept under the

@@ -39,7 +39,7 @@ read, pinned or
 unpinned, has the same exposure: a pinned one names its snapshot explicitly
 (`snapshot_id` or `FOR ... AS OF`), and an unpinned one resolves the current
 snapshot at executor start, or the one a table answer the backend kept names
-(within `lakehouse.table_max_age`, 2026-12-22, spec 23 §4). Both are separate slices.
+(within `lakehouse.catalog_table_ttl_sec`, 2026-12-22, spec 23 §4). Both are separate slices.
 
 One refusal reaches all of these reads since 2026-12-25, with no hold behind
 it: a data file the store reports as not there raises `retention_lost` at the
@@ -644,5 +644,5 @@ restriction and the R2b removal gate are unchanged.
 
 An unpinned FDW read was said always to resolve the current snapshot at
 executor start. A backend now keeps a table's
-answer within `lakehouse.table_max_age` (default 300 s), ended by any commit
+answer within `lakehouse.catalog_table_ttl_sec` (default 300 s), ended by any commit
 of this instance ([spec 23](../23-reader-reuse.md) §4).
