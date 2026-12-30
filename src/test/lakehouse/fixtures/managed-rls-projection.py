@@ -261,9 +261,20 @@ def parquet_chunks(meta):
             yield group, col.path_in_schema, start, start + col.total_compressed_size
 
 
+def covers_chunk(ranges, start, end):
+    for lo, hi in sorted(ranges):
+        if lo > start:
+            break
+        start = max(start, hi)
+    return start >= end
+
+
 def v3_fallback(fixture, login, reload_gate):
     """A protected v3 cut retains all chunks, including the deleted row's group."""
+    assert covers_chunk([(93, 182), (4, 93)], 4, 182)
+    assert not covers_chunk([(4, 92), (93, 182)], 4, 182)
     guard = fixture.guard
+    rls = import_module("managed-rls-check")
     for pin in (guard.V3_PARENT, guard.V3_CHILD):
         child = pin == guard.V3_CHILD
         with fixture.disposable() as (db, role), TemporaryDirectory() as tmp:
@@ -314,19 +325,20 @@ def v3_fallback(fixture, login, reload_gate):
                                     data.ranges.clear()
                                 assert reader(query) == expected
                                 assert any(m == "GET" and p.endswith(".puffin") for m, p in calls) == child
-                                assert import_module("managed-rls-check").current_cut(reader)["pin"] == pin
+                                assert rls.current_cut(reader)["pin"] == pin
                                 for path, data in files.items():
                                     total = sum(n for _, key, n in responses if key == path)
                                     assert total == sum(hi - lo for lo, hi in data.ranges) > 0
                                     meta = pq.read_metadata(pa.BufferReader(data))
                                     for group, name, start, end in parquet_chunks(meta):
-                                        assert any(lo <= start and hi >= end for lo, hi in data.ranges), (
+                                        assert covers_chunk(data.ranges, start, end), (
                                             pin, hints, score, target, group, name, data.ranges)
                         plan = reader("EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) SELECT count(*) FROM managed")
                         aggregate = json.loads("\n".join(plan))[0]["Plan"]
                         assert aggregate["Node Type"] == "Aggregate"
                         scan, = aggregate["Plans"]
                         assert scan["Node Type"] == "Seq Scan" and scan["Filter"] == "(score = 30)"
+                        assert scan["Rows Removed by Filter"] == 3
                         # File a contains only scores 10 and 20. It still must be opened.
                         missing, = (p for p in files if p.endswith("/a.parquet"))
                         del objects[missing]
