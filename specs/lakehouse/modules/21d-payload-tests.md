@@ -130,6 +130,33 @@ They extend A3, A6 and R2–R5 for an isolated owner.
 These failures are injected at the allocation boundary. There is no
 OS memory exhaustion test, persisted spill or actual provider time.
 
+### Host table replay
+
+The [checkpoint test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/recovery.rs)
+uses the same eight-record [host table](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
+layout in memory in both profiles. Snapshot two independent four-byte
+fills and one prepared copy. Keep the execution reserve, total bytes
+and record limit identical with and without links. Replay physical and
+copy receipts under distinct keys. Exclude the logical control from
+physical totals. Observe each check in both arms.
+
+1. Interrupt the first reservation before commit and reattach. Require
+   an empty book. Retry subsequent committed requests and keep one ID
+   per key. Use the reserved drain record for one byte and release it.
+2. Delay acknowledgements, clear RAM and refuse the prepared delivery.
+   Interrupt release before commit. Reattach at a higher epoch and
+   shrink to 4,100 bytes. Require the original charges and exact debt.
+3. Reject stale-epoch release, extra drain credit and same-key retries
+   with different sizes. A matching retry must still find its receipt.
+4. Release in reverse order and repeat each acknowledgement. Compare
+   totals after each settlement. Reattach a third time and require
+   zero records. A delayed reply must fail after a drained book reset.
+
+This is a checkpoint replay with one process, a synthetic unknown
+liveness result and ordinary stores. It tests portions of R5 and R6.
+It cannot prove atomic stores on process death, IPC, backend identity,
+or admission before allocation in a live combined budget.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

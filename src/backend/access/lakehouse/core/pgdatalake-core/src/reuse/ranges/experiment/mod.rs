@@ -6,6 +6,7 @@ mod grants;
 mod identity;
 mod links;
 mod oracle;
+mod recovery;
 mod traces;
 
 use std::collections::{BTreeMap, VecDeque};

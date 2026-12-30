@@ -11,6 +11,13 @@ can retain one equal backing with distinct logical debits. Keep the
 and [real capacity work](modules/21e-cache-sizing.md#isolated-receipt-evidence)
 open. No policy, live lookup, grant, release or adapter change.
 
+**C2d · 2026-12-30.** The [isolated owner](modules/21c-range-payloads.md#expiry-and-copy-ownership)
+checks synthetic grant deadlines at publication and handoff, funds
+fragmented copies and retries delayed releases. The
+[host table replay](modules/21d-payload-tests.md#host-table-replay)
+uses one process. Live aggregate admission, crash recovery and
+adapter qualification remain open.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
