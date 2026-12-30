@@ -243,7 +243,7 @@ fn count_and_byte_limits_each_block_and_shutdown_joins_full_queues() {
         pool.wait_for_blocked(2);
         let shared = Arc::downgrade(&pool.shared);
         let (done, stopped) = mpsc::channel();
-        let stopper = thread::spawn(move || {
+        let stop_thread = thread::spawn(move || {
             let mut owned = pool;
             if !drop_only {
                 owned.stop();
@@ -255,7 +255,7 @@ fn count_and_byte_limits_each_block_and_shutdown_joins_full_queues() {
             done.send(()).unwrap();
         });
         stopped.recv_timeout(TIMEOUT).expect("stop deadlocked");
-        stopper.join().unwrap();
+        stop_thread.join().unwrap();
         assert!(shared.upgrade().is_none());
     }
 }

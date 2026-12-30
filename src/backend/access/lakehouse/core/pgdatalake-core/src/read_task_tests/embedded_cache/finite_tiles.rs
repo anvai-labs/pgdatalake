@@ -654,8 +654,8 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
         let plan = prepare(&origin, &meter, FILES, BYTE_BUDGET).with_range_admission(&ranges);
         let host = Host::new(2);
         let mark = origin.mark();
-        let (hold, held) = mpsc::channel();
-        origin.script(&path(1), Answer::HoldFor(LIMIT, hold));
+        let (hold_reports, held) = mpsc::channel();
+        origin.script(&path(1), Answer::HoldFor(LIMIT, hold_reports));
         let (send, parked) = mpsc::channel();
         let send = Mutex::new(send);
         let read_first = Meeting::default();
@@ -680,7 +680,7 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
         let (count, slice) = parked.recv_timeout(LIMIT).unwrap();
         assert_eq!(count, 1);
         let release = held.recv_timeout(LIMIT).unwrap();
-        let sent = origin.mark();
+        let requests_before_stop = origin.mark();
         let unanswered = meter.snapshot().range_get.unknown;
         let active = ranges.stats().active_requests;
         let charged = retained(&plan);
@@ -715,7 +715,11 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
         assert_eq!(attempts.in_flight, 0);
         // Nobody is left who could use the answer.
         let _ = release.send(());
-        assert_eq!(origin.mark(), sent, "a request followed the stop");
+        assert_eq!(
+            origin.mark(),
+            requests_before_stop,
+            "a request followed the stop"
+        );
         assert_eq!(begun(&log), [0, 1]);
         assert_eq!(files_read(&origin, mark), paths(0..2));
         assert_reads_again(&host, 2, &plan, &ranges, 8);
@@ -751,7 +755,7 @@ fn a_stage_cancelled_between_tiles_begins_no_other() {
         for _ in 0..width {
             parked.recv_timeout(LIMIT).unwrap();
         }
-        let sent = origin.mark();
+        let requests_before_stop = origin.mark();
         token.cancel();
         let error = block_on(stage).err();
         assert!(matches!(
@@ -759,7 +763,11 @@ fn a_stage_cancelled_between_tiles_begins_no_other() {
             Some(StageError::Worker(WorkerError::Cancelled))
         ));
         assert_all_returned(&host, width, &plan, &ranges, 8);
-        assert_eq!(origin.mark(), sent, "a request followed the stop");
+        assert_eq!(
+            origin.mark(),
+            requests_before_stop,
+            "a request followed the stop"
+        );
         assert_eq!(begun(&log), (0..width).collect::<Vec<_>>());
         assert_eq!(files_read(&origin, mark), paths(0..width));
         assert_reads_again(&host, width, &plan, &ranges, 8);
@@ -775,11 +783,11 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     let plan = roomy(&origin).with_range_admission(&ranges);
     let host = Host::new(3);
     let mark = origin.mark();
-    let (hold, held) = mpsc::channel();
+    let (hold_reports, held) = mpsc::channel();
     for file in 0..3 {
-        origin.script(&path(file), Answer::HoldFor(LIMIT, hold.clone()));
+        origin.script(&path(file), Answer::HoldFor(LIMIT, hold_reports.clone()));
     }
-    let taken = block_on(ranges.acquire(1)).unwrap();
+    let range_slot = block_on(ranges.acquire(1)).unwrap();
     let apart = Meeting::default();
     let token = ReadCancellation::default();
     let (stage, _) = stage(&host, 3, mint(&plan, 1), &token, move |at, tile, token| {
@@ -791,7 +799,7 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     let mut stage = pin!(stage);
     dispatch(stage.as_mut());
     let first = held.recv_timeout(LIMIT).unwrap();
-    drop(taken);
+    drop(range_slot);
     // The second request goes out while the first is still open, and the
     // third when one of them has ended.
     let second = held.recv_timeout(LIMIT).unwrap();
@@ -830,9 +838,9 @@ fn a_stage_waits_for_range_bytes_and_goes_on() {
     let plan = roomy(&origin).with_range_admission(&ranges);
     let host = Host::new(3);
     let mark = origin.mark();
-    let (hold, held) = mpsc::channel();
+    let (hold_reports, held) = mpsc::channel();
     for file in 0..3 {
-        origin.script(&path(file), Answer::HoldFor(LIMIT, hold.clone()));
+        origin.script(&path(file), Answer::HoldFor(LIMIT, hold_reports.clone()));
     }
     let token = ReadCancellation::default();
     let (stage, _) = stage(&host, 3, mint(&plan, 1), &token, |_, tile, token| {
@@ -884,15 +892,15 @@ fn a_stage_refuses_what_can_never_fit() {
         prepare(&origin, &S3RequestMeter::default(), 1, BYTE_BUDGET).with_range_admission(&ranges);
     let mark = origin.mark();
     let token = ReadCancellation::default();
-    let taken = Meeting::default();
+    let rendezvous = Meeting::default();
     let (refused, log) = stage(&host, 2, mint(&plan, 1), &token, move |at, tile, token| {
         if at == 1 {
-            taken.wait(2);
+            rendezvous.wait(2);
             return read(tile, token);
         }
         let mut stream = tile.open(token.clone())?;
         let batch = stream.next_batch()?.unwrap();
-        taken.wait(2);
+        rendezvous.wait(2);
         until_cancelled(token);
         Ok(vec![batch])
     });

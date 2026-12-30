@@ -452,15 +452,15 @@ impl Index {
         if self.disqualified || fill.whole_charge() > self.capacity {
             return Err(Skip::Rejected(OVERHEAD + fill.data.len() as u64));
         }
-        let Some(file) = self.files.get(&fill.id) else {
+        let Some(kept) = self.files.get(&fill.id) else {
             record(fill.offset..fill.end);
             return Ok(fill.whole_charge());
         };
-        if file.tag != *fill.tag || file.len != fill.len {
+        if kept.tag != *fill.tag || kept.len != fill.len {
             return Err(Skip::Unchanged);
         }
         let mut charge = 0_u64;
-        for gap in gaps(&file.blocks, fill.offset, fill.end, |block| block.len()) {
+        for gap in gaps(&kept.blocks, fill.offset, fill.end, |block| block.len()) {
             let bytes = gap.end - gap.start;
             charge = charge
                 .checked_add(OVERHEAD + bytes)
@@ -501,7 +501,7 @@ impl Index {
             return Insert::Returned;
         }
         self.tick += 1;
-        let file = self.files.entry(id).or_insert_with(|| File {
+        let kept = self.files.entry(id).or_insert_with(|| File {
             tag: fill.tag.clone(),
             len: fill.len,
             tick: self.tick,
@@ -509,19 +509,19 @@ impl Index {
             blocks: BTreeMap::new(),
             reservations: Vec::new(),
         });
-        self.order.remove(&(file.tick, id));
-        file.tick = self.tick;
-        self.order.insert((file.tick, id));
+        self.order.remove(&(kept.tick, id));
+        kept.tick = self.tick;
+        self.order.insert((kept.tick, id));
         for gap in extents {
             // Both indices lie within the received slice.
             let from = usize::try_from(gap.start - fill.offset).unwrap();
             let to = usize::try_from(gap.end - fill.offset).unwrap();
-            file.blocks
+            kept.blocks
                 .insert(gap.start, Box::from(&fill.data[from..to]));
         }
-        file.cost += charge;
+        kept.cost += charge;
         self.used += charge;
-        file.reservations
+        kept.reservations
             .extend(reservation.map(|credit| credit.id));
         Insert::Retained
     }
@@ -1257,12 +1257,12 @@ impl Lease {
                     start,
                     size,
                 };
-                let mut followed = None;
+                let mut meter_after_follow = None;
                 match flights::claim_observed(&self.pool, range, self.meter.as_ref()) {
                     flights::Claim::Lead(guard) => leader = Some(guard),
                     flights::Claim::Follow(follower) => {
                         flights::wait(follower).await;
-                        followed = self.meter.as_ref();
+                        meter_after_follow = self.meter.as_ref();
                     }
                     flights::Claim::Bypass | flights::Claim::Expired => {}
                 }
@@ -1272,7 +1272,7 @@ impl Lease {
                 // Also close the race between the first miss and claiming
                 // a just-completed key. No bytes travel on the wakeup.
                 let hit = self.cached(pin, start, size, || true);
-                if let Some(meter) = followed {
+                if let Some(meter) = meter_after_follow {
                     meter.recheck(hit.is_some());
                 }
                 if let Some(hit) = hit {

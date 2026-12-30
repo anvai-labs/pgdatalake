@@ -823,11 +823,11 @@ impl ScanPool {
         if state.failure.is_some() || self.shared.token.is_cancelled() {
             return None;
         }
-        let mut stats = state.pruning?;
+        let mut pruning = state.pruning?;
         if let Some(plan) = &self.plan {
-            stats.decode_rows_skipped = plan.decode_rows_skipped();
+            pruning.decode_rows_skipped = plan.decode_rows_skipped();
         }
-        Some(stats)
+        Some(pruning)
     }
 
     /// Waits still in progress count up to now: a scan that ends early
