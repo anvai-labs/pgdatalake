@@ -1,47 +1,80 @@
-"""Tabulate the local Parquet descriptor comparison from complete JSON lines."""
+"""Tabulate complete cold/warm workloads and their untimed descriptor checks."""
 import csv
 import json
-from collections import defaultdict
-from math import ceil
 from statistics import median
 import sys
 
+LAYOUTS = ("sorted", "overlap", "pressure")
+MODES = ("baseline", "off", "shadow", "footer", "full")
+
 
 def summarize(records):
-    groups = defaultdict(list)
-    diagnostics = {}
+    waves = {}
+    rounds = set()
     for line in records:
         item = json.loads(line)
-        key = item["layout"], item["clients"], item["mode"]
-        if item["diagnostic"]:
-            diagnostics[key, item["round"]] = item
-        else:
-            groups[*key, "cold" if item["turn"] == 0 else "warm"].append(item)
-    for (*key, phase), waves in groups.items():
-        samples = [sample for wave in waves for sample in wave["samples"]]
-        finish = sorted(s["complete_ms"] for s in samples)
-        diagnostic = [diagnostics[tuple(key), rnd] for rnd in sorted({w["round"] for w in waves})]
-        work = [entry for d in diagnostic for entry in d["work"] if entry is not None]
-        memory = [entry for d in diagnostic for entry in d["memory"] if entry is not None]
-        def per_client(values):
-            return median(values) / key[1]
-        def counter(name):
-            return median(e[name] for e in work) if work else ""
-        yield dict(layout=key[0], clients=key[1], mode=key[2], phase=phase, samples=len(samples),
-                   rows=waves[0]["rows"], first_ms=median(s["first_ms"] for s in samples),
-                   complete_ms=median(finish), p95_ms=finish[ceil(len(finish)*.95)-1],
-                   wave_qps=median(1000*key[1]/w["wave_ms"] for w in waves),
-                   cpu_ms=sum(s["cpu_ms"] for s in samples)/len(samples),
-                   rss_bytes=median(s["rss"] for s in samples),
-                   catalog=per_client(w["counts"].get("catalog", 0) for w in waves),
-                   head=per_client(w["counts"].get("HEAD", 0) for w in waves),
-                   get=per_client(w["counts"].get("GET", 0) for w in waves),
-                   one_byte_get=per_client(w["probes"] for w in waves),
-                   object_bytes=per_client(w["bytes"] for w in waves),
-                   warm_parses=counter("parses"), warm_hits=counter("hits"),
-                   warm_offset_hits=counter("offset_hits"), warm_column_hits=counter("column_hits"),
-                   warm_evictions=counter("evictions"),
-                   warm_charged=median(e["charged"] for e in memory) if memory else "")
+        key = item["layout"], item["clients"], item["mode"], item["round"], item["turn"]
+        rounds.add(item["round"])
+        if key in waves or item["diagnostic"] != (item["turn"] == 2):
+            raise ValueError("duplicate wave or diagnostic label mismatch")
+        waves[key] = item
+    if not rounds or len(rounds) > 3 or rounds != set(range(len(rounds))):
+        raise ValueError("expected one to three consecutive rounds")
+    timed = any("wave_ms" in wave for wave in waves.values())
+    if not timed and len(rounds) != 1:
+        raise ValueError("one round for a diagnostic run")
+    for layout in LAYOUTS:
+        for clients in (1, 4):
+            for mode in MODES:
+                key = layout, clients, mode
+
+                def take(turn):
+                    found = [waves.pop((*key, rnd, turn)) for rnd in sorted(rounds)]
+                    for wave in found:
+                        if ("wave_ms" in wave) != (timed and turn != 2):
+                            raise ValueError("timings missing or profiling timed")
+                        if wave["rows"] != (256 if layout == "pressure" else 266):
+                            raise ValueError("unexpected result cardinality")
+                    return found
+
+                diagnostic = take(2)
+                work = [e for wave in diagnostic for e in wave["work"] if e is not None]
+                memory = [e for wave in diagnostic for e in wave["memory"] if e is not None]
+                expected = 0 if mode == "baseline" else clients * len(rounds)
+                if len(work) != expected or len(memory) != expected:
+                    raise ValueError("missing or unexpected reader diagnostic")
+
+                def counter(name):
+                    return median(e[name] for e in work) if work else ""
+
+                for turn, phase in enumerate(("cold", "warm")):
+                    observed = take(turn)
+
+                    def per_client(values):
+                        return median(values) / clients
+
+                    result = dict(layout=layout, clients=clients, mode=mode, phase=phase,
+                                  rows=observed[0]["rows"], timed_samples=len(rounds) if timed else 0,
+                                  catalog=per_client(w["counts"].get("catalog", 0) for w in observed),
+                                  head=per_client(w["counts"].get("HEAD", 0) for w in observed),
+                                  get=per_client(w["counts"].get("GET", 0) for w in observed),
+                                  one_byte_get=per_client(w["probes"] for w in observed),
+                                  object_bytes=per_client(w["bytes"] for w in observed),
+                                  warm_parses=counter("parses"), warm_hits=counter("hits"),
+                                  warm_offset_hits=counter("offset_hits"), warm_column_hits=counter("column_hits"),
+                                  warm_evictions=counter("evictions"),
+                                  warm_charged=median(e["charged"] for e in memory) if memory else "")
+                    if timed:
+                        for w in observed:
+                            w["wave_qps"] = 1000 * clients / w["wave_ms"]
+                        for field in ("first_ms", "complete_ms", "wave_qps", "cpu_ms", "rss"):
+                            values = [w[field] for w in observed]
+                            result[field] = median(values)
+                            result[field + "_min"] = min(values)
+                            result[field + "_max"] = max(values)
+                    yield result
+    if waves:
+        raise ValueError("unexpected workloads")
 
 
 if __name__ == "__main__":

@@ -117,28 +117,33 @@ def start(stack, bindir, endpoint, storage, pin):
     return sql("SHOW unix_socket_directories")
 
 
-def scan(conn, barrier, query, expected):
+def scan(conn, barrier, query, expected, timed):
     proc = psutil.Process(conn.info.backend_pid)
     def cpu():
         t = proc.cpu_times()
         return t.user + t.system
     barrier.wait(timeout=30)
-    before = cpu()
-    start_ns = perf_counter_ns()
+    if timed:
+        before = cpu()
+        start_ns = perf_counter_ns()
     with conn.transaction(), conn.cursor(name="measure") as cur:
         cur.execute(query)
         first = cur.fetchone()
-        first_ns = perf_counter_ns()
+        if timed:
+            first_ns = perf_counter_ns()
         rows = [first, *cur.fetchall()]
-    end_ns = perf_counter_ns()
-    used = cpu() - before
+    if timed:
+        end_ns = perf_counter_ns()
+        used = cpu() - before
     assert sorted(row[0] for row in rows) == expected
+    if not timed:
+        return None
     return dict(start=start_ns, end=end_ns, first_ms=(first_ns-start_ns)/1e6,
                 complete_ms=(end_ns-start_ns)/1e6, cpu_ms=round(used*1000),
                 rss=proc.memory_info().rss)
 
 
-def series(host, clients, mode, layout, rnd, events, query, expected, warm):
+def series(host, clients, mode, layout, rnd, events, query, expected, timed):
     with ExitStack() as stack:
         connections = []
         for _ in range(clients):
@@ -159,21 +164,31 @@ def series(host, clients, mode, layout, rnd, events, query, expected, warm):
                 conn.execute("SELECT set_config('lakehouse.parquet_metadata_cache', %s, false)", (mode,))
             connections.append(conn)
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=clients))
-        for turn in range(warm + 2):
-            diagnostic = turn > warm
+        # One cold/warm workload per arm and round. Profiling is a
+        # separate untimed query, never a fourth timing sample.
+        for turn in range(3):
+            diagnostic = turn == 2
+            measure = timed and not diagnostic
             if diagnostic:
                 for conn in connections:
                     conn.execute("SET lakehouse.read_profile=on")
             events.clear()
             barrier = Barrier(clients)
-            jobs = [pool.submit(scan, conn, barrier, query, expected) for conn in connections]
+            jobs = [pool.submit(scan, conn, barrier, query, expected, measure) for conn in connections]
             samples = [job.result() for job in jobs]
-            span = max(s['end'] for s in samples) - min(s['start'] for s in samples)
+            timing = {}
+            if measure:
+                span = max(s["end"] for s in samples) - min(s["start"] for s in samples)
+                timing = dict(wave_ms=span/1e6,
+                              first_ms=max(s["first_ms"] for s in samples),
+                              complete_ms=max(s["complete_ms"] for s in samples),
+                              cpu_ms=sum(s["cpu_ms"] for s in samples),
+                              rss=max(s["rss"] for s in samples))
             stats = [conn.execute("SELECT lakehouse.cache_memory_stats()").fetchone()[0]
                      for conn in connections] if diagnostic else []
             print(json.dumps(dict(layout=layout, mode=mode, clients=clients, round=rnd,
                                   turn=turn, diagnostic=diagnostic, rows=len(expected),
-                                  wave_ms=span/1e6, samples=samples, load=os.getloadavg()[0],
+                                  load=os.getloadavg()[0], **timing,
                                   counts=Counter(k for k, _ in events), probes=events.count(("GET", 1)),
                                   bytes=sum(n for _, n in events),
                                   work=[s.get("parquet_metadata") for s in stats],
@@ -184,11 +199,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("baseline", "candidate", "source"):
         parser.add_argument("--" + arg, type=Path, required=True)
-    parser.add_argument("--rounds", type=int, default=5)
-    parser.add_argument("--warm", type=int, default=3)
+    parser.add_argument("--rounds", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--timed", action="store_true", help="requires an active benchmark reservation")
     args = parser.parse_args()
-    if not __debug__ or args.warm < 1 or args.rounds < 1:
-        parser.error("enable assertions and use positive rounds and warm counts")
+    if not __debug__:
+        parser.error("enable assertions")
     for layout in ("sorted", "overlap", "pressure"):
         with ExitStack() as stack:
             directory = Path(stack.enter_context(TemporaryDirectory()))
@@ -201,11 +216,10 @@ def main():
                                for b in (args.baseline, args.candidate)]
             modes = ["baseline", "off", "shadow", "footer", "full"]
             for clients in (1, 4):
-                for rnd in range(args.rounds):
-                    pos = rnd % len(modes)
-                    for mode in modes[pos:] + modes[:pos]:
+                for rnd in range(args.rounds if args.timed else 1):
+                    for mode in (reversed(modes) if rnd % 2 else modes):
                         series(base if mode == "baseline" else candidate,
-                               clients, mode, layout, rnd, events, query, expected, args.warm)
+                               clients, mode, layout, rnd, events, query, expected, args.timed)
 
 
 if __name__ == "__main__":
