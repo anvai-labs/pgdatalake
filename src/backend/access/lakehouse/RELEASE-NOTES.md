@@ -17,6 +17,13 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Observe reader candidates on PostgreSQL 19 and the fork**
+  ([#803](https://github.com/anvai-labs/pgdatalake/pull/803)).
+  The session setting `lakehouse.reader_shadow` reports eligible scan
+  work and grouped membership cost sensitivity at DEBUG1. The existing
+  join observer covers filtered semi and anti joins. Both default off.
+  [Examples and limitations](README.md#observe-reader-candidates).
+
 - **Upgrade the REST configuration age** ([#802](https://github.com/anvai-labs/pgdatalake/pull/802)).
   Replace `lakehouse.catalog_config_ttl` in milliseconds with
   `lakehouse.catalog_config_max_age` in seconds. Shared preload imports a

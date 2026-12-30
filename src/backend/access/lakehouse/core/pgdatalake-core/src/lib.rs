@@ -70,6 +70,7 @@ mod scan_helpers;
 pub mod scan_work;
 #[cfg(feature = "host-integration")]
 pub mod session;
+pub mod shadow;
 #[cfg(feature = "host-integration")]
 pub mod snapshot_write;
 pub mod staged;

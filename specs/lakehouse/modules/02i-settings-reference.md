@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-27)* The 75 settings the fork defines when it preloads the library
+*(2026-12-30 UTC)* The 76 settings the fork defines when it preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -29,8 +29,8 @@ The packages for 17 and 18 are the reader alone. They lack these 15:
 `telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
 
 **On PostgreSQL 18** the package has 54: `table_max_age`, `nestloop_guard`,
-`join_count_capture`, `join_count_estimates`, `join_count_session` and
-`join_count_shadow` are absent. **On 17** it has 50.
+`join_count_capture`, `join_count_estimates`, `join_count_session`,
+`join_count_shadow` and `reader_shadow` are absent. **On 17** it has 50.
 `cte_pivot`, `cte_predicate_pushdown`,
 `group_estimates` and `grouped_membership` are not defined either.
 `validation_max_age` and `data_validation_max_age` exist on both, and no
@@ -75,7 +75,8 @@ metadata, which is ten minutes at most
 | `join_count_capture` | off | on, off | superuser | Collect join counts during complete serial foreign scans. |
 | `join_count_estimates` | off | on, off | superuser | Size eligible integer joins before grouping using complete frequencies. |
 | `join_count_session` | off | on, off | superuser | Keep a committed join count pair for later transactions in this backend. |
-| `join_count_shadow` | off | on, off | superuser | Log counts at DEBUG1. |
+| `join_count_shadow` | off | on, off | superuser | Observe eligible inner, semi and anti counts at DEBUG1. |
+| `reader_shadow` | off | on, off | superuser | Explicit session only. [Observe Arrow scans and grouped membership costs](../../../src/backend/access/lakehouse/README.md#observe-reader-candidates). |
 | `join_key_pruning` | on | on, off | superuser | Use completed hash build keys or their range to skip files and row groups of an Iceberg probe scan. |
 | `managed_v3_tombstone` | off | on, off | superuser | Permit one local tombstone at a certified managed v3 anchor. |
 | `manifest_validation_concurrency` | 1 | 1 to 8 | user | Maximum simultaneous retained manifest checks per interruptible auto_prefix scan. |

@@ -9,6 +9,27 @@ remain open. This brief changes no defaults, SQL, ABI or release gate.
 [gate]: ../12-roadmap.md#the-bounded-performance-gate
 [design]: ../16-release-reassessment-and-scale.md
 
+## Serial observer
+
+**2026-12-30 UTC.** The owner reopened the shadow experiment only.
+The [shared PostgreSQL adapter](../../../src/backend/access/lakehouse/fdw_shadow.c)
+recognizes a direct serial foreign scan with an integer literal equality
+and one other integer output, optionally consumed by a plain scalar
+aggregate. Resolve the aggregate argument through the scan target list.
+Accept built-in count of that value and sum, optionally with count of
+all rows. Require exact type mapping. Decline grouped, distinct, ordered
+and filtered aggregates, expressions, parallel scans and provider batches.
+
+Observe live Arrow positions after reader filtering and deletes, before
+building PostgreSQL slots. Accumulate counts and a checked signed 64-bit
+sum. A zero non-NULL count indicates SQL NULL for sum. A bigint sum
+outside the accumulator range invalidates the observation and PostgreSQL
+still computes its numeric result. A stopped cursor cannot produce a
+complete report. The [scan checks](06l-scan-controls.md#observing-selected-rows)
+apply. Log counts and geometry only. The normal executor builds all its
+slots and returns the result. The proposed upper path and its performance
+gate below remain open.
+
 ## Evidence before code
 
 Follow [spec 16][design]. Profile the inputs of the pinned q1 and q3

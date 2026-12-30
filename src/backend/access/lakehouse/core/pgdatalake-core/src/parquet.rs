@@ -4838,6 +4838,14 @@ impl ParquetRows {
         }
     }
 
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn observed_projection(&self) -> Option<(&RecordBatch, &[usize])> {
+        Some((
+            self.current.as_ref()?,
+            self.column_indices.get(..self.projection_len)?,
+        ))
+    }
+
     fn current_view(&mut self, live_idx: Vec<u32>) -> Result<BatchView, StorageError> {
         let batch = self.current.as_ref().expect("just set");
         // Conditions and deletes ran on the Arrow batch. Convert what is left.

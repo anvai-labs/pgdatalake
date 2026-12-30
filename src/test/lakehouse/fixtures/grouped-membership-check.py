@@ -97,6 +97,17 @@ def check(sql, endpoint, ddl, calls):
     expect(membership("hot_key"), True, settings)
     expect(membership("hot_key"), True, dynamic)
     expect(membership(), True, settings)
+    if int(sql("SHOW server_version_num")) >= 190000:
+        for budget, spills in [("64kB", True), ("128MB", False)]:
+            messages = []
+            start = len(calls)
+            arm = settings + f"SET client_min_messages=debug1; SET work_mem='{budget}'; "
+            baseline_plan = expect(membership(), True, arm)
+            shadow = sql(arm + "SET lakehouse.reader_shadow=on; "
+                         "EXPLAIN (COSTS OFF, VERBOSE) " + membership(), messages=messages)
+            assert shadow == baseline_plan and len(calls) == start
+            log = [m for m in messages if "CTE spill shadow" in m]
+            assert len(log) == 1 and ("extra_cost=0.00/0.00" not in log[0]) == spills, log
     expect(membership("serial_id"), False, settings)
     expect(membership(value="fixed_id"), False, settings)
     expect(membership(), False, settings + "SET enable_sort=off; ")

@@ -53,7 +53,7 @@ static const struct config_enum_entry membership_options[] = {
  * Common scan costs cancel. Core still selects the physical paths.
  */
 static Cost
-cte_work_cost(const LakehouseCteWork *work, int width, int readers)
+cte_work_cost(const LakehouseCteWork *work, int width, int readers, Cost *reread)
 {
 	Path		spool = {0};
 	Cost		cost = work->producer_cost;
@@ -78,6 +78,19 @@ cte_work_cost(const LakehouseCteWork *work, int width, int readers)
 #else
 	cost_material(&spool, 0, 0, cost, work->output_rows, width);
 #endif
+
+	/*
+	 * Sensitivity only. cost_material charges one spill pass. What if every
+	 * additional reader pays for a complete sequential reread? Use core's own
+	 * relation size convention and the current work_mem.
+	 */
+	if (reread)
+	{
+		double		bytes = work->output_rows * (MAXALIGN(width) + MAXALIGN(SizeofHeapTupleHeader));
+
+		*reread = bytes > work_mem * 1024.0 ?
+			Max(0, readers - 1) * ceil(bytes / BLCKSZ) * seq_page_cost : 0;
+	}
 	return spool.total_cost + readers * cpu_tuple_cost * work->output_rows;
 }
 
@@ -85,10 +98,16 @@ bool
 lakehouse_prefer_cte(const LakehouseCteWork *original, const LakehouseCteWork *candidate,
 					 int width, int readers)
 {
-	Cost		base = cte_work_cost(original, width, readers);
-	Cost		alt = cte_work_cost(candidate, width, readers);
+	bool		observe = lakehouse_reader_shadow_active();
+	Cost		base_io = 0;
+	Cost		alt_io = 0;
+	Cost		base = cte_work_cost(original, width, readers, observe ? &base_io : NULL);
+	Cost		alt = cte_work_cost(candidate, width, readers, observe ? &alt_io : NULL);
 	bool		prefer = isfinite(base) && isfinite(alt) && alt < base;
 
+	if (observe && isfinite(base + base_io) && isfinite(alt + alt_io))
+		elog(DEBUG1, "CTE spill shadow readers=%d extra_cost=%.2f/%.2f choice=%s",
+			 readers, base_io, alt_io, alt + alt_io < base + base_io ? "alternative" : "original");
 	elog(DEBUG1, "lakehouse: CTE producer rows %.0f vs %.0f, costs %.2f vs %.2f, using %s",
 		 original->output_rows, candidate->output_rows, base, alt,
 		 prefer ? "alternative" : "original");

@@ -512,6 +512,37 @@ complete network accounting and tariffs are unavailable.
 [counts]: ../08-maintenance.md#43-join-counts
 [probe]: ../../../src/test/lakehouse/fixtures/fdw-distinct-check.py
 
+### Membership observation
+
+**2026-12-30 UTC · Gate 2 extension.** For two filtered three-column
+refreshes, allow a pulled-up semi or anti join with the preserved and
+inner inputs each equal to a single base relation. Check the full join
+relation set including the anti join's own identifier. Keep both strict
+key comparisons and both selectors mandatory. Reorient by the preserved
+input before [exact verification](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/overlap.rs).
+Report the distinct intersection and matching left rows. Duplicate
+right keys contribute to inner multiplicity only. Subtract matching
+left rows from all selected left rows for anti membership. Keep
+selectors of NULL keys at the unused end of the same bounded array.
+NULL selectors never match. Candidate exhaustion still causes refusal.
+
+On the [fixture][probe], 16,384 rows pass the left selector. Two
+distinct pairs match five left rows. `EXISTS` returns 5 and
+`NOT EXISTS` returns 16,379 including NULL keys. Check both refresh
+orders, unchanged plan JSON and equal request counts. The explicit
+refresh itself reads data. No planner reads are added. This does
+not estimate a multiway or correlated inequality query.
+
+The separate `reader_shadow` setting also compares existing eligible
+grouped membership producers at the host's costing call. For each
+spool over `work_mem`, charge one sequential read of its estimated
+pages per additional reference. Use the core tuple size convention
+and `seq_page_cost`. Record the hypothetical ranking at DEBUG1.
+[The fixture](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+checks a positive surcharge at 64 KiB and zero at 128 MiB. This is a
+sensitivity test. Actual spill, partial reads and latency are unmeasured.
+The original cost comparison remains authoritative.
+
 ### Gate 1 exit
 
 **2026-12-27 · Owner decision fulfilled.** Close gate 1 after

@@ -116,6 +116,9 @@ typedef struct LakehouseExecState
 	 */
 	char	   *plan_json;
 	LakehouseRowBuilder row;
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+	struct LakehouseReaderShadow *shadow;
+#endif
 
 	/*
 	 * The next live row of the source's batch. Datums are built directly from
@@ -154,6 +157,11 @@ extern uint64 lakehouse_capture_generation(void);
 extern void lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint64 before);
 extern void lakehouse_capture_batch(LakehouseExecState *state);
 extern void lakehouse_capture_end(LakehouseExecState *state);
+extern bool lakehouse_reader_shadow_active(void);
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+extern void lakehouse_shadow_begin(ForeignScanState *node, LakehouseExecState *state);
+extern void lakehouse_shadow_batch(LakehouseExecState *state, bool eof);
+#endif
 extern void lakehouse_join_counts_init(void);
 extern LakehouseJoinCounts *lakehouse_counts_start(Relation rel, int ncols);
 extern bool lakehouse_counts_bind(LakehouseJoinCounts *counts, ScanSession *session, Form_pg_attribute key, Form_pg_attribute filter, Form_pg_attribute selector);
