@@ -800,6 +800,10 @@ preference change or 08d qualification.
 check slot reuse and independent validity offsets. No change
 to host admission, 06l facts, preferences or 08d gates.
 
+**2026-12-30 · Cancellation.** [Finite work][hold06o] checks
+worker and range release while a text slice survives. Host
+scheduling, 06l evidence, preferences and 08d gates are unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

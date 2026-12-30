@@ -396,6 +396,15 @@ pub(super) fn assert_ranges_returned(ranges: &RangeAdmission, slots: usize) {
     );
 }
 
+fn retained(plan: &PublishedReadPlan) -> (usize, usize) {
+    let idle = mint(plan, 1)
+        .remove(0)
+        .open(ReadCancellation::default())
+        .unwrap();
+    let output = idle.stats();
+    (output.retained_batches, output.retained_bytes)
+}
+
 /// Nothing of a stage is left: workers, retained output or range permits.
 /// This changes the statistics of `ranges`, so read those first.
 fn assert_all_returned(
@@ -407,9 +416,7 @@ fn assert_all_returned(
 ) {
     // The adapter promises the credits with the result. Only the worker may
     // still be on its way back.
-    let idle = mint(plan, 1).remove(0).open(ReadCancellation::default());
-    let output = idle.unwrap().stats();
-    assert_eq!((output.retained_batches, output.retained_bytes), (0, 0));
+    assert_eq!(retained(plan), (0, 0));
     assert_ranges_returned(ranges, slots);
     until("the workers are idle", || host.workers.available() == width);
 }
@@ -636,11 +643,12 @@ fn a_stage_cancelled_before_it_starts_sends_nothing() {
 }
 
 /// Tile 0 has been read and tile 1 waits for an answer that does not come.
-/// The host cancels the stage or drops it.
+/// The host cancels the stage or drops it, with and without a retained
+/// text slice from the first worker.
 #[test]
 fn a_stage_stopped_during_a_request_ends_without_the_answer() {
     let origin = table();
-    for dropped in [false, true] {
+    for (dropped, retain) in [(false, false), (true, false), (false, true), (true, true)] {
         let meter = S3RequestMeter::default();
         let ranges = RangeAdmission::new(8, 1 << 20).unwrap();
         let plan = prepare(&origin, &meter, FILES, BYTE_BUDGET).with_range_admission(&ranges);
@@ -662,17 +670,22 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
             }
             let batches = read(tile, token)?;
             read_first.wait(2);
-            send.lock().unwrap().send(batches.len()).unwrap();
+            let slice = retain.then(|| batches[0].record_batch().column(2).slice(1, 1));
+            send.lock().unwrap().send((batches.len(), slice)).unwrap();
             until_cancelled(token);
             Ok(batches)
         });
         let mut stage = Box::pin(stage);
         dispatch(stage.as_mut());
-        assert_eq!(parked.recv_timeout(LIMIT).unwrap(), 1);
+        let (count, slice) = parked.recv_timeout(LIMIT).unwrap();
+        assert_eq!(count, 1);
         let release = held.recv_timeout(LIMIT).unwrap();
         let sent = origin.mark();
         let unanswered = meter.snapshot().range_get.unknown;
         let active = ranges.stats().active_requests;
+        let charged = retained(&plan);
+        assert_eq!(charged.0, 1);
+        assert!(charged.1 > 0);
         if dropped {
             drop(stage);
             assert!(token.is_cancelled());
@@ -686,6 +699,16 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
             ));
         }
         assert_eq!(active, 1);
+        if let Some(slice) = slice {
+            // Both workers and all range permits are available before the
+            // reply, but even a single string keeps the whole batch charged.
+            until("the workers are idle", || host.workers.available() == 2);
+            assert_ranges_returned(&ranges, 8);
+            assert_eq!(retained(&plan), charged);
+            let labels = slice.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(labels.iter().collect::<Vec<_>>(), [Some("0:3")]);
+            drop(slice);
+        }
         assert_all_returned(&host, 2, &plan, &ranges, 8);
         let attempts = meter.snapshot().range_get;
         assert_eq!(attempts.unknown, unanswered + 1);

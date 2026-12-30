@@ -1324,6 +1324,14 @@ range credits have returned. The slice must still read as 12 and
 keep the whole batch charged until its release on the other thread.
 A fresh attempt checks both generations and returns all five keys.
 
+**2026-12-30 · Finite stage cancellation.** Stop a two-worker stage
+while the second tile waits for a range reply. Cancel the stage or
+drop it, both with and without a one-value text slice from the first
+tile. Before the reply require both workers and all range permits
+back. The surviving label `0:3` must retain the original batch's
+whole charge. Require full refund on release, then retry the plan
+and check its rows. This exercises the Rust test host only.
+
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.
 

@@ -222,6 +222,12 @@ count mismatch on either list. Valid v1 bytes are unchanged.
 keep one grant through the last bitmap reference. The pinned Rust
 tests check slot reuse on both transfer and detached copy.
 
+2026-12-30 UTC · [Finite stages][ftile06p] return workers
+and range permits on cancellation while a retained text slice
+keeps its batch charged in the Rust fixture.
+
+[ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
+
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
 tile prefixes before reading more boundaries. Local helpers share a
 selected schema within one admission and reserve [scoped ID scratch](modules/06m-scan-helpers.md#fund-scoped-field-id-lookups)
