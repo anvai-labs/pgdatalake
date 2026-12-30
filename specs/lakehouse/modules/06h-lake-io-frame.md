@@ -1351,6 +1351,20 @@ back. The surviving label `0:3` must retain the original batch's
 whole charge. Require full refund on release, then retry the plan
 and check its rows. This exercises the Rust test host only.
 
+**2026-12-30 · A grant changes during a range read.** Retain a
+slice of the first file and hold a conditional range reply on the
+second. On direct and REST bindings revoke access or advance its
+generation before releasing the reply. The delivery check sees both
+batch slots charged. Require `PermissionDenied` or `BindingChanged`
+respectively. Release stream and range capacity and discard the
+pending batch. Keep the first slice readable and charged until drop.
+
+Restore access and pull again. Require the same refusal with no
+new grant check, request or completion observation. A fresh attempt
+must return all five keys. This tests delivery after the reply.
+It does not require transport to interrupt a pending request on
+grant loss.
+
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.
 

@@ -249,6 +249,10 @@ partition IDs. The host keeps its dispatch order.
 skips order entries before the first repeated column. Planning
 scratch remains outside the buffer grant.
 
+2026-12-30 UTC · [Delivery checks][ftile06p] reject a pending batch
+after grant loss on direct and REST reads. An earlier slice
+keeps its charge. This covers the Rust test host.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

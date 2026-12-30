@@ -354,6 +354,102 @@ fn verified_revocation_after_partial_delivery_releases_only_the_stream_slot() {
     }
 }
 
+// Grant changes during a pull take effect before delivery. The second
+// batch is already funded when the worker rechecks the grant.
+#[test]
+fn a_grant_lost_during_a_range_discards_only_the_pending_batch() {
+    use crate::published_reader::RangeAdmission;
+    use crate::read_task_tests::embedded_cache::finite_tiles::assert_ranges_returned;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for rest in [false, true] {
+        for changed in [false, true] {
+            let mut f = verified_fixture(rest, 1 << 20);
+            f.max_outstanding_batches = 2;
+            let ranges = RangeAdmission::new(2, 1 << 20).unwrap();
+            let pool = f.admission.take().unwrap().with_range_admission(&ranges);
+            f.admission = Some(pool.clone());
+            let meter = S3RequestMeter::default();
+            let lost = AtomicBool::new(false);
+            let denied_at = std::cell::Cell::new(None);
+            let authorize = || {
+                assert_eq!(denied_at.get(), None, "rechecked a refused stream");
+                if !lost.load(Ordering::Acquire) {
+                    return grant(true);
+                }
+                assert_eq!(pool.retained_batches(), 2);
+                denied_at.set(Some(f.origin.mark()));
+                if changed {
+                    Ok(RunAccess::Direct {
+                        generation: f.generation + 1,
+                    })
+                } else {
+                    grant(false)
+                }
+            };
+
+            let start = f.origin.mark();
+            f.with_stream(f.key, &f.token, &meter, authorize, |stream| {
+                let first = stream.next_batch()?.unwrap();
+                let slice = first.record_batch().column(0).slice(1, 1);
+                let bytes = pool.retained_bytes();
+                assert!(bytes > 0);
+                drop(first);
+
+                let mut refuse = || {
+                    let refusal = stream.next_batch().unwrap_err();
+                    assert!(matches!(
+                        (changed, refusal),
+                        (true, VisibleReadError::BindingChanged(_))
+                            | (false, VisibleReadError::PermissionDenied(_))
+                    ));
+                    assert!(stream.completed_observation().is_none());
+                };
+                let (hold, held) = mpsc::channel();
+                f.origin.script(SECOND_PATH, Answer::Hold(hold));
+                std::thread::scope(|scope| {
+                    let (lost, pool, ranges, meter) = (&lost, &pool, &ranges, &meter);
+                    scope.spawn(move || {
+                        let release = held.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert_eq!(pool.active_streams(), 1);
+                        assert_eq!((pool.retained_batches(), pool.retained_bytes()), (1, bytes));
+                        assert!(ranges.stats().active_bytes > 0);
+                        assert!(meter.snapshot().range_get.in_flight > 0);
+                        lost.store(true, Ordering::Release);
+                        release.send(()).unwrap();
+                    });
+                    refuse();
+                });
+                assert_eq!(pool.active_streams(), 0);
+                assert_ranges_returned(&ranges, 2);
+                let stopped = meter.snapshot();
+                assert_eq!(stopped.range_get.in_flight, 0);
+                // Restoring access must not revive this attempt.
+                lost.store(false, Ordering::Release);
+                refuse();
+                assert_eq!(denied_at.get(), Some(f.origin.mark()));
+                assert_eq!(meter.snapshot(), stopped);
+                assert_eq!((pool.retained_batches(), pool.retained_bytes()), (1, bytes));
+                let keys = slice.as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(keys.iter().collect::<Vec<_>>(), [Some(12)]);
+                drop(slice);
+                assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+                Ok(())
+            })
+            .unwrap();
+            let calls = f.origin.since(start);
+            assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
+            let held = calls.iter().find(|r| r.path == SECOND_PATH).unwrap();
+            assert_eq!(held.method, Method::Get);
+            assert_eq!(held.status, 206);
+            assert!(held.if_match.is_some());
+            assert!(matches!(held.byte_range, Some((a, Some(b))) if a < b));
+            f.check(true);
+            assert_ranges_returned(&ranges, 2);
+        }
+    }
+}
+
 // Starve the range cache (even one indexed block needs more than 1 KiB).
 // The caller must still get conditional reads and a private cancellation
 // token. A retry must not resume from the abandoned stream's second file.

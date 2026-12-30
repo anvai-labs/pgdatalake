@@ -828,6 +828,11 @@ unchanged.
 order indices only from the first repeated column. Buffer funding,
 06l evidence, preferences and 08d gates stay unchanged.
 
+**2026-12-30 · Grant loss.** The [recorded Rust tests][hold06o]
+revoke access or change its generation during a held range.
+A refused batch cannot escape. Keep host authority, 06l facts,
+preferences and 08d gates unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
