@@ -48,9 +48,10 @@ The workflow keeps each major's directory and the two notices files with its run
 
 ### Build provenance
 
-With `attest` set on a manual run, the workflow signs a provenance
+With `attest` set on a manual run, and on the push of a version tag
+(see [Releases](#releases)), the workflow signs a provenance
 attestation for each major's three files and verifies it. Both sets
-of jobs require `workflow_dispatch` and the input. Only the
+of jobs require one of the two. Only the
 `attest (pg<major>)` jobs hold signing permissions. The
 `verify-attestations (pg<major>)` jobs can read attestations.
 This guard prevents accidental signing on pull requests. Someone
@@ -90,7 +91,7 @@ gh attestation verify anvai-lake-fdw-<label>-pg<major>-debian13-amd64.tar.gz \
 
 What it does not say:
 
-- Nothing about the container image: no image is pushed or attested.
+- Nothing about the container image: no image is attested, and none has been pushed.
 - Nothing about what is inside the files beyond their digests. There is no SBOM; the two notices files below are what the build collects.
 - Not that the build is reproducible, and not that the sources were reviewed: it names the commit, and the job that signs downloads the files a previous job of the same run built.
 - Not that a release exists. The files are still a run artifact that expires after seven days, so an attestation outlives the file it names until a release keeps the files.
@@ -101,6 +102,28 @@ Nothing is published yet: no release, no image in a registry. The module links i
 - `lakehouse-rust-library-notices.html` is the Rust toolchain's own notices of the standard library, which the module also links, copied as the toolchain ships it. It is not checked against what the toolchain builds into the library: for toolchain 1.100.0 it does not name the `addr2line` and `object` crates, which are built in and are in neither file.
 
 These files are what the build can collect; they are not a legal review, and no one has yet judged them sufficient for redistribution. They do not cover PostgreSQL or the base image's own packages, whose notices are those the base image carries. Generating them reads the whole locked dependency set, so the build fetches a few crates it does not compile and needs the network for that.
+
+### Releases
+
+No release has been made and no image has been pushed; this is what the workflow does when one is.
+
+The push of a tag `v*` (for example `v0.1.0`, or `v0.1.0-rc.1` for a pre-release) runs the same jobs at the tag: build, quickstart and `verify` for 17, 18 and 19, then the signatures of [Build provenance](#build-provenance) for the tag's ref, and their check. The job `release-draft` then creates a **draft** release for the tag. A draft is not public until someone with write access publishes it. A tag with a hyphen is marked a pre-release. The draft holds, with `<tag>` as the label:
+
+| File | Content |
+|---|---|
+| `anvai-lake-fdw-<tag>-pg<major>-debian13-amd64.tar.gz` | The tarball of each major. |
+| `anvai-lake-fdw-<tag>-pg<major>.SHA256SUMS` | That major's `SHA256SUMS`, unchanged but for its name, so the signature made for it fits. It names the tarball and the source archive: `sha256sum -c anvai-lake-fdw-<tag>-pg<major>.SHA256SUMS` beside both. |
+| `anvai-lake-fdw-<tag>-source.zip` | The source archive, once. The job refuses to go on when the three majors' copies differ. |
+
+The draft's text is a placeholder to replace before publishing. The signatures and their public log entries exist as soon as the tag's run signs, whether or not the draft is ever published. To check a file of a release, use the command above with `--source-ref refs/tags/<tag>` and the tag in `--cert-identity`.
+
+The image is pushed only by a manual run on the tag with the input `push_image`:
+
+```sh
+gh workflow run stock-package.yml -R anvai-labs/pgdatalake --ref <tag> -f push_image=true
+```
+
+That run builds, runs the quickstart and verifies the package as every run does, then builds the image of each major again from the same checkout and pushes `ghcr.io/anvai-labs/anvai-lake:<version>-pg<major>`, where `<version>` is the tag without its `v`. It is the same recipe as the image the quickstart ran, not the same bytes. No other tag is pushed: there is no `latest` and no tag that moves. A tag the registry already has is refused. On a ref that is not a tag `v*` the input does nothing. The image is not signed. A package the registry has not seen before starts private there; making it public is a setting of the package, changed by hand once.
 
 ## Managed tables on PostgreSQL 19
 

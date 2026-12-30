@@ -19,8 +19,21 @@
 # workflow, the ref and the commit, cannot be removed; the stored copy can be
 # deleted from the repository's list of attestations, and "gh attestation
 # verify --repo" then no longer finds it. It never happens on a pull request:
-# both jobs require the event to be workflow_dispatch, and the signing job
-# alone holds the permissions that sign.
+# both jobs require a manual run with the input or the push of a version
+# tag, and the signing job alone holds the permissions that sign.
+#
+# The push of a tag v* is a release build: the same jobs run at the tag, the
+# three files of each major are signed and verified for the tag's ref, and
+# the job release-draft then creates a DRAFT release for the tag with each
+# major's tarball, each major's checksums file under a name of its own, and
+# the source archive. A draft is not public: someone with write access
+# publishes it, or deletes it. The signatures are public at once, as above.
+#
+# A manual run on a tag v* with the input "push_image" set builds the image
+# of each major at that tag and pushes it to ghcr.io/anvai-labs/anvai-lake
+# as <version>-pg<major>, where <version> is the tag without its "v". It
+# pushes no other tag, and refuses a tag the registry already holds. On any
+# other ref the input does nothing. A pushed image cannot be made unseen.
 name: stock-package
 
 on:
@@ -42,12 +55,22 @@ on:
           be removed.
         type: boolean
         default: false
+      push_image:
+        description: >-
+          On a tag v*: build the image of each major at that tag and push it
+          to ghcr.io/anvai-labs/anvai-lake as <version>-pg<major>. Public and
+          not reversible.
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
 
-# A newer run for the same ref cancels an older one, except a manual run that
-# signs: it has a group of its own, so no other run cancels it between one
-# major's signature and the next, and it cancels none.
+# A newer run for the same ref cancels an older one, except a run that
+# signs or publishes (a tag's run, or a manual run with an input set): it has
+# a group of its own, so no other run cancels it between one major's
+# signature and the next, and it cancels none.
 concurrency:
-  group: stock-package-${{ github.event_name == 'workflow_dispatch' && inputs.attest == true && github.run_id || github.ref }}
+  group: stock-package-${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.attest == true || inputs.push_image == true))) && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -214,10 +237,10 @@ jobs:
               && [ "${{ needs.verify-artifacts.result }}" = success ] \
               || { echo "FAIL: majors ${{ needs.majors.result }}, quickstart-major ${{ needs.quickstart-major.result }}, verify-artifacts ${{ needs.verify-artifacts.result }}" >&2; exit 1; }
 
-  # Build provenance, on a manual run that asks for it and never on a pull
-  # request. The subjects are the three files verify-artifacts has just
-  # checked: the tarball, the source archive and SHA256SUMS of one major. The
-  # attestation says that this workflow, at this commit and ref, on a GitHub
+  # Build provenance, on a manual run that asks for it and on the push of a
+  # version tag, and never on a pull request. The subjects are the three
+  # files verify-artifacts has just checked: the tarball, the source archive
+  # and SHA256SUMS of one major. The attestation says that this workflow, at this commit and ref, on a GitHub
   # runner, produced files with these digests. It is signed with a
   # certificate issued for this run and stored with the repository; for a
   # public repository the signature also goes to a public transparency log.
@@ -230,7 +253,7 @@ jobs:
   attest:
     name: attest (pg${{ matrix.major }})
     needs: [majors, verify-artifacts]
-    if: github.event_name == 'workflow_dispatch' && inputs.attest == true
+    if: (github.event_name == 'workflow_dispatch' && inputs.attest == true) || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -295,7 +318,7 @@ jobs:
   verify-attestations:
     name: verify-attestations (pg${{ matrix.major }})
     needs: [majors, attest]
-    if: github.event_name == 'workflow_dispatch' && inputs.attest == true
+    if: (github.event_name == 'workflow_dispatch' && inputs.attest == true) || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -417,3 +440,167 @@ jobs:
           printf '%s\n' "$out" | grep -q 'verifying with issuer' \
               || { echo "FAIL: refused, but not with gh's text for an attestation that does not meet the signer and digest asked for" >&2; exit 1; }
           echo "refused; gh's text is the one expected for an attestation that does not meet the signer and digest asked for"
+
+  # The draft release of a version tag. It runs on the push of a tag v* alone,
+  # after every major's files were verified and their signatures checked. It
+  # builds nothing, checks out nothing and runs no file of the repository or
+  # of an artifact: it downloads the run's own artifacts, checks them once
+  # more and hands them to the release. Each major's SHA256SUMS goes in under
+  # a name of its own, unchanged, so the signature made for it still fits;
+  # the source archive, which every major's checksums name, must be the same
+  # file in all of them and goes in once. The release is created as a draft
+  # for the tag that started the run, which must exist; a tag with a hyphen
+  # is marked a pre-release. Its text is a placeholder to be replaced before
+  # publishing.
+  # scripts/test_stock_package_workflow.py holds a copy of this job and of
+  # the next: change a job and its copy together.
+  release-draft:
+    needs: [majors, verify-artifacts, verify-attestations]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MAJORS: ${{ needs.majors.outputs.list }}
+    steps:
+      - name: Download the package files of every major
+        # actions/download-artifact v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: stock-package-pg*
+          path: ${{ runner.temp }}/packages
+
+      - name: Gather the release files
+        run: |
+          case "$GITHUB_REF_NAME" in
+              v[0-9]*) ;;
+              *) echo "FAIL: the tag $GITHUB_REF_NAME does not begin with v and a digit" >&2; exit 1 ;;
+          esac
+          case "$GITHUB_REF_NAME" in
+              */*) echo "FAIL: the tag $GITHUB_REF_NAME has a slash" >&2; exit 1 ;;
+          esac
+          majors=$(printf '%s' "$MAJORS" | tr -d '[] "' | tr ',' ' ') || exit 1
+          [ -n "$majors" ] || { echo "FAIL: no major is named" >&2; exit 1; }
+          cd "$RUNNER_TEMP/packages" || exit 1
+          for m in $majors; do echo "stock-package-pg$m"; done | sort > "$RUNNER_TEMP/expected" || exit 1
+          ls -A | sort > "$RUNNER_TEMP/present" || exit 1
+          cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/present" \
+              || { echo "FAIL: the artifacts are not exactly one for each major" >&2; exit 1; }
+          mkdir "$RUNNER_TEMP/release" || exit 1
+          source="anvai-lake-fdw-$GITHUB_REF_NAME-source.zip"
+          for m in $majors; do
+              d="stock-package-pg$m/dist"
+              [ "$(ls -A "$d" | grep -c .)" = 3 ] \
+                  || { echo "FAIL: pg$m: expected a tarball, a source archive and SHA256SUMS" >&2; exit 1; }
+              tarball=$(cd "$d" && ls anvai-lake-fdw-"$GITHUB_REF_NAME"-pg"$m"-*.tar.gz) \
+                  || { echo "FAIL: pg$m: no tarball carries the tag and the major in its name" >&2; exit 1; }
+              [ "$(printf '%s\n' "$tarball" | grep -c .)" = 1 ] \
+                  || { echo "FAIL: pg$m: more than one tarball" >&2; exit 1; }
+              [ -f "$d/$source" ] || { echo "FAIL: pg$m: $source is missing" >&2; exit 1; }
+              (cd "$d" && sha256sum -c --strict SHA256SUMS) || exit 1
+              cp "$d/$tarball" "$RUNNER_TEMP/release/$tarball" || exit 1
+              if [ -e "$RUNNER_TEMP/release/$source" ]; then
+                  cmp "$d/$source" "$RUNNER_TEMP/release/$source" \
+                      || { echo "FAIL: pg$m: the source archive differs from another major's" >&2; exit 1; }
+              else
+                  cp "$d/$source" "$RUNNER_TEMP/release/$source" || exit 1
+              fi
+              cp "$d/SHA256SUMS" "$RUNNER_TEMP/release/anvai-lake-fdw-$GITHUB_REF_NAME-pg$m.SHA256SUMS" || exit 1
+          done
+          # each checksums file, under its new name, still fits the files beside it
+          cd "$RUNNER_TEMP/release" || exit 1
+          for sums in anvai-lake-fdw-*.SHA256SUMS; do
+              sha256sum -c --strict "$sums" || exit 1
+          done
+          ls -l
+          sha256sum ./*
+
+      - name: Create the draft release for the tag
+        run: |
+          cd "$RUNNER_TEMP/release" || exit 1
+          {
+              echo "Draft made by the package workflow for the tag $GITHUB_REF_NAME, at commit $GITHUB_SHA"
+              echo "(run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+              echo
+              echo "Replace this text before publishing. The notes for operators are"
+              echo "src/backend/access/lakehouse/RELEASE-NOTES.md at the tag; how to check a"
+              echo "file is in src/backend/access/lakehouse/stock/README.md."
+          } > "$RUNNER_TEMP/notes.md" || exit 1
+          set -- --draft --verify-tag
+          case "$GITHUB_REF_NAME" in
+              *-*) set -- "$@" --prerelease ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$@" \
+              --title "Anvai Lake $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" ./* \
+              || { echo "FAIL: the draft release could not be created" >&2; exit 1; }
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+              --jq '"draft=\(.isDraft) assets=\(.assets | length)"'
+
+  # The image of each major, pushed on a manual run on a tag v* with the
+  # input "push_image" set, and on nothing else. The same run has built the
+  # image of that commit with compose, run the quickstart on it and verified
+  # the package; this job builds the image again from the same checkout with
+  # the same Dockerfile and base image, so it is the same recipe and not the
+  # same bytes. It pushes one tag, <version>-pg<major>, and refuses when the
+  # registry already answers for that tag. The job holds the permission to
+  # write packages; the token is given to the login step alone, after the
+  # build, and the checkout keeps no credentials.
+  image:
+    name: image (pg${{ matrix.major }})
+    needs: [majors, verify-artifacts]
+    if: github.event_name == 'workflow_dispatch' && inputs.push_image == true && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        major: ${{ fromJSON(needs.majors.outputs.list) }}
+    env:
+      MAJOR: ${{ matrix.major }}
+      IMAGE: ghcr.io/anvai-labs/anvai-lake
+    steps:
+      - name: Check out the tag
+        # actions/checkout v4.3.0
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        with:
+          persist-credentials: false
+
+      - name: Build the image of this major
+        run: |
+          case "$GITHUB_REF_NAME" in
+              v[0-9]*) ;;
+              *) echo "FAIL: the tag $GITHUB_REF_NAME does not begin with v and a digit" >&2; exit 1 ;;
+          esac
+          case "$GITHUB_REF_NAME" in
+              */*) echo "FAIL: the tag $GITHUB_REF_NAME has a slash" >&2; exit 1 ;;
+          esac
+          selected=$(sh scripts/stock_package.sh compose-env "$MAJOR") || exit 1
+          base=$(printf '%s\n' "$selected" | sed -n 's/^PG_IMAGE=//p') || exit 1
+          [ -n "$base" ] || { echo "FAIL: no base image for PostgreSQL $MAJOR" >&2; exit 1; }
+          name="$IMAGE:${GITHUB_REF_NAME#v}-pg$MAJOR"
+          docker build -f src/backend/access/lakehouse/stock/docker/Dockerfile \
+              --build-arg "PG_IMAGE=$base" -t "$name" . || exit 1
+          built=$(docker run --rm --entrypoint sh "$name" -c 'echo "$PG_MAJOR"') || exit 1
+          [ "$built" = "$MAJOR" ] || { echo "FAIL: the image is PostgreSQL '$built', expected $MAJOR" >&2; exit 1; }
+          echo "$name" > "$RUNNER_TEMP/image-name" || exit 1
+
+      - name: Log in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin || exit 1
+
+      - name: Push the one tag, unless the registry already has it
+        run: |
+          name=$(cat "$RUNNER_TEMP/image-name") || exit 1
+          if docker manifest inspect "$name" >/dev/null 2>&1; then
+              echo "FAIL: $name is already in the registry" >&2; exit 1
+          fi
+          docker push "$name" || exit 1
+          docker image inspect --format '{{index .RepoDigests 0}}' "$name" || exit 1
+          docker logout ghcr.io
