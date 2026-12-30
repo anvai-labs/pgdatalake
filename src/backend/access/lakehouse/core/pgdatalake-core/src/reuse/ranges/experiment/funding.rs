@@ -25,12 +25,10 @@ pub struct Receipt {
 impl Drop for Receipt {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap();
-        assert!(
-            state
-                .ledger
-                .acknowledge_release(EPOCH, Holder::Owner, self.id)
-                .unwrap()
-        );
+        assert!(state
+            .ledger
+            .acknowledge_release(EPOCH, Holder::Owner, self.id)
+            .unwrap());
         assert!(state.live.remove(&self.id).is_some());
     }
 }

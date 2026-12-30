@@ -59,6 +59,16 @@ The [binding tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/s
 change synthetic evidence one component at a time. They cannot
 authenticate a deployment. No production caller can select these tests.
 
+The [isolated owner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/mod.rs)
+uses the Reader's gap iterator with separate file, extent and body
+receipts. [Event traces](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/traces.rs)
+compare every nonempty interval in two small files and sorted charges
+against the flat oracle. A three-gap fill over two islands needs six
+new receipts. Walk the record limit through every refusal and exact
+fit. Also constrain physical slots after logical funding. During
+replacement, model spill as a held copy and require a new file
+reservation on retry. There is no disk write, backend or IPC here.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
