@@ -152,13 +152,13 @@ impl ManagedReadObservation {
                 if read.enable_full_schema_projection() {
                     match scope {
                         V2PredicateScope::Guarded => {
-                            read = read.with_guarded_row_groups(Some(filter));
+                            read = read.with_guarded_row_groups(Some(filter))?;
                         }
                         V2PredicateScope::BaseOnly => read.restrict_coverage(
                             filter,
                             &crate::storage::ReadCancellation::default(),
                         )?,
-                        V2PredicateScope::Mixed => read.add_task_predicate(filter),
+                        V2PredicateScope::Mixed => read.add_task_predicate(filter)?,
                     }
                     applied = true;
                 }

@@ -1164,6 +1164,11 @@ Both are version 1 test inputs. They advertise no runtime capability.
   bytes without increasing the peak. Drop retention and retry that
   request while keeping execution credit. Output peaks at 41 bytes.
   Release everything and require full capacity again.
+- Repeat F5 with another thread holding the last reference to the
+  11-byte output credit. Refuse 11 more execution bytes with both
+  other charges intact. After that thread releases the output, refuse
+  12 execution bytes, accept 11 and recover all 60 after final drop.
+  Check the three balances, output slots and peak in both Rust profiles.
 - For F6, use the same pinned table and projection on the direct and
   REST bindings. Hold a conditional data range at the loopback store.
   Cancel with the stream and range charged. The read must return

@@ -161,6 +161,15 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · [Reader helpers][inputs06p] share both prepared
+predicates. The private missing field tests check the Arrow field body
+and name through cursor drop. The [admission fixture][retry06p]
+checks execution retry after cross-thread output release. Escaping
+fields, plan and decoder bounds and host qualification remain open.
+
+[inputs06p]: modules/06m-scan-helpers.md#sharing-one-admitted-inventory-with-helpers-s4j
+[retry06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
+
 2026-12-30 UTC · [Reader file opens][pred06p] now borrow predicate
 trees. Helper plans share immutable join hints with the session.
 Tests cover replacement, release and guarded pruning. Compiled rules,

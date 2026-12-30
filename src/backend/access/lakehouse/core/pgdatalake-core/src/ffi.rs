@@ -952,7 +952,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                 observation.authority().clone(),
             )?
             .with_static_data_grant(explicit)
-            .with_guarded_row_groups(shared);
+            .with_guarded_row_groups(shared)?;
             (read, fallback_used, Some(observation.source()))
         };
         if let Some(guard) = guard {

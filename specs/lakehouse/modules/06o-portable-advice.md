@@ -610,6 +610,17 @@ to 06l facts, the preferences wire, host decisions or 08d gates.
 
 [pred06o]: 06m-scan-helpers.md#borrow-predicates-during-file-open
 
+**2026-12-30 · Helper inputs.** Local helpers share the prepared
+predicates in the [admitted inventory][inventory06o]. A funded test
+helper reserves [private missing fields][private06o] through cursor
+drop. Both Rust profiles check [F5 execution retry][retry06o] after
+output release on another thread. Real budgeted helpers stay disabled.
+No change to 06l evidence, preferences, host decisions or 08d gates.
+
+[inventory06o]: 06m-scan-helpers.md#sharing-one-admitted-inventory-with-helpers-s4j
+[private06o]: 06m-scan-helpers.md#fund-private-missing-fields
+[retry06o]: 06h-lake-io-frame.md#port-fixtures-in-the-workspace
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

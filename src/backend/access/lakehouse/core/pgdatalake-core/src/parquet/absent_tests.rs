@@ -72,12 +72,18 @@ fn more_absent_names_than_roots_preserve_projection_and_deletes() {
     ]);
     for schema in [Arc::new(projected), Arc::new(Schema::empty())] {
         let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let private = |rows: &ParquetRows| {
+            let schema = rows.null_schema.as_ref().unwrap();
+            Arc::downgrade(&schema.fields()[schema.index_of("dropped").unwrap()])
+        };
         let mut owned = open(&names);
+        let owned_hidden = private(&owned);
         let augmented = Arc::downgrade(owned.null_schema.as_ref().unwrap());
         let batch = owned.next_visible_batch(&schema).unwrap().unwrap();
         assert_eq!(batch.num_rows(), 2);
         assert_eq!(batch.num_columns(), names.len());
         let mut adapter = open(&names);
+        let adapter_hidden = private(&adapter);
         let view = adapter.next_batch().unwrap().unwrap();
         assert_eq!(view.live_idx, [0, 2]);
         assert_eq!(view.cols.len(), names.len());
@@ -102,8 +108,11 @@ fn more_absent_names_than_roots_preserve_projection_and_deletes() {
         assert!(owned.next_visible_batch(&schema).unwrap().is_none());
         drop(owned);
         assert!(augmented.upgrade().is_none());
+        assert!(owned_hidden.upgrade().is_none());
         assert!(Arc::ptr_eq(&batch.schema(), &schema));
         assert!(adapter.next_batch().unwrap().is_none());
+        drop(adapter);
+        assert!(adapter_hidden.upgrade().is_none());
     }
 
     #[cfg(feature = "host-integration")]

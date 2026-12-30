@@ -38,11 +38,23 @@ struct TaskScope {
     dropped: IcebergFields,
 }
 
-/// One admission determines both the file indexes and their delete membership.
+/// One admission determines the files, deletes and prepared predicates.
+/// Late join hints travel separately with each file open.
 /// Keep the root, credentials and cancellation state outside the shared data.
 struct ReadInventory {
     plan: ScanPlan,
     deletes: LoadedDeletes,
+    predicate: Option<ScanPredicate>,
+    guarded_row_groups: Option<ScanPredicate>,
+}
+
+impl ReadInventory {
+    fn add_task_predicate(&mut self, hint: ScanPredicate) {
+        self.predicate = Some(match self.predicate.take() {
+            Some(existing) => ScanPredicate::And(vec![existing, hint]),
+            None => hint,
+        });
+    }
 }
 
 /// The file inventory and delete membership for one authorized scan.
@@ -62,8 +74,6 @@ pub(crate) struct PreparedReadPlan {
     schema: Schema,
     scope: Option<TaskScope>,
     s3: S3Options,
-    predicate: Option<ScanPredicate>,
-    guarded_row_groups: Option<ScanPredicate>,
     /// What the plan's files open under: a handle per object, the statement's
     /// handle for a legacy scan planned inside a scope, or the bound scan's
     /// own handle (spec 23 §4).
@@ -266,8 +276,6 @@ impl PreparedReadPlan {
             schema: self.schema.clone(),
             scope,
             s3: self.s3.clone(),
-            predicate: self.predicate.clone(),
-            guarded_row_groups: self.guarded_row_groups.clone(),
             authority: self.authority.clone(),
             skip_file_head: self.skip_file_head,
             // The caches decide by the statement's handle, which a helper
@@ -324,11 +332,22 @@ impl PreparedReadPlan {
         self
     }
 
-    pub(crate) fn with_guarded_row_groups(mut self, predicate: Option<ScanPredicate>) -> Self {
+    fn exclusive_inventory(
+        inventory: &mut Arc<ReadInventory>,
+    ) -> Result<&mut ReadInventory, StorageError> {
+        Arc::get_mut(inventory)
+            .ok_or_else(|| StorageError::Config("cannot modify a shared read inventory".into()))
+    }
+
+    pub(crate) fn with_guarded_row_groups(
+        mut self,
+        predicate: Option<ScanPredicate>,
+    ) -> Result<Self, StorageError> {
         // PostgreSQL evaluates the shared predicate on rows from retained
         // groups. The reader uses it only to limit physical coverage.
-        self.guarded_row_groups = predicate.map(|p| ScanPredicate::PruningOnly(Box::new(p)));
-        self
+        Self::exclusive_inventory(&mut self.inventory)?.guarded_row_groups =
+            predicate.map(|p| ScanPredicate::PruningOnly(Box::new(p)));
+        Ok(self)
     }
 
     pub(crate) fn instance_eligible(&self) -> bool {
@@ -369,8 +388,8 @@ impl PreparedReadPlan {
             plan: self.plan().clone(),
             schema: self.schema.clone(),
             s3: self.s3.clone(),
-            predicate: self.predicate.clone(),
-            guarded_row_groups: self.guarded_row_groups.clone(),
+            predicate: self.inventory.predicate.clone(),
+            guarded_row_groups: self.inventory.guarded_row_groups.clone(),
             field_mode: self.scope.as_ref().map(|s| s.field_mode),
             root_uri: self.scope.as_ref().map(|s| s.root.uri().to_string()),
             absent: self
@@ -488,12 +507,12 @@ impl PreparedReadPlan {
             inventory: Arc::new(ReadInventory {
                 plan: e.plan,
                 deletes: e.deletes,
+                predicate: e.predicate,
+                guarded_row_groups: e.guarded_row_groups,
             }),
             schema: e.schema,
             scope,
             s3: e.s3,
-            predicate: e.predicate,
-            guarded_row_groups: e.guarded_row_groups,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
             #[cfg(feature = "host-integration")]
@@ -530,7 +549,12 @@ impl PreparedReadPlan {
             &authority,
             skip_file_head,
         )?;
-        let inventory = ReadInventory { plan, deletes };
+        let inventory = ReadInventory {
+            plan,
+            deletes,
+            predicate,
+            guarded_row_groups: None,
+        };
         #[cfg(feature = "host-integration")]
         let inventory = Arc::new(inventory);
         Ok(Self {
@@ -538,8 +562,6 @@ impl PreparedReadPlan {
             schema,
             scope,
             s3,
-            predicate,
-            guarded_row_groups: None,
             #[cfg(feature = "host-integration")]
             static_data_grant: false,
             #[cfg(feature = "host-integration")]
@@ -606,8 +628,7 @@ impl PreparedReadPlan {
         // Never renumber another active plan's tasks or clone the inventory
         // on a late filter. Coverage is decided before issuing tiles.
         #[cfg(feature = "host-integration")]
-        let inventory = Arc::get_mut(&mut self.inventory)
-            .ok_or_else(|| StorageError::Config("cannot prune a shared read inventory".into()))?;
+        let inventory = Self::exclusive_inventory(&mut self.inventory)?;
         #[cfg(not(feature = "host-integration"))]
         let inventory = &mut self.inventory;
         let plan = &mut inventory.plan;
@@ -631,17 +652,16 @@ impl PreparedReadPlan {
         plan.data_files = selected;
         plan.total_rows = rows;
         plan.files_after_pruning -= before - plan.data_files;
-        self.add_task_predicate(hint);
+        inventory.add_task_predicate(hint);
         Ok(())
     }
 
     /// Attach a reader predicate before issuing tasks. Keep every task and
     /// its original file index, including files with disjoint manifest bounds.
-    pub(crate) fn add_task_predicate(&mut self, hint: ScanPredicate) {
-        self.predicate = Some(match self.predicate.take() {
-            Some(existing) => ScanPredicate::And(vec![existing, hint]),
-            None => hint,
-        });
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn add_task_predicate(&mut self, hint: ScanPredicate) -> Result<(), StorageError> {
+        Self::exclusive_inventory(&mut self.inventory)?.add_task_predicate(hint);
+        Ok(())
     }
 
     pub(crate) fn plan(&self) -> &ScanPlan {
@@ -768,7 +788,7 @@ impl PreparedReadPlan {
             absent: &scope.absent,
         });
         let predicate = FilePredicates::new(
-            self.predicate.as_ref(),
+            self.inventory.predicate.as_ref(),
             options.join_predicate.map(Arc::as_ref),
         );
         let open = |index: usize| {
@@ -831,13 +851,14 @@ impl PreparedReadPlan {
             .map_err(StorageError::Decode)?
         {
             RowFileReader::Parquet => {
-                let guarded = self
-                    .guarded_row_groups
-                    .as_ref()
-                    .map(|predicate| GuardedRowGroups {
-                        predicate,
-                        schema: &self.schema,
-                    });
+                let guarded =
+                    self.inventory
+                        .guarded_row_groups
+                        .as_ref()
+                        .map(|predicate| GuardedRowGroups {
+                            predicate,
+                            schema: &self.schema,
+                        });
                 // Speculative footers would bypass the recorded data lease.
                 // Start its pin at the first demanded read of each file.
                 if let Some((queue, end)) = lookahead.filter(|_| {
@@ -1163,12 +1184,15 @@ mod v3_position_tests {
             .deletion_vectors
             .insert(VECTORED.into(), (1, std::sync::Arc::new([1].into())));
         PreparedReadPlan {
-            inventory: Arc::new(ReadInventory { plan, deletes }),
+            inventory: Arc::new(ReadInventory {
+                plan,
+                deletes,
+                predicate: None,
+                guarded_row_groups: None,
+            }),
             schema,
             scope: None,
             s3: S3Options::default(),
-            predicate: None,
-            guarded_row_groups: None,
             authority: ReadAuthority::PerOpen,
             static_data_grant: false,
             #[cfg(all(test, feature = "host-integration"))]
@@ -1372,6 +1396,111 @@ mod v3_position_tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn helper_predicates_require_exclusive_attachment_even_without_pruning() {
+        let mut read = scoped_plan(AbsentFields::default());
+        read.direct_managed = true;
+        let tasks = read.plan().clone();
+        let base = ScanPredicate::NotNull { field: "id".into() };
+        let hint = ScanPredicate::Ge {
+            field: "id".into(),
+            value: 2.into(),
+        };
+        read.add_task_predicate(base.clone()).unwrap();
+        let helper = read.helper_read(&ReadCancellation::default()).unwrap();
+        assert!(matches!(
+            read.add_task_predicate(hint.clone()),
+            Err(StorageError::Config(_))
+        ));
+        assert_eq!(
+            read.to_export().predicate,
+            helper.to_export().predicate,
+            "changed a prepared predicate during a helper read"
+        );
+        drop(helper);
+        read.add_task_predicate(hint.clone()).unwrap();
+        assert_eq!(
+            read.to_export().predicate,
+            Some(ScanPredicate::And(vec![base, hint]))
+        );
+        assert_eq!(read.plan(), &tasks);
+    }
+
+    #[test]
+    fn helper_predicates_share_only_within_one_admission() {
+        let base = ScanPredicate::NotNull { field: "id".into() };
+        let guard = ScanPredicate::Ge {
+            field: "id".into(),
+            value: 7.into(),
+        };
+        let mut export = scoped_plan(AbsentFields::default()).to_export();
+        export.predicate = Some(base.clone());
+        let mut original = PreparedReadPlan::from_export(export)
+            .unwrap()
+            .with_guarded_row_groups(Some(guard.clone()))
+            .unwrap();
+        original.direct_managed = true;
+        let helper = original.helper_read(&ReadCancellation::default()).unwrap();
+        let wire = serde_json::to_value(original.to_export()).unwrap();
+        let imported =
+            PreparedReadPlan::from_export(serde_json::from_value(wire.clone()).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(imported.to_export()).unwrap(), wire);
+
+        let roots = &original.inventory;
+        assert_eq!(roots.predicate.as_ref(), Some(&base));
+        assert_eq!(
+            roots.guarded_row_groups,
+            Some(ScanPredicate::PruningOnly(Box::new(guard)))
+        );
+        for (own, shared, separate) in [
+            (
+                &roots.predicate,
+                &helper.inventory.predicate,
+                &imported.inventory.predicate,
+            ),
+            (
+                &roots.guarded_row_groups,
+                &helper.inventory.guarded_row_groups,
+                &imported.inventory.guarded_row_groups,
+            ),
+        ] {
+            let root = own.as_ref().unwrap();
+            assert!(
+                std::ptr::eq(root, shared.as_ref().unwrap()),
+                "helper copied a prepared predicate"
+            );
+            assert!(!std::ptr::eq(root, separate.as_ref().unwrap()));
+        }
+        // Clearing or replacing a guard must not mutate another plan.
+        for replacement in [None, Some(base.clone())] {
+            let late = original.helper_read(&ReadCancellation::default()).unwrap();
+            assert!(matches!(
+                late.with_guarded_row_groups(replacement),
+                Err(StorageError::Config(_))
+            ));
+            assert_eq!(serde_json::to_value(helper.to_export()).unwrap(), wire);
+        }
+        drop(helper);
+        let changed = original
+            .with_guarded_row_groups(Some(base.clone()))
+            .unwrap();
+        assert_eq!(
+            changed.inventory.guarded_row_groups,
+            Some(ScanPredicate::PruningOnly(Box::new(base)))
+        );
+        let cleared = changed.with_guarded_row_groups(None).unwrap();
+        let mut legacy = wire;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("guarded_row_groups")
+            .unwrap();
+        assert_eq!(serde_json::to_value(cleared.to_export()).unwrap(), legacy);
+        let restored =
+            PreparedReadPlan::from_export(serde_json::from_value(legacy.clone()).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(restored.to_export()).unwrap(), legacy);
     }
 
     #[test]
