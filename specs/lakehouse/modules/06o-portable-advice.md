@@ -17,7 +17,11 @@
 ## Shared range payloads
 
 **2026-12-30 · Design restart.** [Decision](21c-range-payloads.md) ·
-[Acceptance cases](21d-payload-tests.md). Update the evidence and open
+[Acceptance cases](21d-payload-tests.md) ·
+[Ownership and sizing audit](21e-cache-sizing.md) ·
+[Opener controls](21d-payload-tests.md#opener-and-request-counts) ·
+[Shared implementation and adoption](21c-range-payloads.md#one-implementation-in-anvai-lake-io).
+Update the evidence and open
 gates in each slice. A cache match supplies no additional scan fact.
 Keep the existing 06l input and preferences wire, uncertainty, 08d gates
 and host ownership of policy, joins, visibility, costing and scheduling.
@@ -25,13 +29,15 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | Stage | Depends on | Exit evidence | State |
 |---|---|---|---|
 | C0 Scope | 21a, 21b, 23, 06e | Separate access from immutable retention and quantify the limits of the churn example | Design only. No approved domain |
-| C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | Open |
+| C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | [Offline fixture](fixtures/range-payloads/README.md) covers synthetic single-interval cases. Eighteen tests include three-grant removal orders, pressure and a changing reference limit, and retirement with live copies. Five more [sizing cases](fixtures/range-payloads/sizing.rs) check arithmetic only. [Drain replay](21e-cache-sizing.md#where-headroom-stops-today) remains a host concern. Multi-extent, real provider and host controls remain open |
 | C2 Owner | C1 | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | Open |
 | C3 PostgreSQL shadow | C2, 03b, 03c, 06b, 06c | Establish trusted scope and private protocol, qualify owner service limits and compare fork and stock adapters with observation off. A1–A9, R1–R6 and H1–H4 | Open, requires approved observation scope |
 | C4 RAM decision | C3, 06a | Require explicit domain, privacy and revocation decisions, provider proof, measured net benefit, rollback and independent authorization for any serving trial | Blocked |
 | Disk | C4, R7–R8 | Qualify scoped spill first, then any new durable format and crash recovery separately | Deferred |
 | Transfer | C0, A1–A9, H5 | Separate serving design, authenticated witness, provider and policy review. Repeat applicable resource, recovery and adapter gates | Deferred |
 
+C2 owns the common Reader implementation. C3 qualifies FDW, managed
+reads, portal snapshots, scan opening and protected-path exclusions separately.
 No helper admission, distribution or consumer change. Keep Python and
 ProximaDB behind separate restarts and pins.
 

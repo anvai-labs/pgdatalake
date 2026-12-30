@@ -176,6 +176,215 @@ credentials, reusable tokens or public IDs. Keep the existing 512-byte
 request header, 8 MiB body and 16 KiB status bounds. Negotiate support
 before use. Unknown peers keep the independent protocol.
 
+## Decide access at open, reuse the pin on reads
+
+**2026-12-30 · Design refinement.** Put the strategy choice in the
+trusted opener. Keep catalog code, SQL identity and permission evaluation
+out of block lookup. The current scoped lookup still takes an opaque file
+identity. An object-only lookup exposed to callers would discard the
+binding that makes this safe.
+
+```text
+ [1] host admits the operation (09, 03b, 03c) -----------------> deny
+                   |
+ [2] resolve declared source and membership (06b, 06e, 09c)
+           |                                      |
+     Iceberg snapshot                    independent plain files
+     schema, manifests, deletes          exact pin or closed inventory
+           |                                      |
+ [3] bind an authorized object (23, 21c)          | authorize each part
+           |                               verify complete file today
+     choose one lease or ordinary I/O             |
+           |                                      |
+ [4] eligible lease, first demand                 |
+     cold GET / scoped validation                 |
+           |                                      |
+ [5] pinned ranges (21a, 21b, 21e)               |
+     hit -> copy   gap -> conditional GET         |
+           |                                      |
+ [6] decode Parquet in Anvai Lake I/O <-----------+
+           |
+     table visibility on table path only
+     host policy and permitted output
+           |
+ [7] qualify against 21d and record in 06o
+```
+
+### Which permission can be reused
+
+- **Operation.** Authorize each execution, including columns used by
+  filters, check-as role and policy. Keep row security and masks at their
+  enforcement points. A trusted reader may need a footer, dictionary,
+  delete key or coalesced range spanning unselected columns. A column
+  grant alone cannot authorize raw file delivery. If only a provider
+  can enforce the policy, use its [governed route](06c-governed-published-read.md)
+  or refuse. No access to the underlying shared file from that result.
+- **Membership.** [Catalog loading](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/table_reader.rs)
+  can reuse an eligible table answer within its existing clock.
+  [Snapshot planning](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/scan.rs)
+  binds the authorized cut and applicable deletes. Each [metadata check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate.rs)
+  has its own scope. A confirmed list can satisfy its statement check.
+  Success for a manifest cannot authorize its data or delete objects.
+- **Storage.** An [S3 policy](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-policy-language-overview.html)
+  can cover many keys under a prefix. An allowed [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+  proves the provider accepted that request at that time. A sibling
+  can have an explicit deny. A version can require a different action.
+  The signing principal can be a service acting for many SQL users.
+  A conditional range response can supply both that storage check and
+  validator evidence. It cannot establish table membership, other
+  readers' rights or the publisher's intended version on its own.
+- **Reuse.** Separate permission to use an already retained representation
+  from permission to fetch. For the first profile require independent
+  acquisition and keep a private grant history per scope. Physical
+  storage may omit user identity only **behind** an admitted reference
+  inside the approved domain. Apply revocation, expiry, cancellation,
+  quotas and delivery fences to that reference. Never search by bare
+  path and byte offset, even on a warm system.
+
+### One dispatch point per file
+
+Use the existing [handle strategy](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/authority.rs)
+and [task opener](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs).
+Factor the eligible Parquet binding decision into one internal helper
+there if another strategy is added. Accept the trusted task, opened
+handle, generation requirements and owner policy. Return a bound reader
+or an error. No caller-supplied authorization Boolean or new SQL switch.
+
+| Trusted input | Work selected at open | Work avoided |
+|---|---|---|
+| Ordinary Iceberg task with eligible explicit static mapping and its own statement handle | Select `bind` and one range owner. Same-handle aliases can reuse an existing lease | No catalog or ACL call inside the range loop |
+| Enrolled recorded task with required generation | Select `bind_embedded` with its own task lease, even with retention disabled. Preserve validation grant checks on both sides of the eligible hit | No second cache implementation or speculative footer bypass |
+| Other table task | Keep its existing handle and checks. A bound scan does not inherit the ordinary PostgreSQL sharing grant. Missing mandatory evidence fails | No new enrollment or comparison work |
+| [Direct Parquet](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/direct.rs) | Host grants all physical rows and authenticates the whole object. For a [published dataset](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/publication.rs), authorize the generation and every part on open or reopen | No Iceberg catalog calls or shared range lease. A whole-file digest requires verification of the entire object before use |
+| Future [plain dataset](09c-parquet-resolution.md) with a range-capable grant | Bind its own inventory, object and authenticated version or verified chunks under [06e](06e-lake-io-transition.md#generation-evidence). Use a distinct domain and the same range machinery only after qualification | No invented snapshot or table fallback. An already authenticated inventory needs no discovery |
+
+Keep source selection independent of retention. A named dataset may be
+plain Parquet. A pinned Iceberg read still has table semantics. Never
+retry a denied table through the direct reader. Carry the same bound
+handle through footer, index, lookahead, prefetch and data reads or
+decline the optimization before I/O. Do not pass an unbound key to the
+range owner. Keep the opener and typed state private to the process.
+Crossing IPC still requires the trusted registration described above.
+
+### Count requests per lease
+
+[`Lease::read_pinned`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges.rs)
+initializes the ordinary pin lazily. For one eligible object, a new
+lease, three disjoint demanded intervals and a qualifying validator,
+assume no retries, coalescing, prefetch or age exemption. Exclude
+catalog and metadata traffic from these data GET counts.
+
+| Starting state | Validation GETs | Data GETs |
+|---|---:|---:|
+| Cold for this grant, even if another grant is warm | 0 | 3 including the first demand |
+| Own scoped candidate covers all intervals | 1 | 0 |
+| Own candidate covers two intervals | 1 | 1 conditional |
+| Already pinned lease, all covered | 0 | 0 |
+
+Keep the initial scoped candidate check separate from delivery. A
+validation refusal ends the read. A hit after pinning still checks
+object bounds, current cache eligibility and any required local fences.
+Perform provider I/O for uncovered demand under the pin. Never repeat a
+remote policy call solely because the decoder moved to another block.
+A profile requiring fresher evidence must keep that obligation or stay
+out. The [alternative serving decision](#alternative-requiring-new-serving-authority)
+retains its own proof requirement. Skipping even that probe on the
+strength of a catalog-issued grant would require a separately approved
+contract explicitly authorizing cached delivery for these exact
+generations, with expiry, revocation and enforcement evidence. No such
+grant is assumed here.
+
+
+## One implementation in Anvai Lake I/O
+
+**2026-12-30 · Proposed placement and adoption gates.** Keep the
+[shared Reader boundary](06e-lake-io-transition.md) in the current
+Rust tree. Share the implementation across hosts. Each deployment
+provisions its own owner and isolation domains. Installing the same
+library confers no right to share resident memory across deployments.
+
+```text
+  PostgreSQL                  embedded Rust / Python        ProximaDB
+  FDW / managed               recorded read or direct        operator
+  cursor / RLS                host grant and lifetime        host grant
+        |                              |                         |
+        +---------- admitted tasks, limits, cancellation --------+
+                                       |
+                          Anvai Lake I/O Reader
+                 file binding -> version and access checks
+                             /                    \
+                 direct / bypass           eligible ranges
+                           |               /              \
+                           |       process handle       PG transport
+                           |               \              /
+                           |               ReaderCache per owner
+                           |                      |
+                           +--- verified bytes ---+
+                                       |
+                                 Parquet decode
+                                       |
+                             typed Arrow batches
+                                       |
+                       host visibility and execution
+```
+
+**Implementation order.** First test in Rust without PostgreSQL. Put
+generation checks and interval planning in [ranges](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges.rs).
+Put candidate matching, quota checks, atomic install, pins, victim
+selection and final release in the common [owner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs)
+used by both process handles and the instance service. Use the common
+[metadata validator](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate.rs)
+and [block cache](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs)
+for the separate local-body proposal. Test the [21e](21e-cache-sizing.md)
+charge and target calculations as pure Rust with host-supplied bounds
+and demand. Share the byte and slot accounting contract. The host
+implements grant, release, scheduling, pressure and recovery with its
+own authority. Require an equivalent capacity bound before an embedded
+owner can participate. The offline fixture stays an independent test
+model, outside the runtime dependency graph.
+
+Keep [PostgreSQL IPC](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs),
+DSM, peer generation and configuration in the PostgreSQL integration.
+Keep the Rust owner handle in process for embedded deployments. Pass a
+trusted binding at open and a cancellation and lifetime guard through
+delivery. Avoid wrapper-specific caches, repeated policy calls from
+decoders and per-row adapter callbacks. No automatic switch to a new
+sharing policy when upgrading a library.
+
+| Path and existing seam | What can inherit common work | Separate proof before adoption |
+|---|---|---|
+| [FDW](../../../src/backend/access/lakehouse/fdw_exec.c) | Eligible static published reads through the task opener | Compare fork and stock builds with identical rows, errors and requests. Exercise check-as roles, workers, prepared plans and a changed mapping |
+| [Managed](../../../src/backend/access/lakehouse/tableam.c) | Same eligible published extents as FDW at a matching identity and cut | Keep host snapshot, staged rows, tombstones and private state out of shared storage. Compare staged-only, mixed and published scans with an independent row oracle |
+| [Cursors](../23-reader-reuse.md) on both paths | Reuse the bound reader for the admitted scan | Keep the portal snapshot, planned pointer and scan opening distinct. Pause across an external commit, reload, eviction and owner loss. Test close, cancellation, rescan and complete credit release |
+| [Protected managed reads](03c-managed-rls.md) | Common I/O and decoding only where already permitted | Keep cross-grant links off. Keep mandatory opens and PostgreSQL policy evaluation. Compare a protected heap including hidden columns, zero visible rows and policy change. Preserve unsupported-path refusals |
+| [Recorded Rust reads](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs) | `RunReadOptions::with_reader_cache` supplies a process handle for an eligible domain. Retain required validator checks even without retention | Reauthorize each open and batch as required. Test thread clones, absent identity, revoked grants, cancellation, EOF and held batches. Direct whole files retain the independent contract above |
+| [Python](../../../src/backend/access/lakehouse/core/pgdatalake-python/src/lib.rs) | The Glue binding can pass that Rust cache through its options | Require a separate consumer restart and pinned installed wheel. Verify callback failures, Arrow ownership, revocation and release after the last retained batch. No PostgreSQL socket |
+| [ProximaDB](21a-instance-ranges.md) | An independently pinned operator can pass a Rust handle to its admitted scan threads | Require a separate consumer restart and pin. Verify native catalog identity, worker grants, cancellation, EOF and retained buffers against the same vectors. No deployment inferred from an API |
+
+**Cursor timing.** [DECLARE](../../../src/backend/commands/portalcmds.c)
+starts the portal with the active PostgreSQL snapshot. A staged managed
+read uses one registered snapshot for the base pointer and local delta.
+Separately, [statement scope](../../../src/backend/access/lakehouse/reader_scope.c)
+can adopt the planning cycle's table answer. An ordinary FDW row scan
+and parallel-aware managed leader open at executor start. A serial
+managed scan opens at first fetch and can still consume the pointer
+planned at DECLARE or Bind. The dedicated foreign whole-table count
+can load at first fetch without a planned answer. Preserve each
+route's existing resolution and failure rules. A cache hit cannot move
+any of these boundaries. Replay the [paused portal case](../../../src/test/lakehouse/fixtures/managed-parallel-check.py)
+with a commit between Bind and first Execute, with and without a
+retained range. Compare adopted and fresh lookups with their own
+uncached controls, recording the exact pointer and load count in each.
+
+For each eligible route replay the same [21d](21d-payload-tests.md)
+traces with disabled, partitioned and candidate retention. Compare
+independent visible row bags, request intervals, grants, final bytes
+and slots, and error order. For excluded routes require unchanged
+results and **zero** new links. Record the actual source, binary, host
+and profile per [06a](06a-release-contract.md) and [06o](06o-portable-advice.md#shared-range-payloads).
+No consumer uses the proposed linking or automatic sizing today.
+
+
 ## Open and delivery
 
 ```text
@@ -183,7 +392,8 @@ before use. Unknown peers keep the independent protocol.
  A admits, cold    ->  GET A, check, retain A    ->  same, install A -> P
  B admits, cold    ->  GET B, check, retain B    ->  same GET B, compare
                                                     equal: install B -> P
-                                                    else: independent B
+                                                    no match: separate B
+                                                    conflict: fail and fence
  B opens again     ->  find B's own candidate    ->  same scoped lookup
                        check B, copy B           ->  check B, copy via B
  host denies B     ->  stop before lookup        ->  same
@@ -314,10 +524,12 @@ publication. Roll back partial reservations on any refusal.
  S = floor(T * execution reserve fraction)
 
  new retention <= max(0, min(T - S - R, T - R - E))
- new execution <= max(0, T - R - E)
+ new execution <= max(0, T - R - E) if R <= T - S, otherwise 0
 ```
 
-These are upper bounds before reclaim under enabled admission. Count a
+These are upper bounds before reclaim under enabled admission.
+[Retention debt](21e-cache-sizing.md#where-headroom-stops-today)
+can block both classes even when total bytes remain. Count a
 retired pinned body or pending spill in P only once. Count a demand
 inside its funded window only once. Fund both sides of IPC, overlapping
 replies and verification scratch separately where they allocate.
@@ -333,7 +545,7 @@ capacity, metadata and slack to estimate net retention. Peak execution
 can increase during comparison. With independent bodies count N × b.
 Bound per-grant and domain logical bytes, files, edges and total records,
 aliases per body, pending work and comparisons per operation even for
-one-byte ranges. A full reference list stops linking. Keep an
+one-byte ranges. A full reference list stops linking. Keep a
 separate funded copy when the ordinary policy would admit it. Never
 reveal a match by refusing only the would-be alias. No unbounded candidate chains.
 Choose finite limits before a trial and test both boundaries.

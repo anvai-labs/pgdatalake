@@ -4,9 +4,18 @@
 
 2026-12-30 · [C0 design](modules/21c-range-payloads.md) separates
 the bytes retained after two authorized fills from a change that could
-avoid the second transfer. [C1 and later gates](modules/06o-portable-advice.md#shared-range-payloads)
-remain open. Existing per-mapping cold starts, owner routing, accounting
-and release criteria continue to apply.
+avoid the second transfer. [C1](modules/06o-portable-advice.md#shared-range-payloads)
+has a [test-only model](modules/fixtures/range-payloads/README.md).
+It exercises one interval per scope with synthetic grants and compares
+independent and linked retention. Owner and adapter gates remain open.
+The [capacity audit](modules/21e-cache-sizing.md) traces duplicate
+metadata and resize constraints. Five offline cases check headroom
+and proposed demand shares. The [file opener design](modules/21c-range-payloads.md#decide-access-at-open-reuse-the-pin-on-reads)
+separates SQL and object checks from range lookup. The
+[consumer matrix](modules/21c-range-payloads.md#one-implementation-in-anvai-lake-io)
+distinguishes shared Reader changes from adoption by each host.
+Existing per-mapping cold starts, owner
+routing, accounting and release criteria continue to apply.
 
 ## PostgreSQL membership observation
 
