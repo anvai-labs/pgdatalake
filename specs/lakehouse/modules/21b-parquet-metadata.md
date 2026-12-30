@@ -1,8 +1,9 @@
 # 21b · Reusing Parquet metadata
 
-**2026-12-30 · Proposed.** [Delivery tracker](06o-portable-advice.md#parquet-metadata)
-and [implementation design](../ADR-parquet-metadata.md). The proposal
-changes no permission, SQL result, default, release or consumer pin.
+**2026-12-30 · Experimental, off by default.** [Delivery tracker](06o-portable-advice.md#parquet-metadata)
+and [implementation design](../ADR-parquet-metadata.md). The [local study](../parquet-descriptor-study.md)
+qualifies an opt-in reader. Permissions, SQL semantics, existing defaults
+and consumer pins stay unchanged.
 Use the existing read when additional reuse is unavailable. A failed
 mandatory read or check remains an error.
 

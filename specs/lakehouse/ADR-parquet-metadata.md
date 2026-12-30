@@ -1,6 +1,6 @@
 # Keep immutable Parquet metadata close to the reader
 
-**Proposed 2026-12-30.** [Contract and safety cases](modules/21b-parquet-metadata.md)
+**Experimental 2026-12-30.** [Local study](parquet-descriptor-study.md) · [Contract and safety cases](modules/21b-parquet-metadata.md)
 · [Implementation tracker](modules/06o-portable-advice.md#parquet-metadata).
 One shared implementation in Anvai Lake I/O serves eligible Arrow readers.
 The host remains responsible for policy, visibility and execution.
