@@ -388,6 +388,14 @@ aggregate prerequisite.
 [rt12]: modules/06e-lake-io-transition.md#reader-delivery-tracker
 [a12]: modules/06h-lake-io-frame.md#reader-attachments-and-arrow-delivery
 
+**2026-12-30 · Cache design only.** Follow the
+[range payload ledger](modules/06o-portable-advice.md#shared-range-payloads)
+from an offline model to owner qualification and PostgreSQL shadow
+checks. A RAM decision does not authorize disk sharing or a change to
+first-read validation. This work leaves Reader Groups 3–5, deferred
+Group 2 measurements, matched workload receipts, whole-wheel and
+native SQL gates, and the separate q1 cancellation unchanged.
+
 **2026-12-28 · Owner restart of Reader Groups 3–5.** Resume
 [Reader B][rt12] to prove that the same Reader can enforce scan
 identity and retention limits across hosts. Start with shared

@@ -1270,6 +1270,12 @@ footer with bytes validated for a different generation.
    scan using the same live handle is a different case from validation
    under a new handle.
 
+**2026-12-30 · Retention across mappings, design only.** Apply
+[21c](modules/21c-range-payloads.md) after two independently authorized
+complete fills. Never coalesce their first demands. Qualify physical
+retention under [21d](modules/21d-payload-tests.md) separately from
+the origin request reduction above.
+
 #### Backend-local qualification of §6.5
 
 Superseded by the automatic policy at the end of this document. The following receipt records the earlier trial.

@@ -61,6 +61,9 @@ discoverability): [catalog definition and admission](01a-catalog-contract.md) (0
 [cloud profiles](09-cloud-profiles.md) (01),
 [BI marketplace](09a-bi-marketplace.md) (02),
 [downstream handoff](10-downstream-handoff.md) (00),
+[instance ranges](21a-instance-ranges.md), [parsed metadata](21b-parquet-metadata.md),
+[shared range proposal](21c-range-payloads.md) and
+[acceptance matrix](21d-payload-tests.md) (02/06/08/21/23),
 [retained object leases](retention.md) (03/01/04/08).
 
 ## Delivery order and dependencies

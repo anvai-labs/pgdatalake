@@ -54,6 +54,11 @@ shows why the immutable-source premise must survive eviction. Keep
 [scoped admission](#scoped-range-admission) proposed. Do not change the
 meaning of a v1 pin or broaden active profiles through a cache setting.
 
+The [21c proposal](modules/21c-range-payloads.md#open-and-delivery)
+preserves this cold path. Independent accesses can only compare
+allocations after both reads. A physical match can never create a
+validation record or renew one. Existing failure fences still apply.
+
 ### Recorded S3 data validators
 
 **2026-12-14 · Rust and embedded hosts.** For [02d](modules/02d-embedded-published-reader.md)

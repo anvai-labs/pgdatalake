@@ -1,0 +1,482 @@
+# 21c · Can two grants retain one Parquet range?
+
+**2026-12-30 · Design only.** Yes, for a restricted set of complete RAM
+fills, if the host can prove the domain and the owner can preserve
+independent admission and eviction. Neither prerequisite is established
+for a live profile. Keep [21a](21a-instance-ranges.md) in force everywhere.
+No SQL switch, default, new right, production path or release change.
+
+## Decision
+
+A payroll analyst and an assistant might use the same connection pool,
+different roles, a common user mapping or different remote credentials.
+Count distinct authorized reads and exact intervals before estimating
+duplication. An agent label establishes none of these identities.
+
+| Option | First demand under a new mapping B | Retained body for two equal fills of size b | Exposure and decision |
+|---|---|---|---|
+| Current scoped files | B fetches its bytes | 2b when both remain resident | Independent entries. Keep as control and fallback |
+| Link completed allocations | B fetches its bytes before any comparison | b plus separate records and comparison costs | Investigate in isolation. Preserves cold starts. Can stop here |
+| Serve on independent proof | B obtains its own live provider decision and trusted equivalence evidence before lookup | b on a qualified hit | Changes access patterns, revocation and provider traffic. Requires a separate decision |
+| Common credential or list of users on a file | No proof of B's rights | Irrelevant | Reject. Cannot express current SQL, storage or key policy |
+
+The second option only changes what survives the read. It cannot remove
+B's first transfer, authorize a waiter, share a decode or save the copies
+to and from the owner. A one-byte probe in the third option could replace
+one full GET with one smaller GET and save **zero requests**. For K
+otherwise necessary body requests compare K to V validation requests
+plus M misses, counting witness acquisition, retries and other reads
+separately. No savings follow from a hit count.
+
+### Evidence and its limits
+
+The [loopback probe](../../../scripts/perf/instance_cache_probe.py)
+on [the #830 candidate](https://github.com/anvai-labs/pgdatalake/commit/a696edbb15a9957e6d3cc570a9771c1ec531d019)
+used 12 synthetic files, Linux fork, two initial workers without leader
+participation, no shared spill and tracked admission off. Selected
+observations from 14 steps, in bytes except for entries, follow.
+
+| Step | Parquet origin | Owner RAM delivered | Owner entries | Owner charge |
+|---|---:|---:|---:|---:|
+| Workers fill | 2,887,776 | 0 | 12 | 2,934,880 |
+| Fresh workers, second connection or managed after FDW, each | 12 | 2,887,776 | 12 | 2,934,880 |
+| Drop and recreate mapping | 2,887,776 | 0 | 24 | 5,864,640 |
+| Repeat with replacement | 12 | 2,887,776 | 24 | 5,864,640 |
+
+One-byte probes explain the 12. The second fill added 2,929,760 charged
+bytes (5,864,640 minus 2,934,880). That exceeds the second transfer by
+41,984 bytes. Owner charges include bookkeeping. At most 2,887,776
+of those newly transferred bytes could match earlier bodies. The record
+has no pairwise byte comparison, interval inventory or domain proof.
+The proven recoverable lower bound is zero. Added metadata can make
+net savings negative. Backend samples after the statement miss worker
+peaks. Recreating one mapping demonstrates churn. It measures neither
+two tenants nor concurrent agent frequency, policy compatibility,
+provider costs or latency. No live provider or performance result.
+
+## Dependencies
+
+```text
+  host                                      Anvai Lake I/O
+  role + columns + view + policy
+  catalog + cut + schema + deletes ------> bind one eligible file lease
+  trusted domain and generation ---------> check provider under this grant
+                                                  |
+                                    complete verified demand only
+                                                  |
+                                     scoped file and range index
+                                      /                       \
+                       A access record                         B access record
+                        grant A, clock A                       grant B, clock B
+                                   \                           /
+                                    +---- immutable RAM ------+
+                                          physical receipt
+                                                  |
+                                 scoped lookup and funded copy
+  exact visibility and execution <------- typed Arrow batches
+```
+
+Arrows describe dependencies. Each reader can follow only its own
+record. The owner never returns a payload ID as a read capability.
+
+| Contract | Decision it owns | Consequence here |
+|---|---|---|
+| [09](../09-security.md), [03b](03b-managed-capture-binding.md), [03c](03c-managed-rls.md) | Host privileges, capture and enforcement | Resolve view check-as and invoker separately. Check referenced columns, including predicates. Keep masks, barriers, required inputs and error order |
+| [06b](06b-scoped-read-handoff.md), [06c](06c-governed-published-read.md), [06e](06e-lake-io-transition.md#generation-evidence) | Grant, exact published cut, membership, generation and loss | No new bound route. No latest-head retry or transfer of a grant |
+| [15 §6](../15-staged-writes-and-caching.md), [21 §6.5](../21-cache-performance-plan.md), [23](../23-reader-reuse.md#cold-identity--2026-12-14) | One handle decision across footer, lookahead, sync and async reads, subsequent misses and rescan | Decline the optimization for the file before the first read if a route can escape the pin |
+| [21a](21a-instance-ranges.md), [21b](21b-parquet-metadata.md), [descriptor decision](../ADR-parquet-metadata.md) | Owner, transport and independent backend parse reuse | Change only backing for eligible raw ranges. Keep descriptor acquisition and decoder binding |
+| [06h](06h-lake-io-frame.md), [06a](06a-release-contract.md) | Shared Reader and package boundaries | One implementation beneath the existing range owner. Keep the private PostgreSQL bridge, ABI, ScanUnit and consumer pins unchanged |
+| [06l](06l-scan-controls.md#scan-evidence), [08d](08d-join-cardinality.md#implementation-gates) | Scoped observations and host decisions | No new evidence or preferences wire. Missing evidence stays unknown. No join, cost, visibility or scheduling decision in storage |
+
+In [FDW](../../../src/backend/access/lakehouse/fdw.c) and
+[managed reads](../../../src/backend/access/lakehouse/tableam.c), repeat
+host admission on execution, including prepared plans and pooled role
+changes. Apply native security quals to the visible rows after the
+published base, applicable deletes and staged overlay. Keep mandatory
+protected opens even for a disjoint file. No cached count, pruning right,
+policy bitmap, hidden field or delete result crosses opens. Keep protected
+and representation-sensitive reads out of the first sharing profile.
+Only the adapter converts Arrow values to PostgreSQL values.
+
+## Identity and trust
+
+### Existing route
+
+A leader, parallel worker and second backend are separate processes.
+Helper threads share a process. Workers reconstruct their own handles.
+[Attachment](../../../src/backend/access/lakehouse/instance_cache.c)
+and [attach_catalog](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
+partition eligible static unbound PostgreSQL reads by database, mapping
+role, server and mapping OIDs, then individually length-framed catalog
+endpoint, warehouse, namespace and table bytes. A SQL alias is absent.
+[range_id and bind_in](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges.rs)
+add a tagged domain, [storage handle](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/storage/identity.rs)
+including bucket, endpoint, region, credential identity and path style,
+table UUID, snapshot, schema and full object key fingerprint. Metadata
+authority alone omits distinctions used by the handle.
+
+Length and strong validator are checked **against** the scoped file
+candidate. Folding them into its lookup key alone would turn a mismatch
+into a cold miss. Keep that check. Coverage consists of complete half-open
+intervals under the file. Two eligible aliases of one published cut may
+already hit. A new mapping starts cold. A validated lease bypasses
+[handle block fills](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs).
+Whole manifests and unsupported-validator handle reads can remain there.
+Remote handle entries retire with the last clone. Local roots, the
+[Iceberg store](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/store.rs)
+and backend descriptors have separate lifetimes. Keep the opt-in descriptor
+ceiling of 13% inside the block budget. No parsed or decrypted sharing.
+
+### Proposed records
+
+1. **Scoped access.** Retain the entire existing partition. Also bind the
+   installation, effective principal and check-as context, authenticated
+   grant, mapping incarnation, credential and policy generations, approved
+   root, profile and domain revision. The host supplies these from its
+   control plane and execution context. OID reuse, credential equality
+   and identical SQL confer no continuity. Keep verified length, validator,
+   generation witness, coverage, recency and reference per scope. Keep
+   expiry, cancellation and validation evidence with the corresponding
+   grant or lease. No permission list on the allocation.
+2. **Physical candidate.** Use a separate owner-local directory with
+   versioned, fixed-width or individually framed fields. Require one
+   approved installation, database, tenant, key and isolation domain
+   revision, catalog route, server, table UUID, snapshot, schema, trusted
+   provider namespace including endpoint, region, addressing, bucket,
+   root and full object key, immutable generation, strong validator,
+   object length, exact representation including encoding and transform
+   context, start and size. Require positive size and checked end within
+   length. Only the explicitly enrolled grant identities may vary.
+   Compare all fields and every byte before linking. A digest may
+   shortlist candidates. Collisions, partial overlaps, adjacent spans,
+   gaps assembled from hits and promotions never qualify by themselves.
+3. **Trust source.** The administrator must enumerate permitted principals,
+   mappings, namespace and key boundary and fence changes with a monotonic
+   revision. Start with direct whole-object static grants on immutable,
+   untransformed unencrypted objects. Exclude unknown, bound, local,
+   vended, metered, prefix-only, range-restricted, differently routed,
+   encrypted and policy-dependent representations, metadata objects,
+   delete files and unpublished data. Require enforced immutability for
+   the life of the pin or authenticated publisher evidence binding it to
+   the exact generation. Verify a version or bound validator on first
+   payload and every miss, even after eviction, restart or bypass. A
+   digest requires verified chunks or verification of the entire object
+   before delivery. Keep metadata and deletes independently pinned.
+   Equal bytes today cannot repair missing publication evidence.
+
+Current private Publish carries an opaque scoped ID, length, tag, interval
+and body. It cannot establish that two grants belong together. Budget
+peer authentication identifies a process. SQL authority stays in the host.
+Before integration require a versioned private binding from a trusted host
+to a bounded owner registration for this peer generation, owner epoch,
+scope, evidence and expiry. Reject stale or replayed bindings. Authenticate
+the producer and recheck fences at commit and delivery. If the owner cannot
+establish this trust, leave linking off. No raw secrets, paths with
+credentials, reusable tokens or public IDs. Keep the existing 512-byte
+request header, 8 MiB body and 16 KiB status bounds. Negotiate support
+before use. Unknown peers keep the independent protocol.
+
+## Open and delivery
+
+```text
+                       Today                         Proposed retention
+ A admits, cold    ->  GET A, check, retain A    ->  same, install A -> P
+ B admits, cold    ->  GET B, check, retain B    ->  same GET B, compare
+                                                    equal: install B -> P
+                                                    else: independent B
+ B opens again     ->  find B's own candidate    ->  same scoped lookup
+                       check B, copy B           ->  check B, copy via B
+ host denies B     ->  stop before lookup        ->  same
+ provider denies B ->  fail, no cached answer    ->  same, no new link
+```
+
+Read each row as a comparison. The first successful cold response
+supplies the demand. No coalescing across grants, speculative domain
+probe, extra fetch or wait for A. An existing scoped candidate can supply
+length and tag before validation. A warm lease checks a signed conditional
+body response under its own authority before serving, subject only to
+[existing age rules](../23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27).
+Require exact response bounds, length, body and strong tag for new links.
+A HEAD or a matching ETag alone proves too little.
+
+The [four clocks](../../../src/backend/access/lakehouse/READER-AGES.md)
+default to 600, 300, 300 and 0 seconds for configuration, table,
+metadata and Parquet respectively on the preloaded fork. Validation
+age zero checks on open, with no general recheck at each FETCH.
+A positive data age can delay detection of revocation or deletion.
+[DataAge](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/data_age.rs)
+requires an eligible statement, strictly younger dispatch time, settled
+matching write epoch and failure fences. Hits never renew it. Keep the
+16,384-check bound outside tracked memory, maximum 600 seconds, mandatory
+checks for declared cursors and PG17/18, and independent embedded
+`ValidationGrant` behavior. Initially require zero data age throughout
+an enrolled domain. Fence enrollment on a policy change. No widening
+of any clock or reuse of another grant's history.
+
+```text
+ cursor A pins G    -> mapping replaced -> old lease keeps G on misses
+                                       -> new open resolves B cold
+ trusted A fence    -> reject stale work, detach A -> B still names P
+ evict B, copy live -> unlink last edge -> P retired -> last pin frees P
+ owner lost         -> no RAM links -> reattach ledger -> new epoch
+ live eligible miss -> current grant + conditional G or fail
+```
+
+Today a mapping edit does not rewrite an admitted handle. Preserve the
+host's cursor and snapshot rules. For the proposed profile recheck live
+authority, scope revision, session permission, deadline and cancellation
+before publication and delivery, including queued batches. Stop affected
+work at a known revocation fence. Never substitute B mid-scan. A profile
+requiring immediate knowledge of external revocation or a fresh decision
+per range stays isolated. Host invalidation must be ordered with delivery
+or the profile cannot enroll.
+
+## Failure decisions
+
+| Event | Required result |
+|---|---|
+| No approved domain, proof unavailable for optional enrollment or old owner | No domain lookup. Use ordinary independently authorized route. Missing evidence required by a requested exact mode fails |
+| SQL, policy, provider denial, changed generation, malformed conditional reply, short read, expiry, cancellation | Preserve original errors and ordering. No cached rescue, weaker retry, alternate mapping or splice |
+| Cold legacy response has no usable strong tag | Preserve ordinary handle-only behavior where allowed. Never link it or relax a required validator |
+| Same candidate fields but unequal complete bytes | Do not link. Quarantine the optimization for that identity and investigate. Fail an exact read on evidence conflict. Never override a mandatory error |
+| Transport loss, corrupt cache record, optional allocation refusal | Miss or skip retention. Deliver already verified demand if still permitted, otherwise read conditionally under the same pin and grant. Mandatory credit failure remains terminal |
+| Instance read error | A client cannot purge owner entries. Preserve best-effort owner-wide check invalidation for a non-interrupt failure with the age rule attached, including rejection of late successes. Other grants may have to revalidate |
+| Private or embedded failure | Preserve private HTTP quarantine, embedded grant revocation and existing non-interrupt object discard. No effect on the independent owner |
+
+Revocation of rights and removal of bytes are separate. Only a trusted
+fence or owner lifecycle event can detach a shared reference. A failed
+client reports no command to evict another reader.
+
+## Alternative requiring new serving authority
+
+To avoid B's body, B would first need a trusted witness independent of
+the cache binding both grants to the same immutable representation,
+a fresh signed conditional body proof using B's credentials, and policy
+allowing substitution after that proof. Verify these **before** looking
+outside B's scope. Recheck at delivery, keep every missing interval
+conditional and charge B normally. Without a usable witness retain
+independent reads. Denial or contradiction still fails. Even a successful
+prefix cannot establish equality of the remaining bytes. Require separate
+provider, access-pattern, billing, timing and revocation review. Do not
+implement this as a faster branch of allocation linking.
+
+## Owner transitions
+
+Use [ReaderCache](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs)
+for both adapters. Keep one scoped file LRU and its existing coverage
+logic. A lease pins a generation. A reference retains a body. A temporary
+pin protects a comparison, transfer or pending write. None replaces the
+others. The physical directory contains weak candidates only.
+
+| Event | Under owner synchronization | Work outside the index lock |
+|---|---|---|
+| Verified complete fill | Reject duplicate coverage. Snapshot file revision, exact gap, scope and owner epochs. Use a prepaid comparison slot to pin at most one matching live candidate | Reserve the worst case independently of a match. Compare complete fields and bytes against the funded incoming body. Prepare missing storage |
+| Publish | Recheck grant fence, epoch, deadline, cancellation, settings, reservation, file revision, coverage, candidate incarnation, pins and fanout. Atomically install an edge and any new backing | Drop comparison pin and surplus receipts. On conflict undo the plan and decline optional retention. No partially visible edge |
+| Read | Find only via a validated scoped file. Pin all required extents or report a miss | Fund the destination before copying. Recheck delivery authority. Release copies and pins even on interrupt or socket failure |
+| Unlink or evict | Remove only this edge and its recency. Last edge removes the candidate immediately, even with pins | Drop dead metadata. No new lookup can rescue a retired body |
+| Last pin and no edge | Retire the allocation and its non-repeating incarnation exactly once | Free storage before returning credit. Keep pending acknowledgments charged |
+| Owner loss | Fence the epoch and abandon RAM, links and validation clocks | Restore the committed ledger before advertising a new address. Rebuild no rights from persistence |
+
+Never hold the index lock for provider, disk, socket or ledger calls,
+waiting or byte scans. Serialize the final decision with invalidation.
+On a race where both producers saw no candidate, the second must detect
+the changed directory revision and decline or repeat once under a fresh
+plan. On cancellation after commit, drop transient resources and respect
+any revocation fence. Retrying cannot install a second edge. Drain and
+disable on identifier exhaustion. No wraparound.
+
+### Funding and fairness
+
+Today a file and each uncovered gap cost 1,024 bytes each in addition
+to the uncovered bytes. One publish reservation can cover several gaps
+and stay with the file. Keep such receipts intact, including slack until
+the last dependent release. Do not split a live grant. Only newly funded,
+one-gap fills covering exactly the requested interval may join. Treat
+every other fill as independent.
+
+Propose a receipt for each new physical body including its directory
+cost, a separate one per scoped extent including its reference and
+reverse index, and one for the file header through its last extent.
+Fund each new extent independently even within one file. Keep legacy
+files on the ordinary path until fully retired.
+Precharge bounded directory capacity, policy registrations, lease and
+pin slots. Charge allocation capacity, including slack, exactly once.
+A proposed local or tracked budget must cover the whole plan before
+publication. Roll back partial reservations on any refusal.
+
+```text
+ L = sum of covered bytes across live scoped records
+ P = sum of distinct live or pinned backing capacities
+ H = charged file, extent, reference, index and registration capacity
+ R = P + H + other retained allocations + funded unused retention
+ E = windows + additional execution grants + other tracked execution
+ T = configured tracked total in bytes
+ S = floor(T * execution reserve fraction)
+
+ new retention <= max(0, min(T - S - R, T - R - E))
+ new execution <= max(0, T - R - E)
+```
+
+These are upper bounds before reclaim under enabled admission. Count a
+retired pinned body or pending spill in P only once. Count a demand
+inside its funded window only once. Fund both sides of IPC, overlapping
+replies and verification scratch separately where they allocate.
+A tracked projected open starts with a 256 KiB execution window per open
+per participant. At 8 GiB and 0.25, S is 2 GiB. With 5 GiB retained
+and 2.5 GiB executing, at most 0.5 GiB remains. The fraction is a
+configurable starting point. Neither the split nor tracking bounds RSS.
+See the [allocation inventory](21a-instance-ranges.md#memory-budget--2026-12-15).
+
+For N approved single-extent files of b bytes, L = N × b, ideal payload
+size = b and ideal gross reduction = (N − 1) × b. Subtract incremental
+capacity, metadata and slack to estimate net retention. Peak execution
+can increase during comparison. With independent bodies count N × b.
+Bound per-grant and domain logical bytes, files, edges and total records,
+aliases per body, pending work and comparisons per operation even for
+one-byte ranges. A full reference list stops linking. Keep an
+separate funded copy when the ordinary policy would admit it. Never
+reveal a match by refusing only the would-be alias. No unbounded candidate chains.
+Choose finite limits before a trial and test both boundaries.
+
+The [host ledger](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
+has 1,024 records, leaving one for drain and 32 for execution at this
+size. With no other grants, at most 991 records can be occupied by
+retention. Three records per unique one-extent file allow only 330 such files.
+N equal one-extent files need 2N + 1 physical records before the
+independent logical constraints below.
+A new metadata receipt can therefore cost more than the body saves.
+
+Use full independent logical prices for **both** admission and victim
+selection. Charge the same worst-case slots and capacity against quotas
+whether or not comparison succeeds. Maintain that logical constraint
+alongside actual funded bytes and slots, including for execution headroom.
+When a scoped reference retires during a copy, keep its logical body
+charge through its last copy pin even if another grant retains the body.
+Reserve identical headroom for a comparison that could retain a retired
+body in both arms until the pending operation settles.
+Do not spend the difference on extra hits or grants in the first design.
+If that constraint cannot cover all competing allocations, do not share.
+This trades usable capacity for lower resident memory. Pre-fund additional
+bookkeeping within the ceiling or decline the profile. Require observed
+parity with the independent control before claiming equivalent behavior.
+
+On pressure walk eligible scoped files oldest first, at most one bounded
+sweep. Skip protected pins. Track both actual settled slots and bytes,
+including zero payload relief on unlink. Stop when all deficits clear
+or decline optional work. Preserve mandatory refusal (`53400`), cancellation
+(`57014`), drain capacity and shrink debt. Never reclaim on a timer.
+[Admission](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/admission.rs)
+and the [front end](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/front.rs)
+retain their exact grant, release and replay rules. A lost reply keeps
+the same process generation, key, class and size across epoch refresh.
+Restore committed records including unknown holders. Settle only on
+acknowledgment or confirmed exit of that exact PID and start generation.
+Fence an unreadable ledger. A paused cursor can settle with the successor
+without acquiring a new data route.
+
+### Disk is a separate decision
+
+Begin with shared spill disabled. On mount or policy change fence new
+links and drain existing ones before switching. Today
+[private banks](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/spill.rs)
+can retain occupied tails until rotation. [Instance segments](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/segments.rs)
+bind LHSEG2 verification to scoped identity, length, tag, start, size and
+bytes. Never point a different scope at that slot. Where spill remains
+independent, count every copy. Keep the single pending spill charged
+until completion, decline contending fills and verify promotion anew.
+An unlink failure keeps its charge. Missing files yield no reclaimed
+space. A cache read failure permits only a still-authorized pinned miss.
+
+Any later shared format needs its own version and owner fencing. Write
+and verify data and integrity metadata before committing durable references.
+Make reference additions and tombstones replayable. Retire references
+durably before recycling an extent after the last pin. Recover only
+verified complete records, reconcile orphan storage before crediting
+free space and fence ambiguous or removed mounts. Ignore incompatible
+indexes on downgrade. No persisted authorization, clocks or decoder state.
+
+## Routing and migration
+
+[SQL diagnostics](../02-sql-surface.md#tracked-cache-memory-2026-12-15)
+and the [registered settings](02i-settings-reference.md) remain authoritative
+for each build. This historical map lets operators interpret receipts
+across [#830](https://github.com/anvai-labs/pgdatalake/pull/830).
+Use the names actually registered after loading the module. All five
+numeric settings below use kB (1,024 bytes) for bare values.
+
+| At #828 | At #830 | Preserve |
+|---|---|---|
+| `cache_enabled` and `cache_max_bytes` | `cache_max_bytes_kb` | Off wins and becomes zero. Otherwise carry the size. Zero evicts blocks, bypasses validated ranges and automatic metadata reuse. Independent budgets remain. Explicit validation may still probe |
+| `cross_execution_cache` | `range_cache_memory_kb` | Zero purges both private tiers and bypasses shared ranges |
+| `disk_cache_max_bytes` | `range_cache_disk_kb` | Zero closes private spill and bypasses shared ranges. Positive private RAM can remain |
+| `instance_cache_memory` | `instance_cache_memory_kb` | Startup capacity. Zero can bypass without private fallback |
+| `memory_total` | `memory_total_kb` | Reload target. Zero with admission enabled refuses new positive grants. Admission off is a different startup policy |
+
+```text
+ optional validated range lease
+   block gate closed or private RAM zero ------> bypass retention
+   eligible, instance off or private disk zero -> private (NULL address)
+   shared selected but unavailable ------------> bypass (empty address)
+   shared ready -------------------------------> instance socket
+      instance_cache_dirs = 'none' ------------> shared RAM without spill
+```
+
+Apply the [eligibility rules](02j-settings-guide.md#cache-capacity)
+first. The address diagram describes effective behavior on eligible Linux backends. The
+attachment can be absent entirely. One lease keeps one owner selection.
+Recheck bypass on candidate, lookup and publish. RESET cannot switch a
+bypassed shared cursor into a private fill. Clearing private state never
+purges the instance. Release of a pin and clearing counters are distinct.
+
+A future explicit shared, private or off selection could decouple
+routing from private sizes. Keep this independent of backing reuse.
+Require an exact legacy route mapping for every supported configuration
+or refuse conversion. No silent change on upgrade, second writable
+spelling or absolute duplicate of the reserve fraction.
+
+1. Inventory startup files, overrides, connection options, pool initialization,
+   scripts and saved receipts. Record effective values, units, context,
+   source and pending restart in `pg_settings`. Retain old receipt units.
+2. Rehearse preload and late load, invalid placeholders, explicit values,
+   reload, restart, SET LOCAL, rollback and RESET. At the #830 transition
+   explicit new values win. Valid legacy server values can supply preload
+   defaults. Invalid or late legacy placeholders fall back to zero. A
+   successful placeholder SET alone establishes nothing.
+3. Audit `pg_parameter_acl` for both names, SET and ALTER SYSTEM including
+   grant options. Reissue only intended rights and verify as each role.
+   A former Boolean privilege must not silently become size control.
+4. Before any approved opt-in isolate a domain, verify peer compatibility,
+   compare shadow decisions and run [the acceptance matrix](21d-payload-tests.md).
+   Roll back on any breach. Stop linking, fence old revisions, drain
+   outstanding pins and receipts, discard RAM links and return to cold
+   independent entries. Restore prior binaries, settings and ACLs together
+   after drain and restart if required. Recheck using fresh sessions.
+   Never materialize N unfunded copies to undo a link.
+
+## Observable effects and approval
+
+A cheaper fill can change a neighbor's eviction order, grant refusal,
+provider checks and error timing. In particular a hit under positive
+validation age could conceal a revocation that a miss would expose.
+Equal logical charges alone cannot exclude timing channels. Compare a
+reader with its peer absent, present and replaced by equal unrelated load.
+Probe denied requests, pooled roles, protected statements, queue delay,
+small-reader progress, restart, free space and visible statistics.
+
+Keep v1 counters and reset scopes intact. Count delivery only on a
+successful scoped read. Restrict new aggregate diagnostics to trusted
+operators. Separate logical coverage, distinct payload, overhead, slack,
+charged and released receipts, pending and pinned subsets, transfer and
+verification peaks, disk occupancy, validation and body attempts and bytes.
+Observe transients inside owner operations. Between-request status misses
+them. No identity, path, tag, credential, allocation ID or per-user
+residency in diagnostics. Review existing grants on backend and global
+statistics for leakage through differences.
+
+**No domain is approved.** Require explicit owner decisions on the
+allowlist and trust source, acceptable timing and contention bounds,
+revocation latency and cursor policy, spendable capacity, compatibility
+and rollback, RAM versus disk and whether B's first transfer must be
+avoided. Unset bounds block activation. Keep independent entries where
+observations cannot be contained. See the [work ledger](06o-portable-advice.md#shared-range-payloads)
+for the stopping points.
