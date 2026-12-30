@@ -1068,7 +1068,9 @@ the enrolled schema and retain SQL quals over the visible cut, including
 staged rows. The published and recorded Rust routes accept field IDs.
 Published field-ID hints stay pruning-only. Ordinary managed cuts may
 use [published v2 masks](06r-scan-predicates.md#published-v2-masks)
-after the additional schema and visibility proof. An ordinary FDW predicate
+after the additional schema and visibility proof.
+[Mixed cuts](06r-scan-predicates.md#mixed-v2-masks) retain every file
+and pass all staged rows to PostgreSQL. An ordinary FDW predicate
 can also compile a row filter. PostgreSQL retains its SQL quals in both
 cases. A managed cut must stay with its PostgreSQL snapshot.
 

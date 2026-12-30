@@ -50,7 +50,7 @@ retain an enabled and disabled control.
 | SP8 | SP2–SP5, 06l | [Shared Arrow evidence](06r-scan-predicates.md#shared-arrow-filtering-and-evidence), execution switch parity, delete and open-file controls | Fork and stock 19 controls passed |
 | SP9 | SP6, SP8 | Same-column integer OR membership under one Bloom cost gate, preserving disjunction semantics | Extractor and writer Bloom controls passed |
 | SP10a | SP8, 02d, 03c | [Published v2 masks](06r-scan-predicates.md#published-v2-masks) on integer schemas, SQL rechecks and cached plan fallback | Fork mask and fallback controls passed |
-| SP10b | SP10a, 03, 21b | [Mixed v2 masks](06r-scan-predicates.md#mixed-v2-masks) and Boolean fields. Preserve tasks and every staged row | Qualification in progress |
+| SP10b | SP10a, 03, 21b | [Mixed v2 masks](06r-scan-predicates.md#mixed-v2-masks) and Boolean fields. Preserve tasks and every staged row | Fork mixed and Boolean controls passed |
 | SP10b.2 | SP10b, 03c | Wider conversions. Test NaN, signed zero and malformed decimal payloads on rows a different column would reject | Open, no new masks |
 | SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
 | SP10d | SP8, 06q | Aggregate execution requires profiling, permission, hook and error parity | Open, shadow only |
@@ -61,19 +61,25 @@ retain an enabled and disabled control.
   that excluded rows. Plain managed pruning also stayed active after
   disabling it. Compare both faces on one 1,000-row group and one match.
   With the switch on, both final masks examine 1,000 and reject 999.
-  Before SP10a the published cut left 999 rejections to PostgreSQL. The mixed cut
-  retains a duplicate and leaves 1,000 rejections to PostgreSQL.
+  Before SP10a the published cut left 999 rejections to PostgreSQL.
+  The mixed cut retained a duplicate and left 1,000 rejections there.
   [Control](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
 - SP10a. The same published cut now examines 1,000 and rejects 999 in
   Arrow. The prepared scan leaves all 999 exclusions to PostgreSQL with
-  pruning off. On the next open after a staged append, the same plan
-  keeps both matching copies and leaves all 1,000 exclusions to PostgreSQL.
+  pruning off. Before SP10b a staged append kept both matching copies
+  and left all 1,000 exclusions to PostgreSQL.
   Comparison NULLs still reach SQL. Coverage-only membership inside OR
   disables that OR's mask. A nested loop visits the same three published
   rows twice and rejects two in total. A held cursor keeps its original
   cut across a concurrent append on both published and mixed inputs.
   A fresh statement sees the additional copy. Guarded reads retain the
   existing group path.
+- SP10b. With pruning on, the same mixed query now rejects 999 published
+  rows in Arrow and one staged row in PostgreSQL. Both copies survive.
+  Across three files a staged-only match retains every published task.
+  A missing disjoint file still fails with `LD001`. Full metadata cache
+  mode and file open widths 1 and 4 preserve results when alternating
+  predicates. Short native output buffers now refuse the whole selection.
 - SP9. The [Bloom extractor](02g-predicate-evidence.md#implemented-optional-bloom-strategy)
   originally found no membership for two integer chunks. Accept only a
   complete bounded union. Exercise a hit in the last chunk, all misses,

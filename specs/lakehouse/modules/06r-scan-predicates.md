@@ -109,7 +109,7 @@ of a cached plan. Never strip a pruning-only wrapper from a received hint.
 ordinary static SELECT + certified base-only pin + pruning enabled
                  |
     v2 single unpartitioned spec, exact descriptor
-    and complete schema proof, all fields int or long
+    and full proof, fields int, long or Boolean
                  |
       bind_typed_filter (whole tree)
                  |
@@ -120,7 +120,7 @@ ordinary static SELECT + certified base-only pin + pruning enabled
 
 | Decision | Reason | Control |
 | --- | --- | --- |
-| Require the whole integer schema initially | Selected or residual columns can require conversions too | Other schemas keep the existing coverage contract |
+| Require an eligible type for every field | Selected or residual columns can require conversions too | Other schemas keep the existing coverage contract |
 | Keep both binder entry points | A guarded read can supply an identical descriptor | Compare the same typed expression under both contracts |
 | Use the published reader's mask | Preserve physical positions and NULL candidates without another evaluator | Compare equality, ranges, OR, LIMIT and pruning off |
 | Recheck pin and overlay on every open | A prepared plan can acquire staged duplicates | Reuse a plan across an append and check both copies |
@@ -167,6 +167,8 @@ unsupported mixed schema retains the original read. Decimal payloads
 outside the declared precision could otherwise disappear before an
 unrelated SQL conversion error. No new dynamic, v3 or count path.
 
+`Lakehouse Cut Pruning Applied` records admission. File counts and
+observed mask counters independently establish work at each stage.
 Keep the original snapshot and verified inputs across cursor rescans.
 Check the [visibility proof](03-managed-visibility.md) before issuing
 tasks. An overlay-only match must survive empty published results.
@@ -217,7 +219,7 @@ discard rows. This adds no SQL regex or collation translation.
 | --- | --- | --- |
 | Stock and fork FDW | Ordinary predicates and eligible dynamic coverage | Compare both builds with hints disabled, inspect files and exact results |
 | Managed published | Only the selected snapshot and supported schema | Disjoint bounds, schema drift, absent metrics and error-producing siblings |
-| Managed cut | Eligible bounds and [published v2 masks](#published-v2-masks) | Validate all retained inputs and compare mixed and published-only results |
+| Managed cut | Eligible bounds and [published v2 masks](#published-v2-masks), [mixed](#mixed-v2-masks) keeps all files | Validate all retained inputs and compare mixed and published-only results |
 | Protected managed | Opt-in safe projection and group coverage on eligible v2 reads | Keep every required footer and exact policy. No Arrow row mask or metadata count. Preserve v3 fallback |
 
 For count(*) retain all policy, filter and conversion dependencies. With
