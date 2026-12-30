@@ -4,13 +4,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
-use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::push_decoder::{ParquetPushDecoder, ParquetPushDecoderBuilder};
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::DecodeResult;
 
-use super::RangedReader;
+use super::{footer_types_only, RangedReader};
 use crate::storage::StorageError;
 
 const BATCH_ROWS: i64 = super::PG_DATALAKE_BATCH_ROWS_DEFAULT as i64;
@@ -29,7 +28,6 @@ impl CoalescedRead {
         reader: &RangedReader,
         metadata: &Arc<ParquetMetaData>,
         projection: ProjectionMask,
-        skip_arrow_metadata: bool,
         parallel_small_ranges: bool,
         group_index: usize,
     ) -> Option<Self> {
@@ -105,7 +103,7 @@ impl CoalescedRead {
             }
         }
 
-        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(skip_arrow_metadata);
+        let options = footer_types_only(metadata).ok()?;
         let mut decoder =
             ParquetPushDecoderBuilder::try_new_decoder_with_options(metadata.clone(), options)
                 .ok()?

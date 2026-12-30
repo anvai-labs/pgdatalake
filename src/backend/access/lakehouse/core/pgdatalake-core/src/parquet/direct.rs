@@ -1,9 +1,9 @@
 //! An independently authorized, already resident Parquet data file.
 //! The direct adapter owns no table state or source of credentials.
 use super::{
-    file_batches, validate_read_field, ArrowReaderOptions, BatchReader, Bytes, DecodeBatchRows,
-    DirectFilePin, DirectInventory, DirectPart, ParquetRecordBatchReaderBuilder,
-    PhysicalProjection, RecordBatch, SchemaRef, StorageError,
+    file_batches, file_reader, validate_read_field, BatchReader, Bytes, DecodeBatchRows,
+    DirectFilePin, DirectInventory, DirectPart, PhysicalProjection, RecordBatch, SchemaRef,
+    StorageError,
 };
 use crate::storage::ReadCancellation;
 use std::collections::BTreeMap;
@@ -53,11 +53,9 @@ impl DirectParquet {
             return Err(StorageError::Precondition("Parquet content changed".into()));
         }
         cancellation.check()?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
-            Bytes::from(bytes),
-            ArrowReaderOptions::new().with_skip_arrow_metadata(true),
-        )
-        .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        let bytes = Bytes::from(bytes);
+        let builder = file_reader(bytes.clone())
+            .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         // Use the generation schema for set batches, including its trusted
         // schema-level metadata. Never restore annotations from file bytes.
         let source = if let Some((physical, count)) = expected {
@@ -75,6 +73,7 @@ impl DirectParquet {
         let (schema, columns, reorder) = select(source, projection)?;
         let rows = columns.batch_rows(builder.schema(), false, rows);
         let batches = file_batches(
+            bytes,
             builder.with_batch_size(rows.get()),
             &columns,
             Some(&cancellation),

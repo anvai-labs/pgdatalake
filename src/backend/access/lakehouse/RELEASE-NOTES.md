@@ -17,6 +17,22 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Parquet dates use days in every scan.** A file can declare a Parquet
+  `DATE` and also carry an Arrow `date64` hint. Ordinary scans previously
+  compared milliseconds with statistics in days. This could drop rows
+  under integer filters or raise date range errors. Data and delete
+  readers now derive types from the Parquet schema. Declaring an integer
+  column over a date can still fail when PostgreSQL converts a value.
+  Use a matching date type.
+
+- **Legacy INT96 timestamps decode at microsecond precision.** This
+  prevents wide dates such as year 2500 from wrapping during nanosecond
+  conversion. Direct Arrow readers now see microseconds for INT96.
+  Sub-microsecond fractions truncate toward zero on both sides of 1970.
+  Annotated INT64 timestamps keep their Parquet units. Selecting legacy
+  INT96 can cost more on selective reads because the reader skips some
+  page and range optimizations to preserve timestamp comparisons.
+
 - **Migrate four memory and disk limits.** Use
   `lakehouse.range_cache_memory_kb`, `lakehouse.range_cache_disk_kb`,
   `lakehouse.instance_cache_memory_kb` and `lakehouse.memory_total_kb`.

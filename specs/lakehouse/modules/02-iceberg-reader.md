@@ -47,6 +47,31 @@ Bind scoped SQL fields to the admitted logical schema's Iceberg IDs, then to top
 
 For scoped equality deletes, the manifest `equality_ids` select key fields and physical Parquet IDs locate their values. The reader projects only those key columns and uses Parquet footer types without embedded Arrow hints. It refuses unsupported key types, including fixed-length binary, before decoding values. The scoped path requires a nonempty key list and an unpartitioned delete spec. Scoped position deletes use Iceberg's reserved IDs for `file_path` and `pos` when available. The unscoped path pairs its existing name-based data and delete readers. Applying physical IDs to just the delete side changes which rows match when a file reuses a name. Preserve exact path, sequence and absolute-file-ordinal applicability. [Iceberg format and delete requirements](https://iceberg.apache.org/spec/#delete-formats)
 
+**Use the Parquet schema for decoding and pruning.** Data and delete
+readers derive column types from the physical and logical types in the
+Parquet footer. Ignore embedded Arrow schema hints when decoding, including
+in projected, coalesced, page and continued group reads. For example, an
+embedded `date64` hint can express milliseconds while Parquet `DATE` values
+and statistics count days. Mixing units can exclude matching rows or cause
+date range errors. A rewrite still checks the hint for ambiguity before
+replacing a file. The `date-pushdown-check.py` fixture compares projected
+dates and filtered results with a PostgreSQL heap table.
+
+For projected top-level scalar INT96, combine the Julian day and
+nanoseconds within the day into a signed 128-bit instant relative to 1970.
+Divide once by 1,000 toward zero and check the result fits signed 64-bit
+microseconds. Converting to 64-bit nanoseconds first can wrap years such
+as 1 or 2500. Dividing the time of day first would turn −1 ns into −1 µs
+instead of zero. Reject a time of day outside the day or an instant outside
+the result range. This applies with or without stored Arrow metadata and
+preserves the units of neighboring DATE and annotated INT64 columns.
+Direct Arrow consumers receive `Timestamp(Microsecond, None)` for INT96. Repeated and
+null-annotated INT96 fields retain their inferred list and null types so
+they cannot block projection of a neighboring scalar. Nested columns remain
+outside the supported projection set. Without an embedded schema, rewrites
+check physical names and field IDs without comparing an inferred library
+default as though it were a second schema.
+
 For an explicit scoped FDW pin with schema history, use the snapshot’s
 schema for projection and pruning. Top-level boolean, int, long and string
 fields may be renamed or reordered if each ID keeps its type and
