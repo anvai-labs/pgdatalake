@@ -1461,9 +1461,13 @@ seconds, and only a superuser sets it**: it is the deployment policy that
 here.
 
 **The record.** The instance cache's owner keeps, in memory, when each file
-was last shown unchanged and readable, for at most 16,384 files (a few
-megabytes, outside `lakehouse.memory_budget`); it forgets all of them when
-one more comes. It is told by the process that asked, of a check or of a
+was last shown unchanged and readable, for at most 16,384 files outside
+`lakehouse.memory_budget`. A new file at capacity displaces the least
+recently recorded check. A newer check replaces the old one in recording
+order. Looking one up leaves both its position and expiry alone. The
+index holds one position per file and shares the key between the lookup
+and order indexes. Its memory cost is additional to the check itself.
+The owner is told by the process that asked, of a check or of a
 cold handle's first read, with the time just before the request was sent.
 The owner decides nothing. A reader gets the time with the cached copy's
 length and validator, in the exchange it makes anyway, and decides itself.
@@ -2122,6 +2126,11 @@ Only a catalog-bound recorded S3 Parquet data read with an independently
 supplied per-file validator can use this view. The key binds its route,
 enrollment, credentials, table, snapshot, schema, object, length and expected
 validator. A different grant starts with an empty set of confirmations.
+Each grant keeps up to 4,096 file confirmations using the same bounded
+index as the instance record. A new file at capacity displaces just the
+least recently recorded confirmation. Recording order can differ from
+dispatch order. Expiration still uses dispatch time. A hit moves neither
+the eviction position nor the deadline.
 A refused live authorization, including a changed generation, retires the grant
 across its views. A failed bound data read or an abandoned conditional check
 also retires it. Missing bytes still

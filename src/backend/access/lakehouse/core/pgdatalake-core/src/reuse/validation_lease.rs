@@ -1,7 +1,7 @@
 //! Validation freshness is independent of retention. A trusted host owns the
 //! grant for one principal and revokes it when that principal's authority changes.
 use super::Id;
-use std::collections::BTreeMap;
+use crate::cache::recency::RecencyMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,9 +49,11 @@ struct Confirmed {
     start: Instant,
 }
 
+const CONFIRMATIONS_MAX: usize = 4096;
+
 struct State {
     until: Instant,
-    confirmed: BTreeMap<Id, Confirmed>,
+    confirmed: RecencyMap<Id, Confirmed>,
     revoked: bool,
 }
 
@@ -67,7 +69,7 @@ impl ValidationGrant {
     pub fn new(expires_at: Instant) -> Self {
         Self(Arc::new(Mutex::new(State {
             until: expires_at,
-            confirmed: BTreeMap::new(),
+            confirmed: RecencyMap::default(),
             revoked: false,
         })))
     }
@@ -98,7 +100,7 @@ impl ValidationGrant {
         let now = Instant::now();
         !state.revoked
             && now < state.until
-            && state.confirmed.get(id).is_some_and(|check| {
+            && state.confirmed.peek(id).is_some_and(|check| {
                 check.len == len && check.tag.as_ref() == tag && age.contains(check.start, now)
             })
     }
@@ -111,21 +113,19 @@ impl ValidationGrant {
         if state.revoked || Instant::now() >= state.until {
             return;
         }
-        if state.confirmed.len() >= 4096 && !state.confirmed.contains_key(&id) {
-            state.confirmed.clear();
-        }
         if state
             .confirmed
-            .get(&id)
+            .peek(&id)
             .is_none_or(|entry| entry.start <= start)
         {
-            state.confirmed.insert(
+            state.confirmed.record(
                 id,
                 Confirmed {
                     tag: tag.clone(),
                     len,
                     start,
                 },
+                CONFIRMATIONS_MAX,
             );
         }
     }
@@ -166,6 +166,32 @@ mod tests {
         drop(grant.begin());
         outstanding.verified(key, 10, &tag);
         assert!(!grant.permits(ValidationMaxAge::default(), &key, 10, &tag));
+    }
+
+    #[test]
+    fn pressure_evicts_one_confirmation_without_renewing_hits() {
+        let now = Instant::now();
+        let grant = ValidationGrant::new(now + Duration::from_secs(60));
+        let earlier = now.checked_sub(Duration::from_secs(1)).unwrap();
+        let tag = Arc::from("etag");
+        let id = |n: u32| {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&n.to_be_bytes());
+            key
+        };
+        let live = |n| grant.permits(ValidationMaxAge::default(), &id(n), 10, &tag);
+        for n in 0..4096 {
+            grant.confirm(id(n), 10, &tag, earlier);
+        }
+        grant.confirm(id(0), 10, &tag, now);
+        grant.confirm(id(0), 11, &tag, earlier);
+        assert!(live(1));
+        grant.confirm(id(4096), 10, &tag, now);
+        assert!(live(0));
+        assert!(!live(1));
+        assert!(live(2) && live(4096));
+        grant.revoke();
+        assert!(!live(0) && !live(4096));
     }
 
     #[test]
