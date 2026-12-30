@@ -1613,9 +1613,37 @@ error and unwinding with only a private delete key. The shared
 Arrow reader and the Rust batch adapter agree on survivors with
 repeated outputs and with no outputs in both build profiles.
 Only host helper tests exercise the debit. No wrapper gains a new
-execution path. The augmented Arrow schema, field names, nested
-type storage, map nodes, plans and decoder still need bounds.
+execution path. Account separately for the schema references below.
 Real budgeted helpers stay disabled.
+
+### Fund augmented schema references
+
+When Parquet lacks a requested field, the shared Reader builds an
+Arrow schema for the physical matches followed by the distinct absent
+names. Reuse each selected physical field by reference, including its
+metadata. Repeated outputs share a field. Include private delete keys.
+A file with no missing fields needs no augmented schema.
+
+For a funded helper, check the sum of those two counts and the array
+layout before allocation. Reserve that many `FieldRef` slots twice.
+Arrow 60.1 converts the temporary vector to a shared slice while both
+allocations are live. Return the temporary credit after conversion.
+Keep the slice credit with the projection until the current batch
+and the cursor's schema have dropped. Discarding batches alone keeps
+the schema. Tests withhold one byte and verify the balance after
+open, batch disposal, drop and unwind.
+
+This lifetime depends on the existing callers. The observer borrows
+the batch. The visible Arrow result uses the caller's schema. Helper
+projection builds a separate slice and shares individual fields.
+[Field lifetime tests][field-life] show that an output field can
+outlive the projected batch and its buffers. The two debits cover
+only the augmented schema's reference slots. Projected schemas,
+individual fields and names, shared allocation headers, nested
+types, map nodes, plans and decoder storage still need bounds.
+Keep real budgeted helpers disabled.
+
+[field-life]: 06h-lake-io-frame.md#reader-vectors
 
 ### Decision evidence
 

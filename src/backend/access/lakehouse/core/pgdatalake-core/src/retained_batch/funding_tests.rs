@@ -118,6 +118,43 @@ fn funded_slice_and_host_copy_have_independent_lifetimes() {
 }
 
 #[test]
+fn retained_field_outlives_the_last_funded_buffer() {
+    let batch = sample();
+    let n = batch.column(0).to_data().buffers()[0].capacity();
+    let used = Arc::new(AtomicUsize::new(0));
+    let owner = ReaderAdmission::funded(1, 1, n, funding(used.clone(), n));
+    let first = plan(&owner).retain(batch).unwrap();
+    let schema = Arc::downgrade(first.record_batch().schema_ref());
+    let field = first.record_batch().schema_ref().fields()[0].clone();
+    let lifetime = Arc::downgrade(&field);
+    let slice = first.record_batch().column(0).slice(0, 1);
+    drop(first);
+
+    assert!(schema.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&field), 1);
+    let next = plan(&owner);
+    assert!(matches!(
+        next.retain(sample()),
+        Err(RetainedBatchError::LimitExceeded { .. })
+    ));
+    assert_eq!(next.stats(), VisibleBatchStats::default());
+    assert_eq!((owner.retained_batches(), owner.retained_bytes()), (1, n));
+    assert_eq!(used.load(SeqCst), n);
+
+    // A field can escape on its own. Only the array holds buffer credit.
+    std::thread::spawn(move || drop(slice)).join().unwrap();
+    assert_eq!((owner.retained_batches(), owner.retained_bytes()), (0, 0));
+    assert_eq!(used.load(SeqCst), 0);
+    let retry = next.retain(sample()).unwrap();
+    assert_eq!(used.load(SeqCst), n);
+    assert_eq!(field.name(), "k");
+    drop(field);
+    assert!(lifetime.upgrade().is_none());
+    drop(retry);
+    assert_eq!(used.load(SeqCst), 0);
+}
+
+#[test]
 fn funded_late_refusal_rolls_back_credit_outside_reader_locks() {
     let calls = Arc::new(AtomicUsize::new(0));
     let leases = Arc::new(());

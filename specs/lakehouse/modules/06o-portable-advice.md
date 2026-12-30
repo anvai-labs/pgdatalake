@@ -395,6 +395,14 @@ scheduling or 08d gates.
 
 [abs06o]: 06m-scan-helpers.md#fund-absent-parquet-fields-on-a-helper
 
+**2026-12-30 · Reader schema references.** A [helper][refs06o]
+reserves temporary and retained arrays of Arrow field references
+when a file lacks a requested field. The [F5 tests][grant06o]
+separate field lifetimes from buffer credit. No change to 06l
+facts, preferences, host decisions or 08d gates.
+
+[refs06o]: 06m-scan-helpers.md#fund-augmented-schema-references
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

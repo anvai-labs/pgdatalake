@@ -3377,12 +3377,12 @@ pub struct ParquetRows {
     null_columns: usize,
     /// What each of those columns carries, in their order.
     absent_as: Vec<Absence>,
-    // Drop the names, indices and copied defaults before the refund.
+    /// The file's projected fields followed by one per absent name.
+    null_schema: Option<SchemaRef>,
+    // Drop current, names, indices, defaults and the schema's reference
+    // slice before the refund. Projected batches have their own slice.
     #[cfg(feature = "host-integration")]
     _projection_credit: ExecutionPermit,
-    /// The batch schema with those NULL columns (the file's projected
-    /// fields, then one all-NULL field per absent name).
-    null_schema: Option<SchemaRef>,
 }
 
 impl std::fmt::Debug for ParquetRows {
@@ -3418,6 +3418,18 @@ fn helper_name_capacity(
         capacity += width.min(limit - capacity);
     }
     capacity
+}
+
+// The temporary vector and Arrow's Fields slice each hold this many
+// bytes of references. Individual fields can outlive both containers.
+#[cfg(feature = "host-integration")]
+fn helper_schema_bytes(physical: usize, missing: usize) -> Option<u64> {
+    if missing == 0 {
+        return Some(0);
+    }
+    let slots = physical.checked_add(missing)?;
+    let layout = std::alloc::Layout::array::<arrow::datatypes::FieldRef>(slots).ok()?;
+    u64::try_from(layout.size()).ok()
 }
 
 #[cfg(feature = "host-integration")]
@@ -4415,19 +4427,26 @@ impl ParquetRows {
         let layouts = equality::layouts(&deletes.equality).count();
         // Declare credit first so an unwind frees all local vectors first.
         #[cfg(feature = "host-integration")]
-        let projection_credit = if funded_helper {
+        let (projection_credit, schema_scratch) = if funded_helper {
+            let fields = helper_schema_bytes(base, null_columns).ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper schema too large".into())
+            })?;
             let bytes = helper_projection_bytes(
                 projection.iter().map(|name| name.len()),
                 layouts,
                 key_widths(),
             )
             .and_then(|bytes| bytes.checked_add(helper_absence_bytes(&missing, columns)?))
+            .and_then(|bytes| bytes.checked_add(fields))
             .ok_or_else(|| {
                 StorageError::MemoryBudgetExhausted("helper projection too large".into())
             })?;
-            ExecutionPermit::take(bytes)?
+            (
+                ExecutionPermit::take(bytes)?,
+                ExecutionPermit::take(fields)?,
+            )
         } else {
-            ExecutionPermit::Free
+            (ExecutionPermit::Free, ExecutionPermit::Free)
         };
         // projected column c -> its position in the masked batch
         let mut column_indices = Vec::with_capacity(projection_len);
@@ -4455,17 +4474,21 @@ impl ParquetRows {
             // one field of the column's own type per absent name
             let mut fields = Vec::with_capacity(base + null_columns);
             for &index in &physical.roots {
-                fields.push(arrow_schema.field(index).clone());
+                fields.push(Arc::clone(&arrow_schema.fields()[index]));
             }
             for (name, absence) in missing.iter().zip(&absent_as) {
-                fields.push(arrow::datatypes::Field::new(
+                fields.push(Arc::new(arrow::datatypes::Field::new(
                     (*name).to_string(),
                     absence.data_type().clone(),
                     true,
-                ));
+                )));
             }
             Arc::new(arrow::datatypes::Schema::new(fields))
         });
+        // Arrow converts Vec<FieldRef> to Arc<[FieldRef]>. Only the
+        // latter survives construction, under projection_credit.
+        #[cfg(feature = "host-integration")]
+        drop(schema_scratch);
 
         // 2b (doc 06 §1 step 6): compile the row-level filter against the
         // projection. Predicate fields outside the projection are dropped
@@ -6754,6 +6777,43 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn augmented_schema_shares_selected_physical_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "old.parquet";
+        write_evolution_file(dir.path(), key, Some([1, 2]), None);
+        let io = evolution_io(dir.path());
+        let len = std::fs::metadata(dir.path().join(key)).unwrap().len();
+        let ranged = RangedReader::new(&io, crate::cache::global(), key, len);
+        let builder = ParquetRecordBatchReaderBuilder::try_new(ranged.clone()).unwrap();
+        let source = builder.schema().clone();
+        let columns = BTreeMap::from([(
+            "extra".to_string(),
+            SchemaColumn {
+                id: 3,
+                absent: Some(Absence::Null(DataType::Int64)),
+            },
+        )]);
+        let rows = ParquetRows::open_projected(
+            ranged,
+            builder,
+            &["extra", "val", "val"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&columns),
+            None,
+        )
+        .unwrap();
+        let schema = rows.null_schema.as_ref().unwrap();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(1).name(), "extra");
+        assert!(
+            Arc::ptr_eq(&schema.fields()[0], &source.fields()[1]),
+            "augmented schema copied a physical field"
+        );
+    }
+
     #[cfg(feature = "host-integration")]
     #[test]
     fn helper_missing_fields_outnumber_roots_and_keep_their_defaults() {
@@ -6804,8 +6864,11 @@ mod tests {
             let output = 4 * (size_of::<String>() + size_of::<usize>() + 1);
             let private = size_of::<equality::Layout>() + size_of::<usize>();
             let defaults = 4 * size_of::<Absence>() + "été".len();
-            let retained = (output + private + defaults) as u64;
-            let scratch = (read_set + missing) as u64;
+            // Both the construction vector and the retained Arrow
+            // slice have one reference per distinct missing field.
+            let fields = 4 * size_of::<arrow::datatypes::FieldRef>();
+            let retained = (output + private + defaults + fields) as u64;
+            let scratch = (read_set + missing + fields) as u64;
             let total = front::MINIMUM_WINDOW + scratch + retained;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
@@ -6832,8 +6895,9 @@ mod tests {
 
             // With no outputs the one private layout needs just one
             // read-set slot, even though the file has two roots.
-            let scratch = (2 * size_of::<&str>() + size_of::<usize>()) as u64;
-            let retained = (private + size_of::<Absence>()) as u64;
+            let field = size_of::<arrow::datatypes::FieldRef>();
+            let scratch = (2 * size_of::<&str>() + size_of::<usize>() + field) as u64;
+            let retained = (private + size_of::<Absence>() + field) as u64;
             let available = front::MINIMUM_WINDOW + scratch + retained;
             let held = ExecutionPermit::take(total - available).unwrap();
             let rows = ParquetRows::open_with_field_ids(
@@ -6952,6 +7016,9 @@ mod tests {
             // The absent name is temporary. Its default stays in the cursor.
             let missing = size_of::<&str>() as u64;
             let default = size_of::<Absence>() as u64;
+            // One slot per physical match and absent name. The duplicate
+            // output adds no slot. The two arrays overlap during conversion.
+            let fields = (3 * size_of::<arrow::datatypes::FieldRef>()) as u64;
             let total = front::MINIMUM_WINDOW
                 + retained
                 + read_set
@@ -6959,7 +7026,8 @@ mod tests {
                 + map
                 + roots
                 + missing
-                + default;
+                + default
+                + 2 * fields;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
 
@@ -6980,7 +7048,7 @@ mod tests {
                 let held = ExecutionPermit::take(roots - copy_bytes).unwrap();
                 let mut rows = open(&names, 1).unwrap();
                 assert_eq!(rows.column_indices, indices);
-                assert_eq!(credit.free(), read_set + copy_bytes + missing);
+                assert_eq!(credit.free(), read_set + copy_bytes + missing + fields);
                 let schema = rows.null_schema.as_ref().unwrap();
                 assert_eq!(schema.field(0).name(), "id");
                 assert_eq!(schema.field(1).name(), "val");
@@ -7066,6 +7134,9 @@ mod tests {
     #[cfg(feature = "host-integration")]
     #[test]
     fn helper_projection_checks_layout_and_total_overflow() {
+        assert_eq!(helper_schema_bytes(usize::MAX, 0), Some(0));
+        assert_eq!(helper_schema_bytes(usize::MAX, 1), None);
+        assert_eq!(helper_schema_bytes(0, usize::MAX), None);
         assert_eq!(
             helper_projection_bytes(std::iter::empty(), usize::MAX, std::iter::empty()),
             None
