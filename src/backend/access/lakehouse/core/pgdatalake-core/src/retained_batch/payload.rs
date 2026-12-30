@@ -21,7 +21,9 @@ pub(super) struct Projection {
     schema: SchemaRef,
     rows: usize,
     arrays: Vec<ArrayData>,
+    // Empty unless an array repeats. Each index names its first output slot.
     order: Vec<usize>,
+    slots: Vec<ArrayRef>,
     backing: Backing,
     bytes: usize,
     pub(super) delivered_bytes: u64,
@@ -33,17 +35,21 @@ impl Projection {
     }
 
     fn plan(batch: RecordBatch, backing: Backing) -> Result<Self, RetainedBatchError> {
-        let (schema, columns, rows) = batch.into_parts();
+        let (schema, mut columns, rows) = batch.into_parts();
         let mut projections = HashMap::new();
         let mut allocations = HashSet::new();
-        let mut order = Vec::with_capacity(columns.len());
+        let mut order = Vec::new();
         let mut arrays = Vec::new();
         let mut bytes = 0_usize;
         let mut delivered_bytes = 0_u64;
 
-        for column in &columns {
+        for (slot, column) in columns.iter().enumerate() {
             let identity = Arc::as_ptr(column).cast::<()>();
             if let Some(&index) = projections.get(&identity) {
+                if order.is_empty() {
+                    order.reserve_exact(columns.len());
+                    order.extend(0..slot);
+                }
                 order.push(index);
                 continue;
             }
@@ -87,15 +93,26 @@ impl Projection {
                     .ok_or(RetainedBatchError::ByteCountOverflow)?;
             }
 
-            projections.insert(identity, arrays.len());
-            order.push(arrays.len());
+            projections.insert(identity, slot);
+            if !order.is_empty() {
+                order.push(slot);
+            }
             arrays.push(data);
         }
+        // Release source array references before admission. Keep only an
+        // exact-width vector so a small projection cannot pin excess slots.
+        let slots = if columns.capacity() == columns.len() {
+            columns.clear();
+            columns
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             schema,
             rows,
             arrays,
             order,
+            slots,
             backing,
             bytes,
             delivered_bytes,
@@ -113,12 +130,19 @@ impl Projection {
         E: From<RetainedBatchError>,
     {
         let grant = Arc::new(reserve(self.bytes)?);
-        let arrays = self
-            .arrays
-            .into_iter()
-            .map(|data| retain_array(data, self.backing, &grant))
-            .collect::<Result<Vec<_>, _>>()?;
-        let columns = self.order.into_iter().map(|i| arrays[i].clone()).collect();
+        let mut columns = self.slots;
+        columns.reserve_exact(self.schema.fields().len());
+        // First occurrences arrive in output order. Fill any following
+        // repeats from the same funded array before taking the next one.
+        for data in self.arrays {
+            columns.push(retain_array(data, self.backing, &grant)?);
+            while let Some(&first) = self.order.get(columns.len()) {
+                if first == columns.len() {
+                    break;
+                }
+                columns.push(columns[first].clone());
+            }
+        }
         let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
         let batch = RecordBatch::try_new_with_options(self.schema, columns, &options)
             .map_err(RetainedBatchError::from)?;
@@ -237,4 +261,33 @@ pub(crate) fn retain_buffer<T: Send + Sync + 'static>(
         buffer,
         _reservation: reservation.clone(),
     }))
+}
+
+#[test]
+fn distinct_arrays_need_no_order_vector() {
+    use arrow::array::Int64Array;
+
+    let batch = RecordBatch::try_from_iter([
+        ("a", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+        ("b", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
+    ])
+    .unwrap();
+    let (schema, arrays, _) = batch.into_parts();
+    for backing in [Backing::Compact, Backing::Detached] {
+        for capacity in [2, 128] {
+            let mut columns = Vec::with_capacity(capacity);
+            columns.extend_from_slice(&arrays);
+            let slots = columns.as_ptr();
+            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            let projection = Projection::plan(batch, backing).unwrap();
+            assert_eq!(projection.order.capacity(), 0);
+            assert_eq!(projection.slots.len(), 0);
+            if capacity == 2 {
+                assert_eq!(projection.slots.capacity(), 2);
+                assert_eq!(projection.slots.as_ptr(), slots);
+            } else {
+                assert_eq!(projection.slots.capacity(), 0);
+            }
+        }
+    }
 }

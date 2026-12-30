@@ -728,6 +728,20 @@ registration, queue limits and the PostgreSQL ledger outside this operation.
   checks the queue limit before debiting the pool.
   Leave the unbudgeted queue on its existing path.
 
+Keep the input column vector for the output only when its capacity
+equals the projection width. Clear source array references before
+requesting credit. Release oversized vectors at that point and
+allocate replacement slots only after admission. Store the first
+output index of each array in the existing identity map. Allocate
+an order vector only if an identity repeats. Build each funded array
+directly in its first output slot, then share that array at later
+occurrences. Equal values in different arrays are still distinct.
+
+The tests cover compact and detached arrays, repeated columns
+interleaved with new ones, excess capacity and refusal. This does
+not charge schema metadata, column slots or planning scratch to the
+payload grant. Retained buffer and index charges remain unchanged.
+
 Run the [ownership tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/ownership_tests.rs)
 also without host integration. The Linux owner tests still exercise the
 scripted PostgreSQL adapter.
