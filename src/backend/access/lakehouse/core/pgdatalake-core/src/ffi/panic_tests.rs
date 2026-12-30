@@ -51,7 +51,7 @@ fn pruning_keeps_every_task_after_a_panic() {
         });
         refuses("join next paired task", &3, || {
             pg_datalake_join_next_paired_task_before(
-                null(),
+                null_mut(),
                 3,
                 9,
                 null(),

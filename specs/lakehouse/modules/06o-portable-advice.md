@@ -49,7 +49,7 @@ retain an enabled and disabled control.
   uses the extension pair and sets staged mode after attachment. Local
   stock runs passed with and without preloading. Fork protected mixed
   overlay controls passed separately.
-  Keep stock 17/18, protected stock support and v3 integration separate.
+  Keep stock 17/18, protected stock support and evolved v3 integration separate.
 - SP4–SP5. The [physical evidence](03c-managed-rls.md#reading-predicate-evidence)
   isolates indexed pages, groups, Bloom reads above and below the cost threshold, projection, exact SQL and conversion
   failures. Keep regex, unsafe float comparisons and error-sensitive
@@ -68,10 +68,34 @@ retain an enabled and disabled control.
   rescans exercise fallback. A mixed managed build initially skipped
   part 02 too. Restrict both faces to FDW and require the mixed control
   to read it. No additional key storage or execution of the build.
+  A scoped scan initially fetched the excluded next footer at width two.
+  Limit lookahead before the first disjoint pair. The stock and fork
+  FDW controls at widths 1, 2 and 4 now read the matching file and issue
+  no GET for the disjoint neighbor. Both on and off return two rows.
   The 999/1,000/1,001 checks remain SQL equivalence only. Require measured
   cost and a separately accounted memory budget before increasing the cap.
 - SP7. Keep the recovery, reserved performance comparison, release tests
   and review gates open. Do not infer a deployment decision from local I/O.
+
+### Local qualification on 2026-12-30
+
+The following results cover implementation revision `51087e783cb6`.
+They do not cover a subsequent merge tree. Use synthetic databases and
+isolated object stores. Keep timed comparisons on a reserved host.
+
+| Scope | Result | Remaining limit |
+| --- | --- | --- |
+| Shared and PostgreSQL core | 356 targeted checks passed, 8 ignored. The macOS release run passed 1,513 tests and four doctests, 9 skipped | Nextest flagged an open handle on the origin-meter poison test. An isolated rerun passed without that flag. The portable release suite separately passed 525 tests and 10 doctests, 8 skipped. Strict local core lint retained the baseline's 24 distinct diagnostics |
+| Stock PostgreSQL 19 and fork | FDW and managed joins passed, including the mixed-face exclusion and four paired-key cases on the foreign probe | Stock 17/18 require independent builds. Protected opt-in is fork only |
+| Fork protected v2 | Projection, residuals, restart and restore controls passed. The untimed reuse check returned 48 samples | No fresh latency or production claim |
+| Embedded reader | 18 local fixture records on disposable SeaweedFS and Lakekeeper, including v2 delete cases and v3 parent, child, replacement and partitioned pins | No Trino comparison or evolved managed anchor in this run |
+
+The [embedded check](../../../src/test/lakehouse/fixtures/embedded-reader-fdw-check.py)
+used `--rust-reader` and `--dv-writer`. The fork runs the
+[projection fixture](../../../src/test/lakehouse/fixtures/managed-rls-projection.py)
+and [residual fixture](../../../src/test/lakehouse/fixtures/managed-rls-residuals.py)
+in private clusters. Keep the measured query results separate from the
+tests of the reader and from release approval.
 
 ## 2026-12-30 UTC · Reader setting audit
 

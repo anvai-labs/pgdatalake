@@ -904,7 +904,7 @@ fn paired_join_window_retires_on_clear_and_rewind() {
     let mut session = ScanSession::from_read_plan(read);
     // SAFETY: owned session, two C names and one value in each borrowed slice.
     unsafe {
-        let next = |s: &ScanSession| {
+        let next = |s: &mut ScanSession| {
             pg_datalake_join_next_paired_task_before(
                 s,
                 0,
@@ -925,13 +925,13 @@ fn paired_join_window_retires_on_clear_and_rewind() {
                 false
             ));
             // An unresolved pair retains the independently proven scalar bound.
-            assert_eq!(next(&session), 1);
+            assert_eq!(next(&mut session), 1);
             if rewind {
                 pg_datalake_scan_file_open_rewind(&raw mut session);
             } else {
                 pg_datalake_join_clear(&raw mut session);
             }
-            assert_eq!(next(&session), 0);
+            assert_eq!(next(&mut session), 0);
         }
     }
     assert_eq!(requests(), [] as [&str; 0]);

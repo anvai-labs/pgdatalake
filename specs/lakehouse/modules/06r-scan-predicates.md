@@ -137,7 +137,10 @@ complete pair. For example, independent lists keep this disjoint file.
 one serial task window. `paired_file_check` resolves field identities
 once for that window. `integer_pairs_may_match` compares exact signed
 values in Anvai Lake I/O. No key pointers escape to file opens, page
-selection or Arrow. The existing scalar scan may still reject a file
+selection or Arrow. For scoped file opens, limit the request to a
+contiguous prefix of compatible tasks before the first pair exclusion.
+The reader may retain an ordinal limit until the next open, never key
+pointers. The existing scalar scan may still reject a file
 independently. Clearing or retiring its bound also disables pairing.
 
 ## Acceptance and rollback

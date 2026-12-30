@@ -314,9 +314,9 @@ def build_tables(root: Path, db: str):
          {"id": 2, "name": "v", "required": False, "type": "long"},
          {"id": 3, "name": "pos", "required": False, "type": "int"}],
         [("pairs.parquet", [
-            pa.array([250, 450] * 32 + [250, 450, 250, None], type=pa.int32()),
-            pa.array([50, 2050] * 32 + [2050, None, 2050, 50], type=pa.int64()),
-            pa.array(range(1, 69), type=pa.int32()),
+            pa.array([250, 450] * 32 + [250, 450, 250, None, 150], type=pa.int32()),
+            pa.array([50, 2050] * 32 + [2050, None, 2050, 50, 1050], type=pa.int64()),
+            pa.array(range(1, 70), type=pa.int32()),
         ], None)])
 
     tables["dim_cap"] = (
@@ -640,7 +640,7 @@ def exercise(db, directory):
             ("d.pos <= 64", "0", False),  # both marginals match, no pair does
             ("d.pos BETWEEN 64 AND 65", "2", True),  # matching pair within budget
             ("d.pos <= 65", "2", True),  # the last row exceeds the cap
-            ("d.pos >= 66", "2", True),  # equal key counts but misaligned NULLs
+            ("d.pos BETWEEN 66 AND 68", "2", True),  # equal key counts but misaligned NULLs
         ]:
             q = ("SELECT count(*) FROM fact f WHERE EXISTS (SELECT 1 FROM dim_pair d "
                  f"WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND {restriction})")
@@ -652,6 +652,29 @@ def exercise(db, directory):
             assert scan_node(plan, "dim_pair")["Actual Loops"] == 1
             assert ("GET", f"/warehouse/{db}/fact/part-12-nobounds.parquet") in calls
             assert (("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls) == expect_file, restriction
+
+        # A scoped reader can open the next footer speculatively.
+        # Pair (150,1050) keeps file 1, but file 2 must receive no GET.
+        md = json.loads(objects[f"/warehouse/{db}/fact/metadata.json"])
+        sql(db, f"""
+            CREATE SERVER paired_scope FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                endpoint '{endpoint}', catalog_prefix 'enrolled', warehouse 'smoke',
+                s3_endpoint '{endpoint}', s3_region 'us-east-1', storage_root '{md["location"]}',
+                expected_table_uuid '{md["table-uuid"]}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER paired_scope OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+            CREATE FOREIGN TABLE paired_fact (d_date_sk int, item_sk bigint, sale_date date,
+                amt int, pad text) SERVER paired_scope OPTIONS (table '{db}.fact', snapshot_id '1');
+        """)
+        scoped = ("SELECT count(*) FROM paired_fact f WHERE EXISTS (SELECT 1 FROM dim_pair d "
+                  "WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND (d.pos<=63 OR d.pos=69))")
+        for width in (1, 2, 4):
+            settings = direct + f"SET lakehouse.file_open_concurrency={width}; "
+            for mode in (off, on):
+                calls.clear()
+                assert sql(db, settings + mode + scoped) == "2"
+                assert ("GET", f"/warehouse/{db}/fact/part-01.parquet") in calls
+                assert (("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls) == (mode == off), width
 
         # A conversion-sensitive projection cannot narrow gaps between pairs.
         with_text = ("SELECT coalesce(sum(length(f.pad)),0) FROM fact f WHERE EXISTS "

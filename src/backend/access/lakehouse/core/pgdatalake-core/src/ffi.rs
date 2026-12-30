@@ -367,6 +367,8 @@ pub struct ScanSession {
     /// that succeeded, and before the first one.
     open_status: PgDatalakeReadStatus,
     tile_end: usize,
+    // Exclusive lookahead limit for the next paired probe. No build pointers survive.
+    paired_open_end: usize,
     // Pruning can skip task zero. A permit request is not a successful open.
     last_tiled_task: Option<u64>,
     join_hint: Option<crate::scan::ScanPredicate>,
@@ -447,6 +449,7 @@ impl ScanSession {
             rows_given: Arc::default(),
             open_status: PgDatalakeReadStatus::ReadOk,
             tile_end: 0,
+            paired_open_end: usize::MAX,
             last_tiled_task: None,
             join_hint: None,
             preferences,
@@ -1051,12 +1054,12 @@ pub unsafe extern "C" fn pg_datalake_join_next_task_before(
 /// bounds and retain the original task indexes. No input pointer escapes.
 ///
 /// # Safety
-/// The caller owns a live session and supplies NUL-terminated names and
+/// The caller exclusively owns a live session and supplies NUL-terminated names and
 /// two aligned arrays of count signed keys from one complete build. The
 /// host has proved exact projection and absence of NULLs in both arrays.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
-    session: *const ScanSession,
+    session: *mut ScanSession,
     start: u64,
     end: u64,
     left_name: *const c_char,
@@ -1066,9 +1069,10 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
     count: usize,
 ) -> u64 {
     contained("join next paired task", start, || {
-        let Some(s) = (unsafe { session.as_ref() }) else {
+        let Some(s) = (unsafe { session.as_mut() }) else {
             return start;
         };
+        s.paired_open_end = usize::MAX;
         if s.join_hint.is_none()
             || left_name.is_null()
             || right_name.is_null()
@@ -1093,9 +1097,17 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
         let len = plan.tasks.len();
         let start = usize::try_from(start).unwrap_or(len).min(len);
         let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
-        (start..end)
+        let next = (start..end)
             .find(|&i| s.join_keeps_task(i) && check.as_ref().is_none_or(|keep| keep(i)))
-            .unwrap_or(end) as u64
+            .unwrap_or(end);
+        // Speculative opens must stop at the first disjoint pair, even
+        // when each column overlaps its independent scalar domain.
+        if next < end && s.read.is_scoped() {
+            if let Some(keep) = check {
+                s.paired_open_end = next + s.file_open.requested(next, end, keep);
+            }
+        }
+        next as u64
     })
 }
 
@@ -1198,6 +1210,7 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
 pub unsafe extern "C" fn pg_datalake_join_clear(session: *mut ScanSession) {
     if let Some(s) = unsafe { session.as_mut() } {
         s.join_hint = None;
+        s.paired_open_end = usize::MAX;
     }
 }
 
@@ -1236,6 +1249,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_configure(
         if let Some(session) = unsafe { session.as_mut() } {
             session.file_open = FileOpenQueue::new(width as usize);
             session.tile_end = 0;
+            session.paired_open_end = usize::MAX;
             session.last_tiled_task = None;
         }
     });
@@ -1266,9 +1280,10 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
         if !s.continues_tiled_scan(task) || index >= s.tile_end || !s.join_keeps_task(index) {
             1
         } else {
-            s.file_open.requested(index, s.tile_end, |next| {
-                s.join_keeps_task(next) && s.read.same_file_format(index, next)
-            }) as u32
+            s.file_open
+                .requested(index, s.tile_end.min(s.paired_open_end), |next| {
+                    s.join_keeps_task(next) && s.read.same_file_format(index, next)
+                }) as u32
         }
     })
 }
@@ -1283,6 +1298,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSes
         if let Some(session) = unsafe { session.as_mut() } {
             session.join_hint = None;
             session.tile_end = 0;
+            session.paired_open_end = usize::MAX;
             session.last_tiled_task = None;
             // A detached old row handle cannot mark a rewound scan.
             session.completed_visible_file = Arc::default();
