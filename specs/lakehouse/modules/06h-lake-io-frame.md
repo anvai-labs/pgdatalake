@@ -1056,6 +1056,17 @@ output reservation of one batch and eleven bytes intact through its
 own release. This fixture opens no directory and exercises no host
 runtime dispatch.
 
+**2026-12-30 · F2 encoding limit.** The v1 encoder borrows the
+claims and checks the remaining byte count before appending each
+piece of JSON. Limit growth requests for that buffer to 1 MiB too.
+The host still owns its inputs and receives a separate message with
+the label and JSON for signing. No tag callback runs on overflow.
+
+Round-trip a statement with a multibyte character and an escaped
+quote at exactly 1 MiB. Reject one more byte inside the encoder.
+Keep the wide field list and independent v1 byte vectors as controls.
+This changes no record or execution version.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the
