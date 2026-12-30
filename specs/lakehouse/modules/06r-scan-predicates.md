@@ -86,8 +86,9 @@ Do not put Arrow dependencies in the contracts or planning crates.
 An executed mask is a batch of candidate rows, never a count of authorized
 results. Report only observed work. Omit unavailable observations rather
 than synthesizing zeros. Count a final mask once even when the same
-predicate was used for late materialization. Count neither page skips
-nor deleted rows as mask exclusions. The [aggregate observer](06q-postgres-batch-aggregates.md)
+predicate was used for late materialization. Count every cleared bit before deletes,
+including a row also covered by a delete. Neither applying a delete nor
+skipping a page adds any mask exclusions. The [aggregate observer](06q-postgres-batch-aggregates.md)
 has no authority to return SQL results. No change to aggregate execution.
 
 **Superseded 2026-12-30.** Plain managed scans previously applied ordinary

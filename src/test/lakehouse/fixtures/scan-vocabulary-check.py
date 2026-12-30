@@ -20,8 +20,8 @@ on each face, that:
   5. telemetry records each scan of either face under the same keys, and the
      values of the two faces agree but for the probe tuple named in 1;
   6. a record says what applied to its scan: each setting, the columns' widths
-     and nullability, a predicate that pruned although
-     the setting is off, and the join settings of executor start in a cursor.
+     and nullability, no static pruning when the switch is off,
+     and the join settings captured at executor start in a cursor.
      A scan that opened no published files has none, a heap table beside the
      scans is none, and the list ends at 32 scans of either face.
 
