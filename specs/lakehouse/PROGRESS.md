@@ -287,6 +287,10 @@ and full return of capacity in both Rust profiles.
 parser text for decimal and digest fields. The v1 fixture and
 tag input stay unchanged.
 
+2026-12-30 UTC · [Rust worker admission](modules/06h-lake-io-frame.md#host-contract)
+reserves index space only after checking the full width.
+The host still supplies the workers.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

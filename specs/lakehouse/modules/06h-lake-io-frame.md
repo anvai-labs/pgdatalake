@@ -1579,6 +1579,14 @@ host plan -> try_reserve(live width) -> all reserved or none
 close -> refuse new work, signal accepted jobs -> host joins
 ```
 
+**2026-12-30 · Worker reservations.** Check that enough workers
+are idle before allocating the list of slot indices. On success
+scan the same prefix twice under the owner lock and request one
+index per reserved worker. Test a gap in four slots, refusal at
+four and at the largest possible width with three idle, and
+recovery of all four slots after release. A width of zero still
+fails before the closed check.
+
 * The Rust host supplies dedicated threads to `ReaderWorkers::serve`.
   The Reader creates no threads. Registration is the capacity signal.
   Reject an entered Tokio context and PostgreSQL scan helpers. Never

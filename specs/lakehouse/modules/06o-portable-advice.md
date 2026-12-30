@@ -872,6 +872,10 @@ host scheduling, 06l facts, preferences and 08d gates unchanged.
 and digest fields without requesting owned strings. No change
 to version support, 06l evidence, preferences or 08d gates.
 
+**2026-12-30 · Worker reservations.** The [Rust worker port](06h-lake-io-frame.md#host-contract)
+checks idle capacity before allocating slot indices. Host scheduling,
+06l evidence, preferences and 08d gates stay unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
