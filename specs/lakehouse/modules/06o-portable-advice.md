@@ -31,7 +31,7 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | C0 Scope | 21a, 21b, 23, 06e | Separate access from immutable retention and quantify the limits of the churn example | Design only. No approved domain |
 | C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | [Offline fixture](fixtures/range-payloads/README.md) covers synthetic single-interval cases. Eighteen tests include three-grant removal orders, pressure and a changing reference limit, and retirement with live copies. Five more [sizing cases](fixtures/range-payloads/sizing.rs) check arithmetic only. [Drain replay](21e-cache-sizing.md#where-headroom-stops-today) remains a host concern. See C1b below for multi-extent checks. Real provider and host controls remain open |
 | C2a Scoped publication | C1 cases and 21a | [One charge calculation](21c-range-payloads.md#c2a--pricing-a-scoped-fill) for estimate and commit. Preserve independent file ownership and provider behavior | [Rust owner cases](21d-payload-tests.md#c2a-partitioned-owner-cases) cover maximum offset, competing fills, every interval in a small byte map and malformed input |
-| C2 Owner | C2a, C1b, C2b, C2c, C2d | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
+| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
 | C3 PostgreSQL shadow | C2, 03b, 03c, 06b, 06c, 06e | Establish trusted scope and private protocol, qualify owner service limits and compare fork and stock adapters with observation off. A1–A9, R1–R6 and H1–H4 | Open, requires approved observation scope |
 | C4 RAM decision | C3, 06a | Require explicit domain, privacy and revocation decisions, provider proof, measured net benefit, rollback and independent authorization for any serving trial | Blocked |
 | Disk | C4, R7–R8 | Qualify scoped spill first, then any new durable format and crash recovery separately | Deferred |
@@ -53,6 +53,7 @@ ProximaDB behind separate restarts and pins.
                         v
  C2b lifetime and receipts -> C2c isolated equality and pressure
                         -> C2d recovery and combined admission
+                        -> C2e host records and receiver handoff
                         -> C3 PostgreSQL shadow -> C4 RAM decision
                                                    |
                                                    +--> disk decision
@@ -73,6 +74,7 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 | C2b · Isolated | Two test ledgers fund files, extents and payloads. Compare independent receipts against C1b. Check failed reservation, cancellation, shrink, stale release and last pin. Still need actual capacity and replay through owner loss | No splitting existing live receipts. Decline on missing headroom or unbounded candidate state. Retain the partitioned control |
 | C2c · Isolated | [Synthetic bindings](21c-range-payloads.md#isolated-ram-ownership) exercise tag, bytes, representation, scope, victim order and quota outcomes. Test retirement during comparison, conflict fencing, fanout shrink and simulated RAM restart | Any unauthorized lookup, observable difference outside the agreement, lost receipt or partial install blocks C3. No live registrations |
 | C2d · Isolated | After C2b and C2c, test [expiry and allocation](21d-payload-tests.md#expiry-and-allocation-controls), [delayed releases](21d-payload-tests.md#delayed-release-controls) and [host table replay](21d-payload-tests.md#host-table-replay) in both Reader profiles | Require live ledger and IPC evidence separately. A checkpoint cannot admit a fill |
+| C2e · Isolated | After C2d, enforce [host records](21d-payload-tests.md#host-record-controls) during admission and test [receiver handoff](21d-payload-tests.md#receiver-handoff) with synthetic backend generations | Hold C3 for live reconciliation, real capacity and the remaining controls. A replay cannot fund a new destination |
 | C3 · Open | Shadow only after approval. Compare with observation disabled and verify [each adapter](21c-range-payloads.md#one-implementation-in-anvai-lake-io) separately, including negative controls. Exercise ledger loss, peer authentication, revocation and cancellation | Preserve the current owner protocol for unsupported peers. No serving from shadow results |
 
 **2026-12-30 · Next C2 checks.** Keep the experiment test-only.
@@ -80,7 +82,9 @@ C2d exercises synthetic grant deadlines, delayed acknowledgements,
 injected allocation failure, simultaneous delivery and interrupted
 spill pins. The [combined control](21e-cache-sizing.md#combined-admission-control)
 checks retention and copies under one target per view before allocation.
-Next enforce the host record and drain policy in the same path. Qualify real index and allocator costs,
+C2e applies [record limits](21c-range-payloads.md#host-records-and-fixed-costs)
+including drain in that path. A separate test reconciles interrupted
+release and PID reuse at handoff. Next qualify real index and allocator costs,
 concurrent owner loss, authenticated backend reconciliation, privacy
 and cancellation. Require the
 [remaining A and R controls](21d-payload-tests.md#authority-and-equality)
