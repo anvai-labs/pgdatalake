@@ -24,19 +24,20 @@ use crate::cache::recency::RecencyMap;
 use std::cell::{Cell, RefCell};
 #[cfg(test)]
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::catalog::types::CatalogConfig;
+
+type Configurations = RecencyMap<[u8; 32], (Instant, Arc<CatalogConfig>)>;
 
 thread_local! {
     /// Off until the host that defines the setting runs its assign hook
     /// with the boot value, as a host does before the first statement; the
     /// crate's own tests start from it.
-    static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static POLICY: Cell<Policy> = const { Cell::new(Policy { enabled: false, age: MAX_AGE }) };
     /// What was learned, by statement key, and when.
-    static KEPT: RefCell<RecencyMap<[u8; 32], (Instant, CatalogConfig)>> = RefCell::default();
-    /// The host may shorten the lifetime up to [`MAX_AGE`].
-    static AGE: Cell<Duration> = const { Cell::new(MAX_AGE) };
+    static KEPT: RefCell<Configurations> = RefCell::default();
 }
 
 /// How long a kept configuration is used. A catalog's storage settings
@@ -56,61 +57,67 @@ const CREDENTIAL_KEYS: [&str; 3] = [
     "s3.session-token",
 ];
 
-/// Whether a backend keeps configuration responses (the host's setting).
-/// Either way the setting turns, nothing kept before survives it: off, a
-/// walk must not route by an old response; on again, what was kept before
-/// may be old by now.
-pub(crate) fn set_enabled(on: bool) {
-    if ENABLED.with(|cell| cell.replace(on)) != on {
+/// Preserve both PostgreSQL settings across SET LOCAL and RESET.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Policy {
+    enabled: bool,
+    age: Duration,
+}
+
+fn apply(policy: Policy) {
+    if POLICY.replace(policy) != policy {
         KEPT.with(|kept| kept.borrow_mut().clear());
-        // a kept table answer carries the storage options merged from it
+        // A table answer carries storage options merged from the response.
         crate::reuse::table_answers::clear_all();
     }
+}
+
+pub(crate) fn set_enabled(enabled: bool) {
+    apply(Policy {
+        enabled,
+        ..POLICY.get()
+    });
 }
 
 pub(crate) fn set_max_age(age: Duration) {
-    let age = age.min(MAX_AGE);
-    if AGE.with(|cell| cell.replace(age)) != age {
-        KEPT.with(|kept| kept.borrow_mut().clear());
-        crate::reuse::table_answers::clear_all();
-    }
+    apply(Policy {
+        age: age.min(MAX_AGE),
+        ..POLICY.get()
+    });
 }
 
-/// How long a kept configuration is used.
+/// One effective lifetime for retained configurations and table answers.
 pub(crate) fn max_age() -> Duration {
-    AGE.with(Cell::get)
-}
-
-pub(crate) fn enabled() -> bool {
-    ENABLED.with(Cell::get) && !AGE.with(Cell::get).is_zero()
+    let policy = POLICY.get();
+    if policy.enabled {
+        policy.age
+    } else {
+        Duration::ZERO
+    }
 }
 
 /// Whether a configuration response may be kept: nothing in it is a
 /// credential.
 pub(crate) fn cacheable(config: &CatalogConfig) -> bool {
-    let credential = |key: &String| CREDENTIAL_KEYS.contains(&key.as_str());
-    !config.defaults.keys().any(credential) && !config.overrides.keys().any(credential)
+    CREDENTIAL_KEYS
+        .iter()
+        .all(|key| config.value(key).is_none())
 }
 
 /// The table-route prefix the configuration kept for the catalog `key`
 /// names: the override, else the default, as the response itself names it.
 /// A client made without asking takes its route from here.
 pub(crate) fn prefix(key: &[u8; 32]) -> Option<String> {
-    let config = config(key)?;
-    config
-        .overrides
-        .get("prefix")
-        .or_else(|| config.defaults.get("prefix"))
-        .cloned()
+    config(key)?.value("prefix").cloned()
 }
 
 /// The configuration learned for the catalog `key`, when configurations are
 /// kept.
-pub(crate) fn config(key: &[u8; 32]) -> Option<CatalogConfig> {
-    if !enabled() {
+pub(crate) fn config(key: &[u8; 32]) -> Option<Arc<CatalogConfig>> {
+    let age = max_age();
+    if age.is_zero() {
         return None;
     }
-    let age = AGE.with(Cell::get);
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         match kept.access(key) {
@@ -127,10 +134,10 @@ pub(crate) fn config(key: &[u8; 32]) -> Option<CatalogConfig> {
 /// When the configuration kept for the catalog `key` was learned, while it
 /// may be used.
 pub(crate) fn kept_at(key: &[u8; 32]) -> Option<Instant> {
-    if !enabled() {
+    let age = max_age();
+    if age.is_zero() {
         return None;
     }
-    let age = AGE.with(Cell::get);
     KEPT.with(|kept| {
         kept.borrow_mut()
             .get_mut(key)
@@ -140,13 +147,13 @@ pub(crate) fn kept_at(key: &[u8; 32]) -> Option<Instant> {
 }
 
 /// Keep the configuration learned for the catalog `key`, when it may be kept.
-pub(crate) fn remember(key: [u8; 32], config: CatalogConfig) {
-    if !enabled() || !cacheable(&config) {
+pub(crate) fn remember(key: [u8; 32], config: Arc<CatalogConfig>) {
+    let age = max_age();
+    if age.is_zero() || !cacheable(&config) {
         return;
     }
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
-        let age = AGE.with(Cell::get);
         kept.make_room(&key, CAPACITY, |(at, _)| at.elapsed() < age);
         kept.insert(key.into(), (Instant::now(), config));
     });
@@ -202,6 +209,74 @@ mod tests {
             "the second statement takes the config the first one learned, and loads the table itself"
         );
         assert_eq!(counted(&origin.since(mark), "/v1/config"), 1);
+    }
+
+    #[test]
+    fn one_config_allocation_serves_batch_and_later_eligible_statements() {
+        let origin = Origin::start(table_objects(), METADATA);
+        scope::set_mode(ReuseScope::Statement);
+        set_enabled(true);
+        let client = || origin.client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a");
+        let mark = origin.mark();
+        scope::enter_plan();
+        let (first, asked) = client().lent_config().unwrap();
+        assert!(asked);
+        let reader = client();
+        let lookup = reader.pending_lookup([7; 32]).unwrap();
+        let answer = reader.catalog().load_table(&["analytics"], "events");
+        lookup.keep(answer);
+        let batch = scope::take_batched_load(&[7; 32]).unwrap();
+        scope::leave_plan();
+        assert!(batch.answer.is_ok());
+        assert!(!batch.fresh_config);
+        assert!(Arc::ptr_eq(&first, &batch.config));
+
+        scope::enter(92);
+        let (later, asked) = client().lent_config().unwrap();
+        scope::leave(92);
+        assert!(!asked);
+        assert!(Arc::ptr_eq(&first, &later));
+        assert_eq!(counted(&origin.since(mark), "/v1/config"), 1);
+
+        set_max_age(Duration::ZERO);
+        scope::enter(93);
+        let (fresh, asked) = client().lent_config().unwrap();
+        let (lent, again) = client().lent_config().unwrap();
+        scope::leave(93);
+        assert!(asked && !again);
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert!(Arc::ptr_eq(&fresh, &lent));
+        assert_eq!(counted(&origin.since(mark), "/v1/config"), 2);
+        set_max_age(MAX_AGE);
+    }
+
+    #[test]
+    fn a_credential_in_either_map_excludes_the_whole_configuration() {
+        for key in CREDENTIAL_KEYS {
+            let mut cfg: CatalogConfig = serde_json::from_str("{}").unwrap();
+            assert!(cacheable(&cfg));
+            cfg.defaults.insert(key.into(), "fixture".into());
+            assert!(!cacheable(&cfg));
+            cfg.overrides.insert(key.into(), String::new());
+            assert!(!cacheable(&cfg));
+            cfg.defaults.clear();
+            assert!(!cacheable(&cfg));
+        }
+    }
+
+    #[test]
+    fn effective_config_lifetime_respects_both_controls_in_either_order() {
+        set_enabled(false);
+        set_max_age(Duration::from_secs(45));
+        assert_eq!(max_age(), Duration::ZERO);
+        set_enabled(true);
+        assert_eq!(max_age(), Duration::from_secs(45));
+        set_max_age(Duration::ZERO);
+        set_enabled(false);
+        set_enabled(true);
+        assert_eq!(max_age(), Duration::ZERO);
+        set_max_age(Duration::MAX);
+        assert_eq!(max_age(), MAX_AGE);
     }
 
     /// The control: with the cache off, every statement asks the catalog.

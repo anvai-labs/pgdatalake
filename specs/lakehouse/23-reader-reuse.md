@@ -2972,14 +2972,29 @@ visible batches keep their own compaction and admission accounting.
 
 ## REST configuration lifetime (2026-12-20)
 
-Keep the existing USERSET lakehouse.cache_catalog_config switch. Extend
-the existing Rust configuration owner with lakehouse.catalog_config_ttl
-(USERSET, milliseconds, 0 through 600000, default 600000). The earlier
-ten-minute limit remains the ceiling. A server default, session SET and
+Use `lakehouse.catalog_config_ttl` to control retention of configuration
+responses (USERSET, milliseconds, 0 through 600000, default 600000).
+Keep the existing USERSET `lakehouse.cache_catalog_config` switch for
+compatibility. The Rust owner resolves one effective lifetime. Off forces
+zero, and on restores the requested TTL with the same ten-minute ceiling.
+Zero prevents retaining the configuration and any table answer derived
+from it across statements. A server default, session SET and
 transaction SET LOCAL follow PostgreSQL precedence. A changed lifetime
 clears the backend's retained answers, including on rollback or RESET.
 Zero bypasses cross-statement config reuse. A positive lifetime cannot
 turn the Boolean switch on. Statement sharing is still governed by
-lakehouse.reuse_scope. Neither setting skips a new statement's table
-lookup. See [23a](modules/23a-published-inventory.md) for the separate
+lakehouse.reuse_scope. Reusing a configuration alone never skips a table
+lookup. A kept table answer also requires its own age and all the
+[statement eligibility checks](#table-answers-across-statements--2026-12-22).
+
+**2026-12-29.** Anvai Lake I/O shares one immutable configuration response
+among eligible lookups through the same catalog, warehouse and token. The
+backend, planning cycle, batched answers and statement can hold references
+to the same response. A reference alone permits no future lookup. Existing
+holders release the response when their own scopes end. A configuration
+containing storage credentials in either map stays out of the backend
+cache. Storage options remain separate for each client. Route selection
+and storage binding look up the needed keys directly, preferring catalog
+overrides to defaults and preserving explicit client storage options.
+See [23a](modules/23a-published-inventory.md) for the separate
 published inventory owner and the ten-second qualification policy.

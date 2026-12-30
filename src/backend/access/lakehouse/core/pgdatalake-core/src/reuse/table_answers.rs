@@ -178,7 +178,7 @@ thread_local! {
 
 /// Whether answers may be kept and used at all now.
 fn open() -> bool {
-    if AGE.with(Cell::get).is_zero() || !crate::reuse::config_cache::enabled() {
+    if AGE.with(Cell::get).is_zero() || crate::reuse::config_cache::max_age().is_zero() {
         return false;
     }
     if !crate::reuse::scope::sharing_now() {
@@ -506,7 +506,7 @@ mod tests {
             .client_in(DEFAULT_WAREHOUSE, DEFAULT_KEY, "", "secret-a")
             .merged_storage(&config);
         let insert = |key| {
-            crate::reuse::config_cache::remember(key, config.clone());
+            crate::reuse::config_cache::remember(key, config.clone().into());
             remember(
                 key,
                 key,

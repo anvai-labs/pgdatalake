@@ -21,6 +21,13 @@ pub struct CatalogConfig {
     pub overrides: BTreeMap<String, String>,
 }
 
+impl CatalogConfig {
+    /// Resolve one server value without copying either response map.
+    pub(crate) fn value(&self, key: &str) -> Option<&String> {
+        self.overrides.get(key).or_else(|| self.defaults.get(key))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
