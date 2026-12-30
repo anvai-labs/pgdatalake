@@ -24,6 +24,23 @@ decisions under the same freshness rules. Test deliberate differences
 such as positive validation age separately. Check the requested provider
 intervals as well as the delivered bytes. Keep traces test-only.
 
+### C1 offline cases
+
+The [Rust model](fixtures/range-payloads/README.md) scripts a single
+interval for each scope. It checks a subset of A2–A6 and R1–R4.
+The [tests](fixtures/range-payloads/tests.rs) exercise three differences
+that can make an alias observable even before a timing study.
+
+| Event | Failing behavior | Required control |
+|---|---|---|
+| Full reference list | A matching fill alone loses retention | Keep an independent copy if funded |
+| Scoped eviction during delivery | A shared backing makes a logical slot available too early | Hold the retired scope's debit through the last copy |
+| Eviction during comparison | Only the linked arm blocks the next fill | Account for a stale plan in both arms until settlement |
+
+These are deterministic model cases. The implementation still needs an
+independent event trace for actual reservations, multiple gaps, pressure
+and cancellation inside the owner. No PostgreSQL or release credit.
+
 ## Authority and equality
 
 | ID | Change one input at a time | Required observation |
