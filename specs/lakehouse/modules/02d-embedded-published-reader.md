@@ -1148,6 +1148,15 @@ The fixture compares positive EXISTS and tuple IN with 999, 1,000 and
 1,001 distinct non-null pairs. This is a SQL equivalence check, with no
 change to runtime collection or permission to optimize NOT IN.
 
+A separate direct serial FDW control uses two crossed pairs followed
+by 997 distinct misses and two late matches. Use a bounded position
+interval so the planner selects a hash semi join. Require one build
+loop and two observed scalar keys per row. At 999, 1,000 and 1,001
+observations, the probe must still open file 02 under range fallback
+and return 0, 2 and 4 rows respectively. A future larger collector
+needs a new file expectation for the disjoint 999 case and must retain
+both matches on overflow.
+
 Use a [file-only check](06r-scan-predicates.md#composite-file-coverage) for direct serial FDW hash semi joins
 on two signed integer columns. Borrow the two existing observation arrays
 only after successful build EOF. If either key was NULL anywhere, even
