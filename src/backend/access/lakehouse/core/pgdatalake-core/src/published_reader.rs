@@ -620,20 +620,46 @@ impl PublishedReadTile {
     }
 }
 
+enum TransportBinding<'a> {
+    Missing,
+    Pinned(&'a crate::catalog::metadata::Field),
+    Projected(usize),
+}
+
+fn transport_bindings<'a>(
+    schema: &'a IcebergSchema,
+    ids: &[i64],
+) -> BTreeMap<i64, TransportBinding<'a>> {
+    if ids.len() >= schema.fields.len() {
+        return schema
+            .fields
+            .iter()
+            .map(|field| (field.id, TransportBinding::Pinned(field)))
+            .collect();
+    }
+
+    // Index the smaller input. Bind only requested IDs, then report errors
+    // in projection order even if an earlier field is missing from the pin.
+    let mut by_id = BTreeMap::new();
+    if ids.is_empty() {
+        return by_id;
+    }
+    for &id in ids {
+        by_id.insert(id, TransportBinding::Missing);
+    }
+    for field in &schema.fields {
+        if let Some(binding) = by_id.get_mut(&field.id) {
+            *binding = TransportBinding::Pinned(field);
+        }
+    }
+    by_id
+}
+
 pub(crate) fn transport_schema(
     schema: &IcebergSchema,
     ids: &[i64],
 ) -> Result<SchemaRef, VisibleReadError> {
-    enum Binding<'a> {
-        Pinned(&'a crate::catalog::metadata::Field),
-        Projected(usize),
-    }
-
-    let mut by_id: BTreeMap<_, _> = schema
-        .fields
-        .iter()
-        .map(|field| (field.id, Binding::Pinned(field)))
-        .collect();
+    let mut by_id = transport_bindings(schema, ids);
     let mut fields: Vec<Arc<Field>> = Vec::with_capacity(ids.len());
     for id in ids {
         if *id <= 0 || i32::try_from(*id).is_err() {
@@ -641,19 +667,21 @@ pub(crate) fn transport_schema(
                 "invalid transport field ID {id}"
             )));
         }
-        let binding = by_id.get_mut(id).ok_or_else(|| {
+        let missing = || {
             VisibleReadError::Unsupported(format!(
                 "transport field ID {id} is absent from the selected schema"
             ))
-        })?;
+        };
+        let binding = by_id.get_mut(id).ok_or_else(missing)?;
         // Reuse only within this projection. A new scan must resolve its
         // own pinned name, type and requiredness for the same ID.
         let field = match *binding {
-            Binding::Projected(i) => {
+            TransportBinding::Missing => return Err(missing()),
+            TransportBinding::Projected(i) => {
                 fields.push(fields[i].clone());
                 continue;
             }
-            Binding::Pinned(field) => field,
+            TransportBinding::Pinned(field) => field,
         };
         let ty = match field.r#type {
             IcebergType::Boolean => DataType::Boolean,
@@ -673,7 +701,7 @@ pub(crate) fn transport_schema(
                 )))
             }
         };
-        *binding = Binding::Projected(fields.len());
+        *binding = TransportBinding::Projected(fields.len());
         fields.push(Arc::new(
             Field::new(&field.name, ty, !field.required).with_metadata(HashMap::from([(
                 "PARQUET:field_id".to_owned(),
@@ -710,6 +738,48 @@ mod transport_tests {
         for (text, p, s) in [("decimal(1,0)", 1, 0), ("decimal(38,38)", 38, 38)] {
             let sch = transport_schema(&schema(text), &[7]).unwrap();
             assert_eq!(sch.field(0).data_type(), &DataType::Decimal128(p, s));
+        }
+    }
+
+    #[test]
+    fn transport_lookup_is_bounded_by_both_projection_and_schema() {
+        let mut pinned = schema("timestamp");
+        for id in 20..1026 {
+            let mut extra = pinned.fields[1].clone();
+            extra.id = id;
+            extra.name = format!("date_{id}");
+            pinned.fields.push(extra);
+        }
+
+        let ids = [1025, 19, 1025];
+        let bindings = transport_bindings(&pinned, &ids);
+        assert_eq!(bindings.len(), 2);
+        assert!(transport_bindings(&pinned, &[]).is_empty());
+        let fields = transport_schema(&pinned, &ids).unwrap();
+        assert_eq!(fields.field(0).name(), "date_1025");
+        assert_eq!(fields.field(1).name(), "sold");
+        assert!(Arc::ptr_eq(&fields.fields()[0], &fields.fields()[2]));
+
+        let short = schema("timestamp");
+        let wide: Vec<_> = (1..=1024).collect();
+        assert_eq!(transport_bindings(&short, &wide).len(), 2);
+        for (ids, first) in [
+            (
+                [19, 7, 1, 0],
+                "unsupported owned transport type for field ID 7",
+            ),
+            (
+                [19, 1, 0, 7],
+                "transport field ID 1 is absent from the selected schema",
+            ),
+            ([19, 0, 7, 1], "invalid transport field ID 0"),
+        ] {
+            for current in [&pinned, &short] {
+                assert!(matches!(
+                    transport_schema(current, &ids),
+                    Err(VisibleReadError::Unsupported(reason)) if reason == first
+                ));
+            }
         }
     }
 

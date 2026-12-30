@@ -1077,6 +1077,16 @@ in both Rust profiles. This avoids duplicate field bodies at the cost
 of larger temporary lookup entries. Charging fields that survive
 buffer release remains open.
 
+**2026-12-30 · F5 transport lookup.** During Rust visible admission,
+index the smaller of the requested ID list and the pinned schema.
+For a narrow projection keep one entry per distinct requested ID.
+An empty projection skips indexing. Report unsupported, absent and
+invalid fields in request order on either path.
+
+Test three slots on 1,008 fields and 1,024 IDs on two fields. Both
+lookups hold two entries. This bounds the entry count only. The map
+and surviving Arrow metadata still need funding.
+
 **2026-12-30 · F2 tile progress.** After checking the trusted
 inventory, consume planner boundaries from task zero through the
 unit's end. Refuse a zero-width, reversed or over-limit tile with
