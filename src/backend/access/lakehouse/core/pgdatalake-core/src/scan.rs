@@ -5908,9 +5908,9 @@ mod prune_i64_tests {
                 file.lower_bounds.insert(1, bound(stored, 1));
                 file.upper_bounds.insert(1, bound(stored, 1));
                 // The same value counted on six digits: 12.34 is 1234 at two.
-                let fine = stored * 10_000;
-                file.lower_bounds.insert(2, bound(fine, 2));
-                file.upper_bounds.insert(2, bound(fine, 2));
+                let stored_at_six = stored * 10_000;
+                file.lower_bounds.insert(2, bound(stored_at_six, 2));
+                file.upper_bounds.insert(2, bound(stored_at_six, 2));
                 file.lower_bounds.insert(3, stored.to_le_bytes().to_vec());
                 file.upper_bounds.insert(3, stored.to_le_bytes().to_vec());
                 for cents in [-100_000i128, -1, 0, 1, 1235, 100_000] {
@@ -5930,7 +5930,7 @@ mod prune_i64_tests {
                             want,
                             "{op} {stored} {text}"
                         );
-                        let six = holds(op, fine, value * 10_000);
+                        let six = holds(op, stored_at_six, value * 10_000);
                         let at_six = leaf(
                             op,
                             "price",

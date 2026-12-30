@@ -880,10 +880,10 @@ fn manifest_entry_from_value(
                     };
                     let key = kv.iter().find(|(fk, _)| fk == "key");
                     let value = kv.iter().find(|(fk, _)| fk == "value");
-                    let (Some((_, V::Int(fid))), Some((_, V::Long(n)))) = (key, value) else {
+                    let (Some((_, V::Int(field_id))), Some((_, V::Long(n)))) = (key, value) else {
                         return Err(StorageError::Decode(format!("{k} kv: {kv:?}")));
                     };
-                    m.insert(i64::from(*fid), *n);
+                    m.insert(i64::from(*field_id), *n);
                 }
             }
             V::Map(pairs) => {
@@ -918,10 +918,10 @@ fn manifest_entry_from_value(
                     };
                     let key = kv.iter().find(|(fk, _)| fk == "key");
                     let value = kv.iter().find(|(fk, _)| fk == "value");
-                    let (Some((_, V::Int(fid))), Some((_, V::Bytes(b)))) = (key, value) else {
+                    let (Some((_, V::Int(field_id))), Some((_, V::Bytes(b)))) = (key, value) else {
                         return Err(StorageError::Decode(format!("{k} kv: {kv:?}")));
                     };
-                    m.insert(i64::from(*fid), b.clone());
+                    m.insert(i64::from(*field_id), b.clone());
                 }
             }
             V::Map(pairs) => {

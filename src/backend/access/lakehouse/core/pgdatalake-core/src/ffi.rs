@@ -5721,7 +5721,7 @@ pub unsafe extern "C" fn pg_datalake_create_table(
                 cstr(namespace),
                 cstr(table),
             );
-            let (s3_e, s3_ak, s3_sk) =
+            let (s3_e, s3_access, s3_secret) =
                 (cstr(s3_endpoint), cstr(s3_access_key), cstr(s3_secret_key));
             let schema_json = cstr(schema_json);
             let cols: Vec<(String, crate::catalog::metadata::IcebergType)> =
@@ -5778,8 +5778,8 @@ pub unsafe extern "C" fn pg_datalake_create_table(
                 &crate::session::S3ClientOptions {
                     endpoint: (!s3_e.is_empty()).then(|| s3_e.clone()),
                     region: None,
-                    access_key_id: (!s3_ak.is_empty()).then(|| s3_ak.clone()),
-                    secret_access_key: (!s3_sk.is_empty()).then(|| s3_sk.clone()),
+                    access_key_id: (!s3_access.is_empty()).then(|| s3_access.clone()),
+                    secret_access_key: (!s3_secret.is_empty()).then(|| s3_secret.clone()),
                     path_style: true,
                 },
             ) {
@@ -7504,7 +7504,7 @@ mod tests {
 
         // read-back: merge the committed snapshot into the on-disk metadata
         // (what the catalog does remotely), then scan through the FFI
-        let updated = format!(
+        let merged_metadata = format!(
             r#"{{"format-version": 2,
                 "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
                 "location": "file://{}/table",
@@ -7521,7 +7521,7 @@ mod tests {
             ml_path,
             snap_id,
         );
-        std::fs::write(&md_path, updated).unwrap();
+        std::fs::write(&md_path, merged_metadata).unwrap();
 
         let session = unsafe {
             pg_datalake_scan_new(
