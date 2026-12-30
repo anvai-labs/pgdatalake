@@ -61,6 +61,8 @@ struct CacheKey {
 
 struct CacheInner {
     metadata: descriptors::Directory,
+    #[cfg(test)]
+    metadata_percent: u64,
     max_bytes: u64,
     map: RecencyMap<CacheKey, Funded>,
     scopes: HashMap<Arc<str>, HashSet<Arc<CacheKey>>>,
@@ -84,6 +86,8 @@ impl BlockCache {
             descriptor_mode: std::sync::atomic::AtomicU8::new(MetadataMode::Off as u8),
             inner: Arc::new(Mutex::new(CacheInner {
                 metadata: descriptors::Directory::default(),
+                #[cfg(test)]
+                metadata_percent: 10,
                 max_bytes,
                 map: RecencyMap::default(),
                 scopes: HashMap::new(),
@@ -103,12 +107,20 @@ impl BlockCache {
         lock_cache(&self.inner)
     }
 
+    /// Vary only the retention ceiling on a fresh fixture cache.
+    #[cfg(test)]
+    pub(crate) fn set_metadata_percent_for_test(&self, percent: u64) {
+        let mut inner = self.lock();
+        assert!(percent <= 100 && inner.metadata.charged() == 0);
+        inner.metadata_percent = percent;
+    }
+
     /// Change the payload budget without replacing the cache that live
     /// scope guards registered. Only visit entries actually retired.
     pub fn set_max_bytes(&self, max_bytes: u64) {
         let mut inner = self.lock();
         inner.max_bytes = max_bytes;
-        if inner.metadata.charged() > max_bytes / 10 {
+        if inner.metadata.charged() > inner.metadata_limit() {
             let retired = inner.metadata.clear();
             drop(inner);
             drop(retired);
@@ -461,6 +473,14 @@ fn lock_cache(cache: &Mutex<CacheInner>) -> MutexGuard<'_, CacheInner> {
 }
 
 impl CacheInner {
+    fn metadata_limit(&self) -> u64 {
+        #[cfg(test)]
+        let percent = self.metadata_percent;
+        #[cfg(not(test))]
+        let percent = 10_u64;
+        (u128::from(self.max_bytes) * u128::from(percent) / 100) as u64
+    }
+
     fn data_limit(&self) -> u64 {
         self.max_bytes.saturating_sub(self.metadata.charged())
     }

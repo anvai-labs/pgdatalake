@@ -135,6 +135,8 @@ pub(crate) struct Entry {
     charge: Charge,
 }
 
+const MAX_ENTRIES: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct Directory {
     mode: MetadataMode,
@@ -196,17 +198,37 @@ impl Directory {
         retired
     }
 
-    fn evict(&mut self, allow_footer: bool) -> Option<Arc<Entry>> {
-        let (key, entry) = if let Some(pair) = self.sections.pop_oldest() {
-            pair
-        } else if allow_footer {
-            self.footers.pop_oldest()?
-        } else {
+    /// Called under pressure, so even if no bytes are needed we need
+    /// a slot. Skip reader pins, and leave both queues intact if the
+    /// eligible idle entries cannot pay the entire shortfall.
+    fn victims(&self, mut needed: u64, allow_footer: bool) -> Option<Vec<Arc<Key>>> {
+        if needed > self.resident {
             return None;
-        };
+        }
+        let mut keys = Vec::new();
+        let footer_count = if allow_footer { self.footers.len() } else { 0 };
+        for (key, entry) in self
+            .sections
+            .oldest_first()
+            .chain(self.footers.oldest_first().take(footer_count))
+        {
+            if Arc::strong_count(entry) != 1 {
+                continue;
+            }
+            keys.push(key.clone());
+            needed = needed.saturating_sub(entry.charge.cost);
+            if needed == 0 {
+                return Some(keys);
+            }
+        }
+        None
+    }
+
+    fn evict(&mut self, key: &Key) -> Arc<Entry> {
+        let entry = self.map(key).remove(key).expect("selected under the lock");
         if let Scope::Handle(name, _) = &key.scope {
             if let Some(keys) = self.scopes.get_mut(name) {
-                keys.remove(&key);
+                keys.remove(key);
                 if keys.is_empty() {
                     self.scopes.remove(name);
                 }
@@ -214,7 +236,7 @@ impl Directory {
         }
         self.resident -= entry.charge.cost;
         observe_metadata(|work| work.evictions += 1);
-        Some(entry)
+        entry
     }
 }
 
@@ -347,7 +369,7 @@ impl BlockCache {
         physical: Physical,
     ) -> Option<Arc<Entry>> {
         let cost = miss.key.cost(bytes.len(), physical.heap(bytes.len())?)?;
-        if cost > self.lock().max_bytes / 10 {
+        if cost > self.lock().metadata_limit() {
             return None;
         }
         let credit = match front::acquire(cost) {
@@ -360,7 +382,7 @@ impl BlockCache {
         let input = Box::from(bytes);
         let key = Arc::new(miss.key);
         let mut inner = self.lock();
-        let cap = inner.max_bytes / 10;
+        let cap = inner.metadata_limit();
         let d = &mut inner.metadata;
         if !super::enabled() || miss.epoch != d.epoch || cost > cap {
             return None;
@@ -369,17 +391,12 @@ impl BlockCache {
             observe_metadata(|work| work.duplicate_loads += 1);
             return None;
         }
-        // No waiting for another producer or reader. Drop retired pins
-        // outside the lock, then recheck the epoch and capacity.
-        if d.charged() > cap - cost || d.len() >= 4096 {
-            let mut retired = Vec::new();
-            while d.resident > cap - cost || d.len() >= 4096 {
-                let Some(entry) = d.evict(key.section.is_none()) else {
-                    drop(inner);
-                    return None;
-                };
-                retired.push(entry);
-            }
+        // Retired pins still consume capacity. Select and unlink under
+        // the same lock, then release allocations and credits outside it.
+        let needed = d.charged().saturating_sub(cap - cost);
+        if needed > 0 || d.len() >= MAX_ENTRIES {
+            let victims = d.victims(needed, key.section.is_none())?;
+            let retired: Vec<_> = victims.into_iter().map(|k| d.evict(&k)).collect();
             drop(inner);
             drop(retired);
             inner = self.lock();
@@ -387,8 +404,8 @@ impl BlockCache {
             if !super::enabled()
                 || miss.epoch != d.epoch
                 || d.map(&key).contains_key(&key)
-                || d.len() >= 4096
-                || d.charged().checked_add(cost)? > inner.max_bytes / 10
+                || d.len() >= MAX_ENTRIES
+                || d.charged().checked_add(cost)? > inner.metadata_limit()
             {
                 return None;
             }

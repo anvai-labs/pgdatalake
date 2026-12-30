@@ -197,6 +197,35 @@ and a capacity reduction that no longer fits retires the directory.
 Concurrent misses parse independently and publish once. No waiter
 depends on another backend, and no process shares Rust pointers.
 
+Under pressure, compare the incoming cost with **charged** bytes. A
+retired reader can still hold bytes outside the resident directory.
+Walk the two existing recency indexes from oldest to newest, skipping
+entries held by readers. An optional entry can reclaim only optional
+entries. A footer tries those first and can then use idle footers.
+
+```text
+                         bytes or slot needed
+                                  |
+                 optional LRU -> footer LRU (footer request only)
+                                  |
+               enough idle victims under the directory lock?
+                 /                                  \
+               no                                    yes
+        preserve both queues                 unlink selected keys
+        serve ordinary parse                  release outside lock
+                                                        |
+                                        recheck epoch, key, caps
+                                            /              \
+                                      bypass             publish
+```
+
+A hit or admission with spare capacity needs no victim walk. A pressured
+attempt examines at most 4,096 positions and keeps one temporary key
+reference per candidate. No second pin registry or background worker
+is needed. A racing publisher, clear or resize can still win during
+release. The caller already has its parsed result and never waits
+for a reader to relinquish a pin.
+
 The optional tier uses a second recency index under the same accounting
 lock. Its entries cannot displace footers. A footer can displace either
 kind. Each key adds group, leaf, offset, section kind and the physical

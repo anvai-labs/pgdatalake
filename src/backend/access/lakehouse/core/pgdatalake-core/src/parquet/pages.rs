@@ -1787,6 +1787,36 @@ mod tests {
         }
     }
 
+    fn read_indexed_value(
+        io: &StorageIo,
+        cache: &'static BlockCache,
+        n: i64,
+    ) -> crate::cache::MetadataStats {
+        let predicate = ScanPredicate::Eq {
+            field: "up".into(),
+            value: json!(n * 1_000_003),
+        };
+        let mut rows = ParquetRows::open_internal(
+            io,
+            "data",
+            &["up"],
+            RowDeletes::default(),
+            Some(&predicate),
+            cache,
+            None,
+        )
+        .unwrap();
+        assert!(rows.page_rows_skipped > 0);
+        let mut found = Vec::new();
+        while let Some(batch) = rows.next_batch().unwrap() {
+            for &i in &batch.live_idx {
+                found.push(batch.cols[0].i64s[i as usize]);
+            }
+        }
+        assert_eq!(found, [n * 1_000_003]);
+        cache.metadata_stats()
+    }
+
     #[test]
     fn repeated_indexes_rebind_the_current_predicate() {
         let data = paged(20_000, 1_000);
@@ -1795,33 +1825,86 @@ mod tests {
         let cache = Box::leak(Box::new(BlockCache::new(2 * 1024 * 1024)));
         cache.set_metadata_mode(crate::cache::MetadataMode::Full);
         crate::read_profile::set_enabled(true);
-        for n in [5_i64, 19_999] {
-            let predicate = ScanPredicate::Eq {
-                field: "up".into(),
-                value: json!(n * 1_000_003),
-            };
-            let mut rows = ParquetRows::open_internal(
-                &io,
-                "data",
-                &["up"],
-                RowDeletes::default(),
-                Some(&predicate),
-                cache,
-                None,
-            )
-            .unwrap();
-            assert!(rows.page_rows_skipped > 0);
-            let mut found = Vec::new();
-            while let Some(batch) = rows.next_batch().unwrap() {
-                for &i in &batch.live_idx {
-                    found.push(batch.cols[0].i64s[i as usize]);
-                }
-            }
-            assert_eq!(found, [n * 1_000_003]);
+        for n in [5, 19_999] {
+            read_indexed_value(&io, cache, n);
         }
         let work = crate::read_profile::metadata_work();
         assert_eq!((work.hits, work.offset_hits, work.column_hits), (1, 1, 1));
         crate::read_profile::set_enabled(false);
+    }
+
+    /// Hold the file and total capacity fixed. Successive shares fit the
+    /// footer, then its offset index, then also the column bounds.
+    #[test]
+    fn metadata_capacity_sweep() {
+        use crate::read_profile;
+
+        const TOTAL: u64 = 112 * 1024;
+        let data = paged(20_000, 1_250);
+        let len = data.len() as u64;
+        let io = memory(data).with_declared_len(len);
+        read_profile::set_enabled(true);
+        let mut baseline = None;
+        for (percent, expected_hits) in [
+            (0, (0, 0, 0)),
+            (5, (1, 0, 0)),
+            (10, (1, 1, 0)),
+            (20, (1, 1, 1)),
+        ] {
+            let cache = Box::leak(Box::new(BlockCache::new(TOTAL)));
+            cache.set_metadata_mode(crate::cache::MetadataMode::Full);
+            cache.set_metadata_percent_for_test(percent);
+            let entries = expected_hits.0 + expected_hits.1 + expected_hits.2;
+            let scan = |phase: &str, row, expected: (u64, u64, u64), admissions: u64| {
+                let before = cache.fetched_bytes();
+                read_profile::observe_metadata(|work| {
+                    *work = read_profile::MetadataWork::default();
+                });
+                let live = read_indexed_value(&io, cache, row);
+                let work = read_profile::metadata_work();
+                let held = cache.metadata_stats();
+                let raw = cache.stats().4;
+                let fetched = cache.fetched_bytes() - before;
+                let hits = (work.hits, work.offset_hits, work.column_hits);
+                eprintln!(
+                    "{percent}% {phase} parses={} hits={hits:?} charged={} raw={raw} fetched={fetched}",
+                    work.parses, held.charged
+                );
+                assert_eq!(work.opens, 1);
+                assert!(work.footer_bytes > 0);
+                assert_eq!(work.parses + work.hits, 1);
+                assert_eq!(work.parsed, work.parses);
+                assert_eq!(work.evictions, 0);
+                assert_eq!(held.entries as u64, entries);
+                assert_eq!(live.pinned > 0, percent != 0);
+                assert!(live.pinned <= live.charged);
+                assert_eq!(live.charged, held.charged);
+                assert_eq!(held.pinned, 0);
+                assert_eq!(held.resident, held.charged);
+                assert!(held.charged <= TOTAL * percent / 100);
+                assert!(raw > 0 && raw + held.charged <= TOTAL);
+                assert_eq!(hits, expected);
+                assert_eq!(work.admissions, admissions);
+                (held.charged, fetched)
+            };
+            let (charge, cold) = scan("cold", 5, (0, 0, 0), entries);
+            let (warm_charge, warm) = scan("warm", 19_999, expected_hits, 0);
+            assert_eq!(charge, warm_charge);
+            assert!(cold > 0);
+            assert_eq!(*baseline.get_or_insert((cold, warm)), (cold, warm));
+
+            // A single disjoint cache key borrows every remaining byte
+            // and evicts all raw ranges from the earlier opens.
+            let remaining = TOTAL - charge;
+            cache
+                .get_range(&io, "pressure", "data", 0, remaining)
+                .unwrap();
+            let (_, _, _, blocks, bytes) = cache.stats();
+            assert_eq!((blocks, bytes), (1, remaining));
+            assert_eq!(scan("pressure", 5, expected_hits, 0), (charge, cold));
+            cache.set_max_bytes(0);
+        }
+        read_profile::set_enabled(false);
     }
 
     fn one() -> ScanPredicate {
