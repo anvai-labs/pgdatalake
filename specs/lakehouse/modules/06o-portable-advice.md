@@ -378,6 +378,14 @@ replacement. No change to 06l facts, preferences or 08d gates.
 
 [ids06o]: 06m-scan-helpers.md#fund-field-ids-and-string-defaults
 
+**2026-12-30 · Missing fields.** The [helper tests][abs06o] cover
+temporary names and retained defaults for fields absent from an
+older file. Shared Arrow and adapter checks include private delete
+keys with zero outputs. No change to 06l facts, preferences, host
+scheduling or 08d gates.
+
+[abs06o]: 06m-scan-helpers.md#fund-absent-parquet-fields-on-a-helper
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require
