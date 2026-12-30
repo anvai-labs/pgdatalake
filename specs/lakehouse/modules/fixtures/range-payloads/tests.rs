@@ -357,3 +357,25 @@ fn publication_budgets_other_plans_before_making_them_stale() {
         }
     }
 }
+
+#[test]
+fn narrower_policy_during_a_fill_keeps_an_independent_copy() {
+    for disable_linking in [false, true] {
+        let mut m = setup(Mode::Link);
+        m.fanout = 2;
+        m.fill(1, FILE, DATA);
+        let request = m.fetch(2, FILE, Ok(DATA)).unwrap();
+        if disable_linking {
+            m.mode = Mode::Partitioned;
+        } else {
+            m.fanout = 1;
+        }
+        assert_eq!(m.commit(request), Ok(true));
+        assert_eq!(m.usage().payload, 8);
+        assert_eq!(m.comparisons, 0);
+        m.evict(1);
+        assert_eq!(m.usage().payload, 4);
+        m.evict(2);
+        assert_eq!(m.usage(), Usage::default());
+    }
+}

@@ -51,7 +51,8 @@ The fixture cannot derive or authenticate them for a real deployment.
   domain shutdown if it cannot retain the fence. Settle
   every staged fill with commit or cancel and each copy with delivery.
 - Compare all modeled fields and the whole body before linking. An
-  unknown domain keeps its own backing. At full fanout create a separate
+  unknown domain keeps its own backing. Check the current sharing mode and fanout again at publication.
+  If either rules out a link, create a separate
   allocation within the same independent quota. The oracle in
   `reference_trace_recomputes_outstanding_charges` derives expected counts
   from the number of surviving scopes and the scripted pin, independent

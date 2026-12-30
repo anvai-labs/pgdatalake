@@ -285,7 +285,12 @@ impl Model {
         {
             return Ok(false);
         }
-        let id = if let Some(id) = fill.candidate {
+        // A lower fanout or an independent-only policy can supersede
+        // selection while the incoming bytes are in flight.
+        let candidate = fill
+            .candidate
+            .filter(|id| self.mode == Mode::Link && self.bodies[id].edges < self.fanout);
+        let id = if let Some(id) = candidate {
             let body = self.bodies.get_mut(&id).unwrap();
             self.comparisons += 1;
             if body.bytes != fill.bytes {
