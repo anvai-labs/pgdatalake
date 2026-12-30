@@ -3466,6 +3466,9 @@ pub struct ParquetRows {
     row: usize,
     column_names: Vec<String>,
     column_indices: Vec<usize>,
+    /// Repeated projections only. First output slot per decoded column,
+    /// built on the first visible pull and never retaining array references.
+    visible_first: Option<Box<[usize]>>,
     /// width of the caller's projection (`column_indices` may exceed it —
     /// eq-delete internal columns ride beyond this mark)
     projection_len: usize,
@@ -3707,6 +3710,7 @@ impl ParquetRows {
             row: 0,
             column_names: vec!["s".to_owned()],
             column_indices: vec![0],
+            visible_first: None,
             #[cfg(feature = "host-integration")]
             _projection_credit: ExecutionPermit::Free,
             projection_len: 1,
@@ -4145,7 +4149,6 @@ impl ParquetRows {
         let mut read_field_indices = Vec::with_capacity(read_capacity);
         #[cfg(feature = "host-integration")]
         let mut missing_credit = ExecutionPermit::Free;
-        #[cfg(feature = "host-integration")]
         let mut projected_missing = 0;
         let mut missing: Vec<&str> = Vec::new();
         let eq_names = equality::layouts(&deletes.equality)
@@ -4185,7 +4188,6 @@ impl ParquetRows {
                 missing.push(name);
                 // Outputs precede all private keys. A repeated key that
                 // also appears in the projection stays in this prefix.
-                #[cfg(feature = "host-integration")]
                 if ordinal < projection.len() {
                     projected_missing = missing.len();
                 }
@@ -4829,6 +4831,9 @@ impl ParquetRows {
             row: 0,
             column_names,
             column_indices,
+            // The read set counts distinct outputs before private keys.
+            visible_first: (projected_fields + projected_missing < projection_len)
+                .then(Box::default),
             #[cfg(feature = "host-integration")]
             _projection_credit: projection_credit,
             projection_len,
@@ -4914,6 +4919,7 @@ impl ParquetRows {
             column_names: names,
             projection_len: indices.len(),
             column_indices: indices,
+            visible_first: None,
             #[cfg(feature = "host-integration")]
             _projection_credit: ExecutionPermit::Free,
             row_groups_pruned: 0,
@@ -5133,6 +5139,20 @@ impl ParquetRows {
         indices
     }
 
+    fn visible_projection(&mut self, width: usize) -> (&[usize], &[usize]) {
+        let indices = &self.column_indices[..self.projection_len];
+        let Some(first) = &mut self.visible_first else {
+            return (indices, &[]);
+        };
+        if first.is_empty() {
+            *first = vec![usize::MAX; width].into_boxed_slice();
+            for (slot, &index) in indices.iter().enumerate() {
+                first[index] = first[index].min(slot);
+            }
+        }
+        (indices, first)
+    }
+
     /// Pull one physical batch and compact the projected rows that survived
     /// deletes into independent Arrow buffers. A zero-row batch gives the
     /// host an opportunity to poll before requesting the next physical batch.
@@ -5161,11 +5181,13 @@ impl ParquetRows {
                 "owned Parquet batch schema disagrees with the logical projection".into(),
             )));
         }
-        let mut compacted: Vec<Option<ArrayRef>> = vec![None; batch.num_columns()];
-        let mut columns = Vec::with_capacity(self.projection_len);
-        for (field, &index) in schema.fields().iter().zip(&self.column_indices) {
-            if let Some(column) = compacted[index]
-                .as_ref()
+        let (indices, first) = self.visible_projection(batch.num_columns());
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(indices.len());
+        for (field, &index) in schema.fields().iter().zip(indices) {
+            // A first occurrence names the still vacant output slot.
+            if let Some(column) = first
+                .get(index)
+                .and_then(|&slot| columns.get(slot))
                 .filter(|column| column.data_type() == field.data_type())
             {
                 columns.push(column.clone());
@@ -5174,7 +5196,6 @@ impl ParquetRows {
                     Ok(column) => column,
                     Err(error) => return Err(self.stop_after_error(error)),
                 };
-                compacted[index] = Some(column.clone());
                 columns.push(column);
             }
         }
@@ -6243,6 +6264,40 @@ mod tests {
     }
 
     #[test]
+    fn visible_projection_skips_unique_slots_and_reuses_repeat_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path(), "rows.parquet");
+        let io = evolution_io(dir.path());
+        let open = |names: &[&str]| ParquetRows::open(&io, "rows.parquet", names).unwrap();
+        let mut unique = open(&["name", "id"]);
+        assert_eq!(unique.visible_projection(2).1, &[] as &[usize]);
+        let mut repeated = open(&["name", "id", "name", "id"]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let batch = repeated.next_visible_batch(&schema).unwrap().unwrap();
+        assert!(Arc::ptr_eq(batch.column(0), batch.column(2)));
+        assert!(Arc::ptr_eq(batch.column(1), batch.column(3)));
+        let borrowed = Arc::downgrade(batch.column(0));
+        drop(batch);
+        assert!(borrowed.upgrade().is_none());
+
+        // A repeated source cannot substitute for another logical type.
+        let mut wrong = open(&["id", "id"]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        assert!(matches!(
+            wrong.next_visible_batch(&schema),
+            Err(StorageError::Decode(message)) if message.contains("cannot be returned as owned")
+        ));
+    }
+
+    #[test]
     fn visible_batches_compact_shared_delete_mask() {
         use arrow::array::{Array, BooleanArray, Int32Array, LargeStringArray};
         use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
@@ -6304,6 +6359,7 @@ mod tests {
             );
             rows.column_names = names.map(str::to_owned).to_vec();
             rows.column_indices = vec![1, 0, 0, 3];
+            rows.visible_first = Some(Box::default());
             rows.projection_len = names.len();
             rows.deletes.positions.extend([0, 2]);
             rows.deletes.equality.push(EqDeleteMatch {
@@ -6338,7 +6394,11 @@ mod tests {
                 .num_rows(),
             0
         );
+        let first = owned.visible_first.as_ref().unwrap();
+        assert_eq!(&**first, &[1, 0, usize::MAX, 3]);
+        let positions = first.as_ptr();
         let visible = owned.next_visible_batch(&schema).unwrap().unwrap();
+        assert_eq!(owned.visible_first.as_ref().unwrap().as_ptr(), positions);
         assert!(owned.next_visible_batch(&schema).unwrap().is_none());
         drop(owned);
         assert_eq!(visible.schema(), schema);

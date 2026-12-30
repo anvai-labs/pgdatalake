@@ -1141,6 +1141,18 @@ them must fail. Reduce only the target by one byte and accept the
 cut. The recorder still sees no delete or data request before the
 ordinary Reader control. No executor or scheduling change.
 
+**2026-12-30 · Visible compaction.** For a Rust visible read,
+count distinct requested fields, including absent ones, before
+adding private keys. Empty and unique projections need no repeat
+lookup. On the first visible pull with repeated fields, record
+the first output slot for each projected column in a table sized
+by decoded width. Reuse the positions across batches. Check the
+logical type before sharing a compact array within one batch.
+
+The cursor keeps an optional boxed slice header. Its lookup holds
+no arrays and remains outside retained payload credit. Test empty,
+reordered and repeated projections and consecutive batches.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the

@@ -212,6 +212,9 @@ stay unread during that step. No ScanUnit executor.
 2026-12-30 UTC · [Arrow filters][pred06p] group alternatives
 during compilation. Funding compiled rules remains open.
 
+2026-12-30 UTC · [Visible compaction][sequence06p] reuses
+positions for repeated columns. Scratch funding remains open.
+
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
 tile prefixes before reading more boundaries. Local helpers share a
 selected schema within one admission and reserve [scoped ID scratch](modules/06m-scan-helpers.md#fund-scoped-field-id-lookups)

@@ -788,6 +788,10 @@ gates.
 alternatives during compilation. Preserve host rechecks, 06l facts,
 preferences and 08d gates.
 
+**2026-12-30 · Repeated columns.** [Visible compaction][grant06o]
+remembers positions across batches. No change to 06l facts,
+preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
