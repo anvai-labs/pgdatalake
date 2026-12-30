@@ -129,8 +129,17 @@ def replay(conn):
     return report
 
 
-if __name__ == "__main__":
+def main(connect):
     from contextlib import closing
+    try:
+        with closing(connect("")) as connection:
+            report = replay(connection)
+    except Exception:
+        # Driver messages can contain connection details and fragments of SQL.
+        raise SystemExit("SF10 preflight failed. Check the connection, fixture and plan pairs.") from None
+    print(json.dumps(report, sort_keys=True))
+
+
+if __name__ == "__main__":
     import psycopg2
-    with closing(psycopg2.connect("")) as connection:
-        print(json.dumps(replay(connection), sort_keys=True))
+    main(psycopg2.connect)

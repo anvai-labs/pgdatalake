@@ -127,23 +127,23 @@ check_count_mode(int *value, void **extra, GucSource source)
 	return true;
 }
 
-/* Only the old sizing switch was legal in a server configuration. */
+/*
+ * DECLARE and CLOSE can see the same mode even though a cursor consumed
+ * its batches with capture disabled or under another mode.  Disqualify
+ * the pending summary on the first change, even if a RESET follows.
+ */
 static void
-import_count_mode(void)
+assign_count_mode(int value, void *extra)
 {
-	const char *legacy;
-	bool		estimate;
+	if (pending && value != count_mode)
+		pending->overflow = true;
+}
 
-	legacy = GetConfigOption("lakehouse.join_count_estimates", true, false);
-	if (!legacy)
-		return;
-	if (!parse_bool(legacy, &estimate))
-		estimate = false;
-	ereport(WARNING,
-			(errmsg("lakehouse.join_count_estimates has been removed"),
-			 errhint("Replace it with lakehouse.join_count_mode = %s.", estimate ? "estimate" : "off")));
-	SetConfigOption("lakehouse.join_count_mode", estimate ? "estimate" : "off",
-					PGC_SUSET, PGC_S_DYNAMIC_DEFAULT);
+static void
+assign_capture(bool value, void *extra)
+{
+	if (pending && !value)
+		pending->overflow = true;
 }
 #endif
 
@@ -1007,17 +1007,11 @@ lakehouse_join_counts_init(void)
 	(void) counts_xact;
 	(void) binding_changed;
 #else
-	/* Never turn an explicit but rejected mode into a live estimate. */
-	bool		migrate = process_shared_preload_libraries_in_progress &&
-		GetConfigOption("lakehouse.join_count_mode", true, false) == NULL;
-
 	DefineCustomEnumVariable("lakehouse.join_count_mode",
 							 "Observe or size eligible integer joins before grouping.",
 							 "Shadow only logs at DEBUG1. Estimate is compatible with runtime join-key pruning. Refresh both summaries after input relation changes.",
 							 &count_mode, JOIN_COUNTS_OFF, count_modes, PGC_SUSET,
-							 GUC_NOT_WHILE_SEC_REST, check_count_mode, NULL, NULL);
-	if (migrate)
-		import_count_mode();
+							 GUC_NOT_WHILE_SEC_REST, check_count_mode, assign_count_mode, NULL);
 	DefineCustomBoolVariable("lakehouse.reader_shadow",
 							 "Report eligible Arrow scan and CTE work at DEBUG1.",
 							 "Observation only. Requires an explicit session setting.",
@@ -1032,7 +1026,7 @@ lakehouse_join_counts_init(void)
 							 "Collect join counts during complete serial foreign scans.",
 							 "Use one integer column for fact counts or two for a key and filter in table order.",
 							 &capture, false, PGC_SUSET, GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST,
-							 check_session_counts, NULL, NULL);
+							 check_session_counts, assign_capture, NULL);
 	RegisterXactCallback(counts_xact, NULL);
 	CacheRegisterSyscacheCallback(ATTNUM, binding_changed, (Datum) 0);
 	CacheRegisterSyscacheCallback(RELOID, binding_changed, (Datum) 0);

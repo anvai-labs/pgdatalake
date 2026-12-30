@@ -20,8 +20,8 @@ The [stock README](stock/README.md) describes the packages.
 - **Choose one join count mode** ([#807](https://github.com/anvai-labs/pgdatalake/pull/807)).
   On PostgreSQL 19 and the fork, `lakehouse.join_count_mode` replaces
   `join_count_estimates` and `join_count_shadow`. Choose `off` (default),
-  `shadow` (explicit session only) or `estimate`. Only shared preload
-  imports an old server sizing default when the new key is absent.
+  `shadow` (explicit session only) or `estimate`. Retired switches no
+  longer select a mode. An old sizing opt-in must be set again.
   [Update configuration, scripts and grants](../../../../specs/lakehouse/08-maintenance.md#43-join-counts).
   Shadow can now collect scalar counts without enabling live estimates.
 

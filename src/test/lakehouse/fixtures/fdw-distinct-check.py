@@ -307,6 +307,21 @@ def check_join_counts(sql, calls):
         assert plans(probe + scans + "SET LOCAL lakehouse.join_count_mode=estimate;",
                      [query]) == baseline
     assert not observe_plans(probe + dates + partial, [query])[1]
+    # A cursor can consume all batches between two assignments. Neither
+    # restoring the mode before CLOSE nor COMMIT may promote those counts.
+    def moved(start_mode, during, restore):
+        return (f"SET LOCAL lakehouse.join_count_mode={start_mode}; "
+                "DECLARE moving CURSOR FOR SELECT sensor FROM sale_keys; "
+                f"SET LOCAL lakehouse.join_count_{during}; MOVE FORWARD ALL FROM moving; "
+                f"SET LOCAL lakehouse.join_count_{restore}; CLOSE moving;")
+
+    for during, restore in [("mode=shadow", "mode=estimate"), ("mode=off", "mode=estimate"),
+                            ("capture=off", "capture=on")]:
+        scans = capture + dates + moved("estimate", during, restore)
+        assert plans(scans, [query]) == baseline, during
+        assert plans("SET lakehouse.join_count_session=on;" + scans + "COMMIT;" + plain,
+                     [query]) == baseline, during
+    assert not observe_plans(probe + dates + moved("shadow", "mode=estimate", "mode=shadow"), [query])[1]
     # Invalidate either side even when the OID and column names survive.
     for rel in ["sale_keys", "calendar_keys"]:
         ddl = (f"ALTER FOREIGN TABLE {rel} RENAME TO changed; "

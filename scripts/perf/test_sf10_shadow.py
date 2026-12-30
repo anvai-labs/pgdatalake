@@ -6,6 +6,17 @@ from sf10_shadow import pinned_queries, scan_candidate, check_pair, check_tables
 
 
 class ShadowChecks(unittest.TestCase):
+    def test_failure_keeps_sql_and_connection_details_private(self):
+        import sf10_shadow
+        for stage in ("connect", "replay"):
+            with patch.object(sf10_shadow, "replay") as replay, patch("builtins.print") as output:
+                connection = unittest.mock.Mock()
+                (replay if stage == "replay" else connection).side_effect = RuntimeError("private SQL")
+                with self.assertRaises(SystemExit) as failed:
+                    sf10_shadow.main(connection)
+                self.assertNotIn("private SQL", str(failed.exception))
+                output.assert_not_called()
+
     def test_pinned(self):
         self.assertEqual(list(pinned_queries()), list(range(1, 104)))
 

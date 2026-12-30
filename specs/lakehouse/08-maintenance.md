@@ -360,11 +360,10 @@ require a superuser in a transaction block.
 `join_count_mode = estimate`, and its off value with `join_count_mode = off`.
 Replace diagnostic use of `join_count_shadow = on` with
 `join_count_mode = shadow`. If both were on, `estimate` preserves the
-old precedence. At shared preload only, a legacy server sizing value
-supplies the startup default when the new key is absent. Invalid legacy
-values fall back to off. An explicit new key suppresses import even if
-rejected. Replace old configuration before restarting. Migrate role,
-database and session settings and review parameter grants separately.
+old precedence. The experimental switches have no aliases. Leaving
+only the retired sizing key selects the safe default of off. Replace
+server settings before restarting. Migrate role, database and session
+settings and review parameter grants separately.
 A grant on the combined setting can now select either mode. Check
 `pg_settings` after loading the module. Stock PostgreSQL can accept a
 retired name as an ineffective placeholder.
@@ -559,6 +558,8 @@ column supplies fact frequencies. Two supply the dimension key and
 filter in table order, regardless of SELECT order. Use a direct
 unfiltered serial scan of one pinned foreign table per statement.
 The executor must exhaust the scan and end it without a rescan.
+Changing the mode or disabling capture while a cursor is open discards
+its pending summary even if the original value is restored before CLOSE.
 An early LIMIT can leave even the first batch incomplete. Avoid
 parallel plans, cursors, savepoints, role changes and time travel.
 

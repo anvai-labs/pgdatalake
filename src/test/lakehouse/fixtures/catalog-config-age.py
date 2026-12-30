@@ -27,9 +27,9 @@ unix_socket_directories = '{root}'
 shared_preload_libraries = 'lakehouse'
 lakehouse.publisher_enabled = off
 """
-    # Exercise both independent migrations across the same restarts.
+    # Check catalog migration and join mode selection across the same restarts.
     join_cases = [
-        (None, None, "off"), ("on", None, "estimate"), ("off", None, "off"),
+        (None, None, "off"), ("on", None, "off"), ("off", None, "off"),
         ("true", "off", "off"), ("off", "estimate", "estimate"),
         ("invalid", None, "off"), ("on", "shadow", "off"),
         (None, "shadow", "off"), ("on", "invalid", "off"),
