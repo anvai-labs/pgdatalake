@@ -473,6 +473,11 @@ implement this as a faster branch of allocation linking.
 
 ## Owner transitions
 
+Follow the [owner prerequisites](06o-portable-advice.md#order-of-work-and-stop-conditions).
+Only [scoped publication](#c2a--pricing-a-scoped-fill) below describes
+the C2a implementation. The reference and pin transitions are future
+work.
+
 Use [ReaderCache](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs)
 for both adapters. Keep one scoped file LRU and its existing coverage
 logic. A lease pins a generation. A reference retains a body. A temporary
