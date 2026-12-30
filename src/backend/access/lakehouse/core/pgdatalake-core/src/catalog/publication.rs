@@ -256,6 +256,15 @@ impl RetainedPublication {
 /// client for the same reason as [`super::commit::CommitCatalog`].
 pub trait LookupPublication {
     /// Check catalog acceptance using a fresh, scoped, bounded manifest read.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the table load, except that a table that is not
+    /// found is `Unresolved`. For the manifest list of a matching snapshot,
+    /// returns [`RestError::Decode`] when it lies outside the bound table root
+    /// or its read fails to decode, and [`RestError::Http`] when the store
+    /// cannot be configured or reached or the bounded read fails otherwise; an
+    /// absent manifest list is `Unresolved`.
     fn lookup_staged_append_on_storage(
         &self,
         namespace: &[&str],

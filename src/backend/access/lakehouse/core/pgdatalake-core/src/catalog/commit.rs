@@ -180,6 +180,17 @@ impl PreparedPublication {
 
     /// Submit after the durable send fence authorizes this exact digest.
     /// Consumes the proposal and sends without retries or redirect handling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Http`] when the catalog's route prefix changed
+    /// since preparation, when the request cannot be built or authorized, or
+    /// when the catalog refuses it with any status not named below. Returns
+    /// [`RestError::Conflict`] for a 409 whose type says that nothing was
+    /// applied. Returns [`RestError::CommitStateUnknown`] when the outcome is
+    /// not known: the request was sent without a reply, the reply is another
+    /// 409, a redirection, a 408 or a server error, or its body does not
+    /// decode.
     pub fn submit(self) -> Result<CommitTableResponse, RestError> {
         if self.catalog.current_prefix() != self.prefix {
             return Err(RestError::Http(
@@ -326,6 +337,17 @@ impl TableUpdate {
 pub trait CommitCatalog {
     /// Package the writer's immutable append snapshot for a bound v2 table
     /// on main. Preparation performs no network calls or catalog mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Conflict`] when `base` is not the table of
+    /// `identity`, has no verified head on a `main` branch, or is not the base
+    /// `snapshot` was written for (parent, schema, sequence number, a new
+    /// positive ID, an append without a first row ID). Returns
+    /// [`RestError::Decode`] when `base` is not a v2 table with a known schema
+    /// and an unpartitioned default spec, when the manifest list lies outside
+    /// the table's metadata location, or when the request exceeds 64 KiB.
+    /// Returns [`RestError::Http`] when the request cannot be serialized.
     fn prepare_staged_append(
         &self,
         namespace: &[&str],
@@ -342,6 +364,16 @@ pub trait CommitCatalog {
     /// snapshot and the carrier's parent as the expected head. It is recorded
     /// like any proposal and never submitted: a lookup confirms it against
     /// the catalog and the carrier's manifest list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Conflict`] when `base` is not the table of
+    /// `identity` or has no verified head on a `main` branch, or when `carrier`
+    /// is not an append of the current schema with the claim's input digest and
+    /// a manifest list inside the table's metadata location. Returns
+    /// [`RestError::Decode`] when `base` is not a v2 table with a known schema
+    /// and an unpartitioned default spec, or when the request exceeds 64 KiB.
+    /// Returns [`RestError::Http`] when the request cannot be serialized.
     fn rebuild_staged_append(
         &self,
         namespace: &[&str],
@@ -353,6 +385,16 @@ pub trait CommitCatalog {
 
     /// Send one commit proposal. Only a 409 whose type says that nothing was
     /// applied permits replanning. Ambiguous outcomes require reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Conflict`] for a 409 whose type says that nothing
+    /// was applied. Returns [`RestError::CommitStateUnknown`] when the outcome
+    /// is not known: the request was sent without a reply, the reply is another
+    /// 409, a redirection, a 408 or a server error, or its body does not
+    /// decode. Returns [`RestError::Http`] when the request cannot be
+    /// serialized, built or authorized, or when the catalog refuses it with any
+    /// other status.
     fn commit_table(
         &self,
         namespace: &[&str],
@@ -371,6 +413,16 @@ pub trait CommitCatalog {
     /// the last one included, is followed by a look at the table: if it has a
     /// snapshot this call sent, that one landed and nothing more is sent.
     /// Returns the table's metadata location and the snapshot's id.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first table load, of `plan`, or of
+    /// [`Self::commit_table`] unchanged, except that a conflict is retried.
+    /// Returns the last [`RestError::Conflict`] once `max_retries` further
+    /// attempts were refused and the table shows none of the snapshots sent.
+    /// Returns [`RestError::CommitStateUnknown`] when the table cannot be
+    /// loaded with its metadata after a conflict, and [`RestError::Decode`]
+    /// when `plan` gives updates without a snapshot.
     fn commit_with_retry<F>(
         &self,
         namespace: &[&str],

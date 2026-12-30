@@ -19,6 +19,13 @@ pub struct ReleasePin<'a> {
 
 impl ReleasePin<'_> {
     /// Check the original intent before host resolution. No mutable latest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunInputError::InvalidWire`] when `request` is longer than 1
+    /// MiB or is not a valid request, [`RunInputError::UnsupportedVersion`] for
+    /// a version other than 1, and [`RunInputError::ReleaseMismatch`] when it
+    /// does not select exactly the pinned publisher, name and revision.
     pub fn check_request(&self, request: &[u8]) -> Result<(), RunInputError> {
         self.request(request).map(drop)
     }
@@ -41,6 +48,17 @@ impl ReleasePin<'_> {
     /// Verify the entire candidate before committing it or using a restored
     /// assignment. Supply the trusted host key and exact original request.
     /// This grants no access and does not authenticate object validators.
+    ///
+    /// # Errors
+    ///
+    /// Returns every error of [`Self::check_request`] for `request`. Returns
+    /// [`RunInputError::InvalidWire`] when `record` or `manifest` is longer
+    /// than 1 MiB or does not decode and validate, and
+    /// [`RunInputError::ReleaseMismatch`] when the signature is not 64 bytes,
+    /// when the manifest's digest is not the pinned one, when the signature
+    /// does not verify under the pinned key, or when the record differs from
+    /// the manifest. Returns the error of [`RunRecord::verify_assignment`] when
+    /// the record is not the assignment of this request, installation and run.
     pub fn verify(
         &self,
         installation: &str,
