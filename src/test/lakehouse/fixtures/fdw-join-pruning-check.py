@@ -388,6 +388,28 @@ def count_data_gets(calls, db, table):
     return sum(1 for method, path in calls if method == "GET" and path.startswith(prefix))
 
 
+def tuple_membership(db, serial):
+    # Semantics only. No planner rewrite or increase in the runtime key cap.
+    # Neither crossed pair matches. Independent IN lists would return both.
+    probe = "SELECT count(*) FROM fact f WHERE "
+    crossed = "VALUES (250,2020::bigint),(450,2010),(250,2020),(NULL,2010),(450,NULL)"
+    unpaired = ("f.d_date_sk IN (250,450) AND f.item_sk IN (2010,2020)")
+    assert sql(db, serial + probe + unpaired) == "2"
+    for size, expected in [(999, "0"), (1000, "1"), (1001, "2")]:
+        # Exactly size distinct non-null tuples. Include the last two
+        # possible matches only at and beyond the proposed cutoff.
+        keys = (f"{crossed} UNION ALL SELECT -i,-i FROM generate_series(1,997) i "
+                f"UNION ALL SELECT k,v FROM (VALUES (1000,250,2010),(1001,450,2020)) "
+                f"AS tail(pos,k,v) WHERE pos <= {size}")
+        exists = (f"EXISTS (SELECT 1 FROM ({keys}) d(k,v) "
+                  "WHERE d.k=f.d_date_sk AND d.v=f.item_sk)")
+        membership = f"(f.d_date_sk,f.item_sk) IN ({keys})"
+        for mode in ("off", "on"):
+            prefix = serial + f"SET lakehouse.join_key_pruning={mode}; " + probe
+            assert sql(db, prefix + exists) == expected, (size, mode)
+            assert sql(db, prefix + membership) == expected, (size, mode)
+
+
 def exercise(db, directory):
     objects, fact2_sum = build_tables(directory, db)
     delays = {}
@@ -580,6 +602,23 @@ def exercise(db, directory):
             assert (("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls) == (size == 65)
             node = scan_node(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], "fact")
             assert node.get("Iceberg observed join keys") == size, node
+
+        tuple_membership(db, serial)
+
+        # Use the actual row scale to exercise a direct semi join. A
+        # scaled build may instead get a uniqueness step and an inner join.
+        direct = serial + "SET lakehouse.plan_rows_scale=1; "
+        for size, want in [(64, "6"), (65, "8")]:
+            q = ("SELECT count(*) FROM fact f WHERE EXISTS "
+                 f"(SELECT 1 FROM dim_cap d WHERE f.d_date_sk = d.k AND d.pos <= {size})")
+            assert sql(db, direct + off + q) == sql(db, serial + on + q) == want
+            calls.clear()
+            assert sql(db, direct + on + q) == want
+            assert (("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls) == (size == 65)
+            plan = json.loads(sql(db, direct + on + ex + q))[0]["Plan"]
+            assert any(n.get("Join Type") == "Semi" for n in iter_plans(plan))
+            assert scan_node(plan, "dim_cap")["Actual Loops"] == 1
+            assert scan_node(plan, "fact").get("Iceberg observed join keys") == size
 
         # A built-in input function can still fail on valid Iceberg data.
         edge = (" FROM conversions f JOIN dim_date d ON f.d_date_sk=d.d_date_sk "

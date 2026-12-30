@@ -818,6 +818,13 @@ impl PreparedReadPlan {
             .map_err(StorageError::Decode)?
         {
             RowFileReader::Parquet => {
+                let guarded = self
+                    .guarded_row_groups
+                    .as_ref()
+                    .map(|predicate| GuardedRowGroups {
+                        predicate,
+                        schema: &self.schema,
+                    });
                 // Speculative footers would bypass the recorded data lease.
                 // Start its pin at the first demanded read of each file.
                 if let Some((queue, end)) = lookahead.filter(|_| {
@@ -832,7 +839,7 @@ impl PreparedReadPlan {
                     {
                         footer.io = configure_io(footer.io, options);
                         return Ok(ParquetRows::open_with_footer(
-                            footer, projection, deletes, predicate, fields, columns,
+                            footer, projection, deletes, predicate, fields, columns, guarded,
                         )?);
                     }
                 }
@@ -864,13 +871,6 @@ impl PreparedReadPlan {
                     }
                     None => {}
                 }
-                let guarded = self
-                    .guarded_row_groups
-                    .as_ref()
-                    .map(|predicate| GuardedRowGroups {
-                        predicate,
-                        schema: &self.schema,
-                    });
                 Ok(ParquetRows::open_with_guarded_row_groups(
                     &io, &key, projection, deletes, predicate, fields, columns, guarded,
                 )?)

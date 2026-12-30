@@ -24,13 +24,41 @@ retain an enabled and disabled control.
 
 | ID | Depends on | Acceptance evidence | State |
 | --- | --- | --- | --- |
-| SP1 | 06l, 03 | Preserve visibility, read preferences and authority boundary in one design | Proposed |
-| SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests | Open |
-| SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Open |
-| SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Open |
-| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Open |
-| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Open |
+| SP1 | 06l, 03 | Preserve visibility, read preferences and authority boundary in one design | Design recorded, review open |
+| SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests | Local, ordinary and pinned contracts |
+| SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
+| SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
+| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local indexed page and group controls, Bloom and protected masks unqualified |
+| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Local scalar checks, tuple collector open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Open |
+
+### Adapter checks
+
+- SP2. The ordinary decoder previously returned the AND child when the
+  same object also contained OR. The rejection test failed with
+  `reject invalid predicate: And([Eq { field: "id", value: Number(7) }])`.
+  Both ordinary and strict readers now reject this ambiguous shape.
+  The shared constructor uses `ComparisonOperator` and retains the
+  integer name for existing callers. Only the pinned binder grants a
+  typed pruning hint. Neither entry point supplies an authority decision.
+- SP3. The [FDW fixture](../../../src/test/lakehouse/fixtures/fdw-join-pruning-check.py)
+  on stock PostgreSQL 19 and the fork made 52 versus 16 fact GETs
+  including repeat requests, skipping nine files in the parallel case.
+  The [managed join checks](../../../src/test/lakehouse/fixtures/managed-join-pruning-check.py)
+  use the same assertions on the fork and stock 19 (`--stock`). Stock
+  uses the extension pair and sets staged mode after attachment. Local
+  stock runs passed with and without preloading. Fork protected mixed
+  overlay controls passed separately.
+  Keep stock 17/18, protected stock support and v3 integration separate.
+- SP4–SP5. The [physical evidence](03c-managed-rls.md#reading-predicate-evidence)
+  isolates indexed pages, groups, projection, exact SQL and conversion
+  failures. Keep regex, unsafe float comparisons and error-sensitive
+  conversions local. A passing fallback does not qualify acceleration.
+- SP6. The [finite key contract](02d-embedded-published-reader.md#finite-semi-join-keys)
+  distinguishes scalar runtime limits from tuple equivalence experiments.
+  No extra correlated execution or increase to the memory budget.
+- SP7. Keep the recovery, reserved performance comparison, release tests
+  and review gates open. Do not infer a deployment decision from local I/O.
 
 ## 2026-12-30 UTC · Reader setting audit
 
@@ -161,6 +189,13 @@ observations local to the fixture. They cannot predict cache hits.
 The [paired observations](fixtures/memory-budget/protected-reuse-20261230.md)
 show lower managed CPU on repeat with identical request and byte totals.
 Keep portable cost assumptions unchanged.
+
+## Typed scan predicates
+
+[Shared binding](03c-managed-rls.md#typed-scan-hints) checks the schema
+and Boolean tree once. The PostgreSQL adapter owns conversion safety,
+permissions and SQL rechecks. Only the managed v2 adapter adopts the
+new typed binding here. No planner estimates or consumer pins change.
 
 ## Protected data file loss
 

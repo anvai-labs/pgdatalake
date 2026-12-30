@@ -52,11 +52,14 @@ include = 'gate.conf'
             else:
                 subprocess.run(command, check=True)
 
-        def reload_gate(run, value):
-            (data / "gate.conf").write_text(f"lakehouse.managed_rls = {value}\n")
+        def reload_gate(run, value, *, hints="off"):
+            (data / "gate.conf").write_text(
+                f"lakehouse.managed_rls = {value}\n"
+                f"lakehouse.managed_rls_read_hints = {hints}\n")
             ctl("reload")
             for _ in range(100):
-                if run("SHOW lakehouse.managed_rls") == [value]:
+                if (run("SHOW lakehouse.managed_rls") == [value] and
+                        run("SHOW lakehouse.managed_rls_read_hints") == [hints]):
                     return
                 time.sleep(.05)
             raise AssertionError("setting reload timed out")

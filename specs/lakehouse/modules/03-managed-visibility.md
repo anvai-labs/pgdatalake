@@ -1155,7 +1155,14 @@ full scan. Unknown integer partition values and inverted row-group bounds
 retain coverage. Single-unpartitioned v3 reads need the full inventory to
 resolve local tombstones.
 
-For v2, installation must select the exact pin with no overlay. Build and
+For v2 file pruning, installation must select the exact pin with no overlay.
+The [protected group guard](03c-managed-rls.md#typed-scan-hints)
+uses a separate entry point. It can retain an overlay on the selected
+pin because it preserves every task and reads the entire staged input.
+Both paths bind typed predicates through Anvai Lake I/O. The original
+integer API remains available for v3.
+
+For ordinary v2 pruning, use the following checks. Build and
 validate the whole task inventory first. Require a single unpartitioned
 spec matching the enrollment, a stable schema without name mapping, no
 deletes, and an exact ordered host descriptor. Every PostgreSQL attribute

@@ -1126,6 +1126,37 @@ published delete vector, a local tombstone and a missing or ambiguous
 target before expanding eligibility. See the
 [managed cut controls](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10).
 
+### Finite semi join keys
+
+These bounds are [dynamic and conditional](03c-managed-rls.md#static-and-dynamic-bounds).
+The eligible serial FDW path counts non-NULL observations before deduplication.
+Observation 65 switches to range coverage even if keys repeat. The exact
+join still runs. This limit is independent of the static IN literal limit.
+
+Use an existing completed hash build. Do not execute a correlated inner
+query a second time or turn an arbitrary EXISTS into a literal IN list.
+The [join fixture](../../../src/test/lakehouse/fixtures/fdw-join-pruning-check.py)
+checks one build loop on a direct semi join, duplicate and NULL keys,
+and the transition from sparse coverage to ranges at 64/65 observations.
+A plan with a separate uniqueness step may forgo the hint.
+
+For a positive filter with strict equality on two keys, an exact
+membership test must keep pairs. For keys (a,b) and (c,d), the condition
+is (x=a AND y=b) OR (x=c AND y=d). Separate sets also admit (a,d).
+They are only necessary conditions. Preserve the exact host join.
+The fixture compares positive EXISTS and tuple IN with 999, 1,000 and
+1,001 distinct non-null pairs. This is a SQL equivalence check, with no
+change to runtime collection or permission to optimize NOT IN.
+
+A future tuple collector must use complete build rows, discard tuples
+with any NULL under strict equality, and bound work as well as retained
+bytes. Cap distinct tuples at the lesser of 1,000 and the remaining
+byte budget divided by accounted bytes per tuple. Two 64-bit values
+alone need 16,000 bytes at 1,000 pairs before any bookkeeping. That
+exceeds the current 4 KiB total. On overflow or incomplete input discard
+the exact set, retain only independently proved ranges or a full scan,
+and recheck every match. Do not widen the live cap without cost evidence.
+
 ### Operator and data type admission
 
 The host translates a bound scan restriction. The reader binds typed
@@ -1150,6 +1181,13 @@ substitutes for a host recheck.
 | LIKE and prefix | A host sends the range of the texts that begin with the fixed part, by the [execution rules](../06-execution.md). The reader knows no pattern. *(Superseded 2026-12-24: kept outside.)* |
 | String, binary, fixed, UUID, SQL enum | Keep outside the new path. Require compatible collation, padding, order and physical encoding. Enum label order and dictionary ordinals need separate proofs. Existing qualified FDW text comparisons retain their gates. |
 | Struct, list, map, variant, unknown, user functions and subqueries | Keep local. No flattened ordinal, SQL function or unbound input can supply a proof. |
+
+The [typed binder](03c-managed-rls.md#typed-scan-hints) generalizes the
+integer contract for managed v2. It validates each family before granting
+coverage. Bound scans require the complete expression tree for pruning,
+including top-level conjunctions, so an unsupported sibling cannot lose
+an error. A bare or negated Boolean column can use equality. Keep
+arbitrary complement local.
 
 ### Optional acceleration contract
 

@@ -27,7 +27,7 @@ the rows live. It cannot change which rows the reader sees.
 | Keep refusal | No additional trusted execution paths | Retain as default and rollback. It cannot serve shared protected history. |
 | Separate physical tables | Simple physical separation for a small number of principals | More catalog, lifecycle and recovery work. Keep as a deployment option. |
 | Native PostgreSQL executor | One policy implementation and a heap oracle | May fetch and convert many discarded rows. Select this baseline first. |
-| Partition or Arrow pruning | Potentially fewer bytes and conversions | Defer until equivalence, policy ordering and observability are proved. Keep executor rechecks. |
+| Partition or Arrow pruning | Potentially fewer bytes and conversions | Qualify local group hints behind a separate switch. Preserve all executor rechecks and file membership. |
 | Portable policy evaluator | Could be reused outside SQL | Would duplicate role, policy and snapshot semantics. Exclude from Anvai Lake I/O. |
 
 ## Who can enable a read
@@ -88,6 +88,196 @@ visibility, policy ordering, conversion and execution. A direct reader
 of the same objects has no protection from SQL policies. Treat access to
 the catalog, objects and operational metadata as separate permissions.
 
+## Typed scan hints
+
+This is an opt-in experiment alongside P3. P3 and deployment approval
+remain open. The fork's server setting `lakehouse.managed_rls_read_hints`
+defaults to off and requires a configuration reload. It grants no access.
+Keep it off where timing or object range patterns must not reveal selectivity
+or which columns a policy needs. A session can disable the experiment
+with `lakehouse.rowgroup_pruning=off`. Neither setting can enable RLS
+admission. Recheck the switches on the next scan, including cached plans.
+
+```mermaid
+flowchart TD
+    SQL["PostgreSQL checks privileges and RLS"] --> Plan["Executor SeqScan with all quals"]
+    Plan --> Columns["Collect output and filter attributes"]
+    Plan --> Tree["Translate safe built-in predicates"]
+    Tree --> Bind["Anvai Lake I/O binds typed tree to pin"]
+    Bind --> Guard["Parquet group statistics may reject impossible groups"]
+    Columns --> Read["Read required columns and validate complete schema"]
+    Guard --> Read
+    Read --> SQLCheck["PostgreSQL rechecks all quals and aggregates"]
+    Overlay["Verify and retain every staged row"] --> SQLCheck
+```
+
+The [shared binder](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/predicate.rs)
+walks the tree once at plan binding. It uses exhaustive type matching
+and the existing `ScanPredicate` operations. No per-row type dispatch
+crosses the adapter boundary. The protected path sends no identity,
+SQL or expression tree to the catalog or object service. Local scan
+hints may include literal bounds. Keep them out of telemetry.
+
+| Family | Shared contract | PostgreSQL managed read constraint |
+| --- | --- | --- |
+| Signed int and long | Range, equality and bounded membership with width checks | Require built-in operators and a matching descriptor. |
+| Boolean | Equality, including a Boolean column and its negation | Preserve SQL NULL semantics. |
+| Decimal | Compare after exact scale and precision checks | Current PostgreSQL numeric comparisons lack the required leakproof flag. Keep comparisons local. |
+| Date and timestamp | Tagged days or microseconds. Keep timestamp and zoned timestamp tags distinct | Keep conversion local where a value can overflow or round. No raw integer substitution. |
+| String | Equality only under a byte-exact host contract | Keep conversion, collation and regex in PostgreSQL on this path. |
+| Float and double | Null tests only | Finite statistics cannot exclude NaN matches. |
+| Time, nanosecond timestamps, fixed, binary and UUID | Null tests only on validated flat fields | Retain conversion unless the adapter proves it safe to skip. |
+| Struct, list, map, variant and unknown | No hint | Preserve existing unsupported-type refusals. |
+
+Every validated flat scalar supports null tests in the shared contract.
+Binding capability alone never qualifies a host. For managed v2 group
+pruning require the existing safe conversion test for **every** column,
+the selected pin, a matching full descriptor, one enrolled unpartitioned
+spec, no deletes or absent fields and no name mapping. V3 stays on its
+original protected path. Projecting individual columns independently
+retains fields whose conversion can fail.
+
+### Rules for composition
+
+The input is a conjunction of scan clauses with at most 64 leaves
+and 16 nested Boolean levels. Bind every protected branch or discard
+the hint. Reject mixed tags, unknown operations and mismatched fields.
+For each group, the safety condition is that rejecting a group implies
+no row in it can satisfy the SQL expression.
+
+| Expression | Sufficient reason to skip a group |
+| --- | --- |
+| AND | Any child proves no match. |
+| OR | Every child proves no match. Read the union once, preserving duplicates in the input. |
+| NOT | Use a supported equivalent from the planner or a negated Boolean column. Never invert “may match”. |
+| Unknown statistics | Keep the group unless another proof suffices under the rules above. |
+
+The protected reader retains the full file inventory, validates the
+overlay before narrowing columns and remaps each staged batch by
+attribute number. It never uses a metadata count or a row filter as
+an authorization decision. A plain `count(*)` consumes only attributes
+needed for the scan quals and mandatory conversions. If none are needed
+and all conversions are safe, choose a narrow fixed-width field to carry
+the batch length. Even NULLs contribute rows. Filtered aggregates,
+computed targets, whole rows and system columns cannot use this shortcut.
+
+See the [shared design](06r-scan-predicates.md) and [adapter ledger](06o-portable-advice.md#predicate-delivery).
+
+### Reading predicate evidence
+
+Read each result along independent axes. A check mark in older TDD
+reports meant a failing example was observed before a correction.
+“Regression” in that column meant a regression test passed without a
+recorded failing run. Retire both shorthand labels. A regression **test**
+guards behavior. A regression **defect** is a previously working behavior
+that broke. A test written first can remain a regression test permanently.
+
+| Question | Record | What establishes it |
+| --- | --- | --- |
+| How was the change developed? | Test first, failure reproduced before fix, or order unknown | Reserve test first for a test written and seen failing before implementation. A failing fixture alone does not prove a product defect. |
+| What ran? | Pass, fail, or unrun for each named check | Compare rows, multiplicity, NULLs, errors and access decisions with the reference. Report skipped cases separately. |
+| When are the bounds known? | Static or dynamic | A literal is static. Keys from a completed hash build are dynamic. |
+| Can the reader use them? | Conditions and fallback | State the admitted path, type, settings and available statistics. Both static and dynamic bounds can be conditional. |
+| What work was avoided? | Observed file, group, column or row reduction, or unmeasured | Inspect requests and ranges for storage work and mask results for Arrow. Equal SQL results alone prove neither. |
+
+For example, these are local fixture results for the typed scan experiment.
+The history column describes the named check only.
+
+| Check | History | Local outcome | Physical evidence |
+| --- | --- | --- | --- |
+| Narrow protected tally | Failure reproduced before fix | Pass | One column in one of ten groups |
+| Disjoint file with concurrent opens | Failure reproduced before fix | Pass | Six footers, one payload at both concurrency settings |
+| Throwing sibling in ordinary scan | Failure reproduced before fix | Pass | PostgreSQL still raises division by zero (22012) with hints on and off |
+| Invalid regex | Order unknown | Pass | PostgreSQL raises 2201B. No regex pushdown claimed |
+| FDW semi join | Plan fixture corrected | Pass | Sparse gap skipped at 64 observations and read at 65 |
+| Composite key ceiling | SQL feasibility only | Pass for equivalence | Runtime collection of 1,000 pairs remains unimplemented |
+| Protected page skipping | Added coverage | Pass | Indexed single group omitted middle payload. Unindexed control fetched it |
+
+If a control fails, first check the plan and the reference. Correct an
+ambiguous expectation in the spec. Revise the design if an optimization
+cannot preserve the required semantics. For a code defect, retain the
+failing example, fix the implementation and rerun with hints off and on.
+For example, dropping a throwing sibling hid a division error. Requiring
+a complete safe tree restored it. Losing a hint during concurrent footer
+opens changed bytes without changing answers. Keep both kinds of checks.
+
+### Static and dynamic bounds
+
+“Conditional” describes eligibility. “Dynamic” describes when a value
+becomes available. Neither predicts savings. These two examples use
+different scan paths. The join example does not enable protected joins.
+
+```text
+ Protected v2 scan                      Ordinary serial FDW semi join
+ id < 1 (static literal)                keys from completed build (dynamic)
+           |                                          |
+ eligible scan + safe tree?                eligible plan + complete input?
+      no /   \ yes                              no /   \ yes
+        /     v                                   /     v
+ no hint   group min/max                   no hint   sparse keys or range
+              |                                         |
+           keep possible groups                     keep possible files
+              |                                         |
+           PostgreSQL checks RLS                    PostgreSQL checks join
+```
+
+“No hint” keeps the normal scan and exact checks. Failed authorization,
+missing required files and conversion errors still fail. For example,
+a group spanning 0 through 99 might contain a match for `id < 1`. A group
+spanning 10 through 19 cannot. The same static predicate can save zero
+reads on one layout and skip nine groups on another.
+
+### Regression controls
+
+[Projection checks](../../../src/test/lakehouse/fixtures/managed-rls-projection.py)
+compare the nine two-input SQL truth assignments against heap, then
+inspect real byte ranges on ten sorted groups. Check both published
+and mixed cuts, regrant, policy change, generic plans, fallback and
+reload. A correct answer with the wrong groups or columns fails.
+On the local PyArrow 27 fixture the full count read 58,786 Parquet
+bytes. With hints, the narrow and broad counts read 3,582 and 4,583
+bytes from one and nine groups. These are synthetic transfer counts.
+They establish no latency, billing or deployment target.
+
+### Where the work happens
+
+Projection narrows columns. Pruning rejects physical regions. An Arrow
+mask instead discards rows from decoded batches. A PostgreSQL SeqScan
+checks its quals on tuple slots and need not materialize a tuplestore.
+The following controls distinguish these stages.
+
+| Control | Manifest file pruning | Parquet groups | Arrow row mask | PostgreSQL after conversion |
+| --- | --- | --- | --- | --- |
+| Protected `id < 1` tally on sorted data | No | 1 of 10 read, id only | No | RLS and count |
+| Protected `id < 90 AND extra < 13` | No | 2 of 10 read, both columns | No | Both conditions |
+| Protected overlapping OR with conjunction | No | Groups 0, 1 and 9 once | No | Exact truth and input multiplicity |
+| Protected Boolean and scalar null checks | No | Safe groups only | No | SQL three-valued logic |
+| Protected OR with unsupported arithmetic | No | All 10, id only | No | Entire expression |
+| Protected regex, conversion-sensitive schema | No | No exclusion | No | Pattern, collation and error handling |
+| Protected staged records | No | No Parquet | No | Check all local rows |
+| Ordinary v2 integer ranges and OR | Verified by file GETs | Eligible | No, coverage only | Exact condition |
+| [Eligible runtime semi join](02d-embedded-published-reader.md#finite-semi-join-keys) | Verified on FDW | Eligible | No, membership is a hint | Exact join |
+| [General Arrow row filter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/row_filter.rs) | Separate decision | Separate decision | Supported expressions only | Recheck remaining SQL |
+
+[Residual tests](../../../src/test/lakehouse/fixtures/managed-rls-residuals.py)
+compare protected heap and mixed results against expected IDs and origins.
+Run with hints both disabled and enabled. Preserve invalid-pattern and
+conversion errors. Guarded reads can consult eligible page indexes and Bloom filters in the
+shared reader. The single-column page fixture keeps one group of 131,072
+sorted signed values. Querying the first three reads 1,052,761 bytes with
+hints off and 13,065 with hints on for the same indexed file. The middle
+of the column is absent from the second read. Removing page indexes
+forces a middle read in both modes (1,058,633 bytes each). These local
+observations isolate page selection from column and group pruning.
+Assert byte-range coverage and row identities, since writer versions
+can change exact byte totals. Bloom savings remain unmeasured.
+
+For six files
+with one group each, verify all six footers and the one matching payload
+at open concurrency one and four. Removing a disjoint file must still
+fail with `LD001`. Ordinary bound scans must also retain the full filter
+if a sibling could throw, including parameterized lateral paths.
+
 ## Qualification and rollback
 
 ```mermaid
@@ -95,7 +285,9 @@ flowchart LR
     A["P0 Contract"] --> B["P1 Fork opt-in"]
     B --> C["P2 Heap parity across publication"]
     C --> D["P3 Recovery and cost gates"]
-    D --> E["P4 Separate optimization decision"]
+    C --> H["Opt-in synthetic hint tests"]
+    H --> E["P4 Rollout decision"]
+    D --> E
 ```
 
 Use synthetic data and the same restricted invoker on matched heap and
@@ -357,3 +549,11 @@ prepared projection reuse, role changes and staged-only data. The
 publication job repeats the checks on three snapshots before and after
 lookup and once on a new snapshot. These repeated executions measure
 functional correctness only. Exclude them from performance comparisons.
+
+
+## Superseded
+
+2026-12-30 · Deferring every protected optimization until after P3
+prevented testing whether the physical layout or scan admission explained
+the full reads. Allow isolated, default-off column and group experiments
+alongside P3. Keep the original authorization boundary and rollout gates.

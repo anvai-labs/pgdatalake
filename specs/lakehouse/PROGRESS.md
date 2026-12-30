@@ -118,9 +118,12 @@ The [repeat comparison](modules/fixtures/memory-budget/protected-reuse-20261230.
 at `ce8a3d108d9ca71480f5964dbe18dd1c54253836` matched all 48 timed
 results and passed the separate authorization control. Median paired
 savings for managed reads ranged from 43 to 46 ms. Origin traffic
-was unchanged. Keep heap as the reference. Next isolate unused column
-traffic on protected counts and profile repeat CPU separately. Retain
-the scale and recovery gates.
+was unchanged. Keep heap as the reference. The [opt-in scan controls](modules/03c-managed-rls.md#typed-scan-hints)
+isolate column and row group reads on sorted synthetic data.
+See the [predicate evidence guide](modules/03c-managed-rls.md#reading-predicate-evidence)
+for local outcomes, runtime conditions and unmeasured work. P3 remains
+open. Next compare repeat CPU and origin requests with both settings
+on a reserved host. Retain the scale and recovery gates.
 
 ## Stock package provenance
 

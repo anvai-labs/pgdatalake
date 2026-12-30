@@ -45,6 +45,7 @@ pub struct ManagedReadObservation {
     v3_layout: Option<ManagedV3PartitionLayout>,
     /// Replaced on each cut selection. A proof cannot follow a different pin.
     base_only_pin: Option<i64>,
+    selected_pin: Option<i64>,
     pins: Vec<i64>,
 }
 
@@ -96,6 +97,7 @@ impl ManagedReadObservation {
         pin: i64,
         hint: &str,
         descriptor: &str,
+        groups_only: bool,
     ) -> Result<(ScanSession, bool), ReadError> {
         if !self.pins.contains(&pin) {
             return Err(ReadError(
@@ -112,7 +114,8 @@ impl ManagedReadObservation {
         self.check_schema(pin)?;
         // A local v3 tombstone must resolve against the original full task
         // inventory. V2 needs to validate its inventory before any narrowing.
-        let predicate = if !hint.is_empty()
+        let predicate = if !groups_only
+            && !hint.is_empty()
             && self.v3_layout == Some(ManagedV3PartitionLayout::IdentityHistory)
         {
             self.observed
@@ -125,7 +128,11 @@ impl ManagedReadObservation {
         let metadata = self.observed.metadata();
         let stable_v2 = !hint.is_empty()
             && !descriptor.is_empty()
-            && self.base_only_pin == Some(pin)
+            && (if groups_only {
+                self.selected_pin
+            } else {
+                self.base_only_pin
+            }) == Some(pin)
             && metadata.format_version == FormatVersion::V2
             && metadata.default_partition_spec_id == Some(self.enrolled_spec_id)
             && matches!(metadata.partition_specs.as_slice(), [spec]
@@ -137,12 +144,20 @@ impl ManagedReadObservation {
         let mut applied = predicate.is_some();
         if stable_v2 && descriptor_matches(read.schema(), descriptor) {
             if let Some(filter) =
-                crate::managed_visibility::bind_integer_pruning(read.schema(), hint)
+                anvai_io_contracts::predicate::bind_typed_pruning(read.schema(), hint)
             {
                 // Require the same full field proof as a projected cut. This
                 // also declines deletes, absent fields and name mappings.
                 if read.enable_full_schema_projection() {
-                    read.restrict_coverage(filter, &crate::storage::ReadCancellation::default())?;
+                    if groups_only {
+                        // Never remove tasks or apply this guard to local staged rows.
+                        read = read.with_guarded_row_groups(Some(filter));
+                    } else {
+                        read.restrict_coverage(
+                            filter,
+                            &crate::storage::ReadCancellation::default(),
+                        )?;
+                    }
                     applied = true;
                 }
             }
@@ -223,6 +238,7 @@ unsafe fn observe(
         enrolled_spec_id: request.enrolled_spec_id,
         v3_layout: None,
         base_only_pin: None,
+        selected_pin: None,
         pins: Vec::new(),
     };
     owner.pins = owner.certify_ancestry()?.pins().to_vec();
@@ -343,21 +359,57 @@ pub unsafe extern "C" fn pg_datalake_managed_read_plan_cut(
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut ScanSession {
-    let result = std::panic::catch_unwind(|| {
+    let result = plan_cut_impl(owner, pin, hint, descriptor, applied, false);
+    return_read_handle(result, status_out, err_buf, err_len)
+}
+
+/// Plan the exact cut with local v2 row group hints only. The host must
+/// keep the full overlay and recheck all rows in its executor.
+///
+/// # Safety
+/// The ownership, descriptor and pointer requirements are identical to
+/// `pg_datalake_managed_read_plan_cut`.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_managed_read_plan_guarded(
+    owner: *mut *mut ManagedReadObservation,
+    pin: i64,
+    hint: *const c_char,
+    descriptor: *const c_char,
+    applied: *mut bool,
+    status_out: *mut PgDatalakeReadStatus,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut ScanSession {
+    let result = plan_cut_impl(owner, pin, hint, descriptor, applied, true);
+    return_read_handle(result, status_out, err_buf, err_len)
+}
+
+unsafe fn plan_cut_impl(
+    owner: *mut *mut ManagedReadObservation,
+    pin: i64,
+    hint: *const c_char,
+    descriptor: *const c_char,
+    applied: *mut bool,
+    groups_only: bool,
+) -> Result<ScanSession, ReadError> {
+    std::panic::catch_unwind(|| {
         if let Some(output) = applied.as_mut() {
             *output = false;
         }
         let observation = take_owner(owner)
             .ok_or_else(|| ReadError::unsupported("no managed read observation is available"))?;
-        let (session, used) =
-            observation.plan_exact(pin, &borrow_string(hint), &borrow_string(descriptor))?;
+        let (session, used) = observation.plan_exact(
+            pin,
+            &borrow_string(hint),
+            &borrow_string(descriptor),
+            groups_only,
+        )?;
         if let Some(output) = applied.as_mut() {
             *output = used;
         }
         Ok(session)
     })
-    .unwrap_or_else(|_| Err(runtime_error()));
-    return_read_handle(result, status_out, err_buf, err_len)
+    .unwrap_or_else(|_| Err(runtime_error()))
 }
 
 /// Enable managed projection when the complete host row descriptor agrees
@@ -632,6 +684,7 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
             .as_mut()
             .ok_or_else(|| ReadError::unsupported("managed read requires an observation handle"))?;
         observed.base_only_pin = None;
+        observed.selected_pin = None;
         let candidates = unsafe { input_slice(candidates, candidate_count) }
             .iter()
             .map(|candidate| ManagedPinCandidate {
@@ -665,6 +718,7 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
                     format!("managed read cut selection refused: {error:?}"),
                 )
             })?;
+        observed.selected_pin = Some(cut.pin);
         observed.base_only_pin = cut.overlay_segment_ids.is_empty().then_some(cut.pin);
         Ok(cut)
     }));

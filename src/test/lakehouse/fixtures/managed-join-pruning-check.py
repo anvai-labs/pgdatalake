@@ -200,21 +200,32 @@ def parallel_shapes(plan, label):
     assert gather and gather[0].get("Workers Launched", 0) >= 1, (label, plan)
 
 
-def exercise(db, directory):
+def exercise(db, directory, *, stock=False):
+    def attach(name, columns, source, *, staged=False):
+        # Fixture identifiers only. Stock PG19 configures staged writes after attachment.
+        mode = "staged" if staged else "cow"
+        options = "" if stock else f" WITH (write_mode='{mode}')"
+        ddl = (f"CREATE TABLE {name} ({columns}) USING lakehouse{options}; "
+               f"SELECT lakehouse.attach_table('{name}', '{db}.{source}', 'catalog'); ")
+        if stock and staged:
+            ddl += f"SELECT lakehouse.set_table_option('{name}', 'write_mode', 'staged'); "
+        return ddl
+
+
     objects, fact2_sum = pruning.build_tables(directory, db)
     extra_tables(directory, db, objects)
     delays = {}
     with pruning.delayed_origins(objects, delays) as (endpoint, calls):
         sql(db, f"""
             CREATE EXTENSION lakehouse;
+            {"CREATE EXTENSION lakehouse_managed;" if stock else ""}
             CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
                 (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
         """)
         for name, columns in COLUMNS.items():
-            sql(db, f"CREATE TABLE {name} ({columns}) USING lakehouse WITH (write_mode='cow'); "
-                    f"SELECT lakehouse.attach_table('{name}', '{db}.{name}', 'catalog');")
+            sql(db, attach(name, columns, name))
         for name in ("fact", "dim_date", "fact_wide", "dim_wide", "fact_day", "dim_day"):
             sql(db, f"CREATE FOREIGN TABLE f_{name} ({COLUMNS[name]}) SERVER catalog "
                     f"OPTIONS (table '{db}.{name}');")
@@ -375,9 +386,7 @@ def exercise(db, directory):
         # 2b. A managed twin whose column order differs from its file's: the
         #     read and the bounds both go by column name, so it is pruned as
         #     the twin in the file's order is, and answers the same.
-        sql(db, "CREATE TABLE fact_ord (item_sk bigint, d_date_sk int, amt int, pad text, sale_date date) "
-                f"USING lakehouse WITH (write_mode='cow'); "
-                f"SELECT lakehouse.attach_table('fact_ord', '{db}.fact', 'catalog');")
+        sql(db, attach("fact_ord", "item_sk bigint, d_date_sk int, amt int, pad text, sale_date date", "fact"))
         q_ord = q_par.replace("fact f", "fact_ord f")
         assert sql(db, serial + off + q_ord) == sql(db, serial + q_ord) == want_par
         node = one(json.loads(sql(db, serial + ex + q_ord))[0]["Plan"], MANAGED, "fact_ord")
@@ -512,20 +521,17 @@ def exercise(db, directory):
         #     (managed_may_take_part), as it can have rows beside its files.
         #     First with files that the filter would skip, then with rows alone.
         for name in ("fact", "dim_date"):
-            sql(db, f"CREATE TABLE {name}_pub (LIKE {name}) USING lakehouse WITH (write_mode='staged'); "
-                    f"SELECT lakehouse.attach_table('{name}_pub', '{db}.{name}', 'catalog'); "
+            sql(db, attach(f"{name}_pub", f"LIKE {name}", name, staged=True) +
                     f"SELECT lakehouse.adopt_base('{name}_pub');")
         declined("staged write mode with files, the probe", q_par.replace("fact f", "fact_pub f"), probe=("fact_pub",))
         declined("staged write mode with files, the build", q_par.replace("dim_date d", "dim_date_pub d"))
-        sql(db, f"CREATE TABLE dim_staged (d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int) "
-                f"USING lakehouse WITH (write_mode='staged'); "
-                f"SELECT lakehouse.attach_table('dim_staged', '{db}.dim_staged', 'catalog'); "
+        sql(db, attach("dim_staged", "d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int",
+                       "dim_staged", staged=True) +
                 "INSERT INTO dim_staged VALUES (250, 250, '1969-07-10', 1), (450, 450, '1969-10-18', 2);")
         declined("staged write mode, the build", q_par.replace("dim_date d", "dim_staged d"))
         assert sql(db, serial + off + q_par.replace("dim_date d", "dim_staged d")) == want_par
-        sql(db, f"CREATE TABLE fact_staged (d_date_sk int, item_sk bigint, sale_date date, "
-                f"amt int, pad text) USING lakehouse WITH (write_mode='staged'); "
-                f"SELECT lakehouse.attach_table('fact_staged', '{db}.fact_staged', 'catalog'); "
+        sql(db, attach("fact_staged", "d_date_sk int, item_sk bigint, sale_date date, amt int, pad text",
+                       "fact_staged", staged=True) +
                 "INSERT INTO fact_staged VALUES (250, 2010, '1970-01-01', 5, 'x'), "
                 "(450, 2011, '1970-01-02', 7, 'y'), (999, 2012, '1970-01-03', 11, 'z');")
         q_staged = q_par.replace("fact f", "fact_staged f")
@@ -544,10 +550,8 @@ def exercise(db, directory):
 
         # 8d. A column of a type that is not built in can run its declared
         #     input function while a row is converted.
-        sql(db, "CREATE DOMAIN jp_dom AS int; "
-                f"CREATE TABLE fact_dom (d_date_sk int, item_sk bigint, sale_date date, amt jp_dom, pad text) "
-                f"USING lakehouse WITH (write_mode='cow'); "
-                f"SELECT lakehouse.attach_table('fact_dom', '{db}.fact', 'catalog');")
+        sql(db, "CREATE DOMAIN jp_dom AS int; " +
+            attach("fact_dom", "d_date_sk int, item_sk bigint, sale_date date, amt jp_dom, pad text", "fact"))
         declined("user-defined column type",
                  q_par.replace("fact f", "fact_dom f").replace("sum(f.amt)", "sum(f.amt::int)"),
                  probe=("fact_dom",))
@@ -572,9 +576,7 @@ def exercise(db, directory):
         # table omits the bad file's bounds: only row groups can be skipped.
         for source in ("conversions", "conversions_rg"):
             managed = f"managed_{source}"
-            sql(db, f"CREATE TABLE {managed} (d_date_sk int, amt smallint, pad text) "
-                    f"USING lakehouse WITH (write_mode='cow'); "
-                    f"SELECT lakehouse.attach_table('{managed}', '{db}.{source}', 'catalog');")
+            sql(db, attach(managed, "d_date_sk int, amt smallint, pad text", source))
             foreign = f"f_{source}"
             sql(db, f"CREATE FOREIGN TABLE {foreign} (d_date_sk int, amt smallint, pad text) "
                     f"SERVER catalog OPTIONS (table '{db}.{source}');")
@@ -702,10 +704,14 @@ def exercise(db, directory):
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--stock", action="store_true", help="use the stock PostgreSQL 19 extension pair")
+    args = parser.parse_args()
     db = f"mjp_{os.getpid()}"
     sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'")
     try:
         with TemporaryDirectory() as directory:
-            exercise(db, Path(directory))
+            exercise(db, Path(directory), stock=args.stock)
     finally:
         sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")

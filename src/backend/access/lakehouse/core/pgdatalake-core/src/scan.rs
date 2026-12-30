@@ -21,7 +21,7 @@ use crate::read_root::{check_read_object, ReadError, ScopedReadRoot};
 use crate::row_file::RowFileReader;
 use crate::storage::{S3Options, StorageError, StorageIo};
 pub use anvai_io_contracts::predicate::ScanPredicate;
-use anvai_io_contracts::predicate::{date_literal, decimal_literal, timestamp_literal, IntegerSet};
+use anvai_io_contracts::predicate::{date_literal, decimal_literal, timestamp_literal};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One planned scan task: a surviving data/delete file entry. The executor
@@ -765,71 +765,7 @@ pub(crate) fn join_domain_narrowed(
 /// declares one. Anything else is a hard error so the C side keeps the qual
 /// local instead of silently not pruning.
 pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, String> {
-    if let Some(items) = v.get("and") {
-        let arr = items
-            .as_array()
-            .ok_or_else(|| format!("and without array: {v}"))?;
-        return Ok(ScanPredicate::And(
-            arr.iter()
-                .map(predicate_from_json)
-                .collect::<Result<Vec<_>, _>>()?,
-        ));
-    }
-    if let Some(items) = v.get("or") {
-        let arr = items
-            .as_array()
-            .filter(|parts| !parts.is_empty())
-            .ok_or_else(|| format!("or without parts: {v}"))?;
-        return Ok(ScanPredicate::Or(
-            arr.iter()
-                .map(predicate_from_json)
-                .collect::<Result<Vec<_>, _>>()?,
-        ));
-    }
-    let op = v
-        .get("op")
-        .and_then(|o| o.as_str())
-        .ok_or_else(|| format!("predicate missing op: {v}"))?;
-    let field = || {
-        v.get("field")
-            .and_then(|f| f.as_str())
-            .map(String::from)
-            .ok_or_else(|| format!("predicate missing field: {v}"))
-    };
-    let value = || {
-        v.get("value")
-            .cloned()
-            .ok_or_else(|| format!("predicate missing value: {v}"))
-    };
-    match op {
-        "in" => Ok(ScanPredicate::IntegerIn {
-            field: field()?,
-            keys: IntegerSet::from_json(&value()?).ok_or("expected a bounded integer list")?,
-        }),
-        "eq" => Ok(ScanPredicate::Eq {
-            field: field()?,
-            value: value()?,
-        }),
-        "lt" => Ok(ScanPredicate::Lt {
-            field: field()?,
-            value: value()?,
-        }),
-        "le" => Ok(ScanPredicate::Le {
-            field: field()?,
-            value: value()?,
-        }),
-        "gt" => Ok(ScanPredicate::Gt {
-            field: field()?,
-            value: value()?,
-        }),
-        "ge" => Ok(ScanPredicate::Ge {
-            field: field()?,
-            value: value()?,
-        }),
-        "is_null" => Ok(ScanPredicate::IsNull { field: field()? }),
-        "not_null" => Ok(ScanPredicate::NotNull { field: field()? }),
-        other => Err(format!("unsupported predicate op {other:?}")),
-    }
+    ScanPredicate::from_json(v)
 }
 
 /// Plan a scan of the given table metadata. `selector = None` selects the
@@ -5253,6 +5189,22 @@ mod tests {
                 predicate_from_json(&serde_json::from_str(text).unwrap()).is_err(),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn predicate_from_json_rejects_ambiguous_nodes_and_redacts_errors() {
+        use serde_json::json;
+        let leaf = json!({"op":"eq","field":"id","value":7});
+        for node in [
+            json!({"and":[leaf],"or":[leaf]}),
+            json!({"and":[leaf],"op":"eq","field":"id","value":8}),
+            json!({"or":[leaf,{"or":[], "value":"private-marker"}]}),
+            json!({"op":"private-marker","field":"id","value":7}),
+            json!({"field":"id","value":"private-marker"}),
+        ] {
+            let error = predicate_from_json(&node).expect_err("reject invalid predicate");
+            assert!(!error.contains("private-marker"));
         }
     }
 

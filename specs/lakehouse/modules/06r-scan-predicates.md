@@ -54,7 +54,7 @@ the existing wire, ownership and FFI errors. In `anvai_io_contracts::predicate`
 expose `ScanPredicate::from_json` for the ordinary expression vocabulary.
 Keep the reader's existing function as a compatibility entry point.
 Use `bind_typed_pruning` for pinned typed hints and `bind_integer_pruning`
-for the narrower integer contract. Share comparison construction. Parse
+for the narrower integer contract. Share comparison construction through `ComparisonOperator`. Parse
 typed hints directly from bytes so duplicate members cannot disappear
 through a JSON value round trip. A decoded expression alone proves
 neither schema compatibility nor permission to execute a mask.
