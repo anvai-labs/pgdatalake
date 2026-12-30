@@ -197,6 +197,41 @@ def mask_evidence():
         print("passed Arrow mask accounting, open handle and cut controls", flush=True)
 
 
+def cut_mask_rescan():
+    """A correlated LIMIT rescans the same cut while an append commits."""
+    with enrolled() as (db, _, run, calls):
+        run("SET enable_material=off")
+        run("SET max_parallel_workers_per_gather=0")
+        query = ("SELECT k,s.extra FROM (VALUES (5),(6)) v(k) CROSS JOIN LATERAL "
+                 "(SELECT extra FROM managed WHERE id=1 LIMIT v.k) s")
+        for mixed in (False, True):
+            scan, = scans(run, query)
+            assert scan["Node Type"] == "Custom Scan" and scan["Actual Loops"] == 2, scan
+            assert scan["Iceberg rescan calls"] > 0, scan
+            if mixed:
+                assert "Iceberg Arrow mask rows examined" not in scan, scan
+                assert "Iceberg Arrow mask rows rejected" not in scan, scan
+            else:
+                assert scan["Iceberg Arrow mask rows examined"] == 6, scan
+                assert scan["Iceberg Arrow mask rows rejected"] == 2, scan
+
+            run("BEGIN")
+            run("DECLARE held NO SCROLL CURSOR FOR " + query)
+            first = run("FETCH 1 FROM held")
+            assert len(first) == 1
+            sql(db, "INSERT INTO managed VALUES (1,7,14)")
+            calls.clear()
+            held = first + run("FETCH ALL FROM held")
+            assert not any(path.endswith("/tables/events") for _, path in calls), calls
+            run("COMMIT")
+            expected = ["5|11", "5|12", "6|11", "6|12"]
+            if mixed:
+                expected += ["5|14", "6|14"]
+            assert sorted(held) == sorted(expected), held
+            assert sorted(run(query)) == sorted(expected + ["5|14", "6|14"])
+        print("passed published and mixed cursor rescans across concurrent appends", flush=True)
+
+
 def projection_only():
     with enrolled() as (db, role, run, calls):
         nulls = "SELECT pad FROM managed WHERE pad IS NULL"
@@ -550,6 +585,7 @@ if __name__ == "__main__":
     parser.add_argument("--cohort", action="store_true", help="also run the psycopg2 cohort smoke test")
     args = parser.parse_args()
     mask_evidence()
+    cut_mask_rescan()
     v3_conversion()
     projection_only()
     inner_join_projection()

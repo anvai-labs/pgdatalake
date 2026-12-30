@@ -68,7 +68,11 @@ retain an enabled and disabled control.
   pruning off. On the next open after a staged append, the same plan
   keeps both matching copies and leaves all 1,000 exclusions to PostgreSQL.
   Comparison NULLs still reach SQL. Coverage-only membership inside OR
-  disables that OR's mask. Guarded reads retain the existing group path.
+  disables that OR's mask. A nested loop visits the same three published
+  rows twice and rejects two in total. A held cursor keeps its original
+  cut across a concurrent append on both published and mixed inputs.
+  A fresh statement sees the additional copy. Guarded reads retain the
+  existing group path.
 - SP9. The [Bloom extractor](02g-predicate-evidence.md#implemented-optional-bloom-strategy)
   originally found no membership for two integer chunks. Accept only a
   complete bounded union. Exercise a hit in the last chunk, all misses,
