@@ -47,6 +47,54 @@ existing exact execution proofs separately. A pruning hint never grants
 authority to remove a host check. A missing mandatory object, invalid
 capture or revoked grant fails even if no row could qualify.
 
+## Shared Arrow filtering and evidence
+
+The shared compiler consumes the existing typed predicate tree. Host
+adapters supply the snapshot, authorized fields and permitted operations.
+Anvai Lake I/O applies one rule per expression kind in both filter-first
+decoding and the final Arrow batch pass. Keep this in the portable reader
+until [reader extraction](06h-lake-io-frame.md) qualifies a crate split.
+Do not put Arrow dependencies in the contracts or planning crates.
+
+| Decision | Reason | Test |
+| --- | --- | --- |
+| Use array comparisons and bitmap composition | Batch operations share work across physical rows. CPU SIMD depends on the kernel, build and hardware. | Compare masked results with exact SQL including sliced arrays, NULLs and incompatible types |
+| Use typed membership strategies | Text lookup and longer integer lists still use per-value hash or binary search. A batch interface alone proves no SIMD. | Keep unsupported OR alternatives, admit independent safe AND terms |
+| Keep pruning-only expressions out of row masks | A file exclusion proof grants no authority over individual rows. | No final mask from a join domain, protected hint or cut predicate |
+| Apply one execution switch to ordinary scans | Operators need a reliable off control even on a reused plan. | Compare the same prepared restriction on FDW and plain managed scans with pruning off and on |
+| Report observed final masks separately | A predicate may reach a reader without matching an Arrow kernel. Filter-first work, deletes and page skips have different denominators. | Count physical input bits and clear bits before deletes, including a partially consumed open file |
+
+```text
+    host permissions and typed expressions
+                    |
+             shared compiler
+                    |
+     +--------------+----------------+
+     |                               |
+  bounds only                  row rules allowed
+  files / groups                  Arrow array
+  pages / Bloom                       |
+     |                        final mask bits
+     |                        before deletes
+     +--------------+----------------+
+                    |
+        preserve physical positions
+        resolve deletes and overlays
+        recheck SQL and policy in host
+```
+
+An executed mask is a batch of candidate rows, never a count of authorized
+results. Report only observed work. Omit unavailable observations rather
+than synthesizing zeros. Count a final mask once even when the same
+predicate was used for late materialization. Count neither page skips
+nor deleted rows as mask exclusions. The [aggregate observer](06q-postgres-batch-aggregates.md)
+has no authority to return SQL results. No change to aggregate execution.
+
+**Superseded 2026-12-30.** Plain managed scans previously applied ordinary
+static predicates even when the pruning switch was off. Honor the setting
+at executor start, as on FDW. Keep the cut's demand-time admission.
+The old fixed FDW projection-only label cannot describe actual delivery.
+
 ## Interface and alternatives
 
 Keep C expression admission in `lakehouse_build_predicate_json`. Preserve

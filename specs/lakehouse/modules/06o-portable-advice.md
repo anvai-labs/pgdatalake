@@ -31,6 +31,9 @@ retain an enabled and disabled control.
 | SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
 | SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe locally tested, 1,000 pairs and managed-cut proof open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
+| SP8 | SP2–SP5, 06l | [Shared Arrow evidence](06r-scan-predicates.md#shared-arrow-filtering-and-evidence), execution switch parity, delete and open-file controls | In progress |
+| SP9 | SP6, SP8 | Same-column integer OR membership under one Bloom cost gate, preserving disjunction semantics | Open |
+| SP10 | SP8, 03c, 06q | Separate proofs for cut row masks and aggregate execution | Open, no activation |
 
 ### Adapter checks
 
