@@ -80,6 +80,7 @@ These are partial A4, A6 and R1–R4 controls.
 |---|---|
 | Two independent equal four-byte responses | Six logical grants, five physical grants, one four-byte backing. Removing both scopes while copying retains the last body. A new fill cannot find it |
 | Different representation, generation, tag, unknown domain or a clipped fill | Separate physical grants. A retained tail of a partial fill is ineligible even when a later demand covers exactly the tail |
+| A holds `abcd`, B holds `ab`, then B supplies `aXcY` under the same evidence | Reject before clipping. Never deliver `abcY`. Check covered replays, interior reads and a mismatch on a later island under pressure. An ineligible binding can fence only its own scope |
 | Final byte differs, including after retirement | Conflict takes precedence over an obsolete plan. Block affected deliveries and future exact links after RAM restart. An unrelated object remains usable. Exhaust the fence table separately |
 | Revoke one grant or restart during a copy | Refuse the affected delivery and release its pin. A peer survives revocation. Restart invalidates every old delivery |
 | Reference limit, suspended comparison, refusal or shrink | The independent and linked arms keep identical logical headroom and victim order. Stop when no live victim remains, including while a copy pins the last backing |

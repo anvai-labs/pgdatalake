@@ -362,3 +362,62 @@ fn independent_and_linked_arms_have_identical_scoped_traces() {
     linked.restart();
     assert_eq!(linked.physical.receipts(), Vec::<u64>::new());
 }
+
+#[test]
+fn conflict_in_covered_bytes_cannot_splice_a_verified_response() {
+    for (offset, data) in [(0, &b"aXcY"[..]), (1, b"X"), (0, b"aX")] {
+        let mut owner = experiment(2);
+        fill(&mut owner, 1, 0, b"abcd").unwrap();
+        fill(&mut owner, 2, 0, b"ab").unwrap();
+        let before = owner.physical.receipts();
+        let pin = owner.hold(2, 0, 2).unwrap();
+        let queued = owner.stage(3, &Binding::approved(), 0, b"abcd").unwrap();
+        assert_eq!(fill(&mut owner, 2, offset, data), Err(Error::Conflict));
+        assert_eq!(owner.commit(queued.compare()), Err(Error::Conflict));
+        assert_eq!(owner.physical.receipts(), before);
+        assert!(owner.hold(2, 0, 4).is_none());
+        assert!(owner.deliver(pin).is_none());
+        owner.restart();
+        assert_eq!(fill(&mut owner, 1, 0, b"abcd"), Err(Error::Conflict));
+    }
+}
+
+#[test]
+fn disagreement_on_late_island_precedes_credit_refusal() {
+    let mut owner = experiment(2);
+    fill(&mut owner, 1, 0, b"ab").unwrap();
+    fill(&mut owner, 1, 4, b"ef").unwrap();
+    owner.resize(1);
+    assert_eq!(fill(&mut owner, 1, 1, b"bcdXfg"), Err(Error::Conflict));
+    assert_eq!(owner.physical.receipts(), [2, 2, 1024, 1024, 1024]);
+}
+
+#[test]
+fn unapproved_scope_cannot_fence_a_peer() {
+    let mut owner = experiment(2);
+    let plain = Binding {
+        domain: None,
+        ..Binding::approved()
+    };
+    for scope in [1, 2] {
+        let stage = owner.stage(scope, &plain, 0, b"abc").unwrap();
+        owner.commit(stage.compare()).unwrap();
+    }
+    assert!(matches!(
+        owner.stage(1, &plain, 1, b"X"),
+        Err(Error::Conflict)
+    ));
+    assert!(owner.hold(1, 0, 1).is_none());
+    assert_eq!(owner.deliver(owner.hold(2, 0, 3).unwrap()).unwrap(), b"abc");
+}
+
+#[test]
+fn enabling_links_cannot_resurrect_a_fenced_control_file() {
+    let mut owner = experiment(0);
+    fill(&mut owner, 1, 0, b"abc").unwrap();
+    assert_eq!(fill(&mut owner, 1, 0, b"x"), Err(Error::Conflict));
+    owner.set_limit(2);
+    fill(&mut owner, 2, 0, b"abc").unwrap();
+    assert_eq!(owner.logical.receipts(), owner.physical.receipts());
+    assert!(owner.hold(1, 0, 3).is_none());
+}

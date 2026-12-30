@@ -597,7 +597,12 @@ from `ReaderCache`, PostgreSQL, Python, Rust applications or ProximaDB.
    exact-read harness. It never makes a provider call.
 2. **Funding.** Two ledger instances measure logical and physical
    reservations independently. Each gap gets an extent receipt and
-   a body receipt. The first extent also pays for the file. Stage all
+   a body receipt. The first extent also pays for the file. Compare
+   every intersection with the same scope before clipping, even for a
+   covered replay or when new credit would be refused. A contradiction
+   in an isolated scope fences only that scope. The test harness has
+   immutable access during this check. A synchronized implementation
+   must pin the intersecting extents and compare outside the lock. Stage all
    missing ranges privately. A failed reservation drops prior receipts.
    A retired extent leaves its logical payload charge with the last
    scoped copy. The backing owns the physical receipt. The matched

@@ -59,6 +59,25 @@ struct File {
     _metadata: Metadata,
 }
 
+impl File {
+    // A clipped response may repeat bytes from several disjoint extents.
+    // Validate all intersections before treating any part as a gap or hit.
+    fn agrees(&self, start: u64, end: u64, data: &[u8]) -> bool {
+        let first = self
+            .extents
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&k, _)| k);
+        self.extents.range(first..end).all(|(&base, extent)| {
+            let lo = base.max(start);
+            let hi = (base + extent.len() as u64).min(end);
+            lo >= hi
+                || extent.payload.body.bytes[(lo - base) as usize..(hi - base) as usize]
+                    == data[(lo - start) as usize..(hi - start) as usize]
+        })
+    }
+}
+
 struct Candidate {
     body: Arc<Body>,
     link: bool,
@@ -67,6 +86,7 @@ struct Candidate {
 // The synthetic host remembers contradictions for the whole bound object,
 // including overlapping reads. If it loses room, stop the enrolled profile.
 struct Fences {
+    isolated: [bool; 256],
     objects: BTreeSet<Binding>,
     limit: usize,
     closed: bool,
@@ -81,8 +101,10 @@ impl Fences {
         }
     }
 
-    fn blocks(&self, binding: &Binding) -> bool {
-        self.objects.contains(binding) || (self.closed && binding.candidate(0, 1).is_some())
+    fn blocks(&self, scope: u8, binding: &Binding) -> bool {
+        self.isolated[usize::from(scope)]
+            || self.objects.contains(binding)
+            || (self.closed && binding.candidate(0, 1).is_some())
     }
 }
 
@@ -147,6 +169,7 @@ impl Owner {
             epoch: Arc::new(()),
             revoked: [false; 256],
             conflict: Arc::new(Mutex::new(Fences {
+                isolated: [false; 256],
                 objects: BTreeSet::new(),
                 limit: slots,
                 closed: false,
@@ -169,7 +192,7 @@ impl Owner {
         if self.revoked[usize::from(scope)] {
             return Err(Error::Denied);
         }
-        if self.conflict.lock().unwrap().blocks(binding) {
+        if self.conflict.lock().unwrap().blocks(scope, binding) {
             return Err(Error::Conflict);
         }
         Ok(())
@@ -210,13 +233,20 @@ impl Owner {
         if limit == 0 {
             return None;
         }
-        let mut matches = self.files.values().filter_map(|file| {
+        let body = self.files.iter().find_map(|(&scope, file)| {
             let extent = file.extents.get(&start)?;
-            (extent.complete && file.binding.candidate(start, extent.len() as u64) == Some(key))
-                .then_some(&extent.payload.body)
-        });
-        let body = matches.next()?;
-        let count = 1 + matches.filter(|other| Arc::ptr_eq(other, body)).count();
+            (extent.complete
+                && file.binding.candidate(start, extent.len() as u64) == Some(key)
+                && self.authorized(scope, &file.binding).is_ok())
+            .then_some(&extent.payload.body)
+        })?;
+        // A fenced edge still occupies its seat until actual retirement.
+        let count = self
+            .files
+            .values()
+            .filter_map(|file| file.extents.get(&start))
+            .filter(|edge| Arc::ptr_eq(&edge.payload.body, body))
+            .count();
         Some(Candidate {
             body: body.clone(),
             link: count < limit,
@@ -240,6 +270,19 @@ impl Owner {
         let file = self.files.get(&scope);
         if data.is_empty() || end > binding.len || file.is_some_and(|f| f.binding != *binding) {
             return Err(Error::Invalid);
+        }
+        // No owner lock in the fixture. A live owner would snapshot and
+        // pin these intersections, then recheck the revision at publication.
+        if file.is_some_and(|f| !f.agrees(start, end, data)) {
+            let mut fences = self.conflict.lock().unwrap();
+            if self.limit.is_some_and(|limit| limit > 0)
+                && binding.candidate(start, end - start).is_some()
+            {
+                fences.record(*binding);
+            } else {
+                fences.isolated[usize::from(scope)] = true;
+            }
+            return Err(Error::Conflict);
         }
         let empty = BTreeMap::new();
         let blocks = file.map_or(&empty, |f| &f.extents);
