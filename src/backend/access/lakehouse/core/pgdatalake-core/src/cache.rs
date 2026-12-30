@@ -161,6 +161,10 @@ impl BlockCache {
     /// miss = one ranged GET then cache-fill. Byte-identity with
     /// `StorageIo::get_range` is the contract (tests delete the
     /// underlying object after a miss to PROVE the hit serves no I/O).
+    ///
+    /// # Errors
+    ///
+    /// A hit does not fail. A miss fails as [`StorageIo::get_range`] does.
     pub fn get_range(
         &self,
         io: &StorageIo,
@@ -255,6 +259,11 @@ impl BlockCache {
 
     /// Whole-object variant (metadata.json, manifests, manifest lists —
     /// all immutable per path). Byte-identity with `get_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// A hit does not fail. A miss, or a read with the cache off, fails as
+    /// [`StorageIo::get_bytes`] does.
     pub fn get_bytes(
         &self,
         io: &StorageIo,
@@ -624,6 +633,10 @@ impl Drop for ScopeGuard {
 /// Whole-object GET through the global cache. Iceberg metadata.json /
 /// manifest / manifest-list paths are immutable per snapshot — no
 /// invalidation path exists. Byte-identity with `io.get_bytes`.
+///
+/// # Errors
+///
+/// A hit does not fail. A miss fails as [`StorageIo::get_bytes`] does.
 pub fn cached_get_bytes(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
     global().get_bytes(io, "", key)
 }
@@ -632,6 +645,10 @@ pub fn cached_get_bytes(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageErr
 /// `cached_get_bytes` (spec 15 §6.2/§6.3a: parquet footers, column
 /// chunks, page indexes and bloom filters are byte ranges of immutable
 /// files, so the same no-invalidation law covers them).
+///
+/// # Errors
+///
+/// A hit does not fail. A miss fails as [`StorageIo::get_range`] does.
 pub fn cached_get_range(
     io: &StorageIo,
     key: &str,

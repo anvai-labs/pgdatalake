@@ -18,6 +18,11 @@ struct Owner {
 impl ReaderIoRuntime {
     /// Keep the host's scheduler and enable the socket and timer drivers
     /// needed for object requests, timeouts and cooperative cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the runtime's construction, for instance when
+    /// the operating system refuses its driver or a worker thread.
     pub fn build(builder: &mut Builder) -> std::io::Result<Self> {
         let runtime = builder.enable_io().enable_time().build()?;
         Ok(Self(Arc::new(Owner {
@@ -27,6 +32,11 @@ impl ReaderIoRuntime {
 
     /// The host can run its own work on this same runtime. Drain that work
     /// before releasing the last owner. Shutdown does not join blocking jobs.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic: the runtime is taken out only when the last owner is
+    /// dropped, and then no `&self` exists.
     #[must_use]
     pub fn runtime(&self) -> &Runtime {
         self.0

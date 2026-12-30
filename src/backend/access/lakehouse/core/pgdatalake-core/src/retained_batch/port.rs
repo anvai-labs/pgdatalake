@@ -238,6 +238,12 @@ impl ReaderAdmission {
     /// An `Output` credit also takes one of the owner's batch slots. A request
     /// for zero bytes does not reach the host. The host may evict, so hold no
     /// lock that a consumer takes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CreditUnavailable` when the limits of `class` do not leave
+    /// `bytes` (or, for `Output`, a batch slot) or the host declines to fund
+    /// the request.
     pub fn reserve(&self, class: CreditClass, bytes: usize) -> Result<Credit, CreditUnavailable> {
         reserve(class, self.limit(class), None, bytes)
             .map_err(|_| CreditUnavailable { class, bytes })

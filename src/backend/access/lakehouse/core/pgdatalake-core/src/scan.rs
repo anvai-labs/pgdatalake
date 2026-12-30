@@ -811,6 +811,11 @@ fn join_domain_hint(
 /// constant is `{"decimal": "digits"}`, with `"column_scale"` where the host
 /// declares one. Anything else is a hard error so the C side keeps the qual
 /// local instead of silently not pruning.
+///
+/// # Errors
+///
+/// Returns a fixed message, without the host's expression or literal values,
+/// when `v` is not one of the shapes above.
 pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, String> {
     ScanPredicate::from_json(v)
 }
@@ -820,6 +825,14 @@ pub fn predicate_from_json(v: &serde_json::Value) -> Result<ScanPredicate, Strin
 /// (doc 02 §2 pin semantics — `FOR … AS OF`, slice 19). `s3` carries
 /// connection options for locations that need them (file:// local fixtures
 /// pass None).
+///
+/// # Errors
+///
+/// Returns `StorageError::NotFound` when `selector` matches no snapshot or the
+/// current snapshot is absent from `md`. Returns the storage error unchanged
+/// when the manifest list or a manifest cannot be opened or read, and
+/// `StorageError::Decode` when one does not decode or disagrees with the table
+/// metadata.
 pub fn plan_scan(
     md: &TableMetadata,
     selector: Option<&SnapshotSelector>,
@@ -1484,6 +1497,12 @@ pub(crate) fn walk_snapshot(
 /// equality-delete parquet supplies the manifest's key columns. Every row is a
 /// delete tuple carrying the delete file's sequence number. M1 loads
 /// eagerly at scan planning (delete files are small relative to data).
+///
+/// # Errors
+///
+/// Returns the storage error unchanged when a delete file cannot be opened or
+/// read, and `StorageError::Decode` when one does not have the columns its kind
+/// requires or its rows do not decode.
 pub fn load_row_deletes(
     plan: &ScanPlan,
     s3: Option<&S3Options>,

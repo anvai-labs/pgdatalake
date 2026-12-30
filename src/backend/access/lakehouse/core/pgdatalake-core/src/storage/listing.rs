@@ -24,6 +24,12 @@ impl StorageIo {
     /// A listing is complete or it is an error: more than `limit` objects
     /// refuse the call, and so does any page the provider fails to return.
     /// A caller deciding what is unreferenced must never see a partial list.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when the provider would not receive
+    /// `prefix` as written or the listing holds more than `limit` objects. A
+    /// page that fails is the read error of [`Self::get_bytes`].
     pub fn list_prefix(
         &self,
         prefix: &str,
