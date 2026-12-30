@@ -502,7 +502,11 @@ impl<'a> Question<'a> {
                 let column = group.column(leaf);
                 // The builder takes ownership. Keep the ordinary path
                 // move-only when optional retention is unavailable.
-                let (places_of, rows) = if ranged.cache.retain_sections() {
+                // A single page cannot narrow a group by subdividing it.
+                // Compact Thrift field 1 (list), one struct. Use the prefix
+                // only to decline retention. Always run the same decoder.
+                let retain = ranged.cache.retain_sections() && !cut(at).starts_with(&[0x19, 0x1c]);
+                let (places_of, rows) = if retain {
                     ranged.section(
                         section(Kind::Offset, at.start),
                         cut(at),
@@ -522,17 +526,23 @@ impl<'a> Question<'a> {
                 };
                 if let Some(at) = wanted.bounds.get(&(number, leaf)) {
                     let ty = column.column_type();
-                    let found = ranged.section(
-                        section(Kind::Column(ty), at.start),
-                        cut(at),
-                        |input| decode_column_index(input, ty).ok().map(Physical::Column),
-                        |physical| {
-                            let Physical::Column(index) = physical else {
-                                return None;
-                            };
-                            column_pages(index, &rows, column)
-                        },
-                    );
+                    let found = if retain && rows.len() > 1 {
+                        ranged.section(
+                            section(Kind::Column(ty), at.start),
+                            cut(at),
+                            |input| decode_column_index(input, ty).ok().map(Physical::Column),
+                            |physical| {
+                                let Physical::Column(index) = physical else {
+                                    return None;
+                                };
+                                column_pages(index, &rows, column)
+                            },
+                        )
+                    } else {
+                        decode_column_index(cut(at), ty)
+                            .ok()
+                            .and_then(|index| column_pages(&index, &rows, column))
+                    };
                     if let Some(found) = found {
                         pages.insert(leaf, found);
                     }
@@ -1703,6 +1713,33 @@ mod tests {
             ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
         writer.write(&batch).unwrap();
         writer.into_inner().unwrap()
+    }
+
+    #[test]
+    fn single_page_indexes_do_not_compete_with_footers() {
+        let data = paged(20_000, 20_000);
+        let len = data.len() as u64;
+        let io = memory(data).with_declared_len(len);
+        let cache = Box::leak(Box::new(BlockCache::new(2 * 1024 * 1024)));
+        cache.set_metadata_mode(crate::cache::MetadataMode::Full);
+        for _ in 0..2 {
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["up"],
+                RowDeletes::default(),
+                Some(&one()),
+                cache,
+                None,
+            )
+            .unwrap();
+            assert_eq!(matches_of(&mut rows), 1);
+            assert_eq!(
+                cache.metadata_stats().entries,
+                1,
+                "only the footer is reusable"
+            );
+        }
     }
 
     #[test]

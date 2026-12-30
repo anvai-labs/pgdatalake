@@ -154,7 +154,11 @@ checks row locations and column bounds, and tests current predicates.
 Unsupported or unprofitable indexes continue down the ordinary path.
 Cache hits never carry a row selection. The decoder takes ownership
 of offset vectors, so a hit there still copies the vector.
-No optional read is scheduled to populate the cache.
+No optional read is scheduled to populate the cache. Avoid retaining
+a common single-page offset list and column indexes that cover a single
+page. A one-page chunk offers no within-group split. The compact list
+prefix only declines caching. It cannot establish validity or skip
+decoding.
 
 Require these controls before enabling each path.
 
