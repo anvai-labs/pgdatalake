@@ -139,6 +139,23 @@ bytes at sampling time. Pinned and resident overlap. These charges share
 `cache_max_bytes` with `block_cache` and consume retention credit where
 the owner applies. All modes respect `cache_enabled`.
 
+When enabled, the directory can admit descriptors up to 13% of the
+[per-backend Anvai Lake I/O block cache](02j-settings-guide.md#cache-capacity),
+rounded down to whole bytes
+and still limited to 4,096 entries. This is a ceiling on estimated
+charges. Raw blocks can use the entire unused amount. A resize may
+leave existing pins temporarily above the new limit. They stay charged
+and prevent new admissions until enough readers release them.
+
+```text
+PostgreSQL shared_buffers                  separate, unchanged
+Lakehouse block cache per backend         256 MiB by default
+  +-- live Parquet descriptors             at most 33.28 MiB at admission
+  +-- immutable raw blocks                 total minus live charges
+Lakehouse private range cache             separate budget
+Lakehouse shared range cache              separate budget
+```
+
 Use total outstanding charges to calculate the shortfall, including
 retired pins. Under pressure select only idle victims, optional entries
 first. An optional insertion cannot evict a footer. If no eligible set

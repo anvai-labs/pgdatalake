@@ -59,6 +59,10 @@ struct CacheKey {
     range: Option<(u64, u64)>,
 }
 
+// A ceiling on retained descriptors, never a reservation. Data may
+// borrow every byte that no live descriptor holds.
+const METADATA_PERCENT: u64 = 13;
+
 struct CacheInner {
     metadata: descriptors::Directory,
     #[cfg(test)]
@@ -87,7 +91,7 @@ impl BlockCache {
             inner: Arc::new(Mutex::new(CacheInner {
                 metadata: descriptors::Directory::default(),
                 #[cfg(test)]
-                metadata_percent: 10,
+                metadata_percent: METADATA_PERCENT,
                 max_bytes,
                 map: RecencyMap::default(),
                 scopes: HashMap::new(),
@@ -477,7 +481,7 @@ impl CacheInner {
         #[cfg(test)]
         let percent = self.metadata_percent;
         #[cfg(not(test))]
-        let percent = 10_u64;
+        let percent = METADATA_PERCENT;
         (u128::from(self.max_bytes) * u128::from(percent) / 100) as u64
     }
 

@@ -25,6 +25,8 @@ import psycopg
 import psutil
 import pyarrow.parquet as pq
 
+from parquet_descriptor_summary import FULL_PAIR, LAYOUTS, MODES, order
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/test/lakehouse/fixtures"))
 fixture = import_module("fdw-file-open-admission-check")
 embedded = import_module("embedded_reader_fixture")
@@ -34,7 +36,7 @@ ROOT = fixture.root
 
 
 def inputs(source, directory, layout):
-    if layout == "pressure":
+    if layout in ("pressure", "dense"):
         values = list(range(N))
     else:
         if hashlib.sha256(source.read_bytes()).hexdigest() != PIN:
@@ -53,7 +55,7 @@ def inputs(source, directory, layout):
     vector["data_files"] = [
         dict(id=f"part-{i}.parquet", physical_fields=[dict(id=7, name="score")],
              data_sequence_number=4, rows=[[x] for x in values[i:i+size]],
-             row_group_size=128 if layout == "pressure" else 8192)
+             row_group_size={"pressure": 128, "dense": 48}.get(layout, 8192))
         for i in range(0, N, size)
     ]
     write = pq.write_table
@@ -161,7 +163,11 @@ def series(host, clients, mode, layout, rnd, events, query, expected, timed):
                 SET statement_timeout='30s';
             """)
             if mode != "baseline":
-                conn.execute("SELECT set_config('lakehouse.parquet_metadata_cache', %s, false)", (mode,))
+                setting = "full" if mode == "previous_full" else mode
+                conn.execute("SELECT set_config('lakehouse.parquet_metadata_cache', %s, false)", (setting,))
+            if layout == "dense":
+                conn.execute("SET statement_timeout='120s'")
+                assert conn.execute("SHOW lakehouse.parquet_metadata_cache").fetchone()[0] == "full"
             connections.append(conn)
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=clients))
         # One cold/warm workload per arm and round. Profiling is a
@@ -201,10 +207,13 @@ def main():
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--rounds", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--timed", action="store_true", help="requires an active benchmark reservation")
+    parser.add_argument("--full-pair", action="store_true",
+                        help="compare two full-mode builds on 5,464 small row groups")
     args = parser.parse_args()
     if not __debug__:
         parser.error("enable assertions")
-    for layout in ("sorted", "overlap", "pressure"):
+    layouts, modes = (("dense",), FULL_PAIR) if args.full_pair else (LAYOUTS, MODES)
+    for layout in layouts:
         with ExitStack() as stack:
             directory = Path(stack.enter_context(TemporaryDirectory()))
             metadata, objects, query, expected, pin = inputs(args.source, directory, layout)
@@ -214,11 +223,10 @@ def main():
             storage = stack.enter_context(fixture.recorder(origin))
             base, candidate = [start(stack, b, endpoint, storage, pin)
                                for b in (args.baseline, args.candidate)]
-            modes = ["baseline", "off", "shadow", "footer", "full"]
             for clients in (1, 4):
                 for rnd in range(args.rounds if args.timed else 1):
-                    for mode in (reversed(modes) if rnd % 2 else modes):
-                        series(base if mode == "baseline" else candidate,
+                    for mode in order(modes, rnd):
+                        series(base if mode in ("baseline", "previous_full") else candidate,
                                clients, mode, layout, rnd, events, query, expected, args.timed)
 
 

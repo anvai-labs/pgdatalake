@@ -187,8 +187,8 @@ arithmetic, conservative estimates and a hard entry bound. If accounting
 or funding is unavailable, skip insertion. A smaller cache is preferable
 to hiding memory from the owner. Avoid an extra raw data cache.
 
-The first opt-in implementation uses a 10% ceiling within the block
-budget and at most 4,096 entries. Raw data can borrow the entire unused
+The opt-in implementation limits new admissions to 13% of the block
+budget and at most 4,096 entries. The initial ceiling was 10%. Raw data can borrow the entire unused
 share. The reader charges the library's physical size estimate, exact
 owned input, scope bytes and a conservative 2 KiB per entry for keys and
 indexes. These are estimated retained bytes, not allocator RSS. Memory
@@ -235,8 +235,9 @@ blocks per decoded split block and 32 bytes per encoded byte for eligible
 fixed-width column indexes, plus the input and entry charges above.
 Unmeasured auxiliary types stay on the existing decoder.
 
-Use a soft metadata target inside available capacity. Try 0%, 5%, 10%
-and 20% in qualification only. Allow borrowing unused capacity. Shed
+The [capacity study](parquet-descriptor-study.md) compares 0%, 5%,
+10%, 13% and 20% on a fixed budget. Only the test build can override
+the percentage. There is no dedicated allocation or new setting. Shed
 one-pass data first under scan pressure, then low-value auxiliary entries.
 Retain reusable footers preferentially within the target, including
 after data eviction. Permit cold or large footers to lose to hot ranges.
