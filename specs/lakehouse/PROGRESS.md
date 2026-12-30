@@ -11,7 +11,7 @@ the tested revision and the evidence before closing a phase.
 | P0 Contract | Managed visibility and capture binding | Reviewed | Review scope, controls, alternatives and heap oracle. |
 | P1 Fork opt-in | P0 | Merged, fixture passed | Verify default refusal, both controls, native executor enforcement and counts on the fork. |
 | P2 Visibility | P1 | Passed for tested fork shapes | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
-| P3 Operations | P2 | Restart and isolated restore passed, remaining gates open | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
+| P3 Operations | P2 | Synthetic recovery passed, measurements and deployment open | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
 | P4 Optimization | P3 and measured need | Deferred | Decide whether to qualify pruning separately with the same policy and visibility checks. |
 
 [PR #789](https://github.com/anvai-labs/pgdatalake/pull/789) landed as
@@ -76,11 +76,25 @@ and fetched 717 Parquet payload bytes. The
 [post-merge smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52652503178)
 passed.
 
-P3 adds a [published file loss and rebuild drill](modules/03c-managed-rls.md#loss-of-a-published-data-file)
-and an immediate shutdown with an open writer transaction. Require
-reviewed evidence for both. Run the [selectivity preflight](modules/03c-managed-rls.md#untimed-selectivity-preflight)
-before timing the protected workload. Keep remote recovery, catalog loss,
-declared budgets and deployment review open. Use the
+[PR #805](https://github.com/anvai-labs/pgdatalake/pull/805) landed as
+`56f4b4a08deebe5fbe1a8791d443af6ff1369064` with the same tree as
+`6783166e12b49e1b9ae4b9e9d76191db0457cf48` from the
+[clean review](https://github.com/anvai-labs/pgdatalake/pull/805#pullrequestreview-6554740895)
+and [passing checks](https://github.com/anvai-labs/pgdatalake/actions/runs/52668439210).
+The [reader job](https://github.com/anvai-labs/pgdatalake/actions/runs/52668439210/job/162993844861)
+verified the committed policy and discarded the open insert after
+immediate shutdown. In the [file loss drill](modules/03c-managed-rls.md#loss-of-a-published-data-file)
+both projection and count returned `LD001`. Exact synthetic replay
+restored the two authorized rows at the same pin and overlay.
+The [post-merge smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52671434034)
+passed.
+
+In the [untimed preflight](modules/03c-managed-rls.md#untimed-selectivity-preflight)
+the narrow and broad policies returned 101 and 9,090 rows respectively.
+Each projection and count made 12 requests and fetched 59,348 Parquet
+bytes from the same 59,352-byte file. Fewer visible rows did not reduce
+those bytes in this layout. Keep P3 open for remote recovery, catalog
+loss, declared budgets and deployment review. Use the
 [sampler](modules/03c-managed-rls.md#resource-observations) for the
 PostgreSQL workload. Trino remains an independent verification fixture.
 Synthetic byte counts grant no capacity credit.
