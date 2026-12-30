@@ -838,6 +838,10 @@ revoke access or change its generation during a held range.
 A refused batch cannot escape. Keep host authority, 06l facts,
 preferences and 08d gates unchanged.
 
+**2026-12-30 · Sealed units.** The [F2 record][grant06o] keeps
+one labeled message and borrows its JSON suffix. Recheck the tag
+on each open. No change to 06l facts, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

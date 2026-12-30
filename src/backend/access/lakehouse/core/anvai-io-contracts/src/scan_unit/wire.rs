@@ -1,5 +1,5 @@
 //! The JSON of a unit. It stays private: claims are read only through the tag.
-use super::{ScanUnitClaims, ScanUnitRefusal, MAX_UNIT_BYTES, SCAN_UNIT_VERSION};
+use super::{ScanUnitClaims, ScanUnitRefusal, LABEL, MAX_UNIT_BYTES, SCAN_UNIT_VERSION};
 use crate::run_input::{self, object, RunInput};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Write;
@@ -31,7 +31,7 @@ struct Unit<S = String, I = RunInput> {
     expires_at_ms: Decimal,
 }
 
-pub(super) fn encode(claims: &ScanUnitClaims) -> Result<Vec<u8>, ScanUnitRefusal> {
+pub(super) fn encode_message(claims: &ScanUnitClaims) -> Result<Vec<u8>, ScanUnitRefusal> {
     let unit = Unit {
         version: SCAN_UNIT_VERSION,
         audience: &claims.audience,
@@ -48,9 +48,10 @@ pub(super) fn encode(claims: &ScanUnitClaims) -> Result<Vec<u8>, ScanUnitRefusal
         end: Decimal(claims.end),
         expires_at_ms: Decimal(claims.expires_at_ms),
     };
-    let mut json = UnitBytes(Vec::new());
-    serde_json::to_writer(&mut json, &unit).map_err(|_| ScanUnitRefusal::InvalidUnit)?;
-    Ok(json.0)
+    let mut message = UnitBytes(Vec::with_capacity(LABEL.len() + 128));
+    message.0.extend_from_slice(LABEL);
+    serde_json::to_writer(&mut message, &unit).map_err(|_| ScanUnitRefusal::InvalidUnit)?;
+    Ok(message.0)
 }
 
 // Count the encoded bytes, including escapes, before extending the buffer.
@@ -59,14 +60,18 @@ struct UnitBytes(Vec<u8>);
 
 impl io::Write for UnitBytes {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_UNIT_BYTES - self.0.len() {
+        const LIMIT: usize = LABEL.len() + MAX_UNIT_BYTES;
+        if bytes.len() > LIMIT - self.0.len() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         // A large string followed by a small suffix could otherwise
         // double the capacity past the limit on the final write.
         let needed = self.0.len() + bytes.len();
         if needed > self.0.capacity() {
-            let capacity = needed.next_power_of_two().clamp(128, MAX_UNIT_BYTES);
+            let capacity = LABEL.len()
+                + (needed - LABEL.len())
+                    .next_power_of_two()
+                    .min(MAX_UNIT_BYTES);
             self.0.reserve_exact(capacity - self.0.len());
         }
         self.0.extend_from_slice(bytes);
@@ -178,11 +183,15 @@ mod tests {
         claims
             .statement
             .push_str(&"x".repeat(MAX_UNIT_BYTES - json.len() - 4));
-        let exact = encode(&claims).unwrap();
+        let message = encode_message(&claims).unwrap();
+        let exact = message.strip_prefix(LABEL).unwrap();
         assert_eq!(exact.len(), MAX_UNIT_BYTES);
-        assert!(exact.capacity() <= MAX_UNIT_BYTES);
-        assert_eq!(decode(&exact).unwrap(), claims);
+        assert!(message.capacity() <= LABEL.len() + MAX_UNIT_BYTES);
+        assert_eq!(decode(exact).unwrap(), claims);
         claims.statement.push('x');
-        assert_eq!(encode(&claims).err(), Some(ScanUnitRefusal::InvalidUnit));
+        assert_eq!(
+            encode_message(&claims).err(),
+            Some(ScanUnitRefusal::InvalidUnit)
+        );
     }
 }

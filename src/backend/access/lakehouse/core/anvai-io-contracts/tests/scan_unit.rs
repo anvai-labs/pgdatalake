@@ -135,6 +135,37 @@ fn the_tag_covers_the_label_and_the_exact_bytes() {
 }
 
 #[test]
+fn sealing_and_reopening_share_the_message_backing() {
+    const LABEL: &[u8] = b"anvai-lake-io/scan-unit/v1\0";
+    let mut signed = std::ptr::null();
+    let minted = unit(|_| ())
+        .seal(|message| {
+            signed = message.strip_prefix(LABEL).unwrap().as_ptr();
+            Ok(toy_tag(message))
+        })
+        .unwrap();
+    assert_eq!(signed, minted.json().as_ptr());
+
+    let received = SealedScanUnit::new(minted.json().into(), minted.tag().into()).unwrap();
+    let mut padded = Vec::with_capacity(minted.json().len() + LABEL.len());
+    let original = padded.as_ptr();
+    padded.extend_from_slice(minted.json());
+    let reused = SealedScanUnit::new(padded, minted.tag().into()).unwrap();
+    assert_eq!(reused.json().as_ptr(), original.wrapping_add(LABEL.len()));
+    for sealed in [&minted, &received, &reused] {
+        for _ in 0..2 {
+            sealed
+                .open("reader-a", |message, tag| {
+                    let suffix = message.strip_prefix(LABEL).unwrap();
+                    assert!(std::ptr::eq(suffix, sealed.json()));
+                    judge(message, tag)
+                })
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_change_to_any_member_breaks_the_tag() {
     let json = fixture("unit");
     let tag = toy_tag(&hex(&fixture("message_hex")));

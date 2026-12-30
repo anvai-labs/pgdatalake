@@ -73,7 +73,8 @@ pub struct ScanUnit(ScanUnitClaims);
 /// The two values that travel, the JSON bytes and their tag. The claims stay
 /// out of reach until [`SealedScanUnit::open`] has judged the tag.
 pub struct SealedScanUnit {
-    json: Vec<u8>,
+    // Keep the label contiguous with the JSON for the host callback.
+    message: Vec<u8>,
     tag: Vec<u8>,
 }
 
@@ -90,9 +91,11 @@ pub struct TrustedInventory<'a> {
     pub tasks: u64,
 }
 
-/// Minting and judging both build the message here, so they cannot differ.
-fn message(json: &[u8]) -> Vec<u8> {
-    [LABEL, json].concat()
+fn check_tag(tag: &[u8]) -> Result<(), ScanUnitRefusal> {
+    if tag.is_empty() || tag.len() > MAX_TAG_BYTES {
+        return Err(ScanUnitRefusal::InvalidTag);
+    }
+    Ok(())
 }
 
 impl SealedScanUnit {
@@ -102,15 +105,24 @@ impl SealedScanUnit {
         if json.len() > MAX_UNIT_BYTES {
             return Err(ScanUnitRefusal::InvalidUnit);
         }
-        if tag.is_empty() || tag.len() > MAX_TAG_BYTES {
-            return Err(ScanUnitRefusal::InvalidTag);
-        }
-        Ok(Self { json, tag })
+        check_tag(&tag)?;
+        // Reuse spare room for the prefix. If it cannot fit, copy once
+        // into the final layout instead of reallocating and then shifting.
+        let message = if (LABEL.len() + json.len()..=LABEL.len() + MAX_UNIT_BYTES)
+            .contains(&json.capacity())
+        {
+            let mut message = json;
+            message.splice(..0, LABEL.iter().copied());
+            message
+        } else {
+            [LABEL, &json].concat()
+        };
+        Ok(Self { message, tag })
     }
 
     #[must_use]
     pub fn json(&self) -> &[u8] {
-        &self.json
+        &self.message[LABEL.len()..]
     }
 
     #[must_use]
@@ -127,8 +139,8 @@ impl SealedScanUnit {
         audience: &str,
         accept: impl FnOnce(&[u8], &[u8]) -> Result<(), ScanUnitRefusal>,
     ) -> Result<ScanUnit, ScanUnitRefusal> {
-        accept(&message(&self.json), &self.tag)?;
-        let unit = ScanUnit::new(wire::decode(&self.json)?)?;
+        accept(&self.message, &self.tag)?;
+        let unit = ScanUnit::new(wire::decode(self.json())?)?;
         if unit.0.audience != audience {
             return Err(ScanUnitRefusal::WrongAudience);
         }
@@ -162,9 +174,10 @@ impl ScanUnit {
         &self,
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, ScanUnitRefusal>,
     ) -> Result<SealedScanUnit, ScanUnitRefusal> {
-        let json = wire::encode(&self.0)?;
-        let tag = sign(&message(&json))?;
-        SealedScanUnit::new(json, tag)
+        let message = wire::encode_message(&self.0)?;
+        let tag = sign(&message)?;
+        check_tag(&tag)?;
+        Ok(SealedScanUnit { message, tag })
     }
 
     /// Step 4. `received` is the SHA-256 of the evidence bytes that came with
