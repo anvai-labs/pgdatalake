@@ -37,8 +37,10 @@ This advisory check leaves the merge gates below unchanged.
 Follow [the repository rules](specs/lakehouse/RULES.md) for this fork.
 
 When `lakehouse-dev` advances, keep the PR head unchanged. Reuse green
-CI and the independent CLEAN review when a conflict-free merge preserves
-the exact reviewed and tested delta. Follow the
+CI and the independent CLEAN review when GitHub reports a clean merge
+and the delta check passes. Only concurrent text edits to
+`PROGRESS.md` and `06o-portable-advice.md` can use the ledger exception.
+Keep the full comparison for code and all other files. Follow the
 [verification and fallback procedure in §5](specs/lakehouse/RULES.md#reusing-green-ci-and-a-clean-review)
 before merging. Avoid a rebase or CI rerun solely for base movement.
 A new head needs its own required checks. Respect merge holds.

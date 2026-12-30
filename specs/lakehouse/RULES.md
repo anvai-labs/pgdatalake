@@ -359,7 +359,8 @@ A clean textual merge alone cannot establish reuse.
 **When only the target branch advances, keep the feature head unchanged.**
 For a PR into `lakehouse-dev`, reuse its successful CI run and independent
 CLEAN review if the merge is conflict-free and the change it would land
-is identical to the reviewed and tested change. Squash-merge the existing
+matches the reviewed and tested change under the comparison below.
+Squash-merge the existing
 PR without rebasing, pushing an empty commit or rerunning CI solely for
 base movement. This rule leaves promotion and upstream sync gates intact.
 
@@ -375,8 +376,8 @@ base movement. This rule leaves promotion and upstream sync gates intact.
    parent**, and the proposed change relative to today's target must
    match. Identical means the same changed paths, modes and full
    before/after object IDs, including binary files, additions and
-   deletions. Even a conflict-free edit elsewhere in the same file
-   changes its object ID and fails this conservative comparison.
+   deletions. The only exception for different object IDs is the
+   concurrent ledger edit rule below.
 3. Record the target SHA, candidate tree and delta digest. Recheck the
    remote target, PR head, required checks and mergeability immediately
    before merging. If the target advances again, repeat the proof. Pin the
@@ -386,6 +387,26 @@ base movement. This rule leaves promotion and upstream sync gates intact.
    Investigate any mismatch before further promotion. Post a note that a
    verdict carries only as a plain comment whose first line begins
    `Carry note:`, as "The verdict on the pull request" above says.
+
+**Concurrent ledger edits · 2026-12-30.** For an unchanged, reviewed
+head, let GitHub decide whether two ledger edits conflict. The only
+eligible paths are `specs/lakehouse/PROGRESS.md` and
+`specs/lakehouse/modules/06o-portable-advice.md`. If GitHub reports
+`MERGEABLE`, allow different before and after blob IDs on these paths
+for ordinary text edits. Keep the full comparison everywhere else,
+including other specs. Keep the same path set and modes. Additions,
+deletions, renames and mode changes get no exception.
+
+Use the live PR's `mergeable` value for the verified head and target
+as the shell variable of the same name. A missing or unknown value
+cannot authorize the exception. Recheck it at merge. Inspect both
+ledger entries in the candidate for missing or contradictory content
+and check its spec links. Preserve the original CI checkout record.
+If GitHub reports a conflict, resolve it on the feature branch.
+Keep the earlier review and PR deltas identical even on the ledgers.
+The exception cannot transfer approval to an edited head. Run the
+[local cases](../../scripts/test_ledger_merge.py) with Python 3
+to exercise these checks against synthetic Git histories.
 
 Use Bash and Git 2.40+ from the repository root. Supply full commit IDs.
 `head` comes from the live PR, `tested_head` and `ci_merge` from the
@@ -415,7 +436,7 @@ candidate=$(git merge-tree --write-tree "$tip" "$head")
 test "$candidate" != "$(git rev-parse "$tip^{tree}")"
 delta_digest() {
     git diff-tree -r --raw --no-commit-id --no-renames --no-abbrev \
-        --ignore-submodules=none -z "$1" "$2" |
+        --ignore-submodules=none -z "$1" "$2" -- "${@:3}" |
         git hash-object --stdin
 }
 review_delta=$(delta_digest "$review_base" "$review_head")
@@ -423,8 +444,43 @@ pr_delta=$(delta_digest "$tested_base" "$head")
 tested_delta=$(delta_digest "$ci_target" "$ci_merge")
 landing_delta=$(delta_digest "$tip" "$candidate")
 test "$review_delta" = "$pr_delta"
-test "$pr_delta" = "$tested_delta"
-test "$tested_delta" = "$landing_delta"
+if test "$pr_delta" != "$tested_delta" ||
+   test "$tested_delta" != "$landing_delta"; then
+    test "${mergeable:-}" = MERGEABLE
+    test "$review_head" = "$head"
+    test "$review_base" = "$tested_base"
+    test "$(git merge-tree --write-tree "$ci_target" "$head")" = \
+         "$(git rev-parse "$ci_merge^{tree}")"
+
+    # Only ignore content IDs for ordinary edits in all three diffs.
+    exclude=()
+    for path in specs/lakehouse/PROGRESS.md \
+                specs/lakehouse/modules/06o-portable-advice.md; do
+        ordinary=yes
+        for tree in "$tested_base" "$head" "$ci_target" "$ci_merge" \
+                    "$tip" "$candidate"; do
+            entry=$(git ls-tree "$tree" -- "$path")
+            [[ $entry == '100644 blob '* ]] || ordinary=no
+        done
+        for pair in "$tested_base $head" "$ci_target $ci_merge" \
+                    "$tip $candidate"; do
+            read -r before after <<< "$pair"
+            delta=$(git diff --no-renames --no-textconv --numstat \
+                        "$before" "$after" \
+                        -- "$path")
+            [[ $delta == [0-9]* ]] || ordinary=no
+        done
+        if test "$ordinary" = yes; then
+            exclude+=(":(top,exclude,literal)$path")
+        fi
+    done
+    test "${#exclude[@]}" -gt 0
+    outside=$(delta_digest "$tested_base" "$head" "${exclude[@]}")
+    tested=$(delta_digest "$ci_target" "$ci_merge" "${exclude[@]}")
+    test "$outside" = "$tested"
+    test "$outside" = "$(delta_digest "$tip" "$candidate" "${exclude[@]}")"
+    printf 'ledger exception %s\n' "${exclude[@]}"
+fi
 printf 'head=%s ci_merge=%s target=%s tree=%s delta=%s\n' \
     "$head" "$ci_merge" "$tip" "$candidate" "$landing_delta"
 ```
@@ -746,6 +802,11 @@ There is no list of reservations in the repository. Ask the coordinating
 session.
 
 ## Superseded
+
+2026-12-30 · §5 previously required identical file IDs even for
+independent updates to the two progress ledgers. That repeated
+CI on unrelated changes. Limit the exception to clean concurrent
+text edits there and keep the original proof on all other files.
 
 2026-12-27 · §10.2 as first merged by #690 stood for part of that day
 and was corrected from that pull request's third review round. A holder
