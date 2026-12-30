@@ -1,0 +1,583 @@
+{
+  "revision": "33abef39c97e255b1d42a2b439d11884ab7d96cb",
+  "build": {
+    "type": "release",
+    "datalake": "enabled",
+    "cassert": true,
+    "postgres_sha256": "6d06e145de0f93dc8ec2085eee43fa4ba2c313fec668ab60713778d135092d06",
+    "lakehouse_so_sha256": "c50f0f1646e848d88895acd975681c2b9e7f509ddcd863b396b72c33a6c8cd73",
+    "toolchain": {
+      "rust": "1.100.0",
+      "meson": "1.13.1",
+      "ninja": "1.13.2",
+      "pyarrow": "27.0.0",
+      "avro-python3": "1.10.2"
+    }
+  },
+  "reservation": {
+    "host_role": "shared Linux measurement host",
+    "announced_start": "2026-12-30T03:54:00Z",
+    "workspace_created": "2026-12-30T03:54:24Z",
+    "released": "2026-12-30T04:25:08Z",
+    "background": "Owner coordinated a pause and confirmed proceeding with background activity. PostgreSQL and container workloads remained active. There were 33 running containers immediately before measurement. No claim of exclusive host use."
+  },
+  "measurement": {
+    "command": "python -B scripts/perf/memory_budget/protected_reads.py --measure",
+    "start_utc": "2026-12-30T04:24:33Z",
+    "end_utc": "2026-12-30T04:24:41Z",
+    "clock_resolution_seconds": 1,
+    "cost": "Withheld. No priced launch, request-class breakdown or network and storage billing inputs."
+  },
+  "report": {
+    "cluster_peak_bytes": 64729088,
+    "groups": [
+      {
+        "client_ns": [
+          3144446,
+          3184466,
+          3253749
+        ],
+        "parquet_bytes": [
+          0,
+          0,
+          0
+        ],
+        "percent": 1,
+        "query": "extra",
+        "requests": [
+          0,
+          0,
+          0
+        ],
+        "response_bytes": [
+          0,
+          0,
+          0
+        ],
+        "server_cpu_us": [
+          2742,
+          2751,
+          2779
+        ],
+        "table": "reference_rows"
+      },
+      {
+        "client_ns": [
+          102308425,
+          104312603,
+          107972069
+        ],
+        "parquet_bytes": [
+          59348,
+          59348,
+          59348
+        ],
+        "percent": 1,
+        "query": "extra",
+        "requests": [
+          12,
+          12,
+          12
+        ],
+        "response_bytes": [
+          62963,
+          62963,
+          62963
+        ],
+        "server_cpu_us": [
+          92723,
+          95814,
+          97941
+        ],
+        "table": "managed"
+      },
+      {
+        "client_ns": [
+          3050567,
+          3174347,
+          3417863
+        ],
+        "parquet_bytes": [
+          0,
+          0,
+          0
+        ],
+        "percent": 1,
+        "query": "count(*)",
+        "requests": [
+          0,
+          0,
+          0
+        ],
+        "response_bytes": [
+          0,
+          0,
+          0
+        ],
+        "server_cpu_us": [
+          2886,
+          2896,
+          3176
+        ],
+        "table": "reference_rows"
+      },
+      {
+        "client_ns": [
+          103618990,
+          103620211,
+          104274621
+        ],
+        "parquet_bytes": [
+          59348,
+          59348,
+          59348
+        ],
+        "percent": 1,
+        "query": "count(*)",
+        "requests": [
+          12,
+          12,
+          12
+        ],
+        "response_bytes": [
+          62963,
+          62963,
+          62963
+        ],
+        "server_cpu_us": [
+          93988,
+          94526,
+          94630
+        ],
+        "table": "managed"
+      },
+      {
+        "client_ns": [
+          16730098,
+          16898734,
+          17072269
+        ],
+        "parquet_bytes": [
+          0,
+          0,
+          0
+        ],
+        "percent": 90,
+        "query": "extra",
+        "requests": [
+          0,
+          0,
+          0
+        ],
+        "response_bytes": [
+          0,
+          0,
+          0
+        ],
+        "server_cpu_us": [
+          6935,
+          7054,
+          7129
+        ],
+        "table": "reference_rows"
+      },
+      {
+        "client_ns": [
+          111975133,
+          116543812,
+          129202965
+        ],
+        "parquet_bytes": [
+          59348,
+          59348,
+          59348
+        ],
+        "percent": 90,
+        "query": "extra",
+        "requests": [
+          12,
+          12,
+          12
+        ],
+        "response_bytes": [
+          62963,
+          62963,
+          62963
+        ],
+        "server_cpu_us": [
+          94044,
+          96619,
+          102840
+        ],
+        "table": "managed"
+      },
+      {
+        "client_ns": [
+          3635830,
+          3697135,
+          4012404
+        ],
+        "parquet_bytes": [
+          0,
+          0,
+          0
+        ],
+        "percent": 90,
+        "query": "count(*)",
+        "requests": [
+          0,
+          0,
+          0
+        ],
+        "response_bytes": [
+          0,
+          0,
+          0
+        ],
+        "server_cpu_us": [
+          3474,
+          3506,
+          3775
+        ],
+        "table": "reference_rows"
+      },
+      {
+        "client_ns": [
+          103720195,
+          104710228,
+          104903993
+        ],
+        "parquet_bytes": [
+          59348,
+          59348,
+          59348
+        ],
+        "percent": 90,
+        "query": "count(*)",
+        "requests": [
+          12,
+          12,
+          12
+        ],
+        "response_bytes": [
+          62963,
+          62963,
+          62963
+        ],
+        "server_cpu_us": [
+          94247,
+          95379,
+          96113
+        ],
+        "table": "managed"
+      }
+    ],
+    "mode": "measured",
+    "observed_limits": {
+      "cpu.max": "400000 100000",
+      "memory.max": "2147483648",
+      "memory.swap.max": "0"
+    },
+    "samples": [
+      {
+        "authorized": 101,
+        "client_ns": 3144446,
+        "pair": 1,
+        "parquet_bytes": 0,
+        "percent": 1,
+        "query": "extra",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 2751,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 102308425,
+        "pair": 1,
+        "parquet_bytes": 59348,
+        "percent": 1,
+        "query": "extra",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 92723,
+        "table": "managed"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 104312603,
+        "pair": 2,
+        "parquet_bytes": 59348,
+        "percent": 1,
+        "query": "extra",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 95814,
+        "table": "managed"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 3184466,
+        "pair": 2,
+        "parquet_bytes": 0,
+        "percent": 1,
+        "query": "extra",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 2779,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 3253749,
+        "pair": 3,
+        "parquet_bytes": 0,
+        "percent": 1,
+        "query": "extra",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 2742,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 107972069,
+        "pair": 3,
+        "parquet_bytes": 59348,
+        "percent": 1,
+        "query": "extra",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 97941,
+        "table": "managed"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 3050567,
+        "pair": 1,
+        "parquet_bytes": 0,
+        "percent": 1,
+        "query": "count(*)",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 2896,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 103620211,
+        "pair": 1,
+        "parquet_bytes": 59348,
+        "percent": 1,
+        "query": "count(*)",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 93988,
+        "table": "managed"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 103618990,
+        "pair": 2,
+        "parquet_bytes": 59348,
+        "percent": 1,
+        "query": "count(*)",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 94630,
+        "table": "managed"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 3417863,
+        "pair": 2,
+        "parquet_bytes": 0,
+        "percent": 1,
+        "query": "count(*)",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 3176,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 3174347,
+        "pair": 3,
+        "parquet_bytes": 0,
+        "percent": 1,
+        "query": "count(*)",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 2886,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 101,
+        "client_ns": 104274621,
+        "pair": 3,
+        "parquet_bytes": 59348,
+        "percent": 1,
+        "query": "count(*)",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 94526,
+        "table": "managed"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 16898734,
+        "pair": 1,
+        "parquet_bytes": 0,
+        "percent": 90,
+        "query": "extra",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 7129,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 116543812,
+        "pair": 1,
+        "parquet_bytes": 59348,
+        "percent": 90,
+        "query": "extra",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 96619,
+        "table": "managed"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 111975133,
+        "pair": 2,
+        "parquet_bytes": 59348,
+        "percent": 90,
+        "query": "extra",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 94044,
+        "table": "managed"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 17072269,
+        "pair": 2,
+        "parquet_bytes": 0,
+        "percent": 90,
+        "query": "extra",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 7054,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 16730098,
+        "pair": 3,
+        "parquet_bytes": 0,
+        "percent": 90,
+        "query": "extra",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 6935,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 129202965,
+        "pair": 3,
+        "parquet_bytes": 59348,
+        "percent": 90,
+        "query": "extra",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 102840,
+        "table": "managed"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 3697135,
+        "pair": 1,
+        "parquet_bytes": 0,
+        "percent": 90,
+        "query": "count(*)",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 3506,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 104903993,
+        "pair": 1,
+        "parquet_bytes": 59348,
+        "percent": 90,
+        "query": "count(*)",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 96113,
+        "table": "managed"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 104710228,
+        "pair": 2,
+        "parquet_bytes": 59348,
+        "percent": 90,
+        "query": "count(*)",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 95379,
+        "table": "managed"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 4012404,
+        "pair": 2,
+        "parquet_bytes": 0,
+        "percent": 90,
+        "query": "count(*)",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 3775,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 3635830,
+        "pair": 3,
+        "parquet_bytes": 0,
+        "percent": 90,
+        "query": "count(*)",
+        "requests": 0,
+        "response_bytes": 0,
+        "server_cpu_us": 3474,
+        "table": "reference_rows"
+      },
+      {
+        "authorized": 9090,
+        "client_ns": 103720195,
+        "pair": 3,
+        "parquet_bytes": 59348,
+        "percent": 90,
+        "query": "count(*)",
+        "requests": 12,
+        "response_bytes": 62963,
+        "server_cpu_us": 94247,
+        "table": "managed"
+      }
+    ],
+    "settings": {
+      "jit": "off",
+      "lakehouse.cache_enabled": "on",
+      "lakehouse.instance_cache": "on",
+      "lakehouse.managed_rls": "on",
+      "lakehouse.reuse_metadata": "auto",
+      "lakehouse.write_mode": "cow",
+      "max_parallel_workers_per_gather": "0",
+      "row_security": "on",
+      "server_version": "20devel"
+    }
+  }
+}
