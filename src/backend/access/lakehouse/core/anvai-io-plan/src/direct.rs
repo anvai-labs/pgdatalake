@@ -31,6 +31,14 @@ pub struct DirectInventory {
 }
 
 impl DirectInventory {
+    /// Check the parts against `limits` and total their rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed message when there are more parts than
+    /// `limits.max_files`, when an object identity is empty or repeated, when a
+    /// part has no rows or its pinned length is zero or above
+    /// `limits.max_file_bytes`, or when the row total overflows `u64`.
     pub fn new(parts: Vec<DirectPart>, limits: DirectLimits) -> Result<Self, String> {
         if parts.len() > limits.max_files {
             return Err("direct file count exceeds limit".into());
