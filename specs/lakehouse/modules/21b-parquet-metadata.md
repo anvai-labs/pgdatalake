@@ -169,6 +169,10 @@ and [protected projection](../../../src/test/lakehouse/fixtures/managed-rls-proj
 A new worker sees its own parsed directory. Only the existing instance
 byte path can satisfy a different worker's read. The fixture compares
 zero and positive TTLs with the existing write-epoch restrictions.
+The fork and stock 19 export the diagnostic implementation. Stock
+17 and 18 omit it. On those versions the fixture checks results,
+plans, requests, error codes and permissions directly. Only builds
+exporting the diagnostic supply evidence about parse and pin counts.
 These checks do not qualify concurrent live catalog commits or relax
 the deployment gates.
 

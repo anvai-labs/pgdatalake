@@ -71,7 +71,12 @@ def wait_for_backend(sql, app):
     raise AssertionError(f"{app} did not wait for file admission")
 
 
-def check_validation_age(sql, catalog, objects, data_paths, pin, expected, module):
+# Only the fork and stock 19 include the cache diagnostic implementation.
+# Bind its C entry point privately in each test session on those builds.
+WORK = "SELECT pg_temp.reader_memory()->'parquet_metadata';"
+
+
+def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagnostic):
     # The enrolled server uses a scoped grant. Only the separate, static
     # attachment qualifies for retained Parquet ranges in this fixture.
     conditional = []
@@ -126,15 +131,13 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
         assert set(conditional) == data_paths and repeat["failures"] == 0, repeat
         assert reset == cold and disabled == {}, (reset, disabled)
 
-        # Compare the same two scans in fresh backends. Bind the privileged
-        # diagnostic locally for stock, which has no public SQL wrapper.
+        # Compare the same two scans in fresh backends on every package.
         def observe(profile, mode="off"):
             requests.clear()
             conditional.clear()
             query = "SELECT json_agg(score ORDER BY score) FROM age_events;"
             output = sql(f"""
-                CREATE FUNCTION pg_temp.reader_memory() RETURNS jsonb
-                    AS '{module}', 'pg_lakehouse_cache_memory_stats' LANGUAGE C;
+                {diagnostic}
                 SET max_parallel_workers_per_gather=0;
                 SET lakehouse.instance_cache=off;
                 SET lakehouse.skip_file_head=on;
@@ -148,18 +151,19 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
                 {query}
                 {query}
                 RESET ROLE;
-                SELECT pg_temp.reader_memory()->'parquet_metadata';
+                {WORK if diagnostic else ""}
             """).splitlines()
-            work = json.loads(output[-1])
-            assert all(json.loads(row) == expected for row in output[-3:-1]), output
+            if diagnostic:
+                work = json.loads(output.pop())
+                n = 2 * len(data_paths) if profile == "on" else 0
+                hits = len(data_paths) if mode in ("footer", "full") else 0
+                assert work["opens"] == n and work["hits"] == hits, work
+                assert work["parses"] == work["parsed"] == n - hits, work
+                if mode != "off":
+                    assert work["matches"] == work["admissions"] == len(data_paths), work
+            assert list(map(json.loads, output[-2:])) == [expected] * 2, output
             assert len(conditional) == len(data_paths) and set(conditional) == data_paths, conditional
-            n = 2 * len(data_paths) if profile == "on" else 0
-            hits = len(data_paths) if mode in ("footer", "full") else 0
-            assert work["opens"] == n and work["hits"] == hits, work
-            assert work["parses"] == work["parsed"] == n - hits, work
-            if mode != "off":
-                assert work["matches"] == work["admissions"] == len(data_paths), work
-            return output[:-1], sorted(requests)
+            return output, sorted(requests)
 
         assert sql("SHOW lakehouse.parquet_metadata_cache") == "off"
         sql("SET lakehouse.parquet_metadata_cache=footer", user="batch", error="42501")
@@ -178,8 +182,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
             SET max_parallel_workers_per_gather=0;
         """
         statements = f"""
-            CREATE FUNCTION pg_temp.reader_memory() RETURNS jsonb
-                AS '{module}', 'pg_lakehouse_cache_memory_stats' LANGUAGE C;
+            {diagnostic}
             SET lakehouse.read_profile=on;
             SET ROLE batch;
             SELECT json_agg(score ORDER BY score) FROM age_events;
@@ -203,12 +206,12 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
             SET ROLE limited;
             EXECUTE allowed;
             RESET ROLE;
-            SELECT pg_temp.reader_memory()->'parquet_metadata';
+            {WORK if diagnostic else ""}
             ALTER USER MAPPING FOR limited SERVER age_source OPTIONS (SET s3_secret_key 'rotated-fixture');
             SET ROLE limited;
             EXECUTE allowed;
             RESET ROLE;
-            SELECT pg_temp.reader_memory()->'parquet_metadata';
+            {WORK if diagnostic else ""}
         """
         sql("""
             CREATE ROLE limited;
@@ -219,11 +222,13 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
         """)
         for instance in ("off", "on"):
             output = sql(setup + f"SET lakehouse.instance_cache={instance};" + statements).splitlines()
-            assert list(map(json.loads, output[:3] + output[4:5])) == [expected] * 4, output
-            before, after = map(json.loads, (output[3], output[5]))
-            assert before["hits"] >= len(data_paths), before
-            assert before["hits"] == after["hits"], (before, after)
-            assert after["parsed"] - before["parsed"] == len(data_paths), (before, after)
+            if diagnostic:
+                before = json.loads(output.pop(3))
+                after = json.loads(output.pop())
+                assert before["hits"] >= len(data_paths), before
+                assert before["hits"] == after["hits"], (before, after)
+                assert after["parsed"] - before["parsed"] == len(data_paths), (before, after)
+            assert list(map(json.loads, output)) == [expected] * 4, output
             sql("ALTER USER MAPPING FOR limited SERVER age_source OPTIONS (SET s3_secret_key 'fixture-secret')")
         # Deny only the mandatory conditional validation on a warm file.
         # A stale descriptor must never turn either failure into success.
@@ -350,12 +355,15 @@ def check(args, directory):
             GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
             GRANT USAGE ON SCHEMA lakehouse TO batch;
         """)
+        diagnostic = ""
+        if int(sql("SHOW server_version_num")) >= 190000:
+            diagnostic = f"""CREATE FUNCTION pg_temp.reader_memory() RETURNS jsonb
+                AS '{args.module}', 'pg_lakehouse_cache_memory_stats' LANGUAGE C;"""
         # A consumed speculative footer may have a HEAD-derived length.
         # Only the manifest-length path qualifies, at either width.
         for width in (1, 2):
             observed = sql(f"""
-                CREATE FUNCTION pg_temp.reader_memory() RETURNS jsonb
-                    AS '{args.module}', 'pg_lakehouse_cache_memory_stats' LANGUAGE C;
+                {diagnostic}
                 SET max_parallel_workers_per_gather=0;
                 SET lakehouse.parquet_metadata_cache=full;
                 SET lakehouse.read_profile=on;
@@ -364,11 +372,13 @@ def check(args, directory):
                 SET ROLE batch;
                 SELECT json_agg(score ORDER BY score) FROM events;
                 RESET ROLE;
-                SELECT pg_temp.reader_memory()->'parquet_metadata';
+                {WORK if diagnostic else ""}
             """).splitlines()
-            rows, work = map(json.loads, observed)
-            assert rows == expected and work["opens"] == work["admissions"] == 0, observed
-        check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected, args.module)
+            if diagnostic:
+                work = json.loads(observed.pop())
+                assert work["opens"] == work["admissions"] == 0, work
+            assert list(map(json.loads, observed)) == [expected], observed
+        check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected, diagnostic)
         age_setting = "SELECT setting FROM pg_settings WHERE name='lakehouse.metadata_validation_ttl_sec';"
         assert sql(age_setting + "SET lakehouse.metadata_validation_ttl_sec='10min';" + age_setting +
                    "BEGIN; SET LOCAL lakehouse.metadata_validation_ttl_sec=0;" + age_setting +
