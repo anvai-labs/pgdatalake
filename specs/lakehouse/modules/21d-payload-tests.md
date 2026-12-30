@@ -69,6 +69,21 @@ fit. Also constrain physical slots after logical funding. During
 replacement, model spill as a held copy and require a new file
 reservation on retry. There is no disk write, backend or IPC here.
 
+### Delayed release controls
+
+The [receipt book](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding.rs)
+keeps a pending flag in each live reservation. Delay the acknowledgement
+after freeing its allocation. The same bytes and slot must stay charged
+through shrink, a refused admission and a failed retry. Settle one pending
+message at a time out of order, then retry the rest. Repeat a reply lost
+after settlement. Only the original book, epoch and ID can release the
+grant, even when another book holds an identical ID and size.
+
+A drained book can start a fresh ID sequence in a new epoch. A live
+allocation or unacknowledged release prevents that reset. This checks
+the bookkeeping side of R2 and R5. A host with committed reservations
+must restore its authoritative table instead of starting empty.
+
 ### Linked RAM controls
 
 **2026-12-30 · C2c test build.** The
