@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-30 UTC)* The 77 settings visible on a Linux fork that preloads the library
+*(2026-12-30 UTC)* The 76 settings visible on a Linux fork that preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -11,6 +11,14 @@ what it costs, is in the owning spec; the ones most often changed are in
 **[Choose settings by task and check interactions](02j-settings-guide.md).**
 See which controls override others, what zero means, and what to measure.
 
+**Block cache upgrade.** Before upgrading, replace `cache_enabled` and
+`cache_max_bytes` with `cache_max_bytes_kb`. An explicit new value takes
+precedence. At shared preload, an enabled or omitted switch carries
+over the valid old limit (32768 to 4194304 kB, default 262144).
+Off, invalid values and late-loaded legacy placeholders yield a zero
+fallback. The old names are retired. Restart after migrating configuration.
+[Migration instructions](02j-settings-guide.md#block-cache-upgrade)
+
 For the four cache ages, the old millisecond setting and the 600-second
 analytics profile, see [reader ages](../../../src/backend/access/lakehouse/READER-AGES.md).
 
@@ -19,7 +27,7 @@ superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
 **In the stock package** (`anvai_lake_fdw`) on PostgreSQL 19,
-75 settings are visible. Only the fork provides `managed_rls` and `managed_rls_read_hints`. Four
+74 settings are visible. Only the fork provides `managed_rls` and `managed_rls_read_hints`. Four
 shared settings have different defaults. `cte_pivot`,
 `cte_predicate_pushdown` and `cte_stats_hook` are off there.
 `publish_database` is empty: no publisher starts until it names a database and
@@ -34,9 +42,9 @@ These are
 `scan_helpers`, `scan_stats_sample_rate`, `telemetry`, `telemetry_max_rows`,
 `telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
 
-**On PostgreSQL 18** the package has 54: `catalog_table_ttl_sec`, `nestloop_guard`,
+**On PostgreSQL 18** the package has 53 settings. `catalog_table_ttl_sec`, `nestloop_guard`,
 `join_count_capture`, `join_count_mode`, `join_count_session`
-and `reader_shadow` are absent. **On 17** it has 50.
+and `reader_shadow` are absent. **On 17** it has 49.
 `cte_pivot`, `cte_predicate_pushdown`,
 `group_estimates` and `grouped_membership` are not defined either.
 `metadata_validation_ttl_sec` and `parquet_validation_ttl_sec` exist on both, and no
@@ -53,8 +61,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 |---|---|---|---|---|
 | `agg_pullup` | on | on, off | user | Enable eligible correlated aggregate and count-existence rewrites. |
 | `analyze_budget_mb` | 64 | 1 to 1048576 | user | Target data size in MiB for sampling a lakehouse foreign table. |
-| `cache_enabled` | on | on, off | user | Serve immutable-path reads through the per-backend block cache (off bypasses entries and counters). |
-| `cache_max_bytes` | 256 MB | 32768 to 4194304 kB | user | Byte cap of the per-backend immutable-object read cache (spec 15 §6.2). |
+| `cache_max_bytes_kb` | 256 MB | 0 to 4194304 kB | user | Per-backend block cache limit. Zero evicts blocks and bypasses block reads, validated ranges and automatic metadata reuse. |
 | `catalog_concurrency` | 8 | 1 to 32 | user | Maximum table lookups one statement has in flight at once. |
 | `catalog_config_ttl_sec` | 600 s | 0 to 600 s | user | Maximum time to reuse a REST catalog configuration across statements. |
 | `catalog_table_ttl_sec` | 300 s | 0 to 600 s | user | Maximum time a backend uses a table's catalog answer across statements. |

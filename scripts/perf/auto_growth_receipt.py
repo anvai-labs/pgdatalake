@@ -96,7 +96,13 @@ def summarize(events):
         check(re.fullmatch("[0-9a-f]{64}", config[key]), f"invalid {key}")
     check(config["default_growth"] == "off" and sorted(config["modes"]) == sorted(MODES)
           and sorted(config["layouts"]) == ["compact", "uncompact"], "unexpected run settings")
-    for key in ("lakehouse.read_coalescing", "lakehouse.cache_enabled", "lakehouse.transport_pool"):
+    # Banked qualifications recorded the old switch. Accept one unambiguous bypass.
+    settings = config["settings"]
+    cache = {k: settings[k] for k in ("lakehouse.cache_enabled", "lakehouse.cache_max_bytes_kb")
+             if k in settings}
+    check(cache in ({"lakehouse.cache_enabled": "off"}, {"lakehouse.cache_max_bytes_kb": "0"}),
+          "unexpected competing read setting")
+    for key in ("lakehouse.read_coalescing", "lakehouse.transport_pool"):
         check(config["settings"].get(key) == "off", "unexpected competing read setting")
     guarded_sql = Path(__file__).with_name("compaction") / "guarded-q9.sql"
     check(config["sql_sha256"] == hashlib.sha256(guarded_sql.read_bytes()).hexdigest(),

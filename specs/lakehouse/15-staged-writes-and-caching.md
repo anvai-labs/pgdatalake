@@ -1295,11 +1295,11 @@ The lakehouse layer adds:
 
 ### 6.2 Layer 1: immutable-bytes block cache (the big win, and the safe one)
 
-**2026-12-13 · Effective capacity.** Fork and stock FDW register
-`lakehouse.cache_max_bytes` in the shared reader settings. A PostgreSQL
+**2026-12-30 · Effective capacity.** Fork and stock FDW register
+`lakehouse.cache_max_bytes_kb` in the shared reader settings. A PostgreSQL
 assignment changes the Rust payload limit in that backend, including
 `SET LOCAL`, rollback, reset and worker startup. The default remains
-256 MiB, with a range of 32 MiB to 4 GiB. A decrease releases the least
+256 MiB, with a range of 0 to 4194304 kB. A decrease releases the least
 recently used entries immediately. Increasing the limit cannot resurrect
 them. An outstanding fill must observe the limit when it inserts.
 Keep existing counters, live readers, handle identities and scope-drop
@@ -1325,10 +1325,14 @@ and oversized entries before making a cache copy. Capacity accounts for
 resident payload bytes. Key and entry overhead and eviction cost still
 need a separate process memory and latency budget.
 
-Stock and fork FDW register `lakehouse.cache_enabled` when the module
-loads. Off bypasses whole-object and ranged block-cache reads and
-leaves its counters untouched. The Parquet reader retains its per-open
+Any positive limit enables caching. Zero evicts blocks, retires cached
+Parquet descriptors and bypasses whole-object and ranged block reads.
+Hits, misses and fetched bytes keep their previous totals. Existing
+descriptor pins remain charged until released. Zero also bypasses
+validated Parquet range reuse and automatic metadata reuse while leaving
+their separate budgets in place. The Parquet reader retains its per-open
 read-ahead window in either mode.
+[Upgrade from two settings](modules/02j-settings-guide.md#block-cache-upgrade)
 
 Reuse a client within an authorized execution when the provider and object
 scope match. The unbound read path does so behind `lakehouse.reuse_scope`
@@ -1409,10 +1413,10 @@ conditional GET, and the stored bytes are served only on its 304; a 401,
 uniquely named `metadata.json` and manifests an earlier check counts within
 `lakehouse.metadata_validation_ttl_sec`, spec 23 §6.)* The validated bytes are then
 kept under the handle in the block cache of §6.2, so the handle's later
-reads of the object are hits. The store itself does not depend on
-`lakehouse.cache_enabled`: with the cache off nothing is kept under the
-handle, and every read of a stored object that no earlier check covers is its
-own probe. `metadata.json`
+reads of the object are hits. Explicit `validate` works even with
+`lakehouse.cache_max_bytes_kb = 0`. At zero nothing is kept under the
+handle, and every read of a stored object that no earlier check covers
+needs its own probe. `metadata.json`
 is the pointer's target and may be served under its name with new content:
 with the setting off it is never read from the block cache but fetched on
 every read, as the scan path always read it; with `validate` a statement's
@@ -1592,7 +1596,7 @@ only if measured]
 |---|---|---|---|
 | **P0** | `storage.rs get_range(path, offset, len)` + footer-driven reads (parquet metadata tail, then column chunks); block cache layer behind StorageIo keyed `(warehouse, path, range)`, LRU, 0700 dir | byte-identity vs `get_bytes` on the S3/local fixtures; range-count assertions on a fixture table (EXPLAIN/LIMIT GET counts — 13-review perf #1 metrics); cache eviction under size cap; NO invalidation path (immutable-path law, §6.2) | R1, P5 |
 | **P1** | Shared output-byte policy, codecs and group limits ([05d](modules/05d-parquet-emission.md)) | Compare file vectors at equivalent ownership cuts and independently read rows and footer metrics | R2 |
-| **P2** | GUC family `lakehouse.*` registered via **`DefineCustom*Variable` in `_PG_init`** (the extension seam — NO core edit; supersedes the earlier `guc_tables.c` allowlist route, RULES §3 note): `write_mode`, `target_file_size`, `publish_max_lag`, `delta_dir`, `cache_dir`, `cache_max_bytes` | negative tests (invalid enum rejected), postmaster-restart persistence, `SHOW`/`ALTER SYSTEM` round-trip | R2 |
+| **P2** | GUC family `lakehouse.*` registered via **`DefineCustom*Variable` in `_PG_init`** (the extension seam — NO core edit; supersedes the earlier `guc_tables.c` allowlist route, RULES §3 note): `write_mode`, `target_file_size`, `publish_max_lag`, `delta_dir`, `cache_dir`, `cache_max_bytes_kb` | negative tests (invalid enum rejected), postmaster-restart persistence, `SHOW`/`ALTER SYSTEM` round-trip | R2 |
 | **P3** | delta store as a POSTGRES TABLE (`lakehouse_delta_segments`: relid, payload bytea (typed batch), staged_at, published bool, published_snapshot_id) — durability by ordinary INSERT inside the committing txn (D1-rev, §2a); no rmgr, no segment files, no ledger file | **crash tests**: kill-9 after COMMIT-ack → the delta row IS restored by PG recovery → read-your-writes identical post-restart; publisher UPDATE visibility tests; autovacuum on the delta table does not touch unpublished rows (fillfactor + prune tests) | R2 |
 | **P4** | publisher bgworker (dynamic worker, per-table advisory lease), emission via P1, idempotent publish — ledger state lives IN the delta row (`published`, `published_snapshot_id`, §2a) | the §4.3 crash-window table AS tests (kill at each boundary); duplicate-publish no-op test; 409 retry re-plan test; lag enforcement (proposed `publish_max_delay`, spec 17 §4; `publish_max_lag` is the cycle interval) | R2 |
 
@@ -1666,6 +1670,16 @@ written and failing (RULES §8).
 
 
 ## Superseded
+
+2026-12-30 · §6.2 and §6.3a previously used
+`lakehouse.cache_max_bytes` (32 MiB to 4 GiB) and a separate
+`lakehouse.cache_enabled` switch that bypassed reads and counters
+while leaving blocks resident. The owner requested a single size
+in explicit kB so that the configured limit also determines whether
+the cache runs. The new `lakehouse.cache_max_bytes_kb` permits small
+positive budgets and evicts resident blocks at zero. Reset or rollback
+can restore capacity but cannot recover evicted blocks. The 256 MiB
+default and 4 GiB ceiling stand.
 
 2026-12-26 · §3.4 called mixed copy-on-write and staged writes on one relation
 "not a supported shape", and §3.5 said `UPDATE` and `DELETE` on a staged table

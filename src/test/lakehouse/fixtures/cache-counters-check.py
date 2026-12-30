@@ -66,12 +66,28 @@ def main(shared=None):
             for after in (b, c):
                 assert (after["used"], after["entries"]) == (a["used"], a["entries"]), (a, after)
 
-            counters = "SELECT hits, misses, fetched_bytes FROM lakehouse.cache_stats()"
-            # COUNT uses a separate first-demand scan path. The GUC must
-            # apply before this path runs even with no prior ordinary scan.
-            off = sql(name, "SET lakehouse.cache_enabled = off; "
-                            f"SELECT count(*) FROM events; {counters}")
-            assert off.splitlines() == ["2000", "0|0|0"], off
+            # COUNT takes a separate first-demand path. Start disabled before
+            # any scan, then change the budget in this same backend. Zero
+            # bypasses reads without resetting the cumulative counters.
+            counters = "SELECT hits, misses, fetched_bytes, used_bytes, entries FROM lakehouse.cache_stats()"
+            rows = sql(name, f"""
+                SET lakehouse.cross_execution_cache = 0;
+                SET lakehouse.reuse_metadata = off;
+                SET lakehouse.cache_max_bytes_kb = 0;
+                SELECT count(*) FROM events; {counters};
+                SET lakehouse.cache_max_bytes_kb = 1;
+                SELECT sum(id) FROM events; {counters};
+                SET lakehouse.cache_max_bytes_kb = 0;
+                SELECT sum(id) FROM events; {counters};
+                RESET lakehouse.cache_max_bytes_kb;
+                SELECT sum(id) FROM events; {counters};
+            """).splitlines()
+            assert rows[::2] == ["2000"] + ["2001000"] * 3, rows
+            cold, small, off, restored = [list(map(int, row.split("|"))) for row in rows[1::2]]
+            assert cold == [0] * 5, rows
+            assert small[1] > 0 and small[2] > 0, rows
+            assert off == small[:3] + [0, 0], rows
+            assert restored[1] > off[1] and restored[2] > off[2], rows
 
             print(f'{{"case": "cache-counters", "hits": {c["hits"]}, '
                   f'"misses": {c["misses"]}, "fetched": {c["fetched"]}}}',

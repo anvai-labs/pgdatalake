@@ -14,7 +14,7 @@ from matrix import verify_limits
 
 SETTINGS = ("server_version", "lakehouse.managed_rls", "row_security",
             "max_parallel_workers_per_gather", "jit", "lakehouse.instance_cache",
-            "lakehouse.cache_enabled", "lakehouse.reuse_metadata", "lakehouse.write_mode")
+            "lakehouse.cache_max_bytes_kb", "lakehouse.reuse_metadata", "lakehouse.write_mode")
 
 
 class Comparison:

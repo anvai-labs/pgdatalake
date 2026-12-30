@@ -1307,8 +1307,9 @@ a cold read pays no extra probe. A warm, partially covered file may pay
 one probe plus conditional fetches. Discard the candidate on failure.
 A transport error, including an unexpected full body, stops new admissions
 in this backend until the administrator resets the budget to zero. Pins
-on live handles survive that reset. Setting `lakehouse.cache_enabled` off
-bypasses reuse. Leave metadata validation unchanged.
+on live handles survive that reset. Setting `lakehouse.cache_max_bytes_kb`
+to zero evicts blocks and bypasses validated ranges and automatic metadata
+reuse. Explicit metadata validation remains available.
 
 Reproduce on a disposable preloaded fork with a private Unix socket using
 [`python scripts/perf/parallel_window_probe.py --validated`](../../scripts/perf/parallel_window_probe.py)
@@ -1876,7 +1877,7 @@ inodes, refuse memory filesystems and retain free-space headroom.
 Use an anonymous temporary file, integrity checks and a bounded directory
 of extents. Restart cold. No sharing of bytes, access decisions or files
 between workers. Disable disk independently with zero. Zeroing the data
-budget purges both data tiers. Bypass both with cache_enabled off.
+budget purges both data tiers. Bypass both with `lakehouse.cache_max_bytes_kb = 0`.
 
 Require coverage of selective projections, changed objects, denial,
 revocation, disjoint spans, cold-tier pressure, corruption, exhausted

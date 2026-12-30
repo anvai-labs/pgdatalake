@@ -26,6 +26,8 @@ import uuid
 from publication_fixture import sql_recorded as sql
 from trino_fixture import trino, trino_command
 
+CACHE_BUDGETS_KB = {"off": 0, "on": 262144}
+
 
 def check_view_mappings(db):
     # The role DDL is transactional and db is unique per fixture run.
@@ -122,13 +124,13 @@ def check_scan_measurement_settings(db):
     registered = sql(db, """
         DO $$ BEGIN PERFORM lakehouse.version(); END $$;
         SELECT name FROM pg_settings
-        WHERE name IN ('lakehouse.cache_enabled', 'lakehouse.rowgroup_pruning')
+        WHERE name IN ('lakehouse.cache_max_bytes_kb', 'lakehouse.rowgroup_pruning')
         ORDER BY name;
     """).splitlines()
     counters = {}
-    for mode in ("off", "on"):
+    for mode, kb in CACHE_BUDGETS_KB.items():
         plan = json.loads(sql(db, f"""
-            SET lakehouse.cache_enabled = {mode};
+            SET lakehouse.cache_max_bytes_kb = {kb};
             EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM old_rows;
         """))[0]["Plan"]
         assert plan["Actual Rows"] == 4, plan
@@ -137,7 +139,7 @@ def check_scan_measurement_settings(db):
         ), plan
         counters[mode] = [plan["Iceberg cache " + field]
                           for field in ("hits", "misses", "fetched bytes")]
-    assert registered == ["lakehouse.cache_enabled", "lakehouse.rowgroup_pruning"], (registered, counters)
+    assert registered == ["lakehouse.cache_max_bytes_kb", "lakehouse.rowgroup_pruning"], (registered, counters)
     assert counters["off"] == [0, 0, 0], counters
     assert counters["on"][1] > 0 and counters["on"][2] > 0, counters
     print(f"Plain-scan block cache counters {counters}", flush=True)
@@ -275,7 +277,7 @@ def check_read_transport_pool(db, pin):
             SELECT setting FROM pg_settings WHERE name = 'lakehouse.transport_pool';
             BEGIN;
             {scoped_transport_sql(db, pin, port, 'transport_rows')}
-            SET LOCAL lakehouse.cache_enabled = off;
+            SET LOCAL lakehouse.cache_max_bytes_kb = 0;
             SELECT array_agg(id ORDER BY id) FROM transport_rows;
             SET LOCAL lakehouse.transport_pool = on;
             SELECT array_agg(id ORDER BY id) FROM transport_rows;
@@ -475,7 +477,7 @@ def check_demand_window(db):
                     {setup}
                     ALTER FOREIGN TABLE window_rows ADD COLUMN payload text;
                     SET LOCAL lakehouse.read_window_growth = {mode};
-                    SET LOCAL lakehouse.cache_enabled = off;
+                    SET LOCAL lakehouse.cache_max_bytes_kb = 0;
                     SET LOCAL lakehouse.read_coalescing = off;
                     SET LOCAL lakehouse.parquet_range_gap_bytes = 0;
                     SET LOCAL lakehouse.parquet_whole_group_threshold_bps = 10000;
@@ -530,7 +532,7 @@ def check_coalesced_range_parity(db, pin, expected, *, limits=False):
 
     with observe_object_store() as (port, requests):
         setup = scoped_transport_sql(db, pin, port, table)
-        for cache in ("off", "on"):
+        for cache, kb in CACHE_BUDGETS_KB.items():
             for name, (query, result) in queries.items():
                 stats = []
                 for gate in ("off", "on"):
@@ -541,7 +543,7 @@ def check_coalesced_range_parity(db, pin, expected, *, limits=False):
                         {setup}
                         ALTER FOREIGN TABLE {table} ADD COLUMN seq integer;
                         SET LOCAL lakehouse.transport_pool = off;
-                        SET LOCAL lakehouse.cache_enabled = {cache};
+                        SET LOCAL lakehouse.cache_max_bytes_kb = {kb};
                         SET LOCAL lakehouse.read_coalescing = {gate};
                         SET LOCAL lakehouse.parquet_range_gap_bytes = 0;
                         SET LOCAL lakehouse.parquet_whole_group_threshold_bps = 10000;
@@ -562,7 +564,7 @@ def check_coalesced_range_parity(db, pin, expected, *, limits=False):
                 else:
                     assert on_gets <= off_gets, (name, cache, stats)
                 print(json.dumps({"case": "coalescing-pinned-parity", "pin": str(pin), "query": name,
-                                  "cache": cache, "off_gets": off_gets, "on_gets": on_gets,
+                                  "cache": cache, "cache_max_bytes_kb": kb, "off_gets": off_gets, "on_gets": on_gets,
                                   "range_bytes": on_bytes, "whole_parquet_gets": len(on_whole),
                                   "result": result}), flush=True)
 
@@ -679,7 +681,7 @@ def check_inflight_object_cancel(db, pin, method, scoped_pool=None, *,
                         BEGIN;
                         {setup}
                         SET LOCAL lakehouse.transport_pool = {mode};
-                        SET LOCAL lakehouse.cache_enabled = off;
+                        SET LOCAL lakehouse.cache_max_bytes_kb = 0;
                         -- a file open sends the HEAD this drill holds (spec 23 §5's default sends none)
                         SET LOCAL lakehouse.skip_file_head = off;
                         SHOW lakehouse.transport_pool;
@@ -881,7 +883,7 @@ def check_mixed_format_mode(db, name, paths, where, expected, source, rows_mode)
                  f"ALTER SERVER lake OPTIONS (SET s3_endpoint 'http://127.0.0.1:{port}'); "
                  f"SET LOCAL lakehouse.stats_source = '{source}'; "
                  f"SET LOCAL lakehouse.plan_rows_mode = '{rows_mode}'; "
-                 "SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL lakehouse.cache_enabled = off;")
+                 "SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL lakehouse.cache_max_bytes_kb = 0;")
         explain = sql(db, f"{setup} EXPLAIN (FORMAT JSON) {query}; ROLLBACK;")
         estimate = json.loads(explain)[0]["Plan"]["Plan Rows"]
         assert all(unquote(urlsplit(entry[2]).path) not in paths for entry in requests), requests

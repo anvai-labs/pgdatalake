@@ -37,6 +37,15 @@ lakehouse.publisher_enabled = off
     # Retired server opt-outs cannot silently adopt a longer window.
     metadata = [(None, None, 300), ("0", None, 0), ("2min", None, 120),
                 ("700", None, 600), ("bad", None, 0), ("0", 30, 30)]
+    # Retired switch, old capacity, new capacity, effective kB.
+    caches = [
+        (None, None, None, 262144), ("off", "64MB", None, 0),
+        ("on", "64MB", None, 65536), (None, "4GB", None, 4194304),
+        ("off", "64MB", "1kB", 1), ("on", None, "0", 0),
+        ("bad", None, None, 0), (None, "31MB", None, 0),
+        ("off", None, None, 0), ("on", None, None, 262144),
+        (None, "bad", None, 0), (None, "5GB", None, 0),
+    ]
     # Old milliseconds, old switch, explicit seconds, expected seconds.
     for index, (old, keep, new, expected) in enumerate((
         (None, None, None, 600), ("0", None, None, 0), ("499", None, None, 0),
@@ -48,6 +57,11 @@ lakehouse.publisher_enabled = off
         (None, "off", None, 0), (None, None, None, 60), (None, None, 10, 10),
     )):
         text = base
+        switch, size, cap, kb = caches[index % len(caches)]
+        for key, value in (("cache_enabled", switch), ("cache_max_bytes", size),
+                           ("cache_max_bytes_kb", cap)):
+            if value is not None:
+                text += f"lakehouse.{key} = '{value}'\n"
         if index >= 18:
             text += "lakehouse.catalog_config_max_age = 60\n"
             text += "lakehouse.table_max_age = 42\n"
@@ -80,6 +94,12 @@ lakehouse.publisher_enabled = off
                     "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
             result = subprocess.check_output(psql, text=True, env=env,
                 input=f"""
+                SELECT name, setting, unit FROM pg_settings
+                    WHERE name IN ('lakehouse.cache_max_bytes_kb',
+                                   'lakehouse.cache_enabled', 'lakehouse.cache_max_bytes');
+                SET lakehouse.cache_max_bytes_kb = 2;
+                RESET lakehouse.cache_max_bytes_kb;
+                SELECT setting FROM pg_settings WHERE name='lakehouse.cache_max_bytes_kb';
                 SHOW lakehouse.join_count_mode;
                 SET lakehouse.join_count_mode = shadow;
                 SHOW lakehouse.join_count_mode;
@@ -105,6 +125,7 @@ lakehouse.publisher_enabled = off
                 SELECT setting FROM pg_settings WHERE name = '{AGE}';
                 """)
             assert result.splitlines() == [
+                f"lakehouse.cache_max_bytes_kb|{kb}|kB", str(kb),
                 effective, "shadow", effective, data_age, "10min", data_age, table, str(age), f"{AGE}|{expected}|s", "3",
                 str(expected), str(expected),
             ], (old, keep, new, prior, setting, legacy, mode, result)
@@ -114,6 +135,25 @@ lakehouse.publisher_enabled = off
             print(old, keep, new, expected)
         finally:
             run("pg_ctl", "-w", "-m", "fast", "stop")
+
+    # Without preload, a retired placeholder can come from SET LOCAL.
+    # Do not give its size a session lifetime. An explicit new limit wins.
+    conf.write_text(base.replace("shared_preload_libraries = 'lakehouse'", ""))
+    run("pg_ctl", "-w", "-l", root / "server.log", "start")
+    try:
+        for explicit, expected in (("", "0"), ("SET lakehouse.cache_max_bytes_kb = 7;", "7")):
+            result = subprocess.check_output(psql, text=True, env=env, input=f"""
+                {explicit}
+                BEGIN;
+                SET LOCAL lakehouse.cache_max_bytes = '512MB';
+                LOAD 'lakehouse';
+                SELECT setting FROM pg_settings WHERE name='lakehouse.cache_max_bytes_kb';
+                ROLLBACK;
+                SELECT setting FROM pg_settings WHERE name='lakehouse.cache_max_bytes_kb';
+            """)
+            assert result.splitlines() == [expected, expected], result
+    finally:
+        run("pg_ctl", "-w", "-m", "fast", "stop")
 
 
 if __name__ == "__main__":

@@ -24,15 +24,28 @@ class SharedReaders(unittest.TestCase):
     def test_all_measured_connections_must_share_the_spill_policy(self):
         clients = [unittest.mock.Mock() for _ in bench.STREAMS]
         expected = dict.fromkeys(bench.SETTINGS, "same")
+        self.assertIn("lakehouse.cache_max_bytes_kb", expected)
+        self.assertNotIn("lakehouse.cache_enabled", expected)
+        expected["lakehouse.cache_max_bytes_kb"] = "262144"
         self.assertIn("lakehouse.memory_execution_reserve", expected)
         self.assertIn("temp_file_limit", expected)
         for client in clients:
             client.fetchall.return_value = list(expected.items())
         self.assertEqual(bench.client_settings(clients), expected)
         old = expected.copy()
+        old["lakehouse.cache_enabled"] = "on"
+        old["lakehouse.cache_max_bytes"] = old.pop("lakehouse.cache_max_bytes_kb")
         old["lakehouse.data_validation_max_age"] = old.pop("lakehouse.parquet_validation_ttl_sec")
         clients[0].fetchall.return_value = list(old.items())
         self.assertEqual(bench.client_settings(clients), expected)
+        old["lakehouse.cache_enabled"] = "off"
+        clients[0].fetchall.return_value = list(old.items())
+        with self.assertRaisesRegex(ValueError, "cache_max_bytes_kb"):
+            bench.client_settings(clients)
+        del old["lakehouse.cache_enabled"]
+        clients[0].fetchall.return_value = list(old.items())
+        with self.assertRaisesRegex(ValueError, "missing"):
+            bench.client_settings(clients)
         clients[0].fetchall.return_value = list(expected.items())
         clients[1].fetchall.return_value = list(dict(expected, work_mem="128").items())
         with self.assertRaisesRegex(ValueError, "work_mem"):

@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import psycopg2
 import parallel_window_probe as fixture
+from pinned_receipt import set_block_cache
 
 QUERY = "SELECT count(*) AS n, sum(score), count(DISTINCT label) AS labels FROM "
 
@@ -393,7 +394,7 @@ def funded_growth(db, traffic, size, files, expected, objects):
     with closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur:
         conn.autocommit = True
         configure(cur, False)
-        cur.execute("SET lakehouse.cache_enabled=off")
+        set_block_cache(cur, 0)
 
         def ranges(mode, short):
             cur.execute("SET lakehouse.read_window_growth=%s", (mode,))

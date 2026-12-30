@@ -645,6 +645,15 @@ costing, join decisions and host scheduling are unchanged.
 
 [batch06o]: 06m-scan-helpers.md#transfer-the-projected-batch
 
+**2026-12-30 · Block cache setting.** PostgreSQL derives the existing
+Boolean scan report from a positive [block limit][cache06o]. Both
+managed and foreign adapters use the same policy. Keep capacity in
+the host settings receipt. A zero limit supplies no new scan fact,
+cost adjustment or 08d evidence. The 06l input and preferences wire
+stay unchanged.
+
+[cache06o]: 02j-settings-guide.md#block-cache-upgrade
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

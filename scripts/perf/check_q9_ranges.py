@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pinned_receipt import SERVER_OPTIONS, compare_result, preflight
+from pinned_receipt import DEFAULT_CACHE_KB, SERVER_OPTIONS, compare_result, preflight
 
 QUERY = Path(__file__).resolve().with_name("tpcds") / "queries" / "query9.sql"
 BANKED_RECEIPT = (Path(__file__).resolve().parents[2] / "specs" / "lakehouse" / "modules"
@@ -22,8 +22,8 @@ COLUMN_TYPES = {
     "store_sales.ss_net_profit": "numeric(7,2)",
 }
 ARMS = {"baseline": ("off", "off"), "coalescing": ("on", "off"), "growth": ("off", "on")}
-CACHE_MODES = ("off", "on")
-GATES = {"lakehouse.cache_enabled", "lakehouse.read_coalescing", "lakehouse.read_window_growth"}
+CACHE_MODES = {"off": "0", "on": str(DEFAULT_CACHE_KB)}
+GATES = {"lakehouse.cache_max_bytes_kb", "lakehouse.read_coalescing", "lakehouse.read_window_growth"}
 REQUIRED_GROUP_RANGE_SETTINGS = {
     "lakehouse.parquet_range_gap_bytes": "0",
     "lakehouse.parquet_whole_group_threshold_bps": "10000",
@@ -114,13 +114,13 @@ def run_samples(connect, schema, oracle, query, timeout):
                 SET LOCAL lakehouse.rowgroup_pruning = on;
                 SET LOCAL lakehouse.transport_pool = off
             """)
-            for cache in CACHE_MODES:
+            for cache, capacity in CACHE_MODES.items():
                 for arm, (coalescing, growth) in ARMS.items():
                     cur.execute("""
-                        SELECT set_config('lakehouse.cache_enabled', %s, true),
+                        SELECT set_config('lakehouse.cache_max_bytes_kb', %s, true),
                                set_config('lakehouse.read_coalescing', %s, true),
                                set_config('lakehouse.read_window_growth', %s, true)
-                    """, (cache, coalescing, growth))
+                    """, (capacity, coalescing, growth))
                     cur.execute("SELECT lakehouse.origin_stats_reset()")
                     cur.execute(query)
                     result = compare_result(oracle["queries"]["query9"], cur.fetchall())

@@ -627,7 +627,7 @@ attach_client(const LakehouseOptions *opts, const ScanSession *leader)
 		(AmRegularBackendProcess() || IsParallelWorker()))
 	{
 		address = "";
-		if (lakehouse_cache_enabled && lakehouse_skip_file_head &&
+		if (lakehouse_cache_enabled() && lakehouse_skip_file_head &&
 			lakehouse_reuse_scope == PG_DATALAKE_REUSE_SCOPE_STATEMENT &&
 			data_cache_kb > 0 && instance_memory_kb > 0 &&
 			(!leader || pg_datalake_instance_eligible(leader)) &&

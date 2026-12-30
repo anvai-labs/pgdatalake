@@ -136,8 +136,9 @@ reuses only the Parquet descriptor. Enable `read_profile` to see `matches`,
 input `bypasses` and lost publication races (`duplicate_loads`).
 `parquet_retention` reports entries, resident, pinned and total charged
 bytes at sampling time. Pinned and resident overlap. These charges share
-`cache_max_bytes` with `block_cache` and consume retention credit where
-the owner applies. All modes respect `cache_enabled`.
+`cache_max_bytes_kb` with `block_cache` and consume retention credit where
+the owner applies. A zero limit retires lookups and bypasses reuse in
+all modes. Live pins keep their charges until released.
 
 When enabled, the directory can admit descriptors up to 13% of the
 [per-backend Anvai Lake I/O block cache](02j-settings-guide.md#cache-capacity),

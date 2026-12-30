@@ -4206,7 +4206,7 @@ pub extern "C" fn pg_datalake_core_data_cache_set_kb(kb: i32) {
 }
 
 /// Initialize or resize the per-backend cache on each assignment of
-/// `lakehouse.cache_max_bytes`, including reset and transaction rollback.
+/// `lakehouse.cache_max_bytes_kb`, including reset and transaction rollback.
 ///
 /// # Safety
 /// No pointers; always safe.
@@ -5002,8 +5002,7 @@ pub extern "C" fn pg_datalake_core_read_profile_slots(ns: u64, rows: u64) {
 }
 
 /// Runtime measurement gate (spec 15 §6.3a): false = pass-through reads
-/// (no cache fills, no counter updates). C mirrors
-/// `lakehouse.cache_enabled` here per statement.
+/// (no cache fills, no counter updates). The PostgreSQL capacity hook sets this gate.
 ///
 /// # Safety
 /// No pointers; always safe.

@@ -222,7 +222,7 @@ class ArmSpecTests(unittest.TestCase):
     def test_capture_complete_reader_controls_once(self):
         self.assertEqual(len(SETTINGS), len(set(SETTINGS)))
         for key in ("memory_budget", "memory_total", "memory_execution_reserve",
-                    "cache_max_bytes", "reuse_max_bytes", "scan_helpers", "scan_helper_server_limit",
+                    "cache_max_bytes_kb", "reuse_max_bytes", "scan_helpers", "scan_helper_server_limit",
                     "file_open_concurrency", "file_open_server_limit", "transport_pool",
                     "read_window_growth", "read_coalescing", "decode_batch_rows", "parallel_small_ranges",
                     "range_prefetch_concurrency", "parquet_range_gap_bytes", "parquet_whole_group_threshold_bps",
@@ -259,6 +259,15 @@ class ArmSpecTests(unittest.TestCase):
                     arm.open("fixture")
                 self.assertIsNone(arm.conn)
                 self.assertEqual(arm.identity(), old)
+
+    def test_rejects_placeholder_cache_controls_on_the_wrong_server(self):
+        for name in ("lakehouse.cache_enabled", "lakehouse.cache_max_bytes", "lakehouse.cache_max_bytes_kb"):
+            driver = mock.Mock()
+            cur = driver.connect.return_value.cursor.return_value
+            cur.fetchall.return_value = []
+            cur.fetchone.side_effect = [(100,), (False,)]
+            with mock.patch.dict("sys.modules", psycopg2=driver), self.assertRaisesRegex(ValueError, name):
+                Arm(f"cache|{name}=0").open("fixture")
 
     def test_reject_ambiguous_or_unrecorded_expectations(self):
         for spec in ("bad|expect.unknown=4", "bad|expect.work_mem=", "bad|expect.work_mem=4@",

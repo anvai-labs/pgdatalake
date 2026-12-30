@@ -77,7 +77,8 @@ class HostComparison(unittest.TestCase):
         plans = json.loads(fixture.read_text())["queries"]["query35"]["arms"]["on"]
         lan = {"host": "lan", "status": "PASS", "expected": expected,
                "source_sha": "a" * 40, "package_sha256": "b" * 64, "lakehouse": "test",
-               "settings": [[k, e.q.SETTINGS.get(k, "on"), None] for k in sorted(e.q.PROFILE)],
+               "settings": [[k, e.q.SETTINGS.get(k, "on"), "kB" if k == "lakehouse.cache_max_bytes_kb" else None]
+                            for k in sorted(e.q.PROFILE)],
                "postgres": "test", "backend_pid": 123, "layouts": {}, "pairs": {},
                "wide_digests": dict.fromkeys(e.q.ARMS, "d" * 64)}
         log.extend({"event": "creating", "target": f"{db}.{name}"} for name in e.q.NAMES)

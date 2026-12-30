@@ -122,17 +122,23 @@ def check_record_facts(db, serial):
     # Every setting away from its default, one by one and then all.
     policy = {"read_window": "off", "parallel_small_ranges": True, "cache": False,
               "join_key_pruning": False, "rowgroup_pruning": False, "read_coalescing": False}
-    settings = {"read_window": "read_window_growth", "cache": "cache_enabled"}
+    settings = {"read_window": "read_window_growth", "cache": "cache_max_bytes_kb"}
     for face, table in (("managed", "fact"), ("foreign", "f_fact")):
         total = f"SELECT sum(amt) FROM {table}"
         default = recorded(db, serial + total)["scans"][0]["policy"]
         assert set(default) == set(policy) and not any(default[k] == v for k, v in policy.items()), default
+        assert default["cache"] is True, (face, default)
         every = ""
         for key, value in policy.items():
-            change = f"SET lakehouse.{settings.get(key, key)} = {'on' if value is True else 'off'}; "
+            # The scan reports a boolean cache policy on both faces.
+            setting = "on" if value is True else "off"
+            if key == "cache":
+                setting = "0"
+            change = f"SET lakehouse.{settings.get(key, key)} = {setting}; "
             every += change
             assert recorded(db, serial + change + total)["scans"][0]["policy"] == {**default, key: value}, (face, key)
-        assert recorded(db, serial + every + total)["scans"][0]["policy"] == policy, face
+        changed = recorded(db, serial + every + total)["scans"][0]["policy"]
+        assert changed == policy and changed["cache"] is False, (face, changed)
         for mode in ("off", "on", "auto", "bulk", "budgeted"):
             one = recorded(db, serial + f"SET lakehouse.read_window_growth = {mode}; " + total)["scans"][0]
             assert one["policy"]["read_window"] == mode, (face, mode, one)

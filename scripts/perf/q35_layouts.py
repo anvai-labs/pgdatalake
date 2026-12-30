@@ -31,7 +31,8 @@ SETTINGS = {
     "lakehouse.file_open_concurrency": "1", "lakehouse.range_prefetch_concurrency": "4",
     "lakehouse.read_window_growth": "budgeted", "lakehouse.read_coalescing": "on",
     "lakehouse.parallel_small_ranges": "off", "lakehouse.transport_pool": "off",
-    "lakehouse.cache_enabled": "on", **pinned.REUSE_PINNED, **pinned.REUSE_ARMS["defaults"],
+    pinned.BLOCK_CACHE: str(pinned.DEFAULT_CACHE_KB),
+    **pinned.REUSE_PINNED, **pinned.REUSE_ARMS["defaults"],
 }
 PROFILE = set(SETTINGS) | set(pinned.Q35_SETTINGS) | {
     "work_mem", "jit", "lakehouse.join_key_pruning", "lakehouse.nestloop_guard",
@@ -108,11 +109,28 @@ def verify_live(rows, pin, layout):
     require(actual == expected, "live manifest differs from pinned layout")
 
 
-def check_settings(rows):
+def check_settings(rows, *, archived=False):
     actual = {k: v for k, v, _ in rows}
-    require(len(rows) == len(actual) and PROFILE <= actual.keys()
+    units = {k: unit for k, _, unit in rows}
+    required, fixed = PROFILE, SETTINGS
+    switch, cap = pinned.LEGACY_CACHE_SETTINGS
+    if switch in actual or cap in actual:
+        # Historical runs pinned the switch and recorded the capacity. Keep
+        # the original rows for exact comparisons across hosts and attempts.
+        size = actual.get(cap)
+        require(archived and pinned.BLOCK_CACHE not in actual and units.get(switch) is None
+                and units.get(cap) == "kB" and isinstance(size, str)
+                and re.fullmatch(r"[1-9][0-9]{4,6}", size) and 32768 <= int(size) <= 4194304,
+                "invalid historical cache settings")
+        required = (PROFILE - {pinned.BLOCK_CACHE}) | {switch, cap}
+        fixed = SETTINGS.copy()
+        del fixed[pinned.BLOCK_CACHE]
+        fixed[switch] = "on"
+    else:
+        require(units.get(pinned.BLOCK_CACHE) == "kB", "invalid block cache settings unit")
+    require(len(rows) == len(actual) and required <= actual.keys()
             and all(isinstance(v, str) and v for v in actual.values())
-            and SETTINGS.items() <= actual.items(), "incomplete or changed reader settings")
+            and fixed.items() <= actual.items(), "incomplete or changed reader settings")
 
 
 def sales_columns(cur, table, names):
@@ -407,7 +425,9 @@ def run(cur, cells, query, expected, report):
     report.update(backend_pid=pid, postgres=pg, lakehouse=lake, pairs={})
     for key, value in SETTINGS.items():
         cur.execute("SELECT set_config(%s, %s, true)", (key, value))
-        require(cur.fetchone()[0] == value, "unexpected reader setting")
+        # set_config formats sizes (256MB). read_profile checks the raw kB below.
+        if key != pinned.BLOCK_CACHE:
+            require(cur.fetchone()[0] == value, "unexpected reader setting")
     report["settings"] = read_profile(cur)
     for name, cell in cells.items():
         report["phase"] = "preflight_" + name

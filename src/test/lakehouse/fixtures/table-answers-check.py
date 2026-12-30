@@ -202,7 +202,7 @@ def lists_together(name, ns, receipt):
     assert second_run("", "EXPLAIN (COSTS OFF) " + join)[2] == []
     # With the block cache off no scan would use an early check. It goes off
     # after the first run, which stored the lists.
-    assert second_run("", between="SET lakehouse.cache_enabled = off;")[2] == []
+    assert second_run("", between="SET lakehouse.cache_max_bytes_kb = 0;")[2] == []
     receipt["lists_together"] = {"serial": serial[1], "together": together[1]}
 
 

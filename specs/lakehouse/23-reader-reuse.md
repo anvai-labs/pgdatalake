@@ -1502,8 +1502,8 @@ With the setting at zero no message differs from before.
 This last rule ends checks early where it can. It is no guarantee; **the age is
 the only bound to rely on**. Nothing is told of a manifest or a delete file,
 or by a scan that does not read through the instance cache, for example: with
-`lakehouse.instance_cache`, `cache_enabled`, `reuse_scope` or
-`skip_file_head` off, or `disk_cache_max_bytes`, `cross_execution_cache` or
+`lakehouse.instance_cache`, `reuse_scope` or `skip_file_head` off,
+or `cache_max_bytes_kb`, `disk_cache_max_bytes`, `cross_execution_cache` or
 `instance_cache_memory` at zero; without a running owner; of a managed table
 read through a bound root; or of a table whose storage endpoint and
 credentials are not set on the server and its user mapping. Nor by a backend at zero or in the
@@ -1695,8 +1695,9 @@ handle, and sees the first walk's snapshot. The next statement's first read
 asks again, or an earlier check counts. With the setting off the same second walk fetches, and sees
 what the provider serves now.
 
-**The store is independent of `lakehouse.cache_enabled`.** With the cache
-off nothing is kept under the handle, so every read of a stored object is
+**Explicit validation can use the store at zero block capacity.**
+With `lakehouse.cache_max_bytes_kb = 0` the automatic modes bypass the
+store. In `validate` mode the handle keeps no blocks, so each stored read is
 its own probe, where no earlier one counts. Under the statement scope the scans after the first of one
 table plan from the shared observation and read its manifest list and
 manifest again: three scans of a one-manifest table make seven probes where
@@ -1816,9 +1817,9 @@ applied as the store applies it):
   objects holds those two alone: under it every statement is three whole
   fetches, and the first statement after the cap is raised asks about the
   two and fetches `metadata.json`.
-- `w15_the_store_without_the_block_cache`: with `lakehouse.cache_enabled`
-  off a statement's three scans of one table make seven probes and with it
-  on three, the rows and the catalog walk the same.
+- `w15_the_store_without_the_block_cache`: with `lakehouse.cache_max_bytes_kb = 0`
+  a statement's three scans of one table make seven probes. With the
+  default block limit they make three, with the same rows and catalog walk.
 - `w12_the_validators_contract`: the scripted provider, with an object
   replaced in place, refused, gone, and answered with a full body.
 - `w13_way_back` (§9), in the `validate` arm as well: with validation on,

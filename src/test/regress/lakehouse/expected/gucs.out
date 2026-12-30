@@ -31,9 +31,9 @@ SHOW lakehouse.publish_max_lag;
  30s
 (1 row)
 
-SHOW lakehouse.cache_max_bytes;
- lakehouse.cache_max_bytes 
----------------------------
+SHOW lakehouse.cache_max_bytes_kb;
+ lakehouse.cache_max_bytes_kb 
+------------------------------
  256MB
 (1 row)
 
@@ -264,25 +264,27 @@ DETAIL:  The range is 5 seconds to 30 days, or -1 for off.
 ALTER SYSTEM SET lakehouse.publish_target_bytes = '1000kB';
 ERROR:  invalid value for parameter "lakehouse.publish_target_bytes": 1000
 DETAIL:  The range is 1 MB to 4 GB, or -1 for off.
-SET lakehouse.cache_max_bytes = '512MB';
-SHOW lakehouse.cache_max_bytes;
- lakehouse.cache_max_bytes 
----------------------------
+SET lakehouse.cache_max_bytes_kb = '512MB';
+SHOW lakehouse.cache_max_bytes_kb;
+ lakehouse.cache_max_bytes_kb 
+------------------------------
  512MB
 (1 row)
 
-RESET lakehouse.cache_max_bytes;
+RESET lakehouse.cache_max_bytes_kb;
 -- invalid enum value rejected loudly
 SET lakehouse.write_mode = 'bogus';
 ERROR:  invalid value for parameter "lakehouse.write_mode": "bogus"
 HINT:  Available values: cow, staged.
--- invalid numeric rejected loudly (min 32MB, max 4GB — kB bounds)
+-- invalid numeric rejected loudly (target file minimum 32MB, cache 0 to 4GB)
 SET lakehouse.target_file_size = '0';
 ERROR:  0 kB is outside the valid range for parameter "lakehouse.target_file_size" (32768 kB .. 4194304 kB)
 SET lakehouse.target_file_size = '31MB';
 ERROR:  31744 kB is outside the valid range for parameter "lakehouse.target_file_size" (32768 kB .. 4194304 kB)
-SET lakehouse.cache_max_bytes = '5GB';
-ERROR:  5242880 kB is outside the valid range for parameter "lakehouse.cache_max_bytes" (32768 kB .. 4194304 kB)
+SET lakehouse.cache_max_bytes_kb = '5GB';
+ERROR:  5242880 kB is outside the valid range for parameter "lakehouse.cache_max_bytes_kb" (0 kB .. 4194304 kB)
+SET lakehouse.cache_max_bytes_kb = -1;
+ERROR:  -1 kB is outside the valid range for parameter "lakehouse.cache_max_bytes_kb" (0 kB .. 4194304 kB)
 SET lakehouse.target_file_size = '4GB';
 SHOW lakehouse.target_file_size;
  lakehouse.target_file_size 
@@ -291,25 +293,48 @@ SHOW lakehouse.target_file_size;
 (1 row)
 
 RESET lakehouse.target_file_size;
--- measurement gates (spec 15 §6.3a): server default on, session off/on
-SHOW lakehouse.cache_enabled;
- lakehouse.cache_enabled 
--------------------------
- on
+-- One block budget in kB, including zero for bypass.
+SELECT name, setting, unit, min_val, max_val, context FROM pg_settings
+ WHERE name IN ('lakehouse.cache_enabled', 'lakehouse.cache_max_bytes', 'lakehouse.cache_max_bytes_kb');
+             name             | setting | unit | min_val | max_val | context 
+------------------------------+---------+------+---------+---------+---------
+ lakehouse.cache_max_bytes_kb | 262144  | kB   | 0       | 4194304 | user
 (1 row)
 
-SET lakehouse.cache_enabled = off;
-SHOW lakehouse.cache_enabled;
- lakehouse.cache_enabled 
--------------------------
- off
+SET lakehouse.cache_max_bytes_kb = 1;
+SHOW lakehouse.cache_max_bytes_kb;
+ lakehouse.cache_max_bytes_kb 
+------------------------------
+ 1kB
 (1 row)
 
-RESET lakehouse.cache_enabled;
-SHOW lakehouse.cache_enabled;
- lakehouse.cache_enabled 
--------------------------
- on
+BEGIN;
+SET LOCAL lakehouse.cache_max_bytes_kb = 0;
+SHOW lakehouse.cache_max_bytes_kb;
+ lakehouse.cache_max_bytes_kb 
+------------------------------
+ 0
+(1 row)
+
+ROLLBACK;
+SHOW lakehouse.cache_max_bytes_kb;
+ lakehouse.cache_max_bytes_kb 
+------------------------------
+ 1kB
+(1 row)
+
+SET lakehouse.cache_max_bytes_kb = '4GB';
+SHOW lakehouse.cache_max_bytes_kb;
+ lakehouse.cache_max_bytes_kb 
+------------------------------
+ 4GB
+(1 row)
+
+RESET lakehouse.cache_max_bytes_kb;
+SHOW lakehouse.cache_max_bytes_kb;
+ lakehouse.cache_max_bytes_kb 
+------------------------------
+ 256MB
 (1 row)
 
 SHOW lakehouse.rowgroup_pruning;

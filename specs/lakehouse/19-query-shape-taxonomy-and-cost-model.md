@@ -163,7 +163,7 @@ decode. Each of the following breaks the first condition:
      platform other than Linux, or in a process that is not a regular
      backend or parallel worker under the postmaster.
    - **Instance tier**: with the instance cache on, it also needs
-     `lakehouse.cache_enabled`, `lakehouse.skip_file_head`,
+     positive `lakehouse.cache_max_bytes_kb`, `lakehouse.skip_file_head`,
      `lakehouse.reuse_scope = statement`, nonzero `cross_execution_cache`
      and `instance_cache_memory`, an eligible leader and a live owner.
    - **No retention**: with the instance cache on, any failed condition in
@@ -177,10 +177,10 @@ decode. Each of the following breaks the first condition:
    is that setting, so zero retains nothing. A pass
    refetches from the network only once the working set exceeds memory
    and disk together; between the two, a repeat pays disk reads and
-   verification. The per-backend block cache (`lakehouse.cache_max_bytes`,
+   verification. The per-backend block cache (`lakehouse.cache_max_bytes_kb`,
    256 MiB) holds metadata and the reads that carry no validator or use
    vended credentials, and evicts least recently used entries.
-3. **Cache disabled** (`lakehouse.cache_enabled` off). Both data tiers are
+3. **Cache disabled** (`lakehouse.cache_max_bytes_kb = 0`). Both data tiers are
    bypassed and every pass refetches.
 4. **Parallel rescans.** A Gather rescan starts new workers with new
    handles, so each pass pays condition 1 again in every worker.

@@ -10,6 +10,11 @@ from unittest.mock import patch
 import q35_layouts as q
 
 
+def profile_rows(capacity="262144", unit="kB"):
+    return [[k, capacity, unit] if k == "lakehouse.cache_max_bytes_kb"
+            else [k, q.SETTINGS.get(k, "on"), None] for k in sorted(q.PROFILE)]
+
+
 class Layouts(unittest.TestCase):
     def setUp(self):
         import pyarrow as pa
@@ -132,7 +137,7 @@ class Layouts(unittest.TestCase):
                     "enable_eager_aggregate", "geqo_threshold", "lakehouse.telemetry_plan_rows",
                     "lakehouse.telemetry_storage_attempts"):
             with self.assertRaisesRegex(ValueError, "settings"):
-                q.check_settings([[k, q.SETTINGS.get(k, "on"), None] for k in q.PROFILE if k != key])
+                q.check_settings([r for r in profile_rows() if r[0] != key])
 
     def test_layout_is_the_only_axis(self):
         self.write("wide_few", self.wide, group_size=4)
@@ -143,11 +148,61 @@ class Layouts(unittest.TestCase):
             q.verify_layouts(self.cells, 4)
 
 
+class ArchivedSettings(unittest.TestCase):
+    def test_historical_capacity_is_checked_offline_and_compared_verbatim(self):
+        import q35_compare as compare
+
+        oracle = compare.writer.reference()
+        expected = oracle["queries"]["query35"]
+        layouts = {}
+        for name in q.NAMES:
+            pins = q.table_pins(oracle["tables"])
+            pins["catalog_sales"] = {"snapshot": "1", "uuid": str(uuid.uuid4())}
+            cols = q.WIDE if name.startswith("wide") else q.NARROW
+            layouts[name] = dict(pins=pins, columns=[[c, q.TYPES[c]] for c in cols], group_rows=[1],
+                                 files=[dict(sha256="a" * 64, name_sha256="b" * 64, size_bytes=100,
+                                             row_groups=[1], row_group_compressed_bytes=[8], projected_bytes=8)])
+        common = [r for r in profile_rows() if r[0] != "lakehouse.cache_max_bytes_kb"]
+        switch = ["lakehouse.cache_enabled", "on", None]
+        old = ["lakehouse.cache_max_bytes", "262144", "kB"]
+        current = ["lakehouse.cache_max_bytes_kb", "262144", "kB"]
+        rows = common + [switch, old]
+        report = dict(status="PASS", host="lan", expected=expected, source_sha="a" * 40,
+                      package_sha256="b" * 64, lakehouse="test", postgres="test", settings=rows,
+                      wide_digests=dict.fromkeys(q.ARMS, "c" * 64), layouts=layouts)
+        compare.check_report(report, expected)
+        with self.assertRaisesRegex(ValueError, "settings"):
+            q.check_settings(rows)
+        for controls in ([[current[0], "262144", "MB"]], [switch], [old], [switch, switch, old], [switch, old, old],
+                         [switch, current], [old, current], [switch, old, current],
+                         [[switch[0], "off", None], old], [switch, [old[0], "262144", "MB"]],
+                         [switch, [old[0], "0", "kB"]], [switch, [old[0], "4194305", "kB"]]):
+            with self.subTest(controls=controls), self.assertRaisesRegex(ValueError, "settings"):
+                compare.check_report(dict(report, settings=common + controls), expected)
+        drift = [[k, "off" if k == "lakehouse.agg_pullup" else v, unit] for k, v, unit in rows]
+        for changed in (drift, rows[1:]):
+            with self.assertRaisesRegex(ValueError, "settings"):
+                compare.check_report(dict(report, settings=changed), expected)
+        for controls in ([current], [switch, [old[0], "32768", "kB"]]):
+            other = dict(report, host="dataserver3", settings=common + controls)
+            with self.assertRaisesRegex(ValueError, "host mismatch in settings"):
+                compare.compare([], report, other)
+
+
 class Attempts(unittest.TestCase):
+    def test_cache_capacity_is_pinned_in_kilobytes(self):
+        self.assertEqual(q.SETTINGS["lakehouse.cache_max_bytes_kb"], "262144")
+        self.assertNotIn("lakehouse.cache_enabled", q.PROFILE)
+        self.assertNotIn("lakehouse.cache_max_bytes", q.PROFILE)
+        q.check_settings(profile_rows())
+        for value, unit in (("0", "kB"), ("256MB", "kB"), ("32", "kB"), ("262144", "MB"), ("262144", None)):
+            with self.subTest(value=value, unit=unit), self.assertRaisesRegex(ValueError, "settings"):
+                q.check_settings(profile_rows(value, unit))
+
     def test_profile_change_between_arms(self):
         from unittest.mock import Mock
 
-        profile = [(k, q.SETTINGS.get(k, "on"), None) for k in sorted(q.PROFILE)]
+        profile = list(map(tuple, profile_rows()))
         pair = q.LayoutPair({"few": {"schema": "few"}})
         cur = Mock()
         cur.fetchone.return_value = (123,)

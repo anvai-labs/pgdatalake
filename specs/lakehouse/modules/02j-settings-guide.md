@@ -47,7 +47,7 @@ larger transfers.
 | `reuse_scope` | `statement` lets eligible scans share a walk. `off` stops statement sharing and prevents age-based reuse that needs this scope. Backend REST configuration can still be reused. |
 | `catalog_config_ttl_sec` | Seconds for REST routes and storage defaults. Zero disables retention across statements and also prevents kept table answers. A change drops both stores. Responses vending storage credentials are excluded. |
 | `catalog_table_ttl_sec` | A plain eligible SELECT can reuse a catalog table pointer only while both the table answer and its configuration are fresh. Zero asks again per statement. A new external snapshot may otherwise remain unseen. |
-| `reuse_metadata`, `reuse_max_bytes` | Choose a validation method and a per-backend byte limit for retained metadata. `off` bypasses it. `auto` checks one byte and identity. `auto_prefix` uses a conditional prefix up to 2 KiB. `validate` needs a qualified provider with conditional 304 support. The automatic modes also need `cache_enabled`. |
+| `reuse_metadata`, `reuse_max_bytes` | Choose a validation method and a per-backend byte limit for retained metadata. `off` bypasses it. `auto` checks one byte and identity. `auto_prefix` uses a conditional prefix up to 2 KiB. `validate` needs a qualified provider with conditional 304 support. The automatic modes also need positive `cache_max_bytes_kb`. |
 | `manifest_validation_concurrency` | Increase only for retained manifests in interruptible `auto_prefix` scans. One checks serially. This cannot accelerate a cold fetch or a check already covered by the metadata age. |
 | `metadata_validation_ttl_sec` | Reuse eligible checks of stored manifests and UUID-named metadata. The manifest list still needs checking. Zero requires fresh checks. On stock 17/18 this affects the study only. |
 | `parquet_validation_ttl_sec` | Reuse eligible Parquet access checks through the shared Linux cache. Keep zero for fresh checks. An administrator can choose up to 600 seconds for trusted analytics accepting that deleted or revoked data may still be readable during the window. No skipped checks on 17/18. |
@@ -71,12 +71,20 @@ unused capacity. PostgreSQL `shared_buffers` is separate.
 
 | Settings | What changes together |
 |---|---|
-| `cache_enabled`, `cache_max_bytes` | Toggle the immutable block cache and size it per backend. Off bypasses automatic retention. The size controls neither the shared owner nor PostgreSQL shared buffers. |
-| `parquet_metadata_cache` | Experimental. Leave `off` for normal reads. With `cache_enabled` and eligible manifest-length reads, `shadow` retains and compares but still parses. `footer` reuses exact footer parses. `full` also retains eligible page indexes and Bloom filters on demand. The modes share the block budget and keep the same access checks. For diagnostics and limits see [21b](21b-parquet-metadata.md#evidence-and-rollout). |
+| `cache_max_bytes_kb` | Per-backend block limit from 0 to 4194304 kB. Any positive value enables the cache. Zero evicts blocks and bypasses block lookups, validated data ranges and automatic metadata reuse. [Upgrade from two settings](#block-cache-upgrade) |
+| `parquet_metadata_cache` | Experimental. Leave `off` for normal reads. With a positive block limit and eligible manifest-length reads, `shadow` retains and compares but still parses. `footer` reuses exact footer parses. `full` also retains eligible page indexes and Bloom filters on demand. The modes share the block budget and keep the same access checks. For diagnostics and limits see [21b](21b-parquet-metadata.md#evidence-and-rollout). |
 | `skip_file_head` | Use the manifest length for eligible data and deletion-vector opens. A conflicting length is an error. Turning this off also loses the shared range path. A HEAD returns metadata and cannot prove body access. |
 | `cross_execution_cache`, `disk_cache_max_bytes` | Private Parquet memory and Linux spill per backend. Zero memory bypasses all validated range retention. Zero disk selects private memory only, bypassing shared ranges even if the owner has RAM. |
-| `instance_cache`, `instance_cache_memory` | Off selects private retention. Shared use requires positive private memory, private disk and owner memory, statement sharing, cache enabled, manifest length and eligible mapped credentials. A missing grant or unsupported binding can still bypass sharing. |
+| `instance_cache`, `instance_cache_memory` | Off selects private retention. Shared use requires positive limits for blocks, private memory, private disk and owner memory, statement sharing, manifest length and eligible mapped credentials. A missing grant or unsupported binding can still bypass sharing. |
 | `instance_cache_dirs` | Configure shared spill on the server and reload. Empty selects an automatic temporary directory. `none` disables the shared disk tier. Explicit entries use `dir[:limit]` separated by commas. Protect the volume as table data. A client SET cannot reconfigure an existing owner. |
+
+Setting `lakehouse.cache_max_bytes_kb = 0` keeps the block hit, miss and
+fetch counters. Resetting the limit or rolling back a local change
+restores the budget. Evicted blocks stay cold. Validated ranges and
+stored metadata keep their own budgets. Zero bypasses those ranges and
+[automatic metadata validation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate.rs)
+without purging either store. Explicit `reuse_metadata = validate` can
+still probe stored metadata.
 
 For a shared RAM-only study use `instance_cache_dirs = 'none'` with
 positive private limits. If *all* private spill is forbidden set
@@ -208,6 +216,34 @@ cannot fund PostgreSQL sort and hash allocations.
 
 ## Names to retire from scripts
 
+### Block cache upgrade
+
+Before upgrading, replace `lakehouse.cache_enabled` and
+`lakehouse.cache_max_bytes` in server configuration, role and database
+defaults, connection options and scripts. Keep an explicit
+`lakehouse.cache_max_bytes_kb` if present. Otherwise convert the old
+settings together.
+
+- With `cache_enabled = off`, use `lakehouse.cache_max_bytes_kb = 0`.
+- With the switch on or omitted, copy the old limit unchanged. Both
+  names interpret bare integers as kB. If no size was set, the default
+  remains 262144 kB (256 MiB).
+
+Remove both retired names and restart after changing the configuration.
+The extension uses old settings only to choose a dynamic default on
+load. During shared preload, the old size must be in its original
+range of 32768 to 4194304 kB. An invalid old size or Boolean falls back
+to zero. When the library loads later, any old placeholder gives a
+zero fallback. An explicit new setting wins even then. Without any
+old settings the normal default applies. The retired names no longer
+control reads.
+
+To turn caching back on, set the desired positive limit or use
+`RESET lakehouse.cache_max_bytes_kb` if the configured default is positive.
+Check `pg_settings` after loading the extension.
+
+### Other retired settings
+
 Use the four [age names](../../../src/backend/access/lakehouse/READER-AGES.md)
 and the [join mode](../08-maintenance.md#43-join-counts).
 The previous catalog Boolean duplicated a zero duration.
@@ -217,7 +253,7 @@ names even if an old server configuration was imported.
 
 For other names, the most common mistakes involve units and scope.
 
-- **Bytes.** `cache_max_bytes`, `disk_cache_max_bytes` and
+- **Bytes.** `cache_max_bytes_kb`, `disk_cache_max_bytes` and
   `publish_target_bytes` take bare numbers in kB. Use explicit units,
   such as `'128MB'`. `reuse_max_bytes` takes bytes and
   `parquet_range_gap_bytes` takes a plain integer byte count. A table
@@ -247,22 +283,22 @@ In a fresh superuser connection to a **disposable preloaded cluster**,
 run the [session matrix](../../../src/test/lakehouse/fixtures/settings-check.sql)
 with `psql -X -v ON_ERROR_STOP=1`. It checks both Boolean values, all
 visible enum labels, numeric endpoints and directory alternatives, then
-verifies rollback. On the fork and stock 19 it exercised 138 values for
-64 session settings each. It does not issue reads at the limits. The
+verifies rollback. The fork and stock 19 each exercised 136 values for
+63 session settings.
+The matrix does not issue reads at the limits. The
 [restart fixture](../../../src/test/lakehouse/fixtures/catalog-config-age.py)
 runs the matrix on the preloaded fork.
 
 ## Can a number replace a switch?
 
-Only if it gives the same behavior at the same scope, including the
-fallback path, cache contents and authorization. This is why the old
-catalog switch was removed. Zero `catalog_config_ttl_sec` disables
-retention in the same backend for the same configuration and derived
-answers. No other visible Boolean has an equivalent zero in this build.
+Compare the scope, fallback path, cache contents and authorization.
+Zero `catalog_config_ttl_sec` disables retention of configuration and
+derived answers in the same backend. Zero `cache_max_bytes_kb` also
+evicts the blocks the old switch left in memory. No remaining visible
+Boolean has an equivalent zero in this build.
 
 | Switches checked | Why a numeric setting cannot replace them |
 |---|---|
-| `cache_enabled` | `cache_max_bytes` starts at 32 MiB. Zero range capacity leaves block and automatic metadata caching separate. [Policy gates](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate.rs) |
 | `instance_cache` | Session off selects private retention. Owner memory zero is a server decision and can bypass sharing without selecting the private fallback. Disk zero also loses private spill. [Attachment](../../../src/backend/access/lakehouse/instance_cache.c) |
 | `memory_budget` | Off disables admission. Enabled with zero total can reject reads. A zero reserve removes the retention restriction on the reserved fraction only. |
 | `telemetry`, `telemetry_plan_rows`, `telemetry_storage_attempts` | Zero row target stops pruning and can leave growth unbounded. Zero scan sampling affects separate statistics. The optional event fields can be selected independently. |

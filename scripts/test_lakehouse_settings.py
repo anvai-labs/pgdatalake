@@ -24,6 +24,10 @@ class SettingsCoverage(unittest.TestCase):
             names.extend(keys)
             switches.extend(re.findall(r'\bDefineCustomBoolVariable\s*\(\s*"lakehouse\.([a-z0-9_]+)"', text))
         self.assertEqual(len(names), len(set(names)))
+        self.assertIn("cache_max_bytes_kb", names)
+        self.assertNotIn("cache_max_bytes_kb", switches)
+        self.assertNotIn("cache_enabled", names)
+        self.assertNotIn("cache_max_bytes", names)
         names.remove("debug_publish_batch_files")  # test-only, GUC_NO_SHOW_ALL
         reference = (MODULES / "02i-settings-reference.md").read_text()
         rows = reference.split("## Start with the observed symptom")[0]

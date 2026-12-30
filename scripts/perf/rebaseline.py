@@ -18,7 +18,7 @@ import statistics
 import sys
 import time
 
-from pinned_receipt import result_digest
+from pinned_receipt import DEFAULT_CACHE_KB, result_digest
 
 QUERIES = {"q1": "query1.sql", "q9": "query9.sql", "q10": "query10.sql"}
 ORIGIN_FIELDS = ("head_gets", "whole_gets", "whole_bytes", "range_gets",
@@ -41,11 +41,14 @@ def collect_samples(cur, query_sql, sample_count):
         plan_text = "\n".join(row[0] for row in cur.fetchall())
         for index in range(sample_count):
             for mode in (("off", "on") if index % 2 == 0 else ("on", "off")):
-                cur.execute("SET LOCAL lakehouse.cache_enabled = %s", (mode,))
-                cur.execute("SELECT pg_backend_pid(), current_setting('lakehouse.cache_enabled')")
-                pid, effective_mode = cur.fetchone()
-                if effective_mode != mode:
-                    raise ValueError(f"expected cache {mode}, observed {effective_mode}")
+                capacity = DEFAULT_CACHE_KB if mode == "on" else 0
+                cur.execute("SET LOCAL lakehouse.cache_max_bytes_kb = %s", (capacity,))
+                cur.execute("SELECT pg_backend_pid(), setting::int FROM pg_settings "
+                            "WHERE name = 'lakehouse.cache_max_bytes_kb'")
+                effective = cur.fetchone()
+                if not effective or effective[1] != capacity:
+                    raise ValueError(f"expected cache {capacity} kB, observed {effective}")
+                pid, effective_kb = effective
                 cur.execute("SELECT lakehouse.origin_stats_reset()")
                 start = time.perf_counter()
                 cur.execute(query_sql)
@@ -54,7 +57,8 @@ def collect_samples(cur, query_sql, sample_count):
                 count, digest = result_digest(rows)
                 cur.execute("SELECT " + ", ".join(ORIGIN_FIELDS) + " FROM lakehouse.origin_stats()")
                 origin = dict(zip(ORIGIN_FIELDS, cur.fetchone()))
-                measured.append({"mode": effective_mode, "backend_pid": pid, "run": index,
+                measured.append({"mode": mode, "cache_max_bytes_kb": effective_kb,
+                                 "backend_pid": pid, "run": index,
                                  "wall_s": elapsed, "digest": digest, "rows": count, "origin": origin})
         return plan_text, measured
     finally:

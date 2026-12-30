@@ -15,7 +15,7 @@ from botocore.config import Config
 import psycopg2
 from psycopg2 import sql
 
-from pinned_receipt import result_digest
+from pinned_receipt import result_digest, set_block_cache
 from signed_scan_fixture import (
     ROOT,
     RecordedOrigins,
@@ -231,9 +231,10 @@ def run(args, origins, evidence):
         cur.execute("""CREATE EXTENSION lakehouse; CREATE SCHEMA bench;
           SET lakehouse.telemetry=on; SET lakehouse.telemetry_plan_rows=on;
           SET jit=off; SET max_parallel_workers_per_gather=0;
-          SET lakehouse.cache_enabled=off; SET lakehouse.read_coalescing=off;
+          SET lakehouse.read_coalescing=off;
           SET lakehouse.file_open_concurrency=1; SET lakehouse.join_key_pruning=off;
           SET lakehouse.parallel_small_ranges=off; SET statement_timeout='480s'""")
+        set_block_cache(cur, 0)
         result["group_range_settings"] = disable_group_ranges(cur)
         setup_table(cur, args, origins, catalog_url, object_url, evidence)
         for mode in ("auto", "budgeted"):

@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import psycopg2
+from pinned_receipt import DEFAULT_CACHE_KB, set_block_cache
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src/test/lakehouse/fixtures'))
 fixture = import_module("fdw-parallel-check")
@@ -27,10 +28,10 @@ def check_capacity(cur, traffic, size):
     cur.execute("SET max_parallel_workers_per_gather = 0")
     cur.execute("SET lakehouse.read_window_growth = 'bulk'")
     small, large = 32 * 1024**2, 256 * 1024**2
-    for action, limit in [("BEGIN", large), ("SET LOCAL lakehouse.cache_max_bytes='32MB'", small),
+    for action, limit in [("BEGIN", large), ("SET LOCAL lakehouse.cache_max_bytes_kb='32MB'", small),
                           ("ROLLBACK", large)]:
         cur.execute(action)
-        cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cache_max_bytes'))")
+        cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cache_max_bytes_kb'))")
         assert cur.fetchone() == (limit,)
         traffic.clear()
         cur.execute("SELECT sum(score) FROM events UNION ALL SELECT sum(score) FROM events")
@@ -94,9 +95,10 @@ def check_validated(cur, traffic, size, files, denied):
             cur.execute("SET lakehouse.cross_execution_cache='512kB'")
         if step == "disk_off":
             cur.execute("SET lakehouse.disk_cache_max_bytes=0")
-        if step in ("bypass", "denied"):
-            cur.execute("SET lakehouse.cache_enabled = %s", ("off" if step == "bypass" else "on",))
+        if step == "bypass":
+            set_block_cache(cur, 0)
         if step == "denied":
+            set_block_cache(cur, DEFAULT_CACHE_KB)
             denied.add(denied_path)
             try:
                 cur.execute(query)

@@ -161,6 +161,13 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · The [block cache limit][block06p] now controls
+bypass and capacity in kB. Zero drops backend blocks, retains the
+counters and bypasses validated ranges and automatic metadata reuse.
+The default remains 256 MiB. Update both retired names before upgrade.
+
+[block06p]: modules/02j-settings-guide.md#block-cache-upgrade
+
 2026-12-30 UTC · [Reader helpers][batch06p] reuse exact physical
 Arrow batches without an augmented schema and release private arrays
 before output waits. The [F2 fixtures][sequence06p] reject changed

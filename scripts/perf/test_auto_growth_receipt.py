@@ -92,6 +92,18 @@ class BankedWindowTest(unittest.TestCase):
             self.assertTrue(all(a < b for a, b in zip(modes["auto"]["parquet_ranges"],
                                                        modes["off"]["parquet_ranges"])))
 
+    def test_current_bypass_requires_zero_and_no_legacy_switch(self):
+        events = copy.deepcopy(self.events)
+        settings = next(e["settings"] for e in events if e["kind"] == "config")
+        settings["lakehouse.cache_max_bytes_kb"] = "0"
+        with self.assertRaises(ValueError):
+            summarize(events)
+        del settings["lakehouse.cache_enabled"]
+        summarize(events)
+        settings["lakehouse.cache_max_bytes_kb"] = "262144"
+        with self.assertRaises(ValueError):
+            summarize(events)
+
     def test_rejects_different_oracle_sql_and_backend(self):
         for kind, field, value in (("pins", "sql_sha256", "c" * 64),
                                    ("sample", "backend_pid", 0)):

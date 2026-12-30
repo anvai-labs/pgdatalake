@@ -12,7 +12,7 @@ SELECT lakehouse.version();
 SHOW lakehouse.write_mode;
 SHOW lakehouse.target_file_size;
 SHOW lakehouse.publish_max_lag;
-SHOW lakehouse.cache_max_bytes;
+SHOW lakehouse.cache_max_bytes_kb;
 -- The files after which a batch of a publish ends: only a superuser's tests lower it.
 SHOW lakehouse.debug_publish_batch_files;
 SET lakehouse.debug_publish_batch_files = 257;
@@ -137,27 +137,36 @@ SELECT name, boot_val, min_val, max_val, unit, context FROM pg_settings
 ALTER SYSTEM SET lakehouse.publish_max_delay = 4;
 ALTER SYSTEM SET lakehouse.publish_target_bytes = '1000kB';
 
-SET lakehouse.cache_max_bytes = '512MB';
-SHOW lakehouse.cache_max_bytes;
-RESET lakehouse.cache_max_bytes;
+SET lakehouse.cache_max_bytes_kb = '512MB';
+SHOW lakehouse.cache_max_bytes_kb;
+RESET lakehouse.cache_max_bytes_kb;
 
 -- invalid enum value rejected loudly
 SET lakehouse.write_mode = 'bogus';
 
--- invalid numeric rejected loudly (min 32MB, max 4GB — kB bounds)
+-- invalid numeric rejected loudly (target file minimum 32MB, cache 0 to 4GB)
 SET lakehouse.target_file_size = '0';
 SET lakehouse.target_file_size = '31MB';
-SET lakehouse.cache_max_bytes = '5GB';
+SET lakehouse.cache_max_bytes_kb = '5GB';
+SET lakehouse.cache_max_bytes_kb = -1;
 SET lakehouse.target_file_size = '4GB';
 SHOW lakehouse.target_file_size;
 RESET lakehouse.target_file_size;
 
--- measurement gates (spec 15 §6.3a): server default on, session off/on
-SHOW lakehouse.cache_enabled;
-SET lakehouse.cache_enabled = off;
-SHOW lakehouse.cache_enabled;
-RESET lakehouse.cache_enabled;
-SHOW lakehouse.cache_enabled;
+-- One block budget in kB, including zero for bypass.
+SELECT name, setting, unit, min_val, max_val, context FROM pg_settings
+ WHERE name IN ('lakehouse.cache_enabled', 'lakehouse.cache_max_bytes', 'lakehouse.cache_max_bytes_kb');
+SET lakehouse.cache_max_bytes_kb = 1;
+SHOW lakehouse.cache_max_bytes_kb;
+BEGIN;
+SET LOCAL lakehouse.cache_max_bytes_kb = 0;
+SHOW lakehouse.cache_max_bytes_kb;
+ROLLBACK;
+SHOW lakehouse.cache_max_bytes_kb;
+SET lakehouse.cache_max_bytes_kb = '4GB';
+SHOW lakehouse.cache_max_bytes_kb;
+RESET lakehouse.cache_max_bytes_kb;
+SHOW lakehouse.cache_max_bytes_kb;
 SHOW lakehouse.rowgroup_pruning;
 SET lakehouse.rowgroup_pruning = off;
 SHOW lakehouse.rowgroup_pruning;

@@ -287,8 +287,9 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 #define PLAN_ROWS_METADATA 1
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
-bool		lakehouse_cache_enabled = true;
-static int	cache_max_kb = 256 * 1024;
+#define BLOCK_CACHE_DEFAULT_KB (256 * 1024)
+#define BLOCK_CACHE_MAX_KB (4 * 1024 * 1024)
+static int	cache_max_kb = BLOCK_CACHE_DEFAULT_KB;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = PG_DATALAKE_COALESCING_DEFAULT;
 bool		lakehouse_skip_file_head = true;
@@ -316,10 +317,51 @@ bool		lakehouse_read_profile_enabled = false;
 static int	lakehouse_parquet_metadata_cache;
 bool		lakehouse_rowgroup_pruning = true;
 
+bool
+lakehouse_cache_enabled(void)
+{
+	return cache_max_kb > 0;
+}
+
 static void
 assign_cache_capacity(int kb, void *extra)
 {
+	/* Bypass also gates counters, automatic reuse and validated ranges. */
+	if (kb == 0)
+		pg_datalake_core_cache_set_enabled(false);
 	pg_datalake_core_cache_init((int64) kb * 1024);
+	if (kb > 0)
+		pg_datalake_core_cache_set_enabled(true);
+}
+
+/*
+ * Import the old pair once, as a fallback below any explicit new value.
+ * A late placeholder can belong to SET LOCAL. Never promote its capacity
+ * to a session default. Invalid settings also fall back to bypass.
+ */
+static void
+import_block_cache_capacity(void)
+{
+	const char *prior = GetConfigOption("lakehouse.cache_max_bytes", true, false);
+	const char *gate = GetConfigOption("lakehouse.cache_enabled", true, false);
+	bool		enabled = true;
+	int			kb = BLOCK_CACHE_DEFAULT_KB;
+	char		value[16];
+
+	if (!prior && !gate)
+		return;
+
+	if (!process_shared_preload_libraries_in_progress ||
+		(gate && (!parse_bool(gate, &enabled) || !enabled)) ||
+		(prior && (!parse_int(prior, &kb, GUC_UNIT_KB, NULL) ||
+				   kb < 32 * 1024 || kb > BLOCK_CACHE_MAX_KB)))
+		kb = 0;
+
+	ereport(WARNING,
+			(errmsg("retired lakehouse block cache settings found"),
+			 errhint("Replace lakehouse.cache_enabled and lakehouse.cache_max_bytes with lakehouse.cache_max_bytes_kb. The fallback is %d kB.", kb)));
+	snprintf(value, sizeof(value), "%d", kb);
+	SetConfigOption("lakehouse.cache_max_bytes_kb", value, PGC_USERSET, PGC_S_DYNAMIC_DEFAULT);
 }
 
 void
@@ -327,16 +369,10 @@ lakehouse_read_policy_capture(LakehouseReadPolicy *policy)
 {
 	policy->window_mode = lakehouse_read_window_growth;
 	policy->parallel_ranges = lakehouse_parallel_small_ranges;
-	policy->cache_enabled = lakehouse_cache_enabled;
+	policy->cache_enabled = lakehouse_cache_enabled();
 	policy->join_pruning = lakehouse_join_key_pruning;
 	policy->rowgroup_pruning = lakehouse_rowgroup_pruning;
 	policy->read_coalescing = lakehouse_read_coalescing;
-}
-
-static void
-assign_cache_enabled(bool enabled, void *extra)
-{
-	pg_datalake_core_cache_set_enabled(enabled);
 }
 
 static void
@@ -557,23 +593,14 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 	lakehouse_instance_cache_guc_init();
-	DefineCustomIntVariable("lakehouse.cache_max_bytes",
-							"Byte cap of the per-backend immutable-object read cache (spec 15 §6.2).",
-							NULL,
+	DefineCustomIntVariable("lakehouse.cache_max_bytes_kb",
+							"Maximum immutable block cache size per backend in kilobytes.",
+							"Zero evicts blocks and bypasses the cache, automatic metadata reuse and validated ranges.",
 							&cache_max_kb,
-							256 * 1024, 32 * 1024,
-							4 * 1024 * 1024,
-							PGC_USERSET,
-							GUC_UNIT_KB,
+							BLOCK_CACHE_DEFAULT_KB, 0, BLOCK_CACHE_MAX_KB,
+							PGC_USERSET, GUC_UNIT_KB,
 							NULL, assign_cache_capacity, NULL);
-
-	DefineCustomBoolVariable("lakehouse.cache_enabled",
-							 "Serve immutable-path reads through the per-backend block cache (off bypasses entries and counters).",
-							 NULL,
-							 &lakehouse_cache_enabled,
-							 true,
-							 PGC_USERSET, 0,
-							 NULL, assign_cache_enabled, NULL);
+	import_block_cache_capacity();
 	DefineCustomBoolVariable("lakehouse.transport_pool",
 							 "Reuse direct S3 connections for scoped object reads.",
 							 NULL,

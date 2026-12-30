@@ -18,6 +18,7 @@ from threading import Barrier
 
 import aws_cost
 from pinned_receipt import result_digest
+from pinned_receipt import BLOCK_CACHE, LEGACY_CACHE_SETTINGS
 from tpcds_sweep import MEMORY_SETTINGS, ORIGIN_KEYS, ORIGIN_SQL
 
 SQL = {
@@ -38,7 +39,7 @@ GRANTS = ("SELECT", "SELECT", "SELECT (id,name)", "SELECT (id)")
 ARMS = ("before", "after")
 SETTINGS = ("server_version", *MEMORY_SETTINGS, "jit",
             "max_parallel_workers_per_gather", "lakehouse.instance_cache",
-            "lakehouse.cache_enabled", "lakehouse.parquet_validation_ttl_sec",
+            "lakehouse.parquet_validation_ttl_sec",
             "lakehouse.reuse_metadata", "lakehouse.write_mode")
 now = time.monotonic_ns
 
@@ -233,8 +234,15 @@ def client_settings(clients):
     require(len(clients) == len(STREAMS), "missing client")
     common = {}
     for i, cur in enumerate(clients):
-        cur.execute("SELECT name,setting FROM pg_settings WHERE name=ANY(%s)", ([*SETTINGS, "lakehouse.data_validation_max_age"],))
+        cur.execute("SELECT name,setting FROM pg_settings WHERE name=ANY(%s)",
+                    ([*SETTINGS, *LEGACY_CACHE_SETTINGS, "lakehouse.data_validation_max_age"],))
         settings = dict(cur.fetchall())
+        # Compare effective capacities with pre-consolidation servers. Both
+        # old controls are required, and both sizes use raw pg_settings kB.
+        if BLOCK_CACHE not in settings:
+            enabled, cap = (settings.get(k) for k in LEGACY_CACHE_SETTINGS)
+            if enabled in ("on", "off") and cap is not None:
+                settings[BLOCK_CACHE] = cap if enabled == "on" else "0"
         # Historical servers reported the same seconds under the old name.
         if "lakehouse.parquet_validation_ttl_sec" not in settings and "lakehouse.data_validation_max_age" in settings:
             settings["lakehouse.parquet_validation_ttl_sec"] = settings["lakehouse.data_validation_max_age"]
