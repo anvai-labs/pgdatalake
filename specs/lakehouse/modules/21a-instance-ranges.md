@@ -4,6 +4,11 @@
 under retention accounting. The instance owner can share admitted
 bytes. Each process still owns and funds its local representation.
 
+[21c](21c-range-payloads.md) proposes sharing a physical allocation
+only after independent completed reads. Keep the scoped file and its
+cold start. The [route map](21c-range-payloads.md#routing-and-migration)
+distinguishes zero private RAM from zero disk across setting names.
+
 ## Transport decision · 2026-12-14
 
 Keep direct process handles and the private PostgreSQL owner. The
@@ -964,6 +969,16 @@ path, a leader starts the owner only after an eligible data plan exists.
 Budget-enabled session preparation can start the ledger owner earlier so
 eager delete files are admitted before they open. A manifest-only count
 takes no read-window credit. Workers may join an existing owner.
+
+## Superseded · 2026-12-30
+
+The original disk-tier summary said zero on either private limit
+selected private memory only. That holds for zero disk with positive
+private RAM. Zero private RAM leaves neither private tier and bypasses
+shared ranges, as [attachment](../../../src/backend/access/lakehouse/instance_cache.c)
+and [range eligibility](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges.rs)
+require. The tracked total is applied in bytes after converting the
+configured kB. No setting or routing change follows from this correction.
 
 ## Superseded
 

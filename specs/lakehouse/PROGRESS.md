@@ -1,5 +1,13 @@
 # Lakehouse progress and release gates
 
+## Shared immutable range proposal
+
+2026-12-30 · [C0 design](modules/21c-range-payloads.md) separates
+the bytes retained after two authorized fills from a change that could
+avoid the second transfer. [C1 and later gates](modules/06o-portable-advice.md#shared-range-payloads)
+remain open. Existing per-mapping cold starts, owner routing, accounting
+and release criteria continue to apply.
+
 ## PostgreSQL membership observation
 
 2026-12-30 · [Pinned foreign and managed inputs](modules/06o-grouped-controls.md#pinned-membership-in-shadow)
