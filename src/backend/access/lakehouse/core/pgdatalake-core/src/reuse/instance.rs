@@ -177,6 +177,7 @@ pub(crate) enum ReleaseOutcome {
 mod reply {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
+    pub const OFFER: u8 = 5;
     pub const RETRY: u8 = 3;
     pub const MISMATCH: u8 = 4;
     pub const RELEASED: u8 = 1;
@@ -201,10 +202,12 @@ struct ReserveRequest {
     class: GrantClass,
     bytes: u64,
     key: u32,
+    prefix: bool,
 }
 
 enum ReserveOutcome {
     Granted(Grant),
+    Offer(u64),
     Refused,
     Unresolved,
 }
@@ -333,6 +336,10 @@ struct Request {
     /// A reserve request's class (`GrantClass`).
     #[serde(default)]
     class: u8,
+    /// Only a variable-size retention request can accept a counteroffer.
+    /// Older owners ignore this and still grant or refuse the exact size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    prefix: bool,
 }
 
 impl Request {
@@ -354,6 +361,7 @@ impl Request {
             reservation: 0,
             following: Vec::new(),
             class: 0,
+            prefix: false,
         }
     }
 
@@ -370,6 +378,7 @@ impl Request {
             reservation,
             following: Vec::new(),
             class: class as u8,
+            prefix: false,
         }
     }
 }
@@ -399,6 +408,7 @@ impl Client {
                 reservation: 0,
                 following: Vec::new(),
                 class: 0,
+                prefix: false,
             },
             &[],
         )?;
@@ -463,6 +473,7 @@ impl Client {
                 reservation: 0,
                 following: Vec::new(),
                 class: 0,
+                prefix: false,
             },
             &[],
         )?;
@@ -488,6 +499,7 @@ impl Client {
                 reservation: 0,
                 following: Vec::new(),
                 class: 0,
+                prefix: false,
             },
             data,
         );
@@ -516,6 +528,36 @@ impl Client {
 
     /// Fund a new allocation after resolving any earlier abandoned request.
     pub(crate) fn reserve(&self, class: GrantClass, bytes: u64) -> Option<Grant> {
+        match self.try_reserve(class, bytes, false)? {
+            ReserveOutcome::Granted(grant) => Some(grant),
+            _ => None,
+        }
+    }
+
+    /// A smaller offer conveys no credit. Try once with a fresh key so
+    /// every retry of either exact request keeps its original shape.
+    pub(crate) fn reserve_prefix(&self, minimum: u64, cap: u64) -> Option<(u64, Grant)> {
+        Self::fund_prefix(minimum, cap, |bytes| {
+            self.try_reserve(GrantClass::Retention, bytes, true)
+        })
+    }
+
+    fn fund_prefix(
+        minimum: u64,
+        cap: u64,
+        mut ask: impl FnMut(u64) -> Option<ReserveOutcome>,
+    ) -> Option<(u64, Grant)> {
+        match ask(cap)? {
+            ReserveOutcome::Granted(grant) => Some((cap, grant)),
+            ReserveOutcome::Offer(bytes) if bytes >= minimum && bytes < cap => match ask(bytes)? {
+                ReserveOutcome::Granted(grant) => Some((bytes, grant)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn try_reserve(&self, class: GrantClass, bytes: u64, prefix: bool) -> Option<ReserveOutcome> {
         if crate::memory::front::on_helper() {
             return None;
         }
@@ -529,7 +571,12 @@ impl Client {
         let key = NEXT_KEY
             .try_update(Relaxed, Relaxed, |key| key.checked_add(1))
             .ok()?;
-        let request = ReserveRequest { class, bytes, key };
+        let request = ReserveRequest {
+            class,
+            bytes,
+            key,
+            prefix,
+        };
         // Save the shape before sending. Even an unwind can leave a
         // booked grant whose reply the caller never received.
         *slot = Some(request);
@@ -538,11 +585,7 @@ impl Client {
             return None;
         }
         *slot = None;
-        if let ReserveOutcome::Granted(grant) = answer {
-            Some(grant)
-        } else {
-            None
-        }
+        Some(answer)
     }
 
     pub(crate) fn flush_all(&self) {
@@ -569,7 +612,7 @@ impl Client {
                     ledger().enqueue(grant.id);
                 }
             }
-            ReserveOutcome::Refused => {}
+            ReserveOutcome::Refused | ReserveOutcome::Offer(_) => {}
         }
         *slot = None;
         true
@@ -582,19 +625,30 @@ impl Client {
         bytes: u64,
         key: u32,
     ) -> Option<Grant> {
-        match self.request_reservation(ReserveRequest { class, bytes, key }) {
+        match self.request_reservation(ReserveRequest {
+            class,
+            bytes,
+            key,
+            prefix: false,
+        }) {
             ReserveOutcome::Granted(grant) => Some(grant),
-            ReserveOutcome::Refused | ReserveOutcome::Unresolved => None,
+            _ => None,
         }
     }
 
     fn request_reservation(&self, reservation: ReserveRequest) -> ReserveOutcome {
-        let ReserveRequest { class, bytes, key } = reservation;
+        let ReserveRequest {
+            class,
+            bytes,
+            key,
+            prefix,
+        } = reservation;
         for attempt in 0..3 {
             // Registration can advance the epoch. A retry keeps the key
             // and shape, but builds the next request under that new epoch.
             let request = Request {
                 size: bytes,
+                prefix,
                 ..Request::ledger(Operation::Reserve, key, 0, class)
             };
             let answer = self.exchange(&request, &[]);
@@ -602,6 +656,9 @@ impl Client {
                 Some([reply::GRANTED, id @ ..]) if id.len() == 8 => {
                     let id = u64::from_be_bytes(id.try_into().unwrap());
                     return ReserveOutcome::Granted(Grant { key, id });
+                }
+                Some([reply::OFFER, size @ ..]) if prefix && size.len() == 8 => {
+                    return ReserveOutcome::Offer(u64::from_be_bytes(size.try_into().unwrap()));
                 }
                 Some([reply::REFUSED | reply::MISMATCH]) => return ReserveOutcome::Refused,
                 _ => {}
@@ -867,6 +924,23 @@ pub(crate) mod local {
                     }
                 };
                 let mut outcome = attempt(host, false);
+                // A spillable prefix can use spare bytes without evicting
+                // resident ranges. An offer books nothing and may race.
+                if request.prefix
+                    && class == GrantClass::Retention
+                    && matches!(
+                        outcome,
+                        Err(HostError::Ledger(AdmissionError::BudgetExceeded))
+                    )
+                {
+                    let available = host.limits().retention_available(host.usage());
+                    if available == 0 || available >= bytes.get() {
+                        return Ok(vec![reply::REFUSED]);
+                    }
+                    let mut reply = vec![reply::OFFER];
+                    reply.extend_from_slice(&available.to_be_bytes());
+                    return Ok(reply);
+                }
                 let reclamation = match &outcome {
                     Err(HostError::Ledger(AdmissionError::BudgetExceeded)) => {
                         let limits = host.limits();
@@ -1357,6 +1431,7 @@ pub(crate) mod local {
                 reservation: 0,
                 following: Vec::new(),
                 class: 0,
+                prefix: false,
             },
             &[],
         )

@@ -1,5 +1,9 @@
 # perf-lakehouse harness (spec 10 §5)
 
+**[Control staged read memory and temporary files](../../src/backend/access/lakehouse/STAGED-READS.md)**
+See how projected Arrow batches use memory, when they spill, and how
+to check a query before changing server defaults.
+
 For staged scan throughput see the [four-reader method and raw measurements](staged_readers_20261229/README.md).
 It uses independent PostgreSQL roles sharing one local ledger. The
 published-table sweep and the forced eviction experiment answer different questions.

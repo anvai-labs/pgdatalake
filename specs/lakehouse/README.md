@@ -1,5 +1,9 @@
 # PostgreSQL Lakehouse (`pgdatalake`) — Fork Design Specs
 
+**[Control staged read memory and temporary files](../../src/backend/access/lakehouse/STAGED-READS.md)**
+See how projected Arrow batches use memory, when they spill, and how
+to check a query before changing server defaults.
+
 Track shared read strategy, host adapters and their qualification in
 the portable planning ledger.
 See [scan evidence](modules/06o-portable-advice.md).

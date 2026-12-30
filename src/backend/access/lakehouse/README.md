@@ -1,5 +1,33 @@
 # lakehouse FDW + managed TableAM — internals, testing, troubleshooting
 
+**[Control staged read memory and temporary files](STAGED-READS.md)**
+See how projected Arrow batches use memory, when they spill, and how
+to check a query before changing server defaults.
+
+### Why are there still GET requests on a cache hit?
+
+On the preloaded Linux fork, a cached Parquet range can still require
+a one-byte GET to check current access and object identity. A HEAD
+only returns metadata. Keep the default for prompt access checks.
+These settings have different scopes and units.
+
+| Setting | Default | Affects |
+|---|---:|---|
+| `lakehouse.data_validation_max_age` | 0 s | Parquet checks. A privileged operator can allow up to 600 seconds of reuse. |
+| `lakehouse.validation_max_age` | 300 s | Eligible stored metadata checks, up to 600 seconds effective. The manifest list still needs a check. |
+| `lakehouse.table_max_age` | 300 s | Eligible catalog table answers. |
+| `lakehouse.catalog_config_ttl` | 600000 ms | REST service configuration. The compatibility switch can force zero. |
+
+A positive data age requires the instance cache and an eligible statement.
+It can delay detection of revoked object access or deletion. A hit does
+not extend the age. The owner can invalidate checks earlier. Compare a
+plain SELECT and the statement form your client actually sends. SQL
+EXECUTE and a prepared statement over the wire are distinct cases.
+See [data check eligibility](../../../../specs/lakehouse/23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)
+and the [settings reference](../../../../specs/lakehouse/modules/02i-settings-reference.md).
+
+## Code and tests
+
 This is the engineer-facing entry point for the two things this directory adds
 **beyond core PostgreSQL**:
 
