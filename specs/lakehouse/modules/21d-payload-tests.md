@@ -227,6 +227,27 @@ These traces use ordinary stores and unknown liveness. They leave
 authenticated IPC, atomic writes during process loss, simultaneous
 peers, allocator overhead and adapter parity open.
 
+### Concurrent retirement
+
+C2f runs the [capacity cases](21e-cache-sizing.md#capacity-through-eviction)
+and [cutover test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/cutover.rs)
+in both profiles. The test uses channels to hold two prepared copies
+and a pending comparison. Timeouts bound failures only. Cross fanout
+zero and three with revocation, expiry followed by regrant, and RAM
+restart. Repeat with an equal response and a final-byte contradiction.
+
+1. Require the directory, fence and receipt locks to be available at
+   the pause. Retire both original directory entries. Eight logical
+   records survive. Require seven physical records in the control and
+   six when linked. Publish another scope before resuming comparison.
+2. Compare against the pinned bytes. Require a contradiction to fence
+   the replacement before the staged publication attempts to commit.
+   When bytes agree, a plain unlink preserves the second reader's
+   right to finish unless the RAM epoch changed.
+3. Never deliver the first copy. Refuse the staged publication, remove
+   the replacement and require all three books to settle. This checks
+   selected R2 and R3 schedules with synthetic authority.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

@@ -313,6 +313,14 @@ impl Book {
         true
     }
 
+    pub(super) fn unlocked(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
+    pub(super) fn stats(&self) -> (usize, Usage, Debt) {
+        self.state.lock().unwrap().stats()
+    }
+
     pub(super) fn snapshot(&self) -> Vec<(ReservationId, u64)> {
         let mut state = self.state.lock().unwrap();
         let (records, usage, _) = state.stats();
