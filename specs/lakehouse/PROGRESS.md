@@ -11,7 +11,7 @@ the tested revision and the evidence before closing a phase.
 | P0 Contract | Managed visibility and capture binding | Reviewed | Review scope, controls, alternatives and heap oracle. |
 | P1 Fork opt-in | P0 | Merged, fixture passed | Verify default refusal, both controls, native executor enforcement and counts on the fork. |
 | P2 Visibility | P1 | Passed for tested fork shapes | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
-| P3 Operations | P2 | Recovery drill in progress | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
+| P3 Operations | P2 | Restart and isolated restore passed, remaining gates open | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
 | P4 Optimization | P3 and measured need | Deferred | Decide whether to qualify pruning separately with the same policy and visibility checks. |
 
 [PR #789](https://github.com/anvai-labs/pgdatalake/pull/789) landed as
@@ -60,13 +60,27 @@ including a duplicated value. Cached execution followed policy and
 privilege changes. Publication transitions, concurrent snapshots, restore,
 performance and stock packages receive no credit from this run.
 
-P3 starts with [clean restart and physical restore](modules/03c-managed-rls.md#restart-and-physical-restore)
-against a retained loopback object origin. Require closed admission
-during policy reconciliation. Keep P3 open for reviewed recovery evidence,
-object loss and rebuild, declared budgets and deployment review.
-Use the [sampler](modules/03c-managed-rls.md#resource-observations)
-for the PostgreSQL workload. Trino remains an independent verification
-fixture. Recovery checks and synthetic byte counts grant no capacity credit.
+[PR #798](https://github.com/anvai-labs/pgdatalake/pull/798) landed as
+`bb227d927914f8b0ba85369f580de94d671f6ff0` with the same tree as
+`5f191915c9db0cef959fbbcdca1e2f2630b2190e` from the
+[clean review](https://github.com/anvai-labs/pgdatalake/pull/798#pullrequestreview-6553634027)
+and [passing checks](https://github.com/anvai-labs/pgdatalake/actions/runs/52649086127).
+The [reader job](https://github.com/anvai-labs/pgdatalake/actions/runs/52649086127/job/162929737185)
+verified [clean restart and physical restore](modules/03c-managed-rls.md#restart-and-physical-restore)
+with a retained loopback object origin. The policy change reduced three
+visible rows to two. The isolated restore brought back the old heap
+policy. The fixture explicitly closed managed admission before startup,
+reapplied current policy and recovered the same two authorized rows.
+All six successful reads used fresh sessions. Each made seven requests
+and fetched 717 Parquet payload bytes. The
+[post-merge smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52652503178)
+passed.
+
+P3 remains open for external object loss and rebuild, crash recovery,
+declared budgets and deployment review. Use the
+[sampler](modules/03c-managed-rls.md#resource-observations) for the
+PostgreSQL workload. Trino remains an independent verification fixture.
+Synthetic byte counts grant no capacity credit.
 
 ## Stock package provenance
 
