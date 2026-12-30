@@ -1715,10 +1715,19 @@ Pruning-only evidence cannot remove an individual row from a
 surviving batch. Both early and final Arrow filters use the same
 rule compiler.
 
-This removes temporary predicate trees at open. Building a replacement
-hint can still copy the previous tree. Prepared plans, compiled rules,
-map nodes, escaping metadata and decoder storage still need bounds.
-Retain the pre-open refusal for real budgeted helpers.
+For replacement, the PostgreSQL range and completed-key entry points
+use one Reader operation. Validate the new restriction first. With
+one owner, move the old predicate into a conjunction or append to an
+existing conjunction. If a helper plan or open still holds a reference,
+copy the old tree before changing it. Keep a chunked set together as one
+alternative group. A rejected offer leaves the old snapshot intact.
+
+Both Rust profiles check the four key buffers and pruning at range
+edges. The PostgreSQL adapter test holds a previous snapshot across
+a successful restriction, invalid offers and an injected panic at
+entry. Shared replacements, prepared plans, compiled rules, map nodes,
+escaping metadata and decoder storage still need bounds. Retain the
+pre-open refusal for real budgeted helpers.
 
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 

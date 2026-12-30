@@ -686,6 +686,11 @@ column vector transfer through an augmented identity projection
 and separate ownership of schema slots. No new 06l evidence,
 preferences, scheduling decisions or 08d qualification.
 
+**2026-12-30 · Join hint replacement.** The [Reader checks][pred06o]
+keep four integer chunks together and preserve an earlier hint
+during narrowing. PostgreSQL decides when to offer a restriction.
+The 06l facts, preferences wire and 08d gates are unchanged.
+
 **2026-12-30 · Block cache setting.** PostgreSQL derives the existing
 Boolean scan report from a positive [block limit][cache06o]. Both
 managed and foreign adapters use the same policy. Keep capacity in

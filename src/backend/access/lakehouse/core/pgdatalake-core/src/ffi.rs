@@ -1139,20 +1139,8 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
             return false;
         };
         let name = borrow_string(field);
-        match crate::scan::join_range_narrowed(
-            s.read.schema(),
-            s.join_hint.as_deref().cloned(),
-            &name,
-            lo,
-            hi,
-            is_date,
-        ) {
-            Some(hint) => {
-                s.join_hint = Some(Arc::new(hint));
-                true
-            }
-            None => false,
-        }
+        let range = crate::published_reader::IntegerBuildDomain::range(lo, hi);
+        crate::scan::narrow_join_hint(s.read.schema(), &mut s.join_hint, &name, &range, is_date)
     })
 }
 
@@ -1173,34 +1161,25 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
     keys: *const i64,
     count: usize,
 ) -> bool {
-    let Some(s) = (unsafe { session.as_mut() }) else {
-        return false;
-    };
-    if field.is_null()
-        || keys.is_null()
-        || !(1..=crate::published_reader::pruning::PG_DATALAKE_JOIN_BUILD_MAX).contains(&count)
-    {
-        return false;
-    }
-    let candidate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contained("join add keys", false, || {
+        let Some(s) = (unsafe { session.as_mut() }) else {
+            return false;
+        };
+        if field.is_null()
+            || keys.is_null()
+            || !(1..=crate::published_reader::pruning::PG_DATALAKE_JOIN_BUILD_MAX).contains(&count)
+        {
+            return false;
+        }
+        let Ok(name) = (unsafe { CStr::from_ptr(field) }).to_str() else {
+            return false;
+        };
         let mut domain = crate::published_reader::IntegerBuildDomain::default();
         for &key in unsafe { std::slice::from_raw_parts(keys, count) } {
             domain.include(key);
         }
-        let name = unsafe { CStr::from_ptr(field) }.to_str().ok()?;
-        crate::scan::join_domain_narrowed(
-            s.read.schema(),
-            s.join_hint.as_deref().cloned(),
-            name,
-            &domain,
-            false,
-        )
-    }));
-    let Ok(Some(hint)) = candidate else {
-        return false;
-    };
-    s.join_hint = Some(Arc::new(hint));
-    true
+        crate::scan::narrow_join_hint(s.read.schema(), &mut s.join_hint, name, &domain, false)
+    })
 }
 
 /// Remove any runtime join ranges installed on `session` so subsequent opens
@@ -9786,6 +9765,56 @@ mod scan_advance_tests {
         assert!(!completed.load(Ordering::Relaxed));
         assert!(exhausted.advance_batch().unwrap().is_none());
         assert!(completed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn join_replacements_reuse_unshared_keys_and_preserve_snapshots() {
+        use crate::scan::ScanPredicate::{And, IntegerIn};
+
+        let (read, requests) = crate::read_task_tests::scan_helpers::join_gap_fixture();
+        let mut session = ScanSession::from_read_plan(read);
+        let keys = [10, 12, 20];
+        let key_storage = |s: &ScanSession| {
+            let mut first = s.join_hint.as_deref().unwrap();
+            if let And(parts) = first {
+                first = &parts[0];
+            }
+            let IntegerIn { keys: set, .. } = first else {
+                panic!("missing sparse key set")
+            };
+            assert_eq!(set.values(), keys);
+            set.values().as_ptr()
+        };
+
+        // SAFETY: an exclusive live session, static names and complete key slices.
+        unsafe {
+            let add = |s: &mut ScanSession, name: &CStr| {
+                pg_datalake_join_add_keys(s, name.as_ptr(), keys.as_ptr(), keys.len())
+            };
+            let range = |s: &mut ScanSession, lo, hi| {
+                pg_datalake_join_add_range(s, c"prefix".as_ptr(), lo, hi, false)
+            };
+            assert!(add(&mut session, c"prefix"));
+            let storage = key_storage(&session);
+            assert!(range(&mut session, 10, 20));
+            assert_eq!(key_storage(&session), storage, "range copied previous keys");
+            assert!(add(&mut session, c"prefix"));
+            assert_eq!(key_storage(&session), storage, "keys copied previous keys");
+
+            let opening = session.join_hint.clone().unwrap();
+            assert!(!range(&mut session, 20, 10));
+            assert!(!add(&mut session, c"missing"));
+            crate::test_fault::arm("join add keys");
+            assert!(!add(&mut session, c"prefix"));
+            assert!(crate::test_fault::fired());
+            assert!(Arc::ptr_eq(&opening, session.join_hint.as_ref().unwrap()));
+            assert!(range(&mut session, 10, 12));
+            assert!(matches!(&*opening, And(parts) if parts.len() == 3));
+            assert!(session.read.join_keeps_task(0, Some(&opening)));
+            assert!(!session.join_keeps_task(0));
+            assert!(session.join_keeps_task(1));
+        }
+        assert_eq!(requests(), [] as [&str; 0]);
     }
 
     #[test]
