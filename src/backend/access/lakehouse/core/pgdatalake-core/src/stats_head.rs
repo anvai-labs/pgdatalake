@@ -436,6 +436,73 @@ mod tests {
         });
     }
 
+    #[test]
+    fn inventory_binds_both_puffin_range_fields() {
+        use crate::catalog::digest::sha256;
+        use crate::manifest::DataContent;
+
+        crate::read_task_tests::with_retained_locator_plan(|read| {
+            // Substitute a synthetic position delete in the plan only.
+            // No Puffin payload is opened or decoded.
+            let mut plan = read.plan().clone();
+            let delete = &mut plan.delete_tasks[0].entry.data_file;
+            delete.content = DataContent::PositionDeletes;
+            delete.equality_ids = None;
+            delete.referenced_data_file = Some(plan.tasks[0].entry.data_file.file_path.clone());
+            delete.file_format = "PUFFIN".into();
+            delete.file_path = "s3://warehouse/ns/events/dv.puffin".into();
+            delete.file_size_in_bytes = 100;
+
+            // Give the contract the expected range directly so exchanging
+            // offset and length in the host mapping also fails the test.
+            let mut bytes = Vec::new();
+            write_inventory(
+                plan.table_uuid,
+                plan.snapshot_id,
+                plan.schema_id.try_into().unwrap(),
+                plan.tasks.iter().map(|task| InventoryFile {
+                    path: &task.entry.data_file.file_path,
+                    size: Some(task.entry.data_file.file_size_in_bytes),
+                    sequence_number: task.sequence_number,
+                }),
+                [InventoryDelete {
+                    file: InventoryFile {
+                        path: &delete.file_path,
+                        size: Some(100),
+                        sequence_number: 2,
+                    },
+                    content_offset: Some(4),
+                    content_length: Some(32),
+                }],
+                |part| bytes.extend_from_slice(part),
+            )
+            .unwrap();
+            let mut scan = |offset, length| {
+                let file = &mut plan.delete_tasks[0].entry.data_file;
+                file.content_offset = Some(offset);
+                file.content_size_in_bytes = Some(length);
+                compose(
+                    &plan,
+                    read.schema(),
+                    String::new(),
+                    plan.table_uuid,
+                    String::new(),
+                )
+                .scan
+            };
+            let (digest, facts) = scan(4, 32).unwrap();
+            assert_eq!(digest, sha256(&bytes));
+            assert_eq!(facts, ScanFacts::from_inventory(6, 2));
+            for (offset, length) in [(5, 32), (4, 33)] {
+                let (changed, unchanged) = scan(offset, length).unwrap();
+                assert_ne!(changed, digest);
+                assert_eq!(unchanged, facts);
+            }
+            assert!(scan(-1, 32).is_none());
+            assert!(scan(4, -1).is_none());
+        });
+    }
+
     fn check_scan_facts(plan: &ScanPlan, schema: &Schema) {
         use anvai_io_contracts::scan_evidence::{Measure, Origin as Source, ScanFacts};
 

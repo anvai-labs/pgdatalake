@@ -974,6 +974,21 @@ and warm manifests. Cancel while the stream permit is held. Require
 interruption, no data requests and release of the permit before the
 reply. A fresh open must still read the expected rows.
 
+**2026-12-30 · F2 delete ranges.** In both Rust profiles change
+only the Puffin delete length in the tile fixture. As with a path
+or offset change, require an inventory mismatch before the check
+consumes any tile end. The original unit consumes all eleven.
+
+In the host test, replace the delete entry in a copy of a prepared
+plan with a synthetic Puffin descriptor. Compare the statistics
+head with the contract writer given the offset and length directly.
+Changing either value alone must change the digest and preserve
+the scan facts. A negative offset or length must leave the scan
+record absent. The setup prepares the original equality delete.
+This test covers the mapping after planning. It does not read a
+Puffin payload, execute a unit or establish a request count for
+executor refusal.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the
