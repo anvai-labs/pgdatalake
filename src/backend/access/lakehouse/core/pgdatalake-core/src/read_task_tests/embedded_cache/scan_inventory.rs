@@ -243,6 +243,66 @@ fn a_matching_digest_does_not_bind_a_dropped_delete_key() {
     check_ordinary_read(&fixture, bound, &[17]);
 }
 
+#[test]
+fn a_new_schema_can_reuse_the_pinned_name_without_replacing_the_pin() {
+    use crate::published_reader::transport_schema;
+    use anvai_io_contracts::predicate::bind_typed_pruning;
+
+    // A metadata-only change: same snapshot, list, files and delete.
+    let mut objects = fixture_objects(Some(7));
+    let mut md: serde_json::Value = serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    let mut latest = md["schemas"][0].clone();
+    latest["schema-id"] = json!(1);
+    assert_eq!(latest["fields"][2]["id"], 17);
+    latest["fields"][2]["name"] = json!("renamed_prefix");
+    latest["fields"].as_array_mut().unwrap().push(json!(
+        {"id": 19, "name": "prefix", "type": "long", "required": false}
+    ));
+    md["schemas"].as_array_mut().unwrap().push(latest);
+    md["current-schema-id"] = json!(1);
+    md["last-column-id"] = json!(19);
+    objects.insert("metadata.json", serde_json::to_vec(&md).unwrap());
+
+    let witness = hex_digest(sha256(&objects["list.avro"]));
+    let hint = r#"{"and":[{"field":"renamed_prefix","type":"long","op":"eq","value":12}]}"#;
+    let unit = expected(&objects, &witness, 2, Some(sha256(hint.as_bytes())));
+    let projection = &unit.claims().input.field_ids;
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let observed = binding(&fixture)
+        .observe(&["ns"], "events", fixture.client(), None)
+        .unwrap();
+    let current = observed.metadata().current_schema().unwrap();
+    let reused = transport_schema(current, &[19]).unwrap();
+    assert!(bind_typed_pruning(current, hint).is_some());
+    assert_eq!(
+        transport_schema(current, projection)
+            .unwrap()
+            .field(0)
+            .name(),
+        "renamed_prefix"
+    );
+
+    let bound = observed
+        .plan_recorded(PIN, 0, Some(&witness), None)
+        .unwrap();
+    let selected = bound.schema();
+    unit.check_evidence(Some(sha256(hint.as_bytes()))).unwrap();
+    assert!(bind_typed_pruning(selected, hint).is_none());
+    assert!(matches!(
+        transport_schema(selected, &[19]),
+        Err(VisibleReadError::Unsupported(_))
+    ));
+
+    let pinned = transport_schema(selected, projection).unwrap();
+    assert_eq!(pinned.field(0).name(), "prefix");
+    assert_eq!(pinned.field(0).name(), reused.field(0).name());
+    assert_eq!(pinned.field(0).data_type(), reused.field(0).data_type());
+    assert_eq!(pinned.field(0).is_nullable(), reused.field(0).is_nullable());
+    assert_eq!(pinned.field(0).metadata()[PARQUET_FIELD_ID_META_KEY], "17");
+    assert_eq!(reused.field(0).metadata()[PARQUET_FIELD_ID_META_KEY], "19");
+    check_ordinary_read(&fixture, bound, &[17]);
+}
+
 fn check_ordinary_read(fixture: &SignedFixture, bound: BoundSnapshotPlan, fields: &[i64]) {
     let requests = fixture.requests();
     assert_eq!(

@@ -1055,6 +1055,16 @@ Reader can still use field 11 for an equality delete and return
 the five visible keys from field 17. These separate checks define
 no evidence encoding or executor.
 
+**2026-12-30 · F2 schema evolution.** Rename field 17 and
+reuse its old name, type and nullability for field 19 in the
+current schema. Keep the same snapshot and manifest list. A
+synthetic hint with the new spelling matches its digest and binds
+on the current schema. Neither that hint nor field 19 binds on
+the pinned schema. Check the field IDs in the Arrow metadata and
+require no delete or data request before these checks. The ordinary
+read of pinned field 17 still returns all five keys. This Rust host
+test exercises no ScanUnit executor.
+
 **2026-12-30 · F5 and F6 local acquisition.** In both Linux Rust
 profiles cancel a recorded open inside the directory callback while
 it holds the only stream slot. Return an acquisition failure from

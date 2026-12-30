@@ -264,6 +264,10 @@ keeps its charge. This covers the Rust test host.
 message for signing and reopening. The v1 wire stays unchanged.
 This adds no executor.
 
+2026-12-30 UTC · [Schema checks][sequence06p] reject a later field
+and hint on a pinned snapshot before payload reads. This covers
+the Rust host fixture.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
