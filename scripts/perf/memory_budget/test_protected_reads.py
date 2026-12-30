@@ -68,3 +68,36 @@ class ProtectedReads(unittest.TestCase):
         scope.sample.side_effect = [{"cpu_usage_usec": 50, "memory_peak": 999}, after]
         with self.assertRaises(AssertionError):
             self.run_case.execute(lambda _: [], "query")
+
+    def test_reuse_pairs(self):
+        run = Comparison(False, reuse=True)
+        run.scope = Mock()
+        run.peak = 1
+        for percent in (1, 90):
+            for query in ("extra", "count(*)"):
+                for pair, arm in run.schedule():
+                    for phase, times in (("first", (0, 100, 300, 400)),
+                                         ("repeat", (0, 310, 200, 300))):
+                        responses = []
+                        if arm == "managed":
+                            responses.append(("GET", "metadata.json", 5))
+                            if phase == "first":
+                                responses.append(("GET", "data.parquet", 10))
+                        metrics = dict(client_ns=times[pair], server_cpu_us=0)
+                        run.record(pair, percent, query, arm, metrics, responses, percent * 101, phase)
+        report = run.report()
+        self.assertEqual(len(report["samples"]), 48)
+        self.assertEqual(len(report["groups"]), 16)
+        self.assertEqual(len(report["repeat_minus_first"]), 8)
+        for delta in report["repeat_minus_first"]:
+            self.assertEqual(delta["client_ns"], [-100, -100, 210])
+            expected = -10 if delta["table"] == "managed" else 0
+            self.assertEqual(delta["parquet_bytes"], [expected] * 3)
+        for index, invalid in [(1, {"phase": "first"}), (1, {"requests": 1}),
+                               (3, {"requests": 0}), (3, {"pair": 2}),
+                               (3, {"server_cpu_us": -1})]:
+            with patch.dict(run.samples[index], invalid), self.assertRaises(AssertionError):
+                run.report()
+        run.samples.pop()
+        with self.assertRaises(AssertionError):
+            run.report()

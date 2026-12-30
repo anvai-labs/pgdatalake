@@ -96,8 +96,12 @@ bytes from the same 59,352-byte file. Fewer visible rows did not reduce
 those bytes in this layout.
 
 The [catalog entry drill](modules/03c-managed-rls.md#loss-of-a-catalog-entry)
-adds missing and wrong-root checks before restoring one trusted pointer.
-Require reviewed evidence. Keep P3 open for full catalog rebuild, remote
+[passed in CI](https://github.com/anvai-labs/pgdatalake/actions/runs/52680604546/job/163033698761).
+A missing pointer raised `0A000`, a wrong root raised `42501` and
+restoring the trusted entry recovered both authorized rows.
+The [same-connection comparison](modules/03c-managed-rls.md#same-connection-comparison)
+adds an untimed authorization check. Reserved timing remains pending.
+Keep P3 open for full catalog rebuild, remote
 recovery, declared budgets and deployment review. Use the
 [sampler](modules/03c-managed-rls.md#resource-observations) for the
 PostgreSQL workload. Trino remains an independent verification fixture.
