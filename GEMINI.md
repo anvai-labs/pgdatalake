@@ -18,6 +18,14 @@ visibility, costing and scheduling in the host. Preserve the existing
 preferences wire. Start with PostgreSQL shadow checks. Python and
 ProximaDB adapter work awaits separate restarts and consumer pins.
 
+## GitHub polling
+
+Wait at least five minutes (300 seconds) between GitHub status polls
+to conserve API quota and tokens. Use one poller across agents, batch
+PR and CI checks, and report only changes or blockers. Set any watch
+interval to at least 300 seconds. Keep the required one-time checks
+immediately before posting a verdict or merging.
+
 ## Landing
 
 Follow [the repository rules](specs/lakehouse/RULES.md) for this fork.
