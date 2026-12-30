@@ -327,40 +327,41 @@ impl BlockCache {
     /// budget the entry's credit is taken from the owner before the lock,
     /// and a refusal skips this optional retention (memory plan M1).
     fn fill(&self, io: &StorageIo, sk: CacheKey, bytes: &[u8]) {
+        self.fill_with(io, sk, bytes, crate::memory::front::acquire);
+    }
+
+    fn fill_with(
+        &self,
+        io: &StorageIo,
+        sk: CacheKey,
+        bytes: &[u8],
+        acquire: impl FnOnce(u64) -> crate::memory::front::Credit,
+    ) {
         let cost = bytes.len() as u64;
-        if cost == 0 {
+        if cost == 0 || !self.lock().can_fill(&sk, cost) {
             return;
         }
-        // Past its own cap, an entry is never taken: counted before any
-        // credit is asked for it.
-        if cost > self.lock().max_bytes {
+        let Some(payload) = Funded::copy(bytes, acquire) else {
             self.lock().rejected += cost;
             return;
-        }
-        let credit = crate::memory::front::acquire(cost);
-        let budget = match credit {
-            crate::memory::front::Credit::Granted(reservation) => Some(reservation),
-            crate::memory::front::Credit::Refused => {
-                self.lock().rejected += cost;
-                return;
-            }
-            crate::memory::front::Credit::Unbudgeted => None,
         };
+        self.publish_fill(io, sk, payload);
+    }
+
+    // Isolated, synthetic two-index lifetime experiment (21e). No read
+    // path can attach a validator entry to a different handle this way.
+    #[cfg(all(test, feature = "host-integration"))]
+    pub(crate) fn test_link_whole(&self, io: &StorageIo, key: &str, payload: Funded) {
+        self.publish_fill(io, Self::scoped_key(io, "", key, None), payload);
+    }
+
+    fn publish_fill(&self, io: &StorageIo, sk: CacheKey, payload: Funded) {
+        let cost = payload.len() as u64;
         let mut inner = self.lock();
-        if cost > inner.data_limit() {
-            inner.rejected += cost;
+        if !inner.can_fill(&sk, cost) {
             drop(inner);
-            if let Some(reservation) = budget {
-                crate::memory::front::release(reservation);
-            }
-            return;
-        }
-        // Another miss can fill this key while the store request is in flight.
-        if inner.map.contains_key(&sk) {
-            drop(inner);
-            if let Some(reservation) = budget {
-                crate::memory::front::release(reservation);
-            }
+            drop(payload);
+            crate::memory::front::flush_if_due();
             return;
         }
         while cost > inner.data_limit().saturating_sub(inner.used) {
@@ -373,7 +374,7 @@ impl BlockCache {
             .entry(sk.storage.clone())
             .or_default()
             .insert(sk.clone());
-        inner.map.insert(sk, Funded::new(Arc::from(bytes), budget));
+        inner.map.insert(sk, payload);
         inner.used += cost;
         // The borrow of io keeps the guard alive through registration.
         // Never hold the cache and registration locks at the same time.
@@ -479,6 +480,16 @@ fn lock_cache(cache: &Mutex<CacheInner>) -> MutexGuard<'_, CacheInner> {
 }
 
 impl CacheInner {
+    /// Check usable room before asking the owner and again before
+    /// publication. An outstanding descriptor pin reduces both limits.
+    fn can_fill(&mut self, key: &CacheKey, cost: u64) -> bool {
+        if cost > self.data_limit() {
+            self.rejected += cost;
+            return false;
+        }
+        !self.map.contains_key(key)
+    }
+
     fn metadata_limit(&self) -> u64 {
         #[cfg(test)]
         let percent = self.metadata_percent;
@@ -1000,7 +1011,8 @@ mod tests {
         assert!(cache.lookup(&key).is_some());
         {
             let mut inner = cache.inner.lock().unwrap();
-            *inner.map.get_mut(&key).unwrap() = Funded::new(Arc::from(&b"0123456789"[..]), Some(7));
+            *inner.map.get_mut(&key).unwrap() =
+                Funded::copy(b"0123456789", |_| crate::memory::front::Credit::Granted(7)).unwrap();
             inner.used = 3;
         }
         let ledger = crate::reuse::ranges::instance::ledger();
@@ -1048,12 +1060,40 @@ mod tests {
         let cache = BlockCache::new(8);
         let key = BlockCache::scoped_key(&io, "", "live", None);
         cache.fill(&io, key.clone(), b"rows");
-        *cache.lock().map.get_mut(&key).unwrap() = Funded::new(Arc::from(&b"rows"[..]), Some(123));
+        *cache.lock().map.get_mut(&key).unwrap() =
+            Funded::copy(b"rows", |_| crate::memory::front::Credit::Granted(123)).unwrap();
         let reader = cache.lock().map.access(&key).unwrap().clone();
         drop(cache);
         assert_eq!(ledger.pending_count(), pending);
         drop(reader);
         assert_eq!(ledger.pending_count(), pending + 1);
+    }
+
+    #[test]
+    fn block_grants_skip_duplicates_and_recheck_after_funding() {
+        use crate::memory::front::Credit;
+        let (_dir, io) = fixture();
+        let cache = BlockCache::new(8);
+        let key = |name| BlockCache::scoped_key(&io, "", name, None);
+        cache.fill(&io, key("a"), b"kept");
+        cache.fill_with(&io, key("a"), b"late", |_| panic!("duplicate grant"));
+        cache.fill_with(&io, key("big"), b"123456789", |_| panic!("oversize grant"));
+        let ledger = crate::reuse::ranges::instance::ledger();
+        let before = ledger.pending_count();
+        cache.fill_with(&io, key("b"), b"late", |cost| {
+            assert_eq!(cost, 4);
+            cache.fill(&io, key("b"), b"wins");
+            Credit::Granted(71)
+        });
+        assert_eq!(ledger.pending_count(), before + 1);
+        assert_eq!(cache.held_bytes(&io, "b").unwrap(), b"wins");
+        cache.fill_with(&io, key("c"), b"late", |_| {
+            cache.set_max_bytes(3);
+            Credit::Granted(72)
+        });
+        assert_eq!(ledger.pending_count(), before + 2);
+        assert_eq!(cache.memory_stats().rejected, 13);
+        assert_eq!(cache.memory_stats().charged, 0);
     }
 
     #[test]

@@ -22,12 +22,10 @@
 //! costs one small request per handle that reads it, unless an earlier one
 //! still counts.
 
-use std::sync::Arc;
-
 use super::metadata_age::{self, Proof};
 #[cfg(feature = "host-integration")]
 use super::scope;
-use super::store::{self, Authority, Event, Held};
+use super::store::{self, Authority, Event, Funded, Held};
 use crate::cache;
 use crate::storage::{ObjectMetadata, StorageError, StorageIo, Validation};
 
@@ -150,7 +148,7 @@ fn fetch(
     checks: Checks,
 ) -> Result<(Vec<u8>, bool), StorageError> {
     match store::global().held(authority, key) {
-        Held::Unqualified => plain(io, key).map(|bytes| (bytes, true)),
+        Held::Unqualified => plain(io, authority, key).map(|(bytes, _)| (bytes, true)),
         Held::Absent => fetch_and_keep(io, authority, key),
         Held::Stored { bytes, proof, .. }
             if matches!(checks, Checks::Count) && metadata_age::counts(proof) =>
@@ -167,7 +165,7 @@ fn fetch(
         {
             Ok((copy_validated(&bytes), false))
         }
-        Held::Stored { bytes, e_tag, .. } => probe(io, authority, key, &bytes, &e_tag),
+        Held::Stored { bytes, e_tag, .. } => probe(io, authority, key, bytes, &e_tag),
     }
 }
 
@@ -181,8 +179,17 @@ fn whole(io: &StorageIo, key: &str) -> Result<(Vec<u8>, ObjectMetadata), Storage
     }
 }
 
-fn plain(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
-    whole(io, key).map(|(bytes, _)| bytes)
+/// Whole read without an outstanding probe outcome. A cold read,
+/// a disqualified key and the fallback after a weak or missing validator
+/// all cancel a competing fill on refusal. A 206 already counted once.
+fn plain(
+    io: &StorageIo,
+    authority: &Authority,
+    key: &str,
+) -> Result<(Vec<u8>, ObjectMetadata), StorageError> {
+    whole(io, key).inspect_err(|error| {
+        discard_refused(authority, key, error);
+    })
 }
 
 /// A plain fetch of an object nothing is held for. It fills the store only
@@ -193,19 +200,14 @@ fn fetch_and_keep(
     authority: &Authority,
     key: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
+    let fill = store::global().begin_fill(authority, key);
     let proof = metadata_age::asking();
-    let (bytes, meta) = whole(io, key)?;
+    let (bytes, meta) = plain(io, authority, key)?;
     if let Some(e_tag) = meta
         .e_tag
         .filter(|tag| strong(tag) && (!store::automatic() || store::s3_validator(tag)))
     {
-        store::global().insert(
-            authority,
-            key,
-            Arc::from(bytes.as_slice()),
-            Arc::from(e_tag.as_str()),
-            proof,
-        );
+        fill.insert(&bytes, &e_tag, proof);
     }
     Ok((bytes, true))
 }
@@ -227,7 +229,7 @@ fn strong(e_tag: &str) -> bool {
 fn accepted(
     authority: &Authority,
     key: &str,
-    bytes: &[u8],
+    bytes: &Funded,
     e_tag: &str,
     len: u64,
     proof: Proof,
@@ -248,9 +250,12 @@ fn accepted(
         }
         Err(StorageError::Precondition(_)) if store::prefix_enabled() => {}
         Ok(_) => {}
-        Err(error) => return Err(refused(authority, key, &error).unwrap_or(error)),
+        Err(error) => {
+            record_refusal(authority, key, &error);
+            return Err(error);
+        }
     }
-    drop_entry(authority, key);
+    store::global().retire_changed(authority, key, bytes);
     store::record(Event::Discard);
     Ok(false)
 }
@@ -265,12 +270,13 @@ fn probe(
     io: &StorageIo,
     authority: &Authority,
     key: &str,
-    bytes: &[u8],
+    bytes: Funded,
     e_tag: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
     if store::automatic() {
         if !store::s3_validator(e_tag) || bytes.is_empty() {
-            drop_entry(authority, key);
+            store::global().retire_changed(authority, key, &bytes);
+            drop(bytes);
             return fetch_and_keep(io, authority, key);
         }
         store::record(Event::Probe);
@@ -283,9 +289,10 @@ fn probe(
         } else {
             io.get_range_with_meta(key, 0, len)
         };
-        if accepted(authority, key, bytes, e_tag, len, proof, reply)? {
-            return Ok((copy_validated(bytes), false));
+        if accepted(authority, key, &bytes, e_tag, len, proof, reply)? {
+            return Ok((copy_validated(&bytes), false));
         }
+        drop(bytes);
         return fetch_and_keep(io, authority, key);
     }
     store::record(Event::Probe);
@@ -294,33 +301,27 @@ fn probe(
         Ok(Validation::NotModified) => {
             store::record(Event::Reuse);
             store::global().prove(authority, key, e_tag, proof);
-            Ok((copy_validated(bytes), false))
+            Ok((copy_validated(&bytes), false))
         }
         // The object is another one now: the 206 names its validator and
         // its length.
         Ok(Validation::Changed(meta)) => {
-            let tag = meta.e_tag.as_deref().filter(|tag| strong(tag));
-            if let Some(tag) = tag {
+            // A 206 ends visibility now, independently of the pinned
+            // GET, the replacement size and whether retention is funded.
+            store::global().retire_changed(authority, key, &bytes);
+            drop(bytes);
+            if let Some(tag) = meta.e_tag.as_deref().filter(|tag| strong(tag)) {
                 refetch(io, authority, key, tag, meta.size)
             } else {
-                // Nothing to validate the new bytes by: what was held is
-                // stale all the same, and this read stores nothing. A later
-                // plain fetch that comes with a strong tag stores the object
-                // again.
-                drop_entry(authority, key);
                 store::record(Event::Discard);
-                plain(io, key).map(|bytes| (bytes, true))
+                plain(io, authority, key).map(|(bytes, _)| (bytes, true))
             }
         }
         Err(StorageError::ReadInterrupted) => Err(StorageError::ReadInterrupted),
-        Err(error) => match refused(authority, key, &error) {
-            Some(refusal) => Err(refusal),
-            // The answer is neither a validation nor a refusal the validator
-            // knows: a full body, a range the object could not satisfy, a
-            // failed provider. A plain fetch is always allowed (I1); what it
-            // says decides the entry's fate.
-            None => unqualified(io, authority, key),
-        },
+        Err(error) if record_refusal(authority, key, &error) => Err(error),
+        // Neither a validation nor a recognized refusal. The plain
+        // fetch is always allowed (I1) and decides the entry's fate.
+        Err(_) => unqualified(io, authority, key),
     }
 }
 
@@ -335,14 +336,16 @@ fn unqualified(
     authority: &Authority,
     key: &str,
 ) -> Result<(Vec<u8>, bool), StorageError> {
-    match plain(io, key) {
-        Ok(bytes) => {
-            drop_entry(authority, key);
+    match whole(io, key) {
+        Ok((bytes, _)) => {
             store::global().mark_unqualified(authority, key);
             store::record(Event::Discard);
             Ok((bytes, true))
         }
-        Err(error) => Err(refused(authority, key, &error).unwrap_or(error)),
+        Err(error) => {
+            record_refusal(authority, key, &error);
+            Err(error)
+        }
     }
 }
 
@@ -355,21 +358,15 @@ fn refetch(
     tag: &str,
     size: u64,
 ) -> Result<(Vec<u8>, bool), StorageError> {
+    let fill = store::global().begin_fill(authority, key);
     let proof = metadata_age::asking();
     let fetched = match io.get_bytes_with_meta(key, Some(tag)) {
         Ok((bytes, meta)) if bytes.len() as u64 == size && meta.e_tag.as_deref() == Some(tag) => {
-            store::global().insert(
-                authority,
-                key,
-                Arc::from(bytes.as_slice()),
-                Arc::from(tag),
-                proof,
-            );
+            fill.insert(&bytes, tag, proof);
             store::record(Event::Discard);
             return Ok((bytes, true));
         }
         Ok(_) => {
-            drop_entry(authority, key);
             store::record(Event::Discard);
             return Err(StorageError::Decode(format!(
                 "object {key} is not the bytes its validation named"
@@ -377,11 +374,10 @@ fn refetch(
         }
         Err(error) => error,
     };
-    // However the read behind `If-Match` failed, the 206 already showed what
-    // was held to be stale: it goes, and the probe counts as a discard.
-    drop_entry(authority, key);
-    if let Some(refusal) = refused(authority, key, &fetched) {
-        return Err(refusal);
+    // A later denial still invalidates all lookups for this principal.
+    // Keep a single outcome per probe, including a failure on refetch.
+    if record_refusal(authority, key, &fetched) {
+        return Err(fetched);
     }
     store::record(Event::Discard);
     match fetched {
@@ -392,24 +388,22 @@ fn refetch(
     }
 }
 
-fn drop_entry(authority: &Authority, key: &str) {
+/// R3 covers every read refusal, including those with no probe to count.
+fn discard_refused(authority: &Authority, key: &str, error: &StorageError) -> Option<Event> {
+    let event = match error {
+        StorageError::ReadDenied(_) => Event::Denial,
+        StorageError::NotFound(_) => Event::Discard,
+        _ => return None,
+    };
     store::global().discard(authority, key);
+    Some(event)
 }
 
-/// A read the provider refused. The entry goes with the refusal (R3) and
-/// the probe counts by it. `Some` returns the error to raise.
-fn refused(authority: &Authority, key: &str, error: &StorageError) -> Option<StorageError> {
-    match error {
-        StorageError::ReadDenied(message) => {
-            drop_entry(authority, key);
-            store::record(Event::Denial);
-            Some(StorageError::ReadDenied(message.clone()))
-        }
-        StorageError::NotFound(message) => {
-            drop_entry(authority, key);
-            store::record(Event::Discard);
-            Some(StorageError::NotFound(message.clone()))
-        }
-        _ => None,
+/// True when this failure completes an outstanding probe.
+fn record_refusal(authority: &Authority, key: &str, error: &StorageError) -> bool {
+    if let Some(event) = discard_refused(authority, key, error) {
+        store::record(event);
+        return true;
     }
+    false
 }

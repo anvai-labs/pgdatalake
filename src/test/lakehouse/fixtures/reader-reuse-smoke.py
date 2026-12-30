@@ -33,7 +33,7 @@ way back, where it sets the two only to return to the defaults.
 """
 
 import argparse
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -443,9 +443,10 @@ class Store:
     the cap is never kept, and past the cap the entry used longest ago goes."""
 
     def __init__(self, objects):
-        self.objects, self.held, self.unqualified = objects, set(), set()
-        # the cap in bytes (None: unbounded), and each object's last use
-        self.cap, self.clock, self.last_used = None, 0, {}
+        # Track admitted sizes in recency order. The origin may have
+        # overwritten or removed an object before the next probe.
+        self.objects, self.held, self.unqualified = objects, OrderedDict(), set()
+        self.cap = None
 
     def byte_cap(self, cap):
         """`lakehouse.reuse_max_bytes` set to `cap` bytes (None: unbounded):
@@ -456,8 +457,15 @@ class Store:
     def evict(self):
         if self.cap is None:
             return
-        while self.held and sum(len(self.objects[path]) for path in self.held) > self.cap:
-            self.held.discard(min(self.held, key=lambda path: self.last_used[path]))
+        while self.held and sum(self.held.values()) > self.cap:
+            self.held.popitem(last=False)
+
+    def admit(self, path, size):
+        # A refusal cannot evict other objects to make room.
+        if not size or (self.cap is not None and size > self.cap) or path in self.unqualified:
+            return
+        self.held[path] = size
+        self.evict()
 
     def check(self, requests):
         pinned = {}  # path -> the validator a 206 named: its next read carries If-Match
@@ -468,24 +476,21 @@ class Store:
                     ("a data file is never asked about", method, path)
                 continue
             assert method == "GET", (method, path)
-            self.clock += 1
             if path in pinned:
                 assert (byte_range, status, if_none_match, if_match) == \
                     (None, 200, None, pinned.pop(path)), \
                     ("the read behind a 206 is bound to the generation its probe named", path)
-                # the entry is replaced by what the read behind If-Match brought
-                self.held.add(path)
-                self.last_used[path] = self.clock
-                self.evict()
+                self.admit(path, size)
                 continue
             if if_none_match is not None:
                 assert path in self.held, ("an object the store does not hold is not probed", path)
                 assert byte_range == "bytes=0-0" and if_match is None, ("the probe's shape", path)
                 assert status in (304, 206, 403, 404, 200), (path, status)
-                self.last_used[path] = self.clock
+                self.held.move_to_end(path)
                 if status == 206:
-                    # replaced under its name: the entry is fetched again and replaced
+                    # Retire before refetch. The replacement may be too large.
                     assert if_none_match != etag(self.objects[path]), (path, "unchanged, yet 206")
+                    del self.held[path]
                     pinned[path] = etag(self.objects[path])
                 else:
                     if status == 404:
@@ -494,17 +499,14 @@ class Store:
                         assert if_none_match == etag(self.objects[path]), (path, status)
                     if status != 304:
                         # refused, gone, or answered with a full body: the entry is dropped
-                        self.held.discard(path)
+                        del self.held[path]
                         if status == 200:
                             self.unqualified.add(path)
                 continue
             # a plain read: never of a held object, which is asked about first
             assert path not in self.held, ("a stored object is fetched whole without its probe", path)
             assert (byte_range, status, if_match) == (None, 200, None), (path, byte_range, status)
-            if path not in self.unqualified:
-                self.held.add(path)
-                self.last_used[path] = self.clock
-                self.evict()
+            self.admit(path, size)
         assert not pinned, ("a 206's read behind If-Match never came", pinned)
 
 
@@ -1209,7 +1211,7 @@ def probe_byte_cap(backend, origin, objects, relation, tag, store):
     listing, manifest = f"{prefix}/snap-1.avro", f"{prefix}/s1-manifest-1.avro"
     statement = f"SELECT sum(id) FROM {relation}"
 
-    def run(whole, asked, cap=None):
+    def run(whole, asked, cap=None, discarded=0):
         """One statement, with the cap set to `cap` bytes first when it is
         not None: `whole` and `asked` are the metadata.json, manifest-list
         and manifest fetches and probes it must make, and the counters the
@@ -1227,7 +1229,7 @@ def probe_byte_cap(backend, origin, objects, relation, tag, store):
                 requests["manifest_validate"]) == asked, ("asked about", cap, requests)
         stats, probes = sample["product"]["request_stats"], sum(asked)
         assert (stats["validate_gets"], stats["validated_reuses"], stats["invalidated_discards"],
-                stats["auth_failures"]) == (probes, probes, 0, 0), (cap, stats)
+                stats["auth_failures"]) == (probes, probes - discarded, discarded, 0), (cap, stats)
         assert sample["product"]["whole_gets"] == sum(whole), (cap, sample["product"])
         return requests
 
@@ -1262,6 +1264,23 @@ def probe_byte_cap(backend, origin, objects, relation, tag, store):
     reset()
     found["after_raise"] = run((1, 0, 0), (0, 1, 1))
     found["warm_after_raise"] = run(nothing, asked)
+
+    # Grow only the JSON object, with legal trailing whitespace. Once the
+    # provider reports a replacement, the old object cannot be probed
+    # again, even when the replacement exceeds the entire budget.
+    metadata = f"{prefix}/00001-1.metadata.json"
+    original = objects[metadata]
+    cap = two_fit + len(original)
+    found["exact_fit"] = run(nothing, asked, cap=cap)
+    origin.replace(metadata, original + b" " * (two_fit + 1))
+    try:
+        found["oversized_replacement"] = run((1, 0, 0), asked, discarded=1)
+        found["oversized_again"] = run((1, 0, 0), (0, 1, 1))
+    finally:
+        origin.replace(metadata, original)
+        reset()
+    found["restored_metadata"] = run((1, 0, 0), (0, 1, 1))
+    found["restored_warm"] = run(nothing, asked)
     return found
 
 

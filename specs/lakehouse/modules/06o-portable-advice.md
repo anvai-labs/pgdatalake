@@ -100,6 +100,16 @@ admissions in the initial comparison. A transfer-saving profile must
 repeat applicable owner, privacy and adapter gates even if C4 passes.
 
 
+### Local Iceberg metadata
+
+The [21e experiment](21e-cache-sizing.md#which-duplicates-to-remove)
+is independent of shared ranges and parsed Parquet retention.
+
+| Stage | Evidence | Boundary |
+|---|---|---|
+| Local admission | [Store tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/store/retention_tests.rs) exercise grant refusal, concurrent publication, authority-specific cancellation and disqualification. [W14](../../../src/test/lakehouse/fixtures/reader-reuse-smoke.py) checks the probe and whole-read sequence across an oversized replacement | Each index owns its own payload. No TTL or permission changes |
+| Two-index lifetime | Six release orders with independent copies and a synthetic link under the real test owner | Test only. Measure peak allocation, failure between insertions, authority, invalidation and host parity before adoption |
+
 ## Parquet metadata
 
 [21b contract](21b-parquet-metadata.md) · [Design](../ADR-parquet-metadata.md).

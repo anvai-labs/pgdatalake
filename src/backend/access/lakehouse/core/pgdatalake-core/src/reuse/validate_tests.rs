@@ -6,8 +6,6 @@
 //! capture. The store is process-global too: every origin listens on a
 //! port of its own, so no test's entries reach another's principal.
 
-use std::sync::Arc;
-
 use crate::reuse::meter::RequestCounters;
 use crate::reuse::scope::{self, ReuseScope};
 use crate::reuse::store::{self, Authority, Counters, Held, ReuseMetadata};
@@ -833,8 +831,8 @@ fn a_probe_to_an_unreachable_provider_counts_with_no_exchange() {
     store::global().insert(
         &authority,
         &key(MANIFEST),
-        Arc::from(bytes.as_slice()),
-        Arc::from(e_tag.as_str()),
+        &bytes,
+        &e_tag,
         crate::reuse::metadata_age::asking(),
     );
     let store = object_store::aws::AmazonS3Builder::new()
@@ -1674,5 +1672,106 @@ mod manifest_window {
             .since(mark)
             .iter()
             .any(|r| r.path == path(2) && r.is_whole_get()));
+    }
+}
+
+/// A changed validator ends lookup visibility before the pinned body
+/// arrives. A reader already holding the old allocation keeps its bytes.
+#[test]
+fn changed_metadata_retires_before_the_pinned_fetch_completes() {
+    let origin = Origin::start(test_origin::table_objects(), METADATA);
+    let _validated = validated();
+    let path = test_origin::object_path(MANIFEST);
+    let old = read_new_handle(&origin).unwrap();
+    let Held::Stored { bytes: pin, .. } = held(&origin, MANIFEST) else {
+        panic!("cold read should fill");
+    };
+    let next = other_manifest();
+    assert_ne!(old, next);
+    origin.replace(&path, next.clone());
+    let (held_reply, waiting) = std::sync::mpsc::channel();
+    origin.script(&path, Answer::Natural);
+    origin.script(&path, Answer::Hold(held_reply));
+    let auth = authority(&origin, DEFAULT_KEY, "secret-a");
+    let observer = std::thread::spawn(move || {
+        let release = waiting
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap();
+        let during = store::global().held(&auth, &key(MANIFEST));
+        let holders = pin.holders();
+        release.send(()).unwrap();
+        (matches!(during, Held::Absent), holders, pin)
+    });
+    store::begin_capture();
+    assert_eq!(read_new_handle(&origin).unwrap(), next);
+    assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
+    let (absent, holders, pin) = observer.join().unwrap();
+    assert!(absent, "old generation still discoverable during refetch");
+    assert_eq!(
+        holders, 1,
+        "only the existing reader should pin the old body"
+    );
+    assert_eq!(&*pin, old.as_slice());
+    assert!(matches!(held(&origin, MANIFEST), Held::Stored { bytes, .. } if *bytes == next));
+}
+
+#[test]
+fn refused_cold_read_cancels_pending_retention_without_a_probe_event() {
+    let _validated = validated();
+    for status in [403, 404] {
+        let origin = Origin::start(test_origin::table_objects(), METADATA);
+        let auth = authority(&origin, DEFAULT_KEY, "secret-a");
+        let fill = store::global().begin_fill(&auth, &key(MANIFEST));
+        origin.script(&test_origin::object_path(MANIFEST), Answer::Status(status));
+        store::begin_capture();
+        let error = read_new_handle(&origin).unwrap_err();
+        assert!(matches!(
+            (status, error),
+            (403, StorageError::ReadDenied(_)) | (404, StorageError::NotFound(_))
+        ));
+        assert_eq!(store::end_capture(), ledger(0, 0, 0, 0));
+        fill.insert(b"late", "v1", crate::reuse::metadata_age::asking());
+        assert!(matches!(held(&origin, MANIFEST), Held::Absent));
+        read_new_handle(&origin).unwrap();
+        assert!(matches!(held(&origin, MANIFEST), Held::Stored { .. }));
+    }
+}
+
+/// The 206 already retired the old entry. A concurrent reader can now
+/// start a fill while the unpinned whole read is still outstanding.
+#[test]
+fn refused_untagged_refetch_cancels_a_concurrent_fill() {
+    let _validated = validated();
+    for (tag, status) in [(None, 404), (Some("W/\"weak\""), 403)] {
+        let origin = Origin::start(test_origin::table_objects(), METADATA);
+        let path = test_origin::object_path(MANIFEST);
+        read_new_handle(&origin).unwrap();
+        origin.replace(&path, other_manifest());
+        let (hold, wait) = std::sync::mpsc::channel();
+        origin.script(&path, Answer::Tag(tag));
+        origin.script(&path, Answer::HoldStatus(status, hold));
+        let auth = authority(&origin, DEFAULT_KEY, "secret-a");
+        let observer = std::thread::spawn(move || {
+            let release = wait
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap();
+            let fill = store::global().begin_fill(&auth, &key(MANIFEST));
+            release.send(()).unwrap();
+            fill
+        });
+        store::begin_capture();
+        let error = read_new_handle(&origin).unwrap_err();
+        assert!(matches!(
+            (status, error),
+            (403, StorageError::ReadDenied(_)) | (404, StorageError::NotFound(_))
+        ));
+        assert_eq!(store::end_capture(), ledger(1, 0, 1, 0));
+        observer
+            .join()
+            .unwrap()
+            .insert(b"late", "v1", crate::reuse::metadata_age::asking());
+        assert!(matches!(held(&origin, MANIFEST), Held::Absent));
+        read_new_handle(&origin).unwrap();
+        assert!(matches!(held(&origin, MANIFEST), Held::Stored { .. }));
     }
 }

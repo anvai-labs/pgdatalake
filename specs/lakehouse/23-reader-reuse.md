@@ -1629,11 +1629,12 @@ that object and no check of it still counts
 ([above](#checks-that-count-for-a-while--2026-12-24)), a one-byte conditional
 GET: `GET` with `Range: bytes=0-0` and
 `If-None-Match: <etag>`, signed with the handle's credentials. A 304 serves
-the stored bytes; a 206 fetches the whole object again and replaces the
-entry; 401 and 403 fail closed and drop the entry; 404 drops it and raises
-not-found; a full body (200) answering the ranged probe means the provider
-is unqualified for conditional requests: the plain fetch follows and the
-object is never filled again. No other answer serves stored bytes.
+the stored bytes. A 206 retires the checked entry before the whole fetch.
+The new object can be read even if retention fails. A 401 or 403 fails
+closed and drops the entry. A 404 drops it and raises not-found. A full
+body (200) answering the ranged probe disqualifies this object from
+conditional reuse. The plain fetch follows without filling the store.
+No other answer serves stored bytes.
 
 The mode cuts bytes and parse time, not request count. Each stored object
 still costs one request per handle that reads it (but see
@@ -1659,8 +1660,51 @@ when it is set, reset or rolled back: the cap is applied at once, and what
 no longer fits is dropped the same way; a cap of 0 holds nothing. The cap
 counts payload bytes only. Per entry a 32-byte digest, the key and bucket
 strings and the map slot are outside it, as is the set of up to 1024
-unqualified objects; eviction scans the map once per victim. That is the
-accounting of the block cache in spec 15 §6.2.
+unqualified objects. An ordered recency index selects each victim
+without scanning the map. The block cache in spec 15 §6.2 uses the
+same data structure with independent keys and lifetime.
+
+**Changing generations and funding retention.** A mismatched automatic
+probe or an explicit 206 retires only the allocation checked. A late
+probe cannot remove a different allocation through this comparison.
+The probe releases its own pin before the replacement read. An
+existing reader pin remains valid and funded. Validation ages, proof
+requirements and permissions stay the same.
+
+Before a cold or pinned GET, the validator registers at most one
+[pending fill](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/store/fill.rs)
+per authority and object in a hash set. The entry key itself doubles
+as the identity of that attempt. A discard, disqualification or zero cap
+can cancel it. A later load has a different identity. A late fill can
+neither publish through the new claim nor erase it. A denial or
+not-found on any plain GET cancels that authority's pending fill. A
+cold GET adds no probe event. A whole read following a 206 with a weak
+or missing validator leaves just the original discard in the ledger,
+even on refusal. Errors and cancellation clear the publisher's claim.
+
+Other readers do their own authorized GET without waiting for the first
+reader or sharing its proof. If the publisher fails, a successful peer
+may have to read again next time. The additional transient index costs a
+key and a slot per active publisher outside the payload cap. The key is
+reused on successful insertion. The set can keep its bucket
+capacity at the high-water mark. It drops the claim on completion.
+
+Both the validator and the block cache borrow the caller's bytes for
+admission. Decline empty, oversized or duplicate fills before requesting
+credit. Also decline unqualified validator keys and subtract live Parquet
+descriptor charges from the block allowance. Outside either cache lock,
+request retention credit when tracking applies, then copy into a private
+buffer. Recheck eligibility when publishing. The claim may have been
+canceled, another block fill may have won or the limit may have shrunk.
+A race can still cost a copy. Release its credit with the last holder. A
+refused fill cannot evict unrelated keys. The validator and handle continue to pay separately.
+
+The [W14 fixture](../../src/test/lakehouse/fixtures/reader-reuse-smoke.py)
+warms a three-object working set, then grows the metadata JSON to one
+byte above the entire budget. The first read checks and refetches. The
+next read fetches directly with no probe of the old generation. Both
+neighbors still validate. After restoring the original document and
+capacity, require a cold fill before the next warm probe.
 
 Only a completed, authorized plain fetch fills the store, and only from a
 strong `ETag` (not `W/`): a weak validator compares representations that are
@@ -1717,7 +1761,7 @@ footer and data itself.
 | The probe's answer | The read | The entry | Counted as |
 |---|---|---|---|
 | 304 | the stored bytes | kept | `validated_reuses` |
-| 206, strong `ETag` | the object fetched again, behind `If-Match` of the `ETag` the 206 named | replaced | `invalidated_discards` |
+| 206, strong `ETag` | the object fetched again, behind `If-Match` of the `ETag` the 206 named | checked entry retired before refetch, replacement retained only if admitted | `invalidated_discards` |
 | 206, weak or no `ETag` | the object fetched again | dropped; this read does not fill, and a later plain fetch under a strong `ETag` stores the object again | `invalidated_discards` |
 | 401, 403 | denied: an error, no bytes | dropped | `auth_failures` |
 | 404 | not found: an error | dropped | `invalidated_discards` |

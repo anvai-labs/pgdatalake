@@ -61,14 +61,20 @@ units.
 
 ### Which duplicates to remove
 
-1. **Whole metadata inside one backend first.** In `fetch_and_keep`
-   the validator can construct an immutable copy for `Store::insert`
-   before that store checks credit. `keep_bytes` can then make a second
-   funded block copy. Even a validated hit can copy out to a caller
-   and back into a handle. Check the [windowed path](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate/window.rs)
-   too. The [existing fixture](fixtures/memory-budget/README.md) reports
+1. **Whole metadata inside one backend first.** The
+   [validator](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate.rs)
+   formerly copied full bodies before checking the limit and credit.
+   It now borrows the result through admission. A temporary
+   [publication claim](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/store/fill.rs)
+   prevents duplicate funding for the same authority and object in the
+   validator and fences canceled loads. Include its transient key and
+   hash slot in peak allocation measurements. The handle and validator
+   still make separate funded copies. A validated hit can copy out to
+   the caller and back into a handle, including on the
+   [windowed path](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate/window.rs).
+   The [existing fixture](fixtures/memory-budget/README.md) reports
    4,437 bytes in both layers for its small case. It cannot price a fleet.
-2. **Propose two local references to one immutable body.** Acquire once
+2. **Test two local references to one immutable body.** Acquire once
    before allocating for retention. Link only the exact accepted result of
    that read after its current checks. A validator may replace its entry
    while a statement retains the old body. Give each index its own logical
@@ -78,6 +84,18 @@ units.
    Keep standalone handle-only fills, direct pointer reads, failed-read
    fences and explicit validation with the block gate off. Do not widen
    the validator key to serve a different handle without admission.
+
+   The test-only `local_metadata_receipts_follow_the_last_holder_in_every_order`
+   [control](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests.rs)
+   varies the release order of a validator entry, handle and reader pin.
+   For a four-byte synthetic body each index charges four bytes. The
+   shipping control has two owner receipts for eight payload bytes.
+   The isolated link has one for four bytes through the final drop in
+   all six orders. This checks the live receipt count and charged bytes.
+   It excludes allocator overhead and transient copies. The test provides
+   its own admission. No adapter may link the indexes. The remaining
+   [delivery gates](#delivery-gates) still apply.
+
 3. **Validated data already bypasses handle fills.** Consolidate the
    private and shared policy in [ReaderCache](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs).
    Keep transport and scope registration at the host boundary. On route

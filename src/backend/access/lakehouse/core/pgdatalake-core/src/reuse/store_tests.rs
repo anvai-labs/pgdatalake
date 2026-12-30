@@ -2,8 +2,6 @@
 //! §6). A store of its own for each test: the per-backend store is
 //! process-global here and the harness runs tests in parallel.
 
-use std::sync::Arc;
-
 use super::store::{Authority, Held, Store};
 use crate::reuse::test_origin::etag;
 use crate::storage::S3Options;
@@ -22,10 +20,19 @@ fn kept(store: &Store, authority: &Authority, key: &str, bytes: &[u8]) {
     store.insert(
         authority,
         key,
-        Arc::from(bytes),
-        Arc::from(etag(bytes).as_str()),
+        bytes,
+        &etag(bytes),
         crate::reuse::metadata_age::asking(),
     );
+}
+
+// Match the validator's two steps when a probe detects a new object.
+fn replace(store: &Store, authority: &Authority, key: &str, bytes: &[u8]) {
+    let Held::Stored { bytes: checked, .. } = store.held(authority, key) else {
+        panic!("replacement requires a stored generation");
+    };
+    store.retire_changed(authority, key, &checked);
+    kept(store, authority, key, bytes);
 }
 
 #[test]
@@ -37,7 +44,7 @@ fn tracked_memory_counts_served_released_evicted_rejected_and_held() {
     assert!(matches!(store.held(&authority, "a"), Held::Stored { .. }));
     assert_eq!(store.memory_stats().served, 8);
     // A replacement releases the old payload.
-    kept(&store, &authority, "a", b"1234");
+    replace(&store, &authority, "a", b"1234");
     assert_eq!(
         (store.memory_stats().charged, store.memory_stats().released),
         (4, 8)
@@ -90,7 +97,7 @@ fn reuse_store_evicts_by_byte_cap() {
     assert!(matches!(store.held(&authority, "d"), Held::Absent));
 
     // replacing an entry charges the new bytes only
-    kept(&store, &authority, "a", &[4u8; 120]);
+    replace(&store, &authority, "a", &[4u8; 120]);
     assert_eq!(store.stats(), (2, 220));
     match store.held(&authority, "a") {
         Held::Stored { bytes, e_tag, .. } => {
@@ -213,4 +220,19 @@ fn the_store_key_changes_with_every_part_of_the_principal() {
         !shown.contains("key-a") && !shown.contains("secret-a"),
         "{shown}"
     );
+}
+
+#[test]
+fn an_oversized_replacement_must_not_leave_the_old_generation_visible() {
+    let auth = Authority::s3("bucket", &options());
+    let store = Store::new(4);
+    kept(&store, &auth, "k", b"old");
+    let Held::Stored { bytes, .. } = store.held(&auth, "k") else {
+        panic!("missing first generation")
+    };
+    replace(&store, &auth, "k", b"newer");
+    assert!(matches!(store.held(&auth, "k"), Held::Absent));
+    let stats = store.memory_stats();
+    assert_eq!((stats.charged, stats.released, stats.rejected), (0, 3, 5));
+    assert_eq!(&*bytes, b"old");
 }
