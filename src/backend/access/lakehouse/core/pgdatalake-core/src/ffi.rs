@@ -2102,9 +2102,8 @@ impl RowsFailure {
         Self(PgDatalakeReadStatus::ReadUnavailable, text.into())
     }
 
-    #[allow(clippy::needless_pass_by_value)] // the shape `map_err` wants
-    fn storage(error: crate::storage::StorageError) -> Self {
-        Self(crate::read_root::storage_status(&error), error.to_string())
+    fn storage(error: &crate::storage::StorageError) -> Self {
+        Self(crate::read_root::storage_status(error), error.to_string())
     }
 }
 
@@ -2156,7 +2155,11 @@ impl RowsHandle {
     fn advance_row(&mut self) -> Result<bool, &str> {
         self.advance(
             |h| {
-                if !h.rows.next().map_err(RowsFailure::storage)? {
+                if !h
+                    .rows
+                    .next()
+                    .map_err(|error| RowsFailure::storage(&error))?
+                {
                     h.complete_file();
                     return Ok(false);
                 }
@@ -2181,7 +2184,11 @@ impl RowsHandle {
     fn advance_batch(&mut self) -> Result<Option<PgDatalakeRowBatch>, &str> {
         self.advance(
             |h| {
-                let Some(view) = h.rows.next_batch().map_err(RowsFailure::storage)? else {
+                let Some(view) = h
+                    .rows
+                    .next_batch()
+                    .map_err(|error| RowsFailure::storage(&error))?
+                else {
                     h.complete_file();
                     return Ok(None);
                 };

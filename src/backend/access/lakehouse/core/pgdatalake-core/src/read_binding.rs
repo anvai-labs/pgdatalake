@@ -1394,26 +1394,26 @@ mod tests {
         }
     }
 
-    // These fixture builders embed their arguments in the returned JSON.
-    #[allow(clippy::needless_pass_by_value)]
+    // These fixture builders move their arguments into the returned JSON.
     fn pin_metadata(schemas: serde_json::Value, selected: i64) -> TableMetadata {
-        serde_json::from_value(serde_json::json!({
+        let mut metadata = serde_json::json!({
             "format-version": 2,
             "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
             "location": "s3://warehouse/ns/events",
-            "schemas": schemas,
             "current-schema-id": 1,
             "current-snapshot-id": 42,
             "snapshots": [{
                 "snapshot-id": 42, "timestamp-ms": 1000, "schema-id": selected,
                 "manifest-list": "s3://warehouse/ns/events/metadata/untouchable.avro"
             }]
-        }))
-        .unwrap()
+        });
+        metadata["schemas"] = schemas;
+        serde_json::from_value(metadata).unwrap()
     }
-    #[allow(clippy::needless_pass_by_value)]
     fn schema(id: i64, fields: serde_json::Value) -> serde_json::Value {
-        serde_json::json!({"type": "struct", "schema-id": id, "fields": fields})
+        let mut schema = serde_json::json!({"type": "struct", "schema-id": id});
+        schema["fields"] = fields;
+        schema
     }
     fn id() -> serde_json::Value {
         serde_json::json!({"id": 1, "name": "id", "required": true, "type": "long"})
