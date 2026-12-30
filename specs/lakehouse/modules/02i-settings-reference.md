@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-27)* The 75 settings the fork defines when it preloads the library
+*(2026-12-30 UTC)* The 77 settings the fork defines when it preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -15,13 +15,16 @@ analytics profile, see [reader ages](../../../src/backend/access/lakehouse/READE
 superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
-**In the stock package** (`anvai_lake_fdw`) on PostgreSQL 19 all of them exist
-*(2026-12-28)*, with the same defaults but four. `cte_pivot`,
+**In the stock package** (`anvai_lake_fdw`) on PostgreSQL 19,
+76 settings are visible. Only the fork provides `managed_rls`. Four
+shared settings have different defaults. `cte_pivot`,
 `cte_predicate_pushdown` and `cte_stats_hook` are off there.
 `publish_database` is empty: no publisher starts until it names a database and
 the server restarts ([06n](06n-pg-compat.md#managed-tables-on-postgresql-19)).
 
-The packages for 17 and 18 are the reader alone. They lack these 15:
+The packages for 17 and 18 contain only the reader. They also lack
+`managed_rls` and omit 15 settings available on stock 19.
+These are
 `cte_stats_hook`, `managed_v3_tombstone`,
 `publish_database`, `publish_max_delay`, `publish_max_lag`,
 `publish_target_bytes`, `publisher_enabled`, `scan_helper_server_limit`,
@@ -29,8 +32,8 @@ The packages for 17 and 18 are the reader alone. They lack these 15:
 `telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
 
 **On PostgreSQL 18** the package has 54: `table_max_age`, `nestloop_guard`,
-`join_count_capture`, `join_count_estimates`, `join_count_session` and
-`join_count_shadow` are absent. **On 17** it has 50.
+`join_count_capture`, `join_count_estimates`, `join_count_session`,
+`join_count_shadow` and `reader_shadow` are absent. **On 17** it has 50.
 `cte_pivot`, `cte_predicate_pushdown`,
 `group_estimates` and `grouped_membership` are not defined either.
 `validation_max_age` and `data_validation_max_age` exist on both, and no
@@ -75,8 +78,9 @@ metadata, which is ten minutes at most
 | `join_count_capture` | off | on, off | superuser | Collect join counts during complete serial foreign scans. |
 | `join_count_estimates` | off | on, off | superuser | Size eligible integer joins before grouping using complete frequencies. |
 | `join_count_session` | off | on, off | superuser | Keep a committed join count pair for later transactions in this backend. |
-| `join_count_shadow` | off | on, off | superuser | Log counts at DEBUG1. |
+| `join_count_shadow` | off | on, off | superuser | Observe eligible inner, semi and anti counts at DEBUG1. |
 | `join_key_pruning` | on | on, off | superuser | Use completed hash build keys or their range to skip files and row groups of an Iceberg probe scan. |
+| `managed_rls` | off | on, off | sighup | Fork only. Permit [capture-bound scans under row security](03c-managed-rls.md) on tables that also opt in. |
 | `managed_v3_tombstone` | off | on, off | superuser | Permit one local tombstone at a certified managed v3 anchor. |
 | `manifest_validation_concurrency` | 1 | 1 to 8 | user | Maximum simultaneous retained manifest checks per interruptible auto_prefix scan. |
 | `memory_budget` | off | on, off | postmaster | Enable the tracked lakehouse memory budget. |
@@ -102,6 +106,7 @@ metadata, which is ten minutes at most
 | `read_coalescing` | on | on, off | user | Coalesce adjacent Parquet ranges for eligible FDW batches. |
 | `read_profile` | off | on, off | superuser | Collect backend-local timing and Parquet range diagnostics. |
 | `read_window_growth` | budgeted | off, on, auto, budgeted, bulk | user | Choose bounded Parquet read windows. Bulk favors full scans and can read ahead on the first file. |
+| `reader_shadow` | off | on, off | superuser | Explicit session only. [Observe Arrow scans and grouped membership costs](../../../src/backend/access/lakehouse/README.md#observe-reader-candidates). |
 | `reuse_max_bytes` | 64 MB | 0 to 2147483647 B | user | The byte cap of the per-backend store of metadata objects that lakehouse.reuse_metadata = validate serves from; past it the entry used longest ago is dropped. |
 | `reuse_metadata` | auto | off, validate, auto, auto_prefix | user | Choose automatic S3 metadata validation, explicit conditional validation, or off. |
 | `reuse_scope` | statement | off, statement | user | What a statement's scans may share when reading: "off" reuses nothing; "statement" lets scans inside one statement share the catalog's answer, the metadata and one storage handle. |

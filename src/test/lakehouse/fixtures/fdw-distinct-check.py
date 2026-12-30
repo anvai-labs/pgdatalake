@@ -118,6 +118,57 @@ def check_edges(sql, endpoint, identity):
                         'signed|502|2|32768|24576|3|t'], rows
 
 
+def check_shadows(sql, calls, base, observe, sparse, selected, triples):
+    # Pulled-up EXISTS and NOT EXISTS count left rows only. A NULL
+    # component survives NOT EXISTS. Reversing refresh order must not
+    # reverse the preserved side.
+    exists = ("SELECT f.block_id FROM edges f WHERE f.rare=0 AND EXISTS "
+              "(SELECT FROM calendar_keys d WHERE d.at_limit=0 AND "
+              "f.block_id=d.block_id AND d.changing=f.sparse)")
+    membership = [exists, exists.replace("AND EXISTS", "AND NOT EXISTS")]
+    truth = [int(sql("SELECT count(*) FROM (" + q + ") s")) for q in membership]
+    assert truth == [5, 16379], truth
+    for order in [triples, selected + sparse.replace("'sparse'", "'sparse','rare'")]:
+        messages = []
+        start = len(calls)
+        normal = sql(base + order + "".join("EXPLAIN (FORMAT JSON) " + q + ";" for q in membership))
+        work = len(calls) - start
+        start = len(calls)
+        shadow = sql(base + observe + order + "".join(
+            "EXPLAIN (FORMAT JSON) " + q + ";" for q in membership), messages=messages)
+        assert normal == shadow and len(calls) - start == work
+        observed = re.findall(r"membership shadow (semi|anti) rows=(\d+) shared_keys=(\d+)",
+                              "\n".join(messages))
+        assert observed == [("semi", "5", "2"), ("anti", "16379", "2")], observed
+
+    scalar = "SELECT count(*),count(sparse),sum(sparse) FROM edges WHERE rare=0;"
+    observe_scan = base + "SET LOCAL lakehouse.reader_shadow=on;"
+    plain_scan = "SELECT sparse FROM edges WHERE rare=0;"
+    for query_text, kind in [(scalar, "scalar"), (plain_scan, "filter")]:
+        messages = []
+        start = len(calls)
+        scan_answer = sql(base + query_text, messages=messages)
+        reads = sorted(calls[start:])
+        assert not any("reader shadow" in m for m in messages)
+        start = len(calls)
+        assert sql(observe_scan + query_text, messages=messages) == scan_answer
+        assert reads and sorted(calls[start:]) == reads
+        log = [m for m in messages if "reader shadow" in m]
+        assert len(log) == 1 and f"reader shadow {kind} " in log[0], log
+        assert "survivors=16384 nonnull=10240" in log[0], log
+        assert "tasks=2 tiles=1" in log[0] and "retained_bytes=131072" in log[0], log
+        explain = "EXPLAIN (FORMAT JSON) " + query_text
+        assert sql(base + explain) == sql(observe_scan + explain)
+
+    for skipped in [scalar.replace("sum(sparse)", "sum(DISTINCT sparse)"),
+                    scalar.replace("rare=0", "rare>0"), plain_scan[:-1] + " LIMIT 1",
+                    "DECLARE short_read CURSOR FOR " + plain_scan +
+                    " FETCH 1 FROM short_read; CLOSE short_read;"]:
+        messages = []
+        assert sql(base + skipped) == sql(observe_scan + skipped, messages=messages)
+        assert not any("reader shadow" in m for m in messages)
+
+
 def check_join_counts(sql, calls):
     # Distinct pins. The filtered dimension spans many more keys than
     # the fact. Both have deletes and dimension keys can repeat.
@@ -132,7 +183,7 @@ def check_join_counts(sql, calls):
         # PostgreSQL 18 and older have no planner extension state: the estimates and
         # their capture are not built, and none of their settings exists.
         for name in ("join_count_estimates", "join_count_capture", "join_count_session",
-                     "join_count_shadow"):
+                     "join_count_shadow", "reader_shadow"):
             try:
                 sql(f"SHOW lakehouse.{name}")
             except RuntimeError as error:
@@ -142,6 +193,8 @@ def check_join_counts(sql, calls):
         return
     assert sql("SHOW lakehouse.join_count_estimates") == "off"
     assert sql("SHOW lakehouse.join_count_shadow") == "off"
+    assert sql("SHOW lakehouse.reader_shadow") == "off"
+    sql("ALTER ROLE reader SET lakehouse.reader_shadow=on", error="22023")
     setup = """BEGIN;
         SET LOCAL max_parallel_workers_per_gather=0;
         SET LOCAL lakehouse.stats_source=recorded;
@@ -292,6 +345,7 @@ def check_join_counts(sql, calls):
     assert traffic == reads == refresh_only > 0
     assert bounds == [(str(doc[0]["Plan"]["Plan Rows"]), str(n), str(n))
                       for doc, n in zip(original, counts)], (bounds, counts)
+    check_shadows(sql, calls, base, observe, sparse, selected, triples)
     refused = [pair, pair + " WHERE f.rare=0", pair + " WHERE d.at_limit=0",
                filtered.replace("rare=0", "rare>0"), filtered.replace("rare", "changing"),
                filtered + " AND d.changing>0", filtered + " AND f.changing>d.changing"]
@@ -744,7 +798,7 @@ def check(sql, endpoint, identity, calls, objects):
         else:
             raise AssertionError("refresh_distinct ran on PostgreSQL 17")
         for name in ("group_estimates", "join_count_estimates", "join_count_capture", "join_count_session",
-                     "join_count_shadow"):
+                     "join_count_shadow", "reader_shadow"):
             try:
                 sql(f"SHOW lakehouse.{name}")
             except RuntimeError as error:

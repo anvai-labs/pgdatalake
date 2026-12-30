@@ -272,7 +272,7 @@ class ArmSpecTests(unittest.TestCase):
                   "lakehouse.manifest_validation_concurrency": ["4", "session"]}
         for name in ("cte_pivot", "cte_predicate_pushdown", "group_estimates", "agg_pullup",
                      "join_count_estimates", "join_count_session", "join_count_capture",
-                     "join_count_shadow", "nestloop_guard"):
+                     "join_count_shadow", "reader_shadow", "nestloop_guard"):
             policy["lakehouse." + name] = ["off", "default"]
         policy["lakehouse.plan_rows_mode"] = ["default", "default"]
         policy["lakehouse.plan_rows_scale"] = ["1.5", "session"]

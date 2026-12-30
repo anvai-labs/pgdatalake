@@ -120,6 +120,41 @@ pub unsafe extern "C" fn pg_datalake_shadow_filtered_join(
     right_len: u32,
     right_value: i64,
 ) -> f64 {
+    let mut stats = crate::shadow::overlap::KeyOverlap::default();
+    // SAFETY: same input contract and a local output.
+    if unsafe {
+        pg_datalake_shadow_overlap(
+            left,
+            left_len,
+            left_value,
+            right,
+            right_len,
+            right_value,
+            &raw mut stats,
+        )
+    } {
+        // 32,768 rows per side bound the product to 2^30.
+        f64::from(stats.pairs as u32)
+    } else {
+        -1.0
+    }
+}
+
+/// Obtain membership and multiplicity with a single exact verification.
+///
+/// # Safety
+/// Inputs follow `pg_datalake_shadow_filtered_join`. A non-null, aligned
+/// output must be writable and disjoint from both inputs.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_shadow_overlap(
+    left: *const PgDatalakeFilteredKey,
+    left_len: u32,
+    left_value: i64,
+    right: *const PgDatalakeFilteredKey,
+    right_len: u32,
+    right_value: i64,
+    out: *mut crate::shadow::overlap::KeyOverlap,
+) -> bool {
     fn selected(
         rows: &[PgDatalakeFilteredKey],
         value: i64,
@@ -129,6 +164,9 @@ pub unsafe extern "C" fn pg_datalake_shadow_filtered_join(
             .map(|row| [row.first, row.second])
     }
 
+    if out.is_null() || !out.is_aligned() {
+        return false;
+    }
     std::panic::catch_unwind(|| {
         for (rows, len) in [(left, left_len), (right, right_len)] {
             if rows.is_null() || !rows.is_aligned() || len > PG_DATALAKE_FILTERED_LIMIT {
@@ -139,14 +177,15 @@ pub unsafe extern "C" fn pg_datalake_shadow_filtered_join(
         // lengths below isize::MAX even on 32-bit hosts.
         let left = unsafe { std::slice::from_raw_parts(left, left_len as usize) };
         let right = unsafe { std::slice::from_raw_parts(right, right_len as usize) };
-        crate::join_estimate::filtered::pairs(
-            selected(left, left_value),
-            selected(right, right_value),
-        )
+        crate::shadow::overlap::overlap(selected(left, left_value), selected(right, right_value))
     })
     .ok()
     .flatten()
-    .map_or(-1.0, f64::from)
+    .is_some_and(|stats| {
+        // SAFETY: output checked above and exclusive by contract.
+        unsafe { out.write(stats) };
+        true
+    })
 }
 
 /// Returns zero matching samples when the caller lacks comparable observations.
@@ -1862,6 +1901,37 @@ pub struct RowsHandle {
     batch_cols: Vec<PgDatalakeBatchColumn>,
     /// backing store for `pg_datalake_rows_batch_cell_text`
     fallback_cell: CString,
+}
+
+/// Append a borrowed batch. With NULL rows, finalize at EOF using the
+/// task count in place of the index. Failure invalidates the whole sample.
+///
+/// # Safety
+/// The state must be exclusively writable, initially zeroed. Non-null
+/// rows must be a live handle, disjoint and immutable during this call.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_reader_observe(
+    state: *mut crate::shadow::ReaderObservation,
+    rows: *const RowsHandle,
+    task: u64,
+    selection: crate::shadow::ShadowSelection,
+) -> bool {
+    if state.is_null() || !state.is_aligned() || !rows.is_aligned() {
+        return false;
+    }
+    contained("reader observation", None, || {
+        // SAFETY: pointers checked above, lifetimes and exclusivity by contract.
+        let state = unsafe { &mut *state };
+        *state = if let Some(h) = unsafe { rows.as_ref() } {
+            let view = h.current_batch.as_ref()?;
+            let (batch, projection) = h.rows.observed_projection()?;
+            state.append(task, batch, projection, &view.live_idx, selection)?
+        } else {
+            state.finish(task)?
+        };
+        Some(())
+    })
+    .is_some()
 }
 
 /// A failed open or read: what it says about the file, and its text.

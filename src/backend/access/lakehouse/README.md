@@ -4,6 +4,42 @@
 See how projected Arrow batches use memory, when they spill, and how
 to check a query before changing server defaults.
 
+### Observe reader candidates
+
+On stock PostgreSQL 19 or the fork, load the extension first. Use a
+superuser test connection and a foreign table with two integer or
+bigint fields that map exactly to the source. Both observers default off.
+
+```sql
+BEGIN;
+SET LOCAL client_min_messages = debug1;
+SET LOCAL lakehouse.reader_shadow = on;
+SET LOCAL max_parallel_workers_per_gather = 0;
+SELECT count(*), count(qty), sum(qty) FROM batch_input WHERE region_id = 3;
+ROLLBACK;
+```
+
+Look for `reader shadow scalar` at EOF. Compare `live` with `survivors`
+to see how many rows a filter could spare PostgreSQL from converting.
+Compare `nonnull` with the count of the value column. The current scan
+still fills slots and PostgreSQL computes the answer. The observer
+does extra CPU work and logs no sums. Byte fields describe logical
+payload. `tiles` counts hypothetical groups of the observed tasks.
+A missing line means no complete eligible observation. Unsupported
+plans, helper delivery, overflow and early termination can all cause it.
+
+The same switch reports `CTE spill shadow` when the grouped membership
+rewrite already compares two eligible producers. The extra costs model
+full rereads at the current `work_mem`. They use planner cost units.
+Neither diagnostic changes the chosen plan or schedule.
+
+For filtered membership, use the separate `lakehouse.join_count_shadow`
+with `lakehouse.join_count_estimates` off and the two explicit pinned
+refreshes in the [join fixture](../../../test/lakehouse/fixtures/fdw-distinct-check.py).
+Refreshes read data. The planner uses their transaction-local counts.
+See [eligibility and limits](../../../../specs/lakehouse/modules/08d-join-cardinality.md#membership-observation).
+Keep diagnostics off for performance measurements.
+
 ### Why are there still GET requests on a cache hit?
 
 On the preloaded Linux fork, a cached Parquet range can still require

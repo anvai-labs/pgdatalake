@@ -130,6 +130,30 @@ cannot promise future work. Do not issue fresh remote calls to fill an
 unknown during planning. The host decides whether to apply a bound.
 The [delivery ledger](06o-portable-advice.md) records implementation.
 
+### Observing selected rows
+
+**2026-12-30 UTC.** [ReaderObservation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow.rs)
+folds authorized live positions before host slot filling. The host supplies
+a stable two-field projection, a strict integer equality and increasing
+positions from each batch exactly once. Discard the pass on refusal.
+The host must verify complete delivery, stable bindings and visibility
+at EOF. Only then can it call `finish_evidence` with the verified
+predicate and input scope to publish exact survivor rows through
+`ScanEvidenceV1`. Missing scope leaves no reusable evidence. PostgreSQL
+only logs local diagnostics and does not persist a scope or export facts.
+
+For each task, model work as live positions times both fixed-width
+column sizes plus survivors times the value width. Count nullable
+positions at full width. Exclude validity buffers, allocator overhead
+and compressed storage. Report the peak task weight to expose skew.
+Apply the existing contiguous tile policy to those weights, keeping
+one unfinished task and one open tile. The defaults allow 32 files
+and target 64 MiB. An oversized task stands alone. Missing task
+ordinals, even from a file with no live batch, invalidate this sample.
+The weights describe logical payload. Physical projected bytes,
+decoder work, requests, repeats and elapsed time remain unknown.
+No changes to scheduling or `ReadPreferences`.
+
 ### Rust evidence v1
 
 The shared contracts crate exposes `scan_evidence::ScanEvidenceV1`.

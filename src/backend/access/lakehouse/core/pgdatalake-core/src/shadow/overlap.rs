@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use super::{strict_pairs, MAX_STATS};
 use ring::digest::{digest, SHA256};
 
+const MAX_CANDIDATES: usize = 10_000;
 const BYTES: usize = 512 * 1024;
 type Key = [i64; 2];
 
@@ -20,13 +20,24 @@ fn positions<const N: usize>([a, b]: Key) -> [(usize, u8); 4] {
     })
 }
 
-// The host certifies both projections and excludes NULLs. Even a Cartesian
-// match of all 32,768 rows on each side fits in u32.
-pub(crate) fn pairs(
+/// Exact multiplicity and membership on complete selected inputs.
+/// Distinct counts cover the intersection, excluding NULLs.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub struct KeyOverlap {
+    pub pairs: u64,
+    pub matching_left: u64,
+    pub shared_keys: u64,
+}
+
+/// Both inputs omit NULL keys. For anti membership subtract `matching_left`
+/// from the selected left population *including* NULL keys. The cloned
+/// iterator must replay the same immutable projection.
+pub fn overlap(
     left: impl Iterator<Item = Key> + Clone,
     right: impl Iterator<Item = Key>,
-) -> Option<u32> {
-    u32::try_from(verify::<BYTES>(left, right)?.0).ok()
+) -> Option<KeyOverlap> {
+    Some(verify::<BYTES>(left, right)?.0)
 }
 
 // Offline replay supplies one slot per qualifying row, None for a NULL
@@ -44,13 +55,14 @@ fn count<const N: usize>(
         left.iter().flatten().copied(),
         right.iter().flatten().copied(),
     )
+    .map(|(stats, n)| (u128::from(stats.pairs), n))
 }
 
 // Revisit exactly the same immutable left input to eliminate false positives.
 fn verify<const N: usize>(
     left: impl Iterator<Item = Key> + Clone,
     right: impl Iterator<Item = Key>,
-) -> Option<(u128, usize)> {
+) -> Option<(KeyOverlap, usize)> {
     if N == 0 {
         return None;
     }
@@ -66,14 +78,23 @@ fn verify<const N: usize>(
             .iter()
             .all(|&(byte, mask)| bits[byte] & mask != 0)
         {
-            if candidates.len() == MAX_STATS - 1 && !candidates.contains_key(&Some(key)) {
+            if candidates.len() == MAX_CANDIDATES && !candidates.contains_key(&key) {
                 return None;
             }
-            *candidates.entry(Some(key)).or_insert(0_u64) += 1;
+            let (freq, _) = candidates.entry(key).or_insert((0_u64, false));
+            *freq = freq.checked_add(1)?;
         }
     }
-    let pairs = strict_pairs(&candidates, left.map(|key| (Some(key), 1)));
-    Some((pairs, candidates.len()))
+    let mut stats = KeyOverlap::default();
+    for key in left {
+        if let Some((freq, seen)) = candidates.get_mut(&key) {
+            stats.pairs = stats.pairs.checked_add(*freq)?;
+            stats.matching_left += 1;
+            stats.shared_keys += u64::from(!*seen);
+            *seen = true;
+        }
+    }
+    Some((stats, candidates.len()))
 }
 
 #[test]
@@ -96,6 +117,16 @@ fn collisions_need_exact_verification() {
     let (pairs, candidates) = count::<1>(&left, &right, [4, 1004]).unwrap();
     assert!(candidates > 1);
     assert_eq!(pairs, 6);
+    let (stats, _) =
+        verify::<1>(left.into_iter().flatten(), right.iter().flatten().copied()).unwrap();
+    assert_eq!(
+        stats,
+        KeyOverlap {
+            pairs: 6,
+            matching_left: 2,
+            shared_keys: 1
+        }
+    );
     assert_eq!(count::<BYTES>(&[], &right, [0, 1004]), Some((0, 0)));
     assert_eq!(count::<BYTES>(&left, &right, [3, 1004]), None);
     assert_eq!(count::<BYTES>(&left, &right, [4, 1005]), None);
