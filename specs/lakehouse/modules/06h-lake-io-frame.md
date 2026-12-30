@@ -1110,6 +1110,16 @@ Test the backing addresses through signing and two opens of minted
 and received records. Preserve the independent byte vectors and the
 host's authority over every attempt.
 
+**2026-12-30 · F2 scalar text.** Read the eight decimal strings
+and the inventory and optional predicate digests from the JSON
+parser's borrowed or temporary text. Reject decimals longer than
+20 bytes before parsing. Check the same canonical spelling after
+unescaping, including leading zeroes and lowercase hex. Write
+each digest from a fixed 64-byte array. Test a parser that lends
+temporary text and JSON with escaped digits. The parser can still
+allocate scratch for escapes. The tag still covers the original
+bytes and the v1 limits and refusal codes stay in force.
+
 **2026-12-30 · F5 repeated fields.** During visible plan preparation,
 the Rust Reader resolves each projected ID against the selected schema.
 The first occurrence builds an Arrow field. Later occurrences in the

@@ -2,8 +2,7 @@
 use super::{ScanUnitClaims, ScanUnitRefusal, LABEL, MAX_UNIT_BYTES, SCAN_UNIT_VERSION};
 use crate::run_input::{self, object, RunInput};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use std::fmt::Write;
-use std::io;
+use std::{fmt, io};
 
 /// The members in the order they are written.
 #[derive(Deserialize, Serialize)]
@@ -127,12 +126,26 @@ impl Serialize for Decimal {
 
 impl<'de> Deserialize<'de> for Decimal {
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(de)?;
-        raw.parse::<u64>()
-            .ok()
-            .filter(|value| value.to_string() == raw)
-            .map(Self)
-            .ok_or_else(|| de::Error::custom("invalid decimal string"))
+        struct Digits;
+        impl de::Visitor<'_> for Digits {
+            type Value = Decimal;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a canonical unsigned decimal string")
+            }
+
+            fn visit_str<E: de::Error>(self, raw: &str) -> Result<Decimal, E> {
+                // u64 parsing accepts '+' and leading zeroes. The wire does not.
+                if raw.len() > 20 || raw.starts_with('+') || (raw.len() > 1 && raw.starts_with('0'))
+                {
+                    return Err(E::custom("invalid decimal string"));
+                }
+                raw.parse()
+                    .map(Decimal)
+                    .map_err(|_| E::custom("invalid decimal string"))
+            }
+        }
+        de.deserialize_str(Digits)
     }
 }
 
@@ -140,37 +153,93 @@ struct Digest([u8; 32]);
 
 impl Serialize for Digest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut text = String::with_capacity(64);
-        for byte in self.0 {
-            write!(text, "{byte:02x}").map_err(serde::ser::Error::custom)?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut text = [0; 64];
+        for (pair, byte) in text.as_chunks_mut::<2>().0.iter_mut().zip(self.0) {
+            *pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]];
         }
-        serializer.serialize_str(&text)
+        serializer.serialize_str(std::str::from_utf8(&text).map_err(serde::ser::Error::custom)?)
     }
 }
 
 impl<'de> Deserialize<'de> for Digest {
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(de)?;
-        if !run_input::valid_digest(&raw) {
-            return Err(de::Error::custom("invalid SHA-256"));
+        struct Hex;
+        impl de::Visitor<'_> for Hex {
+            type Value = Digest;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("64 lowercase hexadecimal digits")
+            }
+
+            fn visit_str<E: de::Error>(self, raw: &str) -> Result<Digest, E> {
+                if !run_input::valid_digest(raw) {
+                    return Err(E::custom("invalid SHA-256"));
+                }
+                let mut bytes = [0; 32];
+                for (byte, digits) in bytes.iter_mut().zip(raw.as_bytes().as_chunks::<2>().0) {
+                    *byte = digits.iter().fold(0, |sum, digit| {
+                        let value = match digit {
+                            b'a'..=b'f' => digit - b'a' + 10,
+                            _ => digit - b'0',
+                        };
+                        sum * 16 + value
+                    });
+                }
+                Ok(Digest(bytes))
+            }
         }
-        let mut bytes = [0; 32];
-        for (byte, digits) in bytes.iter_mut().zip(raw.as_bytes().as_chunks::<2>().0) {
-            *byte = digits.iter().fold(0, |sum, digit| {
-                let value = match digit {
-                    b'a'..=b'f' => digit - b'a' + 10,
-                    _ => digit - b'0',
-                };
-                sum * 16 + value
-            });
-        }
-        Ok(Self(bytes))
+        de.deserialize_str(Hex)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Model a parser that lends its decoded scratch only until visit_str returns.
+    struct Scratch<'a>(&'a str);
+
+    impl<'de> Deserializer<'de> for Scratch<'_> {
+        type Error = de::value::Error;
+
+        fn deserialize_str<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_str(self.0)
+        }
+
+        fn deserialize_any<V: de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("expected a transient string request"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+            struct enum identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn fixed_values_accept_transient_text() {
+        let number = Decimal::deserialize(Scratch("18446744073709551615")).unwrap();
+        assert_eq!(number.0, u64::MAX);
+        let text = "af".repeat(32);
+        assert_eq!(Digest::deserialize(Scratch(&text)).unwrap().0, [0xaf; 32]);
+        assert!(Decimal::deserialize(Scratch(&"9".repeat(MAX_UNIT_BYTES))).is_err());
+        assert!(Digest::deserialize(Scratch(&text[..63])).is_err());
+    }
+
+    #[test]
+    fn validate_decoded_digits_after_json_escapes() {
+        let decimal = |s| serde_json::from_str::<Decimal>(s).map(|value| value.0);
+        assert_eq!(decimal(r#""\u0030""#).unwrap(), 0);
+        assert!(decimal(r#""\u00301""#).is_err());
+        let digest = |s: &str| {
+            serde_json::from_str::<Digest>(&format!(r#""{s}{}""#, "1".repeat(63)))
+                .map(|value| value.0)
+        };
+        assert_eq!(digest(r"\u0061").unwrap()[0], 0xa1);
+        assert!(digest(r"\u0041").is_err());
+    }
 
     #[test]
     fn encoding_stops_at_the_escaped_json_limit() {

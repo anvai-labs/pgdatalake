@@ -283,6 +283,10 @@ The host still chooses when to evict.
 before or after wakeup and verify successor progress, exact peaks
 and full return of capacity in both Rust profiles.
 
+2026-12-30 UTC · The [ScanUnit codec][sequence06p] accepts temporary
+parser text for decimal and digest fields. The v1 fixture and
+tag input stay unchanged.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
