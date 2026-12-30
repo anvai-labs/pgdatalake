@@ -270,6 +270,11 @@ without changing their JSON or texts. A kit check keeps host, Arrow and
 I/O crates out. The crate also holds the ScanUnit v1 record and its checks.
 Executing units and the Reader and Writer split remain open.
 
+2026-12-30 UTC · The [kit check](../../scripts/test_reader_conformance.py)
+distinguishes packages by source and rejects transitive Arrow
+components in the contracts graph. The independent Reader build
+and host checks remain open.
+
 ## Finite stages on Reader workers
 
 2026-12-22 · [06h F6 finite work](modules/06h-lake-io-frame.md#f6-finite-work-in-a-rust-host-2026-12-21)

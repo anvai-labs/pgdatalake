@@ -563,6 +563,22 @@ forbids unsafe code and depends on `serde`, `serde_json` and `uuid` only.
 list and refuses Arrow, Parquet, `object_store`, Tokio, `reqwest` or the
 core anywhere below it.
 
+**2026-12-30 · Group 3 dependency check.** Follow the packaged
+workspace lock from the unique local contracts crate at its manifest
+version. A disconnected registry copy of that crate contributes no
+edges. Check both `arrow` and individual `arrow-*` packages. Even
+`arrow-schema` alone would tie the contracts to an Arrow version.
+
+Follow dependencies and Cargo replacement edges, including their
+version and source qualifiers. Keep packages with the same name
+and version from different sources distinct.
+Where a path package shares its name and version with a registry
+package, Cargo omits the source on the path edge. A dependency
+that resolves to no package fails the check. A disconnected Arrow
+package elsewhere in the workspace is allowed. This checks the
+lock as packaged. Group 5 still needs a separate locked Reader
+graph and host evidence.
+
 The move keeps SQL, the C header, metadata JSON and error texts. The old
 paths `pgdatalake_core::catalog::metadata` and
 `pgdatalake_core::storage::StorageError` stay as re-exports. Three things

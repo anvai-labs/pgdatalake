@@ -15,20 +15,153 @@ from zipfile import ZipFile
 import reader_conformance as kit
 
 
-def names_below(lock, root):
-    """The packages that `root` can reach in a parsed Cargo.lock, itself included."""
-    versions, edges = {}, {}
-    for package in lock["package"]:
-        versions.setdefault(package["name"], []).append(package["version"])
-        edges[package["name"], package["version"]] = package.get("dependencies", ())
-    seen, todo = set(), [root]
+HOST_PACKAGES = {"arrow", "parquet", "object_store", "tokio", "reqwest", "pgdatalake-core"}
+
+
+def matches_source(package, qualifier):
+    source = package.get("source")
+    if not source:
+        return False
+    # A Git source in a package entry also pins the revision.
+    origin = source.partition("#")[0] if source.startswith("git+") else source
+    return qualifier in (f"({source})", f"({origin})")
+
+
+def locked_edges(package):
+    yield from package.get("dependencies", ())
+    if "replace" in package:
+        yield package["replace"]
+
+
+def names_below(lock, root, version):
+    """Follow the local package at the declared version, including the root."""
+    packages = lock["package"]
+    by_name = {}
+    for index, package in enumerate(packages):
+        by_name.setdefault(package["name"], []).append(index)
+    roots = [i for i in by_name.get(root, ())
+             if packages[i]["version"] == version and "source" not in packages[i]]
+    if len(roots) != 1:
+        raise ValueError(f"expected one local package for {root} {version}")
+    seen = set(roots)
+    todo = list(locked_edges(packages[roots[0]]))
     while todo:
-        name, *version = todo.pop().split()[:2]
-        for key in ((name, v) for v in version or versions[name]):
-            if key not in seen:
-                seen.add(key)
-                todo += edges[key]
-    return {name for name, _ in seen}
+        dependency = todo.pop()
+        name, *qualifiers = dependency.split(maxsplit=2)
+        matches = by_name.get(name, ())
+        if qualifiers:
+            matches = [i for i in matches if packages[i]["version"] == qualifiers[0]]
+        if len(qualifiers) == 2:
+            matches = [i for i in matches if matches_source(packages[i], qualifiers[1])]
+        elif qualifiers and len(matches) > 1:
+            # Cargo leaves the path dependency unqualified when only its
+            # source distinguishes it from a registry or Git package.
+            matches = [i for i in matches if "source" not in packages[i]]
+        if not matches:
+            raise ValueError(f"unresolved locked dependency: {dependency}")
+        for index in matches:
+            if index not in seen:
+                seen.add(index)
+                todo.extend(locked_edges(packages[index]))
+    return {packages[index]["name"] for index in seen}
+
+
+def contract_violations(lock, version):
+    below = names_below(lock, "anvai-io-contracts", version)
+    return {name for name in below if name in HOST_PACKAGES or name.startswith("arrow-")}
+
+
+class LockGraph(unittest.TestCase):
+    def test_every_locked_version_is_followed(self):
+        def package(name, version, *dependencies):
+            return {"name": name, "version": version, "dependencies": list(dependencies)}
+
+        # Cargo names the version only where several are locked.
+        lock = {"package": [package("top", "1", "a 1", "b"), package("a", "1", "host"),
+                            package("a", "2"), package("b", "1", "a 2"), package("host", "1")]}
+        self.assertEqual(names_below(lock, "top", "1"), {"top", "a", "b", "host"})
+        self.assertEqual(names_below(lock, "b", "1"), {"b", "a"})
+
+    def test_arrow_components_without_the_umbrella_crate(self):
+        for component in ("arrow-schema", "arrow-array", "arrow-buffer"):
+            with self.subTest(component=component):
+                root = {"name": "anvai-io-contracts", "version": "1", "dependencies": ["shared"]}
+                shared = {"name": "shared", "version": "1"}
+                lock = {"package": [root, shared, {"name": component, "version": "1"}]}
+                self.assertEqual(contract_violations(lock, "1"), set())
+                shared["dependencies"] = [component]
+                self.assertEqual(contract_violations(lock, "1"), {component})
+
+    def test_only_the_local_contracts_root_counts(self):
+        name = "anvai-io-contracts"
+        local = {"name": name, "version": "1"}
+        remote = dict(local, source="registry+https://example.org/index")
+        arrow = {"name": "arrow-schema", "version": "1"}
+        for pair in ((local, remote), (remote, local)):
+            lock = {"package": [*pair, arrow]}
+            for package, expected in ((remote, set()), (local, {"arrow-schema"})):
+                with self.subTest(order=pair[0].get("source"), source=package.get("source")):
+                    package["dependencies"] = ["arrow-schema"]
+                    self.assertEqual(contract_violations(lock, "1"), expected)
+                    del package["dependencies"]
+
+    def test_contracts_root_must_match_the_manifest(self):
+        local = {"name": "anvai-io-contracts", "version": "1"}
+        remote = dict(local, source="registry+https://example.org/index")
+        for packages in ([remote], [local, local], [dict(local, version="2"), remote]):
+            with self.subTest(packages=packages), self.assertRaisesRegex(ValueError, "one local"):
+                contract_violations({"package": packages}, "1")
+
+    def test_equal_versions_from_different_sources(self):
+        first = "registry+https://first.example/index"
+        second = "registry+https://second.example/index"
+        root = {"name": "anvai-io-contracts", "version": "1"}
+        indirect = {"name": "shared", "version": "1.0.0", "source": first,
+                    "dependencies": ["tokio"]}
+        clean = {"name": "shared", "version": "1.0.0", "source": second}
+        for pair in ((indirect, clean), (clean, indirect)):
+            lock = {"package": [root, *pair, {"name": "tokio", "version": "1"}]}
+            for source, expected in ((first, {"tokio"}), (second, set())):
+                with self.subTest(order=pair[0]["source"], source=source):
+                    root["dependencies"] = [f"shared 1.0.0 ({source})"]
+                    self.assertEqual(contract_violations(lock, "1"), expected)
+
+    def test_path_package_shares_a_registry_version(self):
+        registry = "registry+https://example.org/index"
+        root = {"name": "anvai-io-contracts", "version": "1"}
+        local = {"name": "shared", "version": "1.0.0"}
+        remote = dict(local, source=registry, dependencies=["reqwest"])
+        lock = {"package": [root, local, remote, {"name": "reqwest", "version": "1"}]}
+        root["dependencies"] = ["shared 1.0.0"]
+        self.assertEqual(contract_violations(lock, "1"), set())
+        root["dependencies"] = [f"shared 1.0.0 ({registry})"]
+        self.assertEqual(contract_violations(lock, "1"), {"reqwest"})
+
+    def test_registry_replacement_reaches_the_local_dependencies(self):
+        registry = "registry+https://example.org/index"
+        root = {"name": "anvai-io-contracts", "version": "1",
+                "dependencies": [f"uuid 1.0.0 ({registry})"]}
+        original = {"name": "uuid", "version": "1.0.0", "source": registry}
+        local = {"name": "uuid", "version": "1.0.0", "dependencies": ["arrow-schema"]}
+        lock = {"package": [root, original, local, {"name": "arrow-schema", "version": "1"}]}
+        self.assertEqual(contract_violations(lock, "1"), set())
+        original["replace"] = "uuid 1.0.0"
+        self.assertEqual(contract_violations(lock, "1"), {"arrow-schema"})
+        original["replace"] = "uuid 2.0.0"
+        with self.assertRaisesRegex(ValueError, "unresolved locked dependency"):
+            contract_violations(lock, "1")
+
+    def test_git_source_and_unresolved_edge(self):
+        source = "git+https://example.org/shared?branch=stable"
+        root = {"name": "anvai-io-contracts", "version": "1"}
+        shared = {"name": "shared", "version": "1.0.0", "source": source + "#" + "a" * 40,
+                  "dependencies": ["arrow-schema"]}
+        lock = {"package": [root, shared, {"name": "arrow-schema", "version": "1"}]}
+        root["dependencies"] = [f"shared 1.0.0 ({source})"]
+        self.assertEqual(contract_violations(lock, "1"), {"arrow-schema"})
+        root["dependencies"] = ["shared 1.0.0 (registry+https://example.org/index)"]
+        with self.assertRaisesRegex(ValueError, "unresolved locked dependency"):
+            contract_violations(lock, "1")
 
 
 class Distribution(unittest.TestCase):
@@ -118,23 +251,16 @@ class Distribution(unittest.TestCase):
             self.assertNotIn(section, contracts)
         # A feature of a shared dependency can still pull one of these in.
         lock = tomllib.loads((lake / "core/Cargo.lock").read_text())
-        below = names_below(lock, "anvai-io-contracts")
         locked = {package["name"] for package in lock["package"]}
-        for host in ("arrow", "parquet", "object_store", "tokio", "reqwest", "pgdatalake-core"):
-            self.assertIn(host, locked)
-            self.assertNotIn(host, below)
+        self.assertEqual(HOST_PACKAGES - locked, set())
+        self.assertEqual(contracts["package"]["name"], "anvai-io-contracts")
+        version = contracts["package"]["version"]
+        if version == {"workspace": True}:
+            workspace = tomllib.loads((lake / "core/Cargo.toml").read_text())
+            version = workspace["workspace"]["package"]["version"]
+        self.assertEqual(contract_violations(lock, version), set())
         self.assertFalse((lake / "stock").exists())
         self.assertFalse((lake / "tableam.c").exists())
-
-    def test_every_locked_version_is_followed(self):
-        def package(name, version, *dependencies):
-            return {"name": name, "version": version, "dependencies": list(dependencies)}
-
-        # Cargo names the version only where several are locked.
-        lock = {"package": [package("top", "1", "a 1", "b"), package("a", "1", "host"),
-                            package("a", "2"), package("b", "1", "a 2"), package("host", "1")]}
-        self.assertEqual(names_below(lock, "top"), {"top", "a", "b", "host"})
-        self.assertEqual(names_below(lock, "b"), {"b", "a"})
 
     def test_missing_input_cannot_create_an_incomplete_candidate(self):
         with patch.dict(kit.INPUTS, reader=(*kit.INPUTS["reader"], "absent.py")):

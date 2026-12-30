@@ -337,6 +337,13 @@ The checks change no preference, planning evidence or host gate.
 [tiles06o]: 06h-lake-io-frame.md#reader-vectors
 [hold06o]: 06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
+**2026-12-30 · Contracts.** The [kit check][kit06o] follows
+versions and sources in the packaged lock and catches individual
+Arrow components below the contracts crate. It changes no 06l scan
+facts, preferences, host decisions or 08d gates.
+
+[kit06o]: 06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22
+
 **2026-12-29 · Reader admission.** The [recorded Rust checks][grant06o]
 refuse S3 validators on incompatible routes before resolution.
 After the manifest walk, loss of the live grant prevents both delete
