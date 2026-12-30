@@ -784,6 +784,10 @@ exercise both sides of a one-byte change with the Rust Reader's
 tile iterator. Keep the same 06l evidence, preferences and 08d
 gates.
 
+**2026-12-30 · OR alternatives.** [Row filters][pred06o] group
+alternatives during compilation. Preserve host rechecks, 06l facts,
+preferences and 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

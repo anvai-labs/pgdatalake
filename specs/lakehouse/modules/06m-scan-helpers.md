@@ -1788,6 +1788,14 @@ multibyte strings with common prefixes. An inexact upper bound
 still yields an unknown result in this case. This adds no new
 page pruning or text type support.
 
+Group OR alternatives while compiling them for early and final
+Arrow row filters. Avoid holding a complete intermediate list of
+rules and size the outer vector for the emitted groups. In both
+profiles, 128 integer and 128 text equalities on two columns leave
+two rule slots. Preserve NULL rows. A final alternative outside
+the projection leaves the whole OR to the host. Keys, text lookups
+and compiled rules still need independent bounds.
+
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 
 ### Transfer the projected batch
