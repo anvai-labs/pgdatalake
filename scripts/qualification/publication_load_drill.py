@@ -246,6 +246,13 @@ def server_wide(source):
                       "environment variable")
 
 
+def as_measured(seconds):
+    """Seconds for a message, to the microsecond the ledger's stamps have and
+    without trailing zeros: 10.0004 s is not shown as the 10.00 s a bound of
+    10 s allows."""
+    return f"{seconds:.6f}".rstrip("0").rstrip(".")
+
+
 def judge(run):
     """The drill's verdict: a list of reasons it failed, empty on a pass.
 
@@ -263,7 +270,7 @@ def judge(run):
         reasons.append("no segment was published")
     elif max(start_ages) > bound:
         reasons.append(
-            f"a publication started {max(start_ages):.2f}s after a segment it took "
+            f"a publication started {as_measured(max(start_ages))}s after a segment it took "
             f"was staged, over the bound of {bound}s")
     # the samples are not judged against the bound; they show the drill watched
     if not ages:
@@ -695,8 +702,9 @@ def preflight(db, delay):
     bound_s = bound_seconds(delay_s, lag_s, instance_delay_s)
     if sleep_seconds(delay_s, lag_s, instance_delay_s) < 2:
         raise SystemExit(
-            "at a worker sleep of one second the gate's bound leaves no time for a"
-            " publish; set lakehouse.publish_max_lag to 2 or more")
+            "at a worker sleep of one second the gate's bound leaves nothing"
+            " beyond the worker's floor second, and the drill would fail a healthy"
+            " publisher; set lakehouse.publish_max_lag to 2 or more")
     return {"extensions": extensions, "delay": delay, "delay_s": delay_s,
             "delay_source": delay_source, "instance_delay_s": instance_delay_s,
             "lag_s": lag_s, "bound_s": bound_s}

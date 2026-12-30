@@ -186,7 +186,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(judge(build_run(10, [0.0, 12.0] * 60, ledger[:3], self.COUNTS)), [])
         late = judge(build_run(10, [0.0, 1.0] * 60, [(7, 1000, 12000, 41, 11500)], self.COUNTS))
         self.assertEqual(len(late), 1)
-        self.assertIn("a publication started 10.50s after", late[0])
+        self.assertIn("a publication started 10.5s after", late[0])
 
     def test_the_receipt_carries_the_timing_fields_and_names_its_measure(self):
         ledger = [(7, 1000, 14000, 41, 6000), (9, 8000, 30000, 43, 17900)]
@@ -207,6 +207,13 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(failed["verdict"], "FAIL")
         self.assertEqual(failed["reasons"], judge(build_run(10, [0.0, 1.0] * 60, late, self.COUNTS)))
         self.assertEqual(len(failed["reasons"]), 1)
+        # two faults: both reasons are in the receipt, in judge()'s order
+        counts = dict(self.COUNTS, wrong_values=3)
+        both = finish_receipt({}, late, build_run(10, [0.0, 1.0] * 60, late, counts), {})
+        self.assertEqual(both["verdict"], "FAIL")
+        self.assertEqual(len(both["reasons"]), 2)
+        self.assertIn("a publication started 10.5s after", both["reasons"][0])
+        self.assertIn("3 rows do not carry their value", both["reasons"][1])
 
     def test_lags(self):
         lags, missing = ledger_lags([(7, 1000, 6000, 1, 0), (7, 3500, 6000, 1, 0),
@@ -283,6 +290,9 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(summarize([10.004])["max_s"], 10.0)
         self.assertIs(within([10.004], 10), False)
         self.assertIs(within([-0.5], 10), True)
+        # an age far below zero is within the bound; it is not an error here
+        self.assertIs(within([-86400.0], 10), True)
+        self.assertIs(within([-86400.0, 10.004], 10), False)
         report = age_at_start_report([(7, 1000, 14000, 41, 11004)],
                                      {"bound_s": 10, "unpublished_at_end": 0})
         self.assertEqual(report["age_at_publish_start"]["max_s"], 10.0)
@@ -389,8 +399,14 @@ class JudgeTests(unittest.TestCase):
         cases = {
             "a publication started 10.01s after": dict(start_ages=[1.0] * 119 + [10.01]),
             "a publication started 10.02s after": dict(start_ages=[10.02] + [1.0] * 119),
-            "a publication started 10.50s after": dict(start_ages=[10.5] + [1.0] * 500),
+            "a publication started 10.5s after": dict(start_ages=[10.5] + [1.0] * 500),
             "over the bound of 10s": dict(start_ages=[5.0, 10.004]),
+            # the age is shown as measured: two decimals would print the
+            # bound itself beside "over the bound"
+            "a publication started 10.004s after": dict(start_ages=[5.0, 10.004]),
+            "a publication started 10.0004s after": dict(start_ages=[10.0004]),
+            "a publication started 10.000001s after": dict(start_ages=[10.000001]),
+            "a publication started 11s after": dict(start_ages=[11.0]),
             "no segment was published": dict(start_ages=[]),
             "only 37 of about 40 samples": dict(ages=[1.0] * 37, expected_samples=40),
             "no age was sampled": dict(ages=[]),
@@ -629,10 +645,14 @@ class PreflightTests(unittest.TestCase):
         answers[4] = "t"
         self.assertIn("lakehouse.publish_policy(regclass) (extension 0.7 or later)",
                       self.preflight(answers)[1])
-        # a worker sleep of one second leaves no time for a publish
+        # at a worker sleep of one second the bound leaves nothing beyond
+        # the worker's floor second
         answers = list(self.OK)
         answers[13] = "1"
-        self.assertIn("publish_max_lag to 2 or more", self.preflight(answers)[1])
+        refusal = self.preflight(answers)[1]
+        self.assertIn("publish_max_lag to 2 or more", refusal)
+        self.assertIn("would fail a healthy publisher", refusal)
+        self.assertNotIn("no time for a publish", refusal)
         # a delay out of range, before anything is asked
         state, refusal, asked = self.preflight(self.OK, 4)
         self.assertIsNone(state)

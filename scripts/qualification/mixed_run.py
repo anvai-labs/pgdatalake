@@ -143,7 +143,7 @@ import time
 import urllib.request
 
 from publication_load_drill import (MIN_SHARE, Psql, ages_at_publish_start,
-                                    bound_seconds, catalog_prefix, delay_option,
+                                    as_measured, bound_seconds, catalog_prefix, delay_option,
                                     expected_policy, ledger_lags, literal,
                                     parse_ledger, publish_durations, rest,
                                     setting_seconds, settle_seconds,
@@ -472,7 +472,7 @@ def judge_publication_age(per_table, bound_s):
         if not ages:
             reasons.append(f"{name}: no segment was published")
         elif not within(ages, bound_s):
-            reasons.append(f"{name}: a publication started {max(ages):.2f}s after a"
+            reasons.append(f"{name}: a publication started {as_measured(max(ages))}s after a"
                            f" segment it took was staged, over the bound of {bound_s}s")
         if t["unpublished_at_end"]:
             reasons.append(f"{name}: {t['unpublished_at_end']} segments were still"
