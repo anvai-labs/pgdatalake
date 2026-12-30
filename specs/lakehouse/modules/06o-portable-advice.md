@@ -681,6 +681,11 @@ The host still owns the claims and signing. No dispatch, change in
 field sharing within one Rust transport schema and independence
 between schemas. No change to 06l facts, preferences or 08d gates.
 
+**2026-12-30 · Evolved batches.** [Helper checks][batch06o] cover
+column vector transfer through an augmented identity projection
+and separate ownership of schema slots. No new 06l evidence,
+preferences, scheduling decisions or 08d qualification.
+
 **2026-12-30 · Block cache setting.** PostgreSQL derives the existing
 Boolean scan report from a positive [block limit][cache06o]. Both
 managed and foreign adapters use the same policy. Keep capacity in

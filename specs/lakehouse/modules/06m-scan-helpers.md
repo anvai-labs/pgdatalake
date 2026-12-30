@@ -1742,6 +1742,19 @@ funded buffer transfer retain their existing checks. The standalone
 visible stream still compacts live rows. Escaping metadata and decoder
 bounds remain open and real budgeted helpers stay disabled.
 
+The cursor now appends absent columns directly to the decoder's
+column vector. Grow it for missing slots and discard excess capacity
+before building the augmented batch. For a full ordered projection
+of that batch, transfer the vector too. Arrow still projects the
+schema separately so that the output owns its field slots. A repeated,
+partial or reordered projection still uses Arrow batch projection.
+
+Tests compare the result to Arrow across a nested list, an evolved
+file, spare and insufficient slots, and an oversized vector. They
+check field metadata after cursor release. The shared cursor performs
+augmentation. Only the PostgreSQL helper takes this projected vector.
+These tests add no supported transport types or admission credit.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
