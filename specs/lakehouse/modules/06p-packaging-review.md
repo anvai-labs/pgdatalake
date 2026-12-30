@@ -107,13 +107,17 @@ lose.
 
 Each row of the [evidence](#evidence) tables is a factual claim and has
 one tag. The argument cites rows.
-*(Corrected 2026-12-30, from the minor findings of this module's last
-review: the rows under [Not known](#not-known) carry no tag column;
-their heading is their tag, and each names a question, not a fact. A
-row tagged "Read, reasoned" may open with a sentence that was read; its
-source is then given beside the rows it reasons from, as in P12. Rows
-T13, U3, X3, X4, S2, S3 and S5 are kept as a record of what was read or
-reported, and the argument does not cite them.)*
+*(Corrected 2026-12-30, from the minor findings of round 3 of the
+review of #739: the rows under [Not known](#not-known) carry no tag
+column; their heading is their tag, and each row is a question, with
+what was found or not found beside it. A row tagged "Read, reasoned"
+may open with a sentence that was read; its source is then given beside
+the rows it reasons from, as in P12. Rows T13, U3, X3, X4, S2, S3 and
+S5 are kept as a record of what was read or reported, and the argument
+does not cite them. The same change, later than the decision of
+2026-12-28, reworded the last clause of U2, added the last two
+sentences of step 4's third point, and added P7 and P11 to step 4's
+second point and to question (a).)*
 
 | Tag | Meaning |
 |---|---|
@@ -191,7 +195,7 @@ triggers that a script created (P1, P2, T4).
 | Id | Claim | Tag | Source |
 |---|---|---|---|
 | U1 | The managed sources install `planner_setup_hook` (`managed_ctid.c`, `managed_cursor.c`) and `build_simple_rel_hook` (`managed_ctid.c`). Both are declared in the 19.0 headers. Neither name occurs in the headers of 17.12 or 18.7. | Read | [`managed_ctid.c`](../../../src/backend/access/lakehouse/managed_ctid.c) lines 272 to 275, [`managed_cursor.c`](../../../src/backend/access/lakehouse/managed_cursor.c) lines 87 to 88; [`planner.h` line 41](https://github.com/postgres/postgres/blob/REL_19_0/src/include/optimizer/planner.h#L41) and [`pathnode.h` line 24](https://github.com/postgres/postgres/blob/REL_19_0/src/include/optimizer/pathnode.h#L24) at 19.0; a search of `src/include` at `REL_17_12` and `REL_18_7` |
-| U2 | So the managed code as written does not compile on 17 or 18. Those two files carry `ctid` and cursor behaviour on managed tables. Whether that behaviour can be had on 17 or 18 by other means was not looked into. | Read, reasoned | U1 |
+| U2 | So the managed code as written does not compile on 17 or 18. Those two files carry `ctid` and cursor behaviour on managed tables. Whether that behaviour can be had on 17 or 18 by other means is part of N5. | Read, reasoned | U1 |
 | U3 | A survey found 1 of 20 managed files refused on 19.0, 7 on 18.7 and 10 on 17.12. | Reported | The session that builds the stock managed package. A compile of the managed sources against each major's headers would verify it. |
 
 ### Other projects, from their own documentation or source
@@ -271,14 +275,16 @@ This section assumes 17 and 18 do not exist.
      or not (T5, P2).
    - The reader ships first, as R1; managed tables are R2 (T10). Under
      One, the R2 update adds the managed set to every R1 database that
-     runs `ALTER EXTENSION UPDATE`. The stock package installs no such
+     runs `ALTER EXTENSION UPDATE` (P7, P11). The stock package installs
+     no such
      update script today (T3). Under Two, an R1 database gains them
      only if someone creates the second extension there (P1).
    - The proposed release contract already treats "read only" as a
-     capability set whose absence means disabled (T12). Under Two a
-     database with `lakehouse` alone is the form that set takes in a
-     database. Under One no database on 19 has it (the
-     [layouts](#the-layouts) table).
+     capability set whose absence means disabled (T12). The contract
+     speaks of a package's manifest; this review's own reading is that
+     under Two a database with `lakehouse` alone is the form that set
+     takes in a database. Under One no database on 19 has that form
+     (the [layouts](#the-layouts) table).
    - The receipt behind R1 is on the reader's object set (T9, T3).
 5. What speaks for "yes" (layout One):
    - One name, one command, one script chain (S4 reports what Two
@@ -471,7 +477,7 @@ open.)*
 
 **(a) On PostgreSQL 19: one extension or two?**
 Recommendation: two. It rests on T5 with P2 (event triggers in every
-database), on T10 with T3, P1 and P7 (the reader ships first and its
+database), on T10 with T3, P1, P7 and P11 (the reader ships first and its
 databases would gain the managed set by update), and on P5 under the
 three premises of step 2. It is a judgement (step 3). It does not
 rest on 17 or 18. The costs are the section above and the requirements
