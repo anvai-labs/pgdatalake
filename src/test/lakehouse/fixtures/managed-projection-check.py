@@ -33,7 +33,7 @@ def disposable():
 
 
 @contextmanager
-def fixture(columns, *, bands=None, responses=None):
+def fixture(columns, *, bands=None, responses=None, object_store=None):
     with disposable() as (db, role), ExitStack() as stack:
         location = f"s3://warehouse/{db}"
         table_uuid = uuid4()
@@ -55,7 +55,9 @@ def fixture(columns, *, bands=None, responses=None):
             paths.append(data)
         analyze.write_snapshot(root, location, table_uuid, fields, paths, rows.num_rows, metrics=metrics)
         md = json.loads((root / "metadata.json").read_text())
-        objects = {f"/warehouse/{db}/{path.name}": path.read_bytes() for path in root.iterdir()}
+        objects = {} if object_store is None else object_store
+        assert not objects
+        objects.update({f"/warehouse/{db}/{path.name}": path.read_bytes() for path in root.iterdir()})
         md["snapshots"][0]["manifest-list"] = location + "/metadata/snap.avro"
         objects[f"/warehouse/{db}/metadata/snap.avro"] = objects.pop(f"/warehouse/{db}/snap.avro")
         objects[f"/warehouse/{db}/metadata/metadata.json"] = json.dumps(md).encode()

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from importlib import import_module
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,13 @@ import time
 
 
 @contextmanager
-def cluster():
-    with controlled_cluster() as (reload_gate, _, _):
+def cluster(*, scope=None):
+    with controlled_cluster(scope=scope) as (reload_gate, _, _):
         yield reload_gate
 
 
 @contextmanager
-def controlled_cluster():
+def controlled_cluster(*, scope=None):
     # No inherited service, host, credentials or connection options.
     for name in list(os.environ):
         if name.startswith("PG") or name == "PSQL":
@@ -43,7 +44,13 @@ include = 'gate.conf'
         backup = root / "backup"
 
         def ctl(*args):
-            subprocess.run(["pg_ctl", "-D", data, "-w", *args], check=True)
+            command = ["pg_ctl", "-D", data, "-w", *args]
+            if scope is not None and args[-1] == "start":
+                with scope.run(command) as process:
+                    if process.wait() != 0:
+                        raise RuntimeError("scoped startup failed")
+            else:
+                subprocess.run(command, check=True)
 
         def reload_gate(run, value):
             (data / "gate.conf").write_text(f"lakehouse.managed_rls = {value}\n")
@@ -59,9 +66,15 @@ include = 'gate.conf'
                             "--checkpoint=fast"], check=True)
             subprocess.run(["pg_verifybackup", backup], check=True)
 
-        def restart(*, restore=False):
+        def restart(*, restore=False, crash=False):
             nonlocal data
-            ctl("-m", "fast", "stop")
+            ctl("-m", "immediate" if crash else "fast", "stop")
+            if crash:
+                control = subprocess.check_output(["pg_controldata", data], text=True,
+                                                  env=dict(os.environ, LC_ALL="C"))
+                assert any(line.startswith("Database cluster state:") and
+                           line.split(":", 1)[1].strip() == "in production"
+                           for line in control.splitlines()), "expected an unclean shutdown"
             if restore:
                 data = backup
                 # The saved policy may now be stale. Close admission before startup.
@@ -70,6 +83,9 @@ include = 'gate.conf'
 
         ctl("-l", root / "server.log", "start")
         try:
+            if scope is not None:
+                pid = (data / "postmaster.pid").read_text().splitlines()[0]
+                assert pid in (scope.dir / "cgroup.procs").read_text().split()
             yield reload_gate, save, restart
         finally:
             ctl("-m", "fast", "stop")
@@ -237,6 +253,50 @@ def check():
     print("capture-bound RLS: controls, policy changes and heap parity passed")
 
 
+def check_loss(fixture, objects, calls, login, db, role):
+    """Reconstruct the published file from the synthetic source, never the overlay."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    key, = (path for path in objects if path.endswith(".parquet"))
+    expected = hashlib.sha256(objects[key]).digest()
+    del objects[key]
+    for query in ("extra", "count(*)"):
+        with login(db, role) as reader:
+            assert reader("SHOW lakehouse.managed_rls") == ["on"]
+            assert sorted(reader("SELECT extra FROM reference_rows")) == ["13", "15"]
+            calls.clear()
+            reader(f"SELECT {query} FROM managed", "LD001")
+            assert any(path == key for _, path in calls)
+
+    # Replay only the independent source rows with the original field IDs.
+    fields, arrays = [], []
+    for index, (name, _, arrow, values) in enumerate((fixture.ID, fixture.PAD, fixture.EXTRA), 1):
+        fields.append(pa.field(name, arrow, metadata={"PARQUET:field_id": str(index)}))
+        arrays.append(pa.array(values, type=arrow))
+    source = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
+    output = pa.BufferOutputStream()
+    pq.write_table(source, output, store_schema=False)
+    payload = output.getvalue().to_pybytes()
+
+    def restore(candidate):
+        if hashlib.sha256(candidate).digest() != expected:
+            raise ValueError("rebuild digest mismatch")
+        assert key not in objects
+        objects[key] = candidate
+
+    for damaged in (payload[:-1], bytes([payload[0] ^ 1]) + payload[1:]):
+        try:
+            restore(damaged)
+        except ValueError:
+            assert key not in objects
+        else:
+            raise AssertionError("accepted an invalid rebuild")
+    restore(payload)
+    print(json.dumps({"case": "protected-object-loss", "projection": "LD001",
+                      "count": "LD001", "digest_matched": True}), flush=True)
+
+
 def check_recovery():
     """Keep the object origin alive while replacing the disposable postmaster."""
     if not __debug__:
@@ -245,7 +305,8 @@ def check_recovery():
         fixture = import_module("managed-projection-check")
         login = import_module("scoped-read-check").login
         responses = []
-        with fixture.enrolled_database(responses=responses) as (db, role, calls):
+        objects = {}
+        with fixture.enrolled_database(responses=responses, object_store=objects) as (db, role, calls):
             sql = fixture.sql
             sql(db, f"""
                 ALTER ROLE {role} LOGIN;
@@ -303,6 +364,16 @@ def check_recovery():
                 original = compare(run, ["11", "12", "14"], "before")
             save()
             apply_current_policy()
+            # Force WAL recovery before the clean restart. A committed
+            # policy change must survive, an in-flight staged write must not.
+            with login(db, "postgres") as writer:
+                writer("BEGIN")
+                for table in ("reference_rows", "managed"):
+                    writer(f"INSERT INTO {table} VALUES (2,NULL,99)")
+                assert writer("SELECT extra FROM reference_rows WHERE extra=99") == ["99"]
+                restart(crash=True)
+            with login(db, role) as run:
+                assert compare(run, ["13", "15"], "crash") == original
             restart()
             with login(db, role) as run:
                 assert compare(run, ["13", "15"], "restart") == original
@@ -319,10 +390,13 @@ def check_recovery():
                 assert sorted(run("SELECT extra FROM reference_rows")) == ["13", "15"]
                 reload_gate(run, "on")
                 assert compare(run, ["13", "15"], "reconciled") == original
+                check_loss(fixture, objects, calls, login, db, role)
+                assert compare(run, ["13", "15"], "rebuilt") == original
                 reload_gate(run, "off")
                 run("SELECT extra FROM managed", "0A000")
             print(json.dumps({"case": "protected-recovery", "before": 3,
-                              "restart": 2, "restore_closed": True, "reconciled": 2,
+                              "crash": 2, "restart": 2, "restore_closed": True,
+                              "reconciled": 2, "rebuilt": 2,
                               "cut": original}), flush=True)
 
 

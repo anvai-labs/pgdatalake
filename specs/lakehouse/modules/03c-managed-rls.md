@@ -120,12 +120,16 @@ postmaster, a heap control and a loopback catalog and object emulator.
 Take a streaming physical base backup with the protected path enabled
 and verify its manifest and WAL with `pg_verifybackup`. Change the two
 policies from `id=1` to `id=2` after the backup. Require the new policy,
-published pin and staged overlay to survive a clean fast restart.
+published pin and staged overlay to survive WAL recovery and then a clean fast restart. Before WAL recovery
+insert an extra authorized row into both tables inside an open transaction.
+Stop only the fixture postmaster with immediate shutdown. Require
+`pg_controldata` to show an unclean state before restarting. The committed
+policy change must survive and the uncommitted insert must disappear.
 
 | Phase | Heap payloads | Expected managed result |
 | --- | --- | --- |
 | Backup | 11, 12, 14 | Same three values |
-| Restart | 13, 15 | Same two values |
+| After crash and again after clean restart | 13, 15 | Same two values |
 | Restored, still isolated | 11, 12, 14 | Refuse projection and count before Parquet access |
 | Current policy reapplied | 13, 15 | Reopen and check both results and the original cut |
 | Server opt-in withdrawn | 13, 15 | Refuse the next projection |
@@ -135,9 +139,79 @@ is an explicit recovery step in the fixture. A backup can restore old
 authorization and the enabled setting together. Keep **all** application
 traffic isolated, including heap reads, until current authority has been
 reconciled from a trusted source. The drill supplies the expected policy
-independently. It does not reconstruct production grants. It retains the
-object origin throughout, so loss of external objects, crash recovery
-and recovery time objectives need separate qualification.
+independently. It does not reconstruct production grants.
+
+## Loss of a published data file
+
+After reconciliation, record the SHA-256 digest of the one published
+Parquet object and remove it from the disposable loopback origin.
+Leave the catalog, manifests, heap and staged overlay intact.
+Require a fresh restricted backend for each projection and count.
+Both must request the missing file and return `LD001`. Serving just
+the local row would silently truncate history. The heap must still
+return both authorized values.
+
+Re-encode only the original published source arrays with the same
+field IDs and writer settings. Reject a truncated candidate and an
+equal-length corrupted candidate before installing any replacement.
+Restore the exact bytes only on a digest match. Compare both queries
+to the heap again and require the original pin and overlay. This
+is a same-writer synthetic replay. A different encoding requires
+separate publication and verification. Catalog loss, remote provider
+recovery, durable source custody and recovery time remain open.
+
+## Untimed selectivity preflight
+
+Run `python3 src/test/lakehouse/fixtures/managed-rls-preflight.py`
+on a disposable fork. Publish 10,000 synthetic rows in a single file
+and duplicate the first 100 in one staged segment. Distribute keys
+uniformly across 100 buckets. Match a forced-policy heap control with
+the same multiset. Use direct restricted logins and disable parallel
+query workers. For both a payload projection and a plain count require
+exact agreement with an independently enumerated result.
+
+| Policy | Published | Staged | Authorized |
+| --- | ---: | ---: | ---: |
+| `id < 1` | 100 | 1 | 101 |
+| `id < 90` | 9,000 | 90 | 9,090 |
+
+Keep the pin and overlay fixed. Check zero origin requests from the
+heap. Record origin requests, Parquet response body bytes and original
+file bytes for each managed query. Compare the totals without treating
+the fraction of visible rows as an estimate of bytes fetched.
+No timing, pruning or capacity conclusion follows from this fixture.
+
+## Paired PostgreSQL canary
+
+Use [protected_reads.py](../../../scripts/perf/memory_budget/protected_reads.py)
+with the same fork binaries and dependencies as the selectivity preflight.
+The default is a dry run. Reserve the host under §10.2 before passing
+`--measure` on Linux with a systemd user session and cgroup v2. Use the
+reviewed revision and a fresh build. Record revision, build options,
+reservation and workload context with the results. Discard incomplete
+runs. Do not include local paths in public receipts.
+
+| Fixed before launch | Canary rule |
+| --- | --- |
+| Workload | Use the 10,100-row mixed cut above. Require zero result differences and the original membership for each read. |
+| Isolation | Give the disposable postmaster scope four CPUs of quota, 2 GiB of memory and zero swap. Verify all three limits around every sample. Reject OOM events and decreasing peak counters. The client and object emulator run outside. |
+| Order | One untimed warm-up per arm. Then three matched pairs per policy and query, alternating heap-first, managed-first, heap-first. |
+| Client | Fresh restricted backend per query, JIT off and no parallel query workers. Compare effective settings across sessions. |
+| Summary | Report all samples and min, median and max per arm. No tail percentile estimate from three samples. |
+
+Only the last JSON line after a successful exit is the comparison
+report. Client latency covers submission through complete result
+collection by the local psql driver. Connection setup and result
+validation are outside the interval. CPU is the whole PostgreSQL scope
+delta around that interval. The kernel memory peak is for the combined
+cluster through the final query, including setup. Do not assign it to a
+single query or arm. Report origin response bytes separately from
+Parquet response bytes. This small canary checks accounting and
+correctness. It sets no production latency, throughput or cost threshold
+and cannot close P3. Set those budgets before running a scale test.
+Withhold execution cost. This canary lacks full launch-to-teardown
+duration, provider request classes, storage and network accounting
+and a priced machine shape.
 
 ## Resource observations
 
@@ -193,7 +267,7 @@ before collecting benchmark evidence.
 
 Run `python3 src/test/lakehouse/fixtures/managed-rls-check.py` with the
 installed fork binaries (including `pg_basebackup`, `pg_verifybackup`
-and `pg_waldump`) on PATH and the reader fixture dependencies.
+`pg_waldump` and `pg_controldata`) on PATH and the reader fixture dependencies.
 It creates a disposable Unix-socket-only cluster with a loopback object
 fixture. No shared server is needed. The two controls are
 `lakehouse.managed_rls = on` in the server configuration followed by
