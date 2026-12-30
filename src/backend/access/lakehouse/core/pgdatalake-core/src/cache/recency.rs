@@ -95,7 +95,15 @@ impl<K: Eq + Hash, V> RecencyMap<K, V> {
     }
 
     pub(crate) fn access(&mut self, key: &K) -> Option<&V> {
+        self.access_if(key, |_| true)
+    }
+
+    /// Promote only the candidate that passed an out-of-lock check.
+    pub(crate) fn access_if(&mut self, key: &K, accept: impl FnOnce(&V) -> bool) -> Option<&V> {
         let (tick, value) = self.by_key.get_mut(key)?;
+        if !accept(value) {
+            return None;
+        }
         let owned = self.by_time.remove(tick).expect("live key has a position");
         self.clock += 1;
         *tick = self.clock;
