@@ -483,8 +483,8 @@ sample, extra build scan, plan change or event capture.
 | Complete input | Coverage offered |
 |---|---|
 | Empty or all NULL | Ordinary scan |
-| Up to 64 integer observations with a gap after sorting and deduplicating | Existing integer membership predicate |
-| Consecutive keys, one distinct key, or more than 64 observations | Inclusive minimum and maximum |
+| Up to 256 integer observations with a gap after sorting and deduplicating | Existing integer membership predicate |
+| Consecutive keys, one distinct key, or more than 256 observations | Inclusive minimum and maximum |
 | PostgreSQL parallel hash or finite date keys | Existing merged range |
 
 For the PostgreSQL set path, require a unique field match and
@@ -513,21 +513,25 @@ narrow it. They are deleted: the C interface is private,
 [01](../01-architecture.md), decision D2.)*
 `EXPLAIN ANALYZE` reports `Iceberg sparse projection checks` per scan.
 
-The cap counts duplicates before deduplication. Retain up to 512 bytes of
-key values per eligible serial PostgreSQL integer slot, at most 4 KiB across
-eight slots on a probe. The reader also holds a bounded temporary summary
-and the installed predicate. Keep updating extrema even after the cap.
-A 65th observation discards the set option for that edge, even if the
-new key lies inside the range. Never send a partial list to the reader.
+The cap counts duplicates before deduplication. Keep updating extrema
+after the 256th observation. Never send a partial list. For a complete
+sparse build, sort and deduplicate once, then combine up to four
+64-value membership predicates with OR. A match in any chunk keeps
+the candidate. Literal and serialized lists retain their 64-value limit.
 
 The set follows the same physical checks as positive integer membership,
 including identity partitions, file bounds, Parquet group bounds and
 [eligible optional evidence](#optional-acceleration-contract). A packed Bloom
-filter can cost a separate read under the usual reader policy. Widely
+filter can cost a separate read under the usual reader policy. For more
+than 64 distinct keys the OR of integer lists bypasses flat-list Bloom
+checks. The OR extractor for Bloom handles text equality only. Widely
 overlapping file and group ranges can leave all work in place.
 Deduplication affects coverage alone. The host still evaluates the join
 with original row multiplicities after deletes. Embedded Python callers
-can supply the equivalent necessary set explicitly with `IntegerIn`.
+can supply a single necessary `IntegerIn` list with at most 64 keys.
+For larger domains use a complete range or omit the hint. Never split a
+set into separate Python terms. They combine with AND and could exclude
+a valid match.
 Python does not discover joins or collect build keys automatically.
 
 #### PostgreSQL runtime join pruning · 2026-12-13
@@ -546,8 +550,9 @@ below are unchanged.
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 2026-12-21 · The managed face takes the filter: both ends of an eligible
-join may be managed `CustomScan`s, and the faces may be mixed. That face
-prunes by range only and declines every table that is not a plain base read.
+join may be managed `CustomScan`s, and the faces may be mixed. The managed
+probe requires a plain base read. Since 2026-12-30, safe serial integer
+probes can also prune gaps after checking the open column map.
 [The managed plug](../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
 
 - **Admission.** Require SELECT with no modifying CTE, row marks or role
@@ -569,8 +574,9 @@ prunes by range only and declines every table that is not a plain base read.
   is skipped only on proof of disjointness. An empty or all-NULL build
   contributes no range. Both faces install a range whatever the projected
   columns' types, so a value its column cannot receive raises an error only
-  when its row is read. Set coverage, which only the foreign probe offers,
-  needs its projection proof. Keys never go into a provider request.
+  when its row is read. Both faces require a lossless projection proof
+  before installing a sparse set. Only direct serial FDW semi joins
+  can also use aligned pairs for file coverage. Keys never go into a provider request.
 - **Parallel.** The leader publishes each slot's probe attribute, build node,
   build attribute, type and date interpretation in the probe's DSM. Workers
   verify agreement before participating. Disagreement disables narrowing.
@@ -621,7 +627,7 @@ same-type integer key. The host proves operator semantics and supplies keys
 from the build after its visibility rules, security barriers and applicable
 filters. Tap the build already required by the join where possible. If the
 host must materialize, replay or spill build rows for the exact join, charge
-that work to the candidate. The kernel tracks extrema and retains up to 64 non-NULL keys
+that work to the candidate. The kernel tracks extrema and retains up to 256 non-NULL keys
 across all batches and partitions. Seal the reduction after every expected
 partition reaches successful EOF, including empty partitions. A cancelled,
 failed or partial producer cannot seal a domain. Propagate demanded failures
@@ -1129,15 +1135,28 @@ target before expanding eligibility. See the
 ### Finite semi join keys
 
 These bounds are [dynamic and conditional](03c-managed-rls.md#static-and-dynamic-bounds).
-The eligible serial FDW path counts non-NULL observations before deduplication.
-Observation 65 switches to range coverage even if keys repeat. The exact
-join still runs. This limit is independent of the static IN literal limit.
+For serial FDW and plain managed probes, retain at most 256 non-NULL
+observations per eligible integer column. Check the actual open scan
+projection, including any widening. Keep ranges if a conversion could
+fail. Capture-bound cuts, staged state and protected reads remain
+ineligible for runtime join pruning. Extending it to a cut requires a
+separate proof of pin, overlay, locator, authorization and error parity.
+
+| Resource | Limit and rationale |
+| --- | --- |
+| Retained C values | 256 × 8 bytes per integer slot, at most eight slots per probe. Two keys use 4 KiB. The 16 KiB maximum excludes allocator overhead, Rust summaries, installed predicates and PostgreSQL hash state. |
+| Paired file checks | Borrow the same arrays. Limit a task window to the lesser of 128 tasks and 8,192 divided by pair count, rounded down. At 256 pairs this gives 32 tasks. Scoped lookahead consumes only the remaining tasks within that window. |
+| Larger builds | Observation 257 restores range coverage even for duplicates. The exact join still runs. No timing optimum is implied. |
+
+Superseded 2026-12-30. The previous 64-observation limit from #397
+used 512 bytes per slot and at most 4 KiB per probe. The new budget
+increases the observation count independently of the static list limit.
 
 Use an existing completed hash build. Do not execute a correlated inner
 query a second time or turn an arbitrary EXISTS into a literal IN list.
 The [join fixture](../../../src/test/lakehouse/fixtures/fdw-join-pruning-check.py)
 checks one build loop on a direct semi join, duplicate and NULL keys,
-and the transition from sparse coverage to ranges at 64/65 observations.
+and the transition from sparse coverage to ranges at 256/257 observations.
 A plan with a separate uniqueness step may forgo the hint.
 
 For a positive filter with strict equality on two keys, an exact
@@ -1148,25 +1167,64 @@ The fixture compares positive EXISTS and tuple IN with 999, 1,000 and
 1,001 distinct non-null pairs. This is a SQL equivalence check, with no
 change to runtime collection or permission to optimize NOT IN.
 
+A separate direct serial FDW control uses two crossed pairs followed
+by 997 distinct misses and two late matches. Use a bounded position
+interval so the planner selects a hash semi join. Require one build
+loop and two observed scalar keys per row. At 999, 1,000 and 1,001
+observations, the probe must still open file 02 under range fallback
+and return 0, 2 and 4 rows respectively. A future larger collector
+needs a new file expectation for the disjoint 999 case and must retain
+both matches on overflow.
+
 Use a [file-only check](06r-scan-predicates.md#composite-file-coverage) for direct serial FDW hash semi joins
 on two signed integer columns. Borrow the two existing observation arrays
 only after successful build EOF. If either key was NULL anywhere, even
 equal array lengths cannot establish row alignment. Decline pairing for
 that build. Require the exact projection proof, both complete arrays,
-a single eligible join and no rescan. Compare at most 64 observations
+a single eligible join and no rescan. Compare at most 256 observations
 per candidate file in the existing cancellation window. Keep files
-with incomplete or invalid bounds. Avoid new retained arrays, expanded
-Boolean trees and extra executions of the inner query. Leave parallel,
-managed and scalar pruning unchanged.
+with incomplete or invalid bounds. Avoid pair expansion into a Boolean tree and extra executions of
+the inner query. Keep paired pruning exclusive to direct serial FDW joins.
 
 A future tuple collector must use complete build rows, discard tuples
 with any NULL under strict equality, and bound work as well as retained
 bytes. Cap distinct tuples at the lesser of 1,000 and the remaining
 byte budget divided by accounted bytes per tuple. Two 64-bit values
-alone need 16,000 bytes at 1,000 pairs before any bookkeeping. That
-exceeds the current 4 KiB total. On overflow or incomplete input discard
-the exact set, retain only independently proved ranges or a full scan,
+alone need 16,000 bytes at 1,000 pairs before any bookkeeping. This
+exceeds the 4 KiB share of two slots. Do not borrow other slots
+without a grant covering all participating keys. On overflow or
+incomplete input discard the exact set, retain only independently
+proved ranges or a full scan,
 and recheck every match. Do not widen the live cap without cost evidence.
+
+#### Join observation cost control
+
+Run [join-observation-cost.py](../../../src/test/lakehouse/fixtures/join-observation-cost.py)
+from this revision with each fork installation first on PATH. The
+script owns a disposable cluster and loopback origin. It checks exact
+results with pruning off and on. Count only GETs and body bytes of
+probe Parquet files during the enabled SELECT. A separate EXPLAIN
+execution checks a single build and the observed keys.
+
+| Probe | Observations | #814 GETs / bytes | 16 KiB candidate GETs / bytes |
+| --- | --- | --- | --- |
+| Plain managed scalar | 64, 65, 256 | 18 / 13,363 | 12 / 8,665 |
+| FDW scalar | 64 | 12 / 8,665 | 12 / 8,665 |
+| FDW scalar | 65, 256 | 18 / 13,363 | 12 / 8,665 |
+| Both scalar paths | 257 | 18 / 13,363 | 18 / 13,363 |
+| FDW paired | 64 | 6 / 4,763 | 6 / 4,763 |
+| FDW paired | 65, 256 | 15 / 13,866 | 6 / 4,763 |
+| FDW paired | 257 | 15 / 13,866 | 15 / 13,866 |
+
+These local observations compare fork trees `6b9206d5f9a` and
+`fa6f65dab68`. The managed difference includes admitting safe sparse
+sets. The FDW controls isolate the larger observation limit. For this
+step count physical I/O cost alongside the retained-value and work
+ceilings above. Accept the larger fixed budget when the gap cases
+reduce probe traffic with unchanged answers and the overflow control
+keeps the baseline traffic. The synthetic cases meet that gate.
+No CPU, latency, peak memory or deployment claim follows. A larger
+collector still needs separate budget and cost qualification.
 
 ### Operator and data type admission
 
@@ -1266,6 +1324,11 @@ validator policy, Arrow leases and cache scope unchanged. A caller that
 requires retry equivalence must bind the exact predicate to its job.
 
 ## Superseded
+
+2026-12-30 · The serial observer previously retained 64 observations per
+column and managed probes only installed ranges. The 256-observation
+budget and managed projection proof apply to sparse sets. The earlier
+range rule for unsafe conversions stays in force.
 
 2026-12-22 · A managed probe proved, since 2026-12-21, that every projected
 column converts losslessly before it installed a range. Text, `DATE` and

@@ -29,10 +29,25 @@ retain an enabled and disabled control.
 | SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
 | SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
-| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Serial FDW pair checks through 64 observations, larger collector open |
-| SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Open |
+| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe locally tested, 1,000 pairs and managed-cut proof open |
+| SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
 
 ### Adapter checks
+
+- SP6. The 16 KiB candidate initially fetched file 02 at 65 observations
+  on the FDW and file 03 on a plain managed probe. On the fork and stock
+  19, both skip those files through 256 observations and reopen them at
+  257. The paired case keeps file 03 excluded by its second scalar range,
+  even on overflow. Files 02 and 04 distinguish paired coverage from
+  ranges. The fork cut controls retain all rows and install no join
+  bound before or after an overlay append. The older
+  controls below describe the preceding 64-observation implementation.
+
+- SP7. [Paired protected hints](03c-managed-rls.md#paired-protected-hints)
+  compares the same sorted mixed cut with hints off and on. The local
+  untimed run reduced requests and Parquet bytes in all 12 pairs.
+  The original single-group default and reuse checks retained 59,348
+  Parquet bytes per managed read. Timed qualification remains open.
 
 - SP2. The ordinary decoder previously returned the AND child when the
   same object also contained OR. The rejection test failed with
@@ -50,6 +65,12 @@ retain an enabled and disabled control.
   stock runs passed with and without preloading. Fork protected mixed
   overlay controls passed separately.
   Keep stock 17/18, protected stock support and evolved v3 integration separate.
+- SP3. The fork [protected v3 fixture](../../../src/test/lakehouse/fixtures/managed-rls-projection.py)
+  compares a parent and its deletion-vector child against forced-RLS heap
+  controls with hints off and on. Both retain duplicate 20s. Only the
+  parent returns 30. Payload and count reads cover both columns of every
+  group at each pin. Losing the policy-disjoint file raises `LD001`.
+  Removing the child vector raises `55000`. This qualifies fallback only.
 - SP4–SP5. The [physical evidence](03c-managed-rls.md#reading-predicate-evidence)
   isolates indexed pages, groups, Bloom reads above and below the cost threshold, projection, exact SQL and conversion
   failures. Keep regex, unsafe float comparisons and error-sensitive
@@ -72,8 +93,14 @@ retain an enabled and disabled control.
   Limit lookahead before the first disjoint pair. The stock and fork
   FDW controls at widths 1, 2 and 4 now read the matching file and issue
   no GET for the disjoint neighbor. Both on and off return two rows.
-  The 999/1,000/1,001 checks remain SQL equivalence only. Require measured
-  cost and a separately accounted memory budget before increasing the cap.
+  At 999/1,000/1,001 pairs the separate direct fixture initially planned
+  an inner join with a uniqueness step. The bounded position interval now
+  exercises a single hash semi join build on the fork and stock 19. Both
+  observed two scalar keys per row and opened file 02 in each case.
+  This verifies range fallback. The [join cost control](02d-embedded-published-reader.md#join-observation-cost-control)
+  records the 256-observation change against the 64-observation build.
+  Require new measured cost and separately accounted memory before
+  increasing the cap again.
 - SP7. Keep the recovery, reserved performance comparison, release tests
   and review gates open. Do not infer a deployment decision from local I/O.
 

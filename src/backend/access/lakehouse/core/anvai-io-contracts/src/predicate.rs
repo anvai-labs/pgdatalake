@@ -179,7 +179,9 @@ impl ScanPredicate {
     pub fn is_pruning_only(&self) -> bool {
         match self {
             Self::PruningOnly(_) | Self::IntegerIn { .. } => true,
-            Self::And(parts) => !parts.is_empty() && parts.iter().all(Self::is_pruning_only),
+            Self::And(parts) | Self::Or(parts) => {
+                !parts.is_empty() && parts.iter().all(Self::is_pruning_only)
+            }
             _ => false,
         }
     }
@@ -199,8 +201,11 @@ pub enum ComparisonOperator {
 /// Compatibility name for existing integer predicate consumers.
 pub use ComparisonOperator as IntegerComparison;
 
-/// Limit before deduplication, shared with the serial hash build observer.
+/// Limit before deduplication for one literal or serialized list.
 pub const INTEGER_SET_MAX: usize = 64;
+
+/// Maximum non-NULL observations retained per serial join key column.
+pub const JOIN_BUILD_MAX: usize = 256;
 
 /// Sorted, bounded membership. Decode through the same constructor as a
 /// trusted host so a replay cannot present unsorted keys to binary search.
@@ -282,7 +287,7 @@ pub fn integer_pairs_may_match(
     let [Some((a, b)), Some((c, d))] = bounds else {
         return true;
     };
-    if a > b || c > d || left.len() != right.len() || !(1..=INTEGER_SET_MAX).contains(&left.len()) {
+    if a > b || c > d || left.len() != right.len() || !(1..=JOIN_BUILD_MAX).contains(&left.len()) {
         return true;
     }
     left.iter()
@@ -311,12 +316,14 @@ impl IntegerBuildDomain {
 
     // Membership improves on the range only when a key is missing.
     // Compare distances without overflowing at either signed extreme.
-    fn sparse_keys(&self, span: u64) -> Option<IntegerSet> {
-        if span <= 1 || self.keys != self.retained.len() as u64 {
+    fn sparse_keys(&self, span: u64) -> Option<Vec<i64>> {
+        if span <= 1 || self.keys == 0 || self.keys != self.retained.len() as u64 {
             return None;
         }
-        let keys = IntegerSet::try_from(self.retained.clone()).ok()?;
-        (span >= keys.values().len() as u64).then_some(keys)
+        let mut keys = self.retained.clone();
+        keys.sort_unstable();
+        keys.dedup();
+        (span >= keys.len() as u64).then_some(keys)
     }
 
     #[must_use]
@@ -324,10 +331,20 @@ impl IntegerBuildDomain {
         use ScanPredicate::{And, Ge, IntegerIn, Le, PruningOnly};
         let (lo, hi) = self.bounds?;
         if let Some(keys) = self.sparse_keys(lo.abs_diff(hi)) {
-            return Some(IntegerIn {
+            // Keep the serialized list limit. Every chunk is sorted and
+            // unique, and a match in any chunk keeps the candidate.
+            let member = |values| IntegerIn {
                 field: name.to_owned(),
-                keys,
-            });
+                keys: IntegerSet(values),
+            };
+            if keys.len() <= INTEGER_SET_MAX {
+                return Some(member(keys));
+            }
+            return Some(ScanPredicate::Or(
+                keys.chunks(INTEGER_SET_MAX)
+                    .map(|chunk| member(chunk.to_vec()))
+                    .collect(),
+            ));
         }
         Some(PruningOnly(Box::new(And(vec![
             Ge {
@@ -348,7 +365,7 @@ impl IntegerBuildDomain {
             self.bounds
                 .map_or((key, key), |(lo, hi)| (lo.min(key), hi.max(key))),
         );
-        if self.keys < INTEGER_SET_MAX as u64 {
+        if self.keys < JOIN_BUILD_MAX as u64 {
             self.retained.push(key);
         }
         self.keys = self.keys.saturating_add(1);
@@ -666,9 +683,7 @@ pub fn bind_typed_pruning(schema: &Schema, hint: &str) -> Option<ScanPredicate> 
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        decimal_literal, timestamp_literal, DecimalLiteral, IntegerBuildDomain, INTEGER_SET_MAX,
-    };
+    use super::{decimal_literal, timestamp_literal, DecimalLiteral, IntegerBuildDomain};
     use serde_json::json;
 
     #[test]
@@ -706,7 +721,11 @@ mod tests {
         assert!(keeps(&[1, 3, 1], &[4, 2, 2], bounds));
         assert!(keeps(&[1, 3], &[4], bounds));
         assert!(keeps(&[], &[], bounds));
-        assert!(keeps(&[1; 65], &[4; 65], bounds));
+        assert!(keeps(&[1; 257], &[4; 257], bounds));
+        let mut right = [4; 256];
+        assert!(!keeps(&[1; 256], &right, bounds));
+        right[255] = 2;
+        assert!(keeps(&[1; 256], &right, bounds));
         assert!(!keeps(&[1; 64], &[4; 64], bounds));
         assert!(keeps(&[1], &[4], [None, bounds[1]]));
         assert!(keeps(&[1], &[4], [Some((2, 1)), bounds[1]]));
@@ -1051,15 +1070,12 @@ mod tests {
 
     /// A build may have any number of rows; the summary may not grow with it.
     #[test]
-    fn a_build_domain_keeps_no_more_keys_than_a_set_may_hold() {
+    fn a_build_domain_retains_at_most_256_keys() {
         let mut domain = IntegerBuildDomain::default();
         for (seen, key) in (1..).zip(0..1000) {
             domain.include(key);
             assert_eq!(domain.keys, seen);
-            assert_eq!(
-                domain.retained.len(),
-                INTEGER_SET_MAX.min(domain.keys as usize)
-            );
+            assert_eq!(domain.retained.len(), 256.min(domain.keys as usize));
         }
         assert_eq!(domain.bounds, Some((0, 999)));
     }

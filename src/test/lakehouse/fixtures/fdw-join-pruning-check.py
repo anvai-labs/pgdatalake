@@ -319,6 +319,15 @@ def build_tables(root: Path, db: str):
             pa.array(range(1, 70), type=pa.int32()),
         ], None)])
 
+    # Two crossed pairs, 997 distinct misses, then two matching pairs.
+    misses = list(range(-997, 0))
+    tables["dim_wide"] = (*tables["dim_pair"][:2], [
+        ("wide.parquet", [
+            pa.array([250, 450] + misses + [250, 450], type=pa.int32()),
+            pa.array([50, 2050] + misses + [2050, 50], type=pa.int64()),
+            pa.array(range(1, 1002), type=pa.int32()),
+        ], None)])
+
     tables["dim_cap"] = (
         [fid("k", pa.int32(), 1), fid("pos", pa.int32(), 2)],
         [{"id": 1, "name": "k", "required": False, "type": "int"},
@@ -445,6 +454,8 @@ def exercise(db, directory):
                 SERVER catalog OPTIONS (table '{db}.conversions_rg');
             CREATE FOREIGN TABLE dim_pair (k int, v bigint, pos int)
                 SERVER catalog OPTIONS (table '{db}.dim_pair');
+            CREATE FOREIGN TABLE dim_wide (k int, v bigint, pos int)
+                SERVER catalog OPTIONS (table '{db}.dim_wide');
             CREATE FOREIGN TABLE dim_cap (k int, pos int) SERVER catalog OPTIONS (table '{db}.dim_cap');
             CREATE FOREIGN TABLE dim_item (
                 i_item_sk bigint, i_item_sk_i4 int, i_cat int
@@ -635,11 +646,32 @@ def exercise(db, directory):
             assert scan_node(plan, "dim_cap")["Actual Loops"] == 1
             assert scan_node(plan, "fact").get("Iceberg observed join keys") == size
 
+        # Pin physical fallback for a direct build above the observation cap.
+        # At 999 the scalar ranges overlap file 2, but no pair matches yet.
+        for size, expected in [(64, "0"), (65, "0"), (256, "0"), (257, "0"),
+                               (999, "0"), (1000, "2"), (1001, "4")]:
+            q = ("SELECT count(*) FROM fact f WHERE EXISTS (SELECT 1 FROM dim_wide d "
+                 f"WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND d.pos BETWEEN 1 AND {size})")
+            assert sql(db, direct + off + q) == expected
+            calls.clear()
+            assert sql(db, direct + on + q) == expected
+            # File 3 lies outside the second scalar range even on overflow.
+            assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") not in calls
+            for part in ("02", "04"):
+                fetched = ("GET", f"/warehouse/{db}/fact/part-{part}.parquet") in calls
+                assert fetched == (size > 256), (size, part, fetched)
+            plan = json.loads(sql(db, direct + on + ex + q))[0]["Plan"]
+            assert any(n.get("Join Type") == "Semi" and n["Node Type"] == "Hash Join"
+                       for n in iter_plans(plan)), plan
+            build = scan_node(plan, "dim_wide")
+            assert build["Actual Loops"] == 1 and build["Actual Rows"] == size, build
+            assert scan_node(plan, "fact").get("Iceberg observed join keys") == 2 * size, plan
+
         # Matching pairs on rows 100 apart must both survive a semi join.
         for restriction, expected, expect_file in [
             ("d.pos <= 64", "0", False),  # both marginals match, no pair does
             ("d.pos BETWEEN 64 AND 65", "2", True),  # matching pair within budget
-            ("d.pos <= 65", "2", True),  # the last row exceeds the cap
+            ("d.pos <= 65", "2", True),  # the matching pair arrives after observation 64
             ("d.pos BETWEEN 66 AND 68", "2", True),  # equal key counts but misaligned NULLs
         ]:
             q = ("SELECT count(*) FROM fact f WHERE EXISTS (SELECT 1 FROM dim_pair d "

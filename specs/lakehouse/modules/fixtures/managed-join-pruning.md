@@ -64,9 +64,10 @@ The driver's logical reads from the object store fell with the files: 812 GETs o
 - **Range only.** The measured build used managed ranges. The
   implementation reviewed then proved that the open probe's projected columns
   convert losslessly before installing a range; that proof was removed on
-  2026-12-22. A file inside the range is read even
-  when it holds no key, as the fixture shows with three hundred single-key
-  files.
+  2026-12-22. The historical three-hundred-file control read files
+  inside the range that held no key. Since 2026-12-30 both eligible
+  probes skip 297 files in that control with a proved sparse set.
+  The timing above covers only the earlier implementation.
 - **Other scan paths.** A full-width serial read with neither an eligible
   pushed predicate nor, since 2026-12-25, a condition with a value fixed at the
   start uses the access method's sequential scan. Either can

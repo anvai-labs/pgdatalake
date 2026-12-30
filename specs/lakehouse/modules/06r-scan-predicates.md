@@ -99,6 +99,16 @@ filtered aggregates and count(column) need their own dependency checks.
 Static bounds come from literals. Dynamic bounds come from a completed
 build. Both require eligible types, safe operators and useful statistics.
 
+### Dynamic join budget
+
+[Finite semi join keys](02d-embedded-published-reader.md#finite-semi-join-keys)
+defines a 16 KiB retained-value ceiling per probe. Keep the same shared
+serial observer for FDW and plain managed scans. Use up to four OR
+branches for scalar membership, retaining the existing 64-value wire
+limit on each list. Preserve the 8,192 pair-visit bound between interrupt
+checks by shrinking the file window. Apply no dynamic join filter to a
+managed cut until the separate cut proof passes.
+
 ### Composite file coverage
 
 A positive two-column EXISTS needs evidence for the same build row.
@@ -117,7 +127,7 @@ complete pair. For example, independent lists keep this disjoint file.
                    | no -> existing scalar coverage
                   yes
                    v
-       two intact arrays <= 64 observations, no NULLs?
+       two intact arrays <= 256 observations, no NULLs?
                    | no -> existing scalar coverage
                   yes
                    v
@@ -152,7 +162,7 @@ columns and rows rejected by Arrow separately. A group skip cannot prove
 a page skip. Test missing metadata, missing objects, concurrent opens,
 revocation and rescans. Never log policy literals or identity values.
 
-For positive strict semi joins retain key pairs together. Exercise 64/65
+For positive strict semi joins retain key pairs together. Exercise 64/65 and 256/257
 non-NULL observations and 999/1000/1001 distinct tuples with duplicates,
 NULLs and independent-list false positives. A proposed 1,000-tuple ceiling
 also requires an accounted byte and work limit. On overflow discard the

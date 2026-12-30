@@ -34,7 +34,7 @@ def disposable():
 
 
 @contextmanager
-def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=None):
+def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=None, row_group_size=None):
     with disposable() as (db, role), ExitStack() as stack:
         location = f"s3://warehouse/{db}"
         table_uuid = uuid4()
@@ -52,7 +52,8 @@ def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=N
                 values = pa.array([v + offset for v in columns[0][3]], type=pa.int64())
                 batch = batch.set_column(0, arrays[0], values)
                 metrics[data.name] = evidence
-            pq.write_table(batch, data, store_schema=False)
+            options = {} if row_group_size is None else {"row_group_size": row_group_size}
+            pq.write_table(batch, data, store_schema=False, **options)
             paths.append(data)
         analyze.write_snapshot(root, location, table_uuid, fields, paths, rows.num_rows, metrics=metrics)
         md = json.loads((root / "metadata.json").read_text())
@@ -181,6 +182,17 @@ def projection_only():
 def inner_join_projection():
     with enrolled(foreign_peer=True) as (db, _, run, calls):
         run("SET max_parallel_workers_per_gather=0")
+        assert run("SHOW lakehouse.join_key_pruning") == ["on"]
+        run("SET enable_mergejoin=off")
+        run("SET enable_nestloop=off")
+
+        def check_cut(nodes):
+            for node in nodes:
+                assert not node.get("Iceberg completed join bound"), node
+                assert not node.get("Iceberg observed join keys"), node
+                assert not node.get("Iceberg files skipped by join"), node
+            return nodes
+
         self_join = "SELECT a.extra FROM managed a JOIN managed b ON a.id=b.id ORDER BY a.extra"
         mixed = self_join.replace("JOIN managed b", "JOIN published b")
         expected = ["11", "11", "12", "12", "13"]
@@ -193,7 +205,7 @@ def inner_join_projection():
             assert not calls
             assert {n["Alias"]: n.get("Lakehouse Cut Projection Candidate Columns") for n in planned} == widths
             assert run(query) == expected
-            assert {n["Alias"]: n["Lakehouse Cut Projected Columns Applied"] for n in scans(run, query)} == widths
+            assert {n["Alias"]: n["Lakehouse Cut Projected Columns Applied"] for n in check_cut(scans(run, query))} == widths
 
         run("SET plan_cache_mode=force_generic_plan")
         # A generic parameter can be absorbed into an equivalence class.
@@ -207,7 +219,7 @@ def inner_join_projection():
         assert run("EXECUTE mixed_cut") == expected
         sql(db, "INSERT INTO managed VALUES (1,NULL,14)")
         assert run("EXECUTE mixed_cut") == expected + ["14", "14"]
-        scan, = scans(run, "EXECUTE mixed_cut")
+        scan, = check_cut(scans(run, "EXECUTE mixed_cut"))
         assert scan["Lakehouse Cut Projection Candidate Columns"] == 2, scan
         assert scan["Lakehouse Cut Projected Columns Applied"] == 0, scan
         # The overlay row makes the scan full width: the candidate's names would be wrong.

@@ -596,7 +596,10 @@ changed for Rust hosts:
 
 The predicates are `ScanPredicate`, the signed integer conditions a host
 binds by field ID and the bounded summary of a join build, which keeps at
-most 64 keys. The JSON of `ScanPredicate` travels to parallel workers, so
+most 256 non-NULL observations per column. A complete sparse domain
+uses up to four alternatives of at most 64 keys each. See the
+[observation budget](02d-embedded-published-reader.md#finite-semi-join-keys).
+The JSON of `ScanPredicate` travels to parallel workers, so
 [tests](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/predicate.rs)
 fix it. `scan` no longer needs `published_reader` for its own predicate
 type. `ReadWindowGrowth` sits here and not in `anvai-io-plan`, because it

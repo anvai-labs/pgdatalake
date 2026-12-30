@@ -189,7 +189,7 @@ The history column describes the named check only.
 | Disjoint file with concurrent opens | Failure reproduced before fix | Pass | Six footers, one payload at both concurrency settings |
 | Throwing sibling in ordinary scan | Failure reproduced before fix | Pass | PostgreSQL still raises division by zero (22012) with hints on and off |
 | Invalid regex | Order unknown | Pass | PostgreSQL raises 2201B. No regex pushdown claimed |
-| FDW semi join | Plan fixture corrected | Pass | Sparse gap skipped at 64 observations and read at 65 |
+| FDW semi join | Plan fixture corrected | Pass | Historical 64/65 control. See [current 256/257 boundary](02d-embedded-published-reader.md#finite-semi-join-keys) |
 | Composite key ceiling | SQL feasibility only | Pass for equivalence | Runtime collection of 1,000 pairs remains unimplemented |
 | Protected page skipping | Added coverage | Pass | Indexed single group omitted middle payload. Unindexed control fetched it |
 
@@ -457,6 +457,47 @@ connection and require `42501` without origin access. Restore SELECT
 under the 1% policy and check both results and membership again on
 the same backend. Reject the whole run on failure. The reported peak
 ends before this control. CI exercises this mode without timing.
+
+### Paired protected hints
+
+Use `--hints` separately from `--reuse`. Keep the same rows, duplicates
+and staged overlay. Sort the published rows by policy key and verify
+ten groups of 1,000 rows with key ranges 0–9 through 90–99. Compare
+the same file and pin within the run. Sorting changes the file layout,
+so the older single-group receipt cannot serve as the off arm.
+
+```text
+forced-RLS heap control ── exact multiset and count
+                             │
+           same mixed cut ───┼── off   all groups and columns
+                             └── on    eligible groups and columns
+                                  │
+                  PostgreSQL rechecks policy in both arms
+```
+
+Run the silent heap control once per query and policy. Reload the hint
+setting outside measurement. Check it in a fresh restricted backend with
+row-group pruning on. After warm-up, alternate off/on, on/off, off/on.
+Report 24 managed observations and eight groups. Pair by policy, query
+and repetition before calculating `on_minus_off` for each metric.
+Negative values indicate a reduction. Keep increases in the report.
+Repeat the same-connection revocation and policy control with hints on.
+CI runs this comparison untimed. Apply the same reservation and cgroup
+rules to any measured comparison.
+
+| Visible | Query | Requests off → on | Parquet bytes off → on |
+| --- | --- | --- | --- |
+| 1% | extra | 36 → 8 | 59,396 → 8,668 |
+| 1% | count(*) | 36 → 7 | 59,396 → 3,268 |
+| 90% | extra | 36 → 24 | 59,396 → 53,328 |
+| 90% | count(*) | 36 → 15 | 59,396 → 4,637 |
+
+Local untimed observations matched across three pairs per case.
+Requests include catalog and metadata. Counts need the policy key
+even when they omit the payload. At 90% visibility most groups remain
+eligible, so payload reads save fewer bytes. The separate projection
+fixture checks chunk coverage. These totals alone cannot distinguish
+the effects of group pruning, projection and request coalescing.
 
 ## Resource observations
 
