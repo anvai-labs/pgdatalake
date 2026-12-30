@@ -876,6 +876,10 @@ to version support, 06l evidence, preferences or 08d gates.
 checks idle capacity before allocating slot indices. Host scheduling,
 06l evidence, preferences and 08d gates stay unchanged.
 
+**2026-12-30 · Finite stages.** [Rust stages](06h-lake-io-frame.md#f6-finite-work-in-a-rust-host-2026-12-21)
+reuse the first nonempty result buffer. Keep host scheduling,
+06l evidence, preferences and 08d gates unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

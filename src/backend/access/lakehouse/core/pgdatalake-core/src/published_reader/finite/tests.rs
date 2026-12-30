@@ -395,6 +395,22 @@ fn a_worker_drops_the_closure() {
 }
 
 #[test]
+fn gathering_reuses_the_first_nonempty_worker_buffer() {
+    let mut chunks = Vec::new();
+    append_chunks(&mut chunks, Vec::new());
+    let mut first = Vec::with_capacity(3);
+    first.push((1..2, 'b'));
+    let buffer = first.as_ptr();
+    append_chunks(&mut chunks, first);
+    assert_eq!(chunks.as_ptr(), buffer, "copied the first worker's chunks");
+
+    append_chunks(&mut chunks, Vec::new());
+    append_chunks(&mut chunks, vec![(0..1, 'a'), (2..3, 'c')]);
+    assert_eq!(chunks.as_ptr(), buffer, "lost the spare capacity");
+    assert_eq!(in_order(3, chunks), Some(vec!['a', 'b', 'c']));
+}
+
+#[test]
 fn only_exact_coverage_is_delivered() {
     let part = |ranges: &[(usize, usize)]| {
         let chunks = ranges.iter().map(|&(a, b)| (a..b, a)).collect();

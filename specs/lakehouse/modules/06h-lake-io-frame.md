@@ -1725,6 +1725,14 @@ processes and share work through the cursor in shared memory. A scan
 helper takes only files that the main backend thread has authorized
 ([06m](06m-scan-helpers.md)).
 
+**2026-12-30 · Gathering chunks.** Take the first nonempty
+worker's chunk vector and append later results into its spare
+capacity before growing it. Check the buffer address across empty
+completions and out-of-order ranges. This saves the first copy.
+The vector can retain spare slots and final output conversion can
+still allocate. Keep host byte bounds, failure handling and exact
+coverage checks.
+
 [Stage tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/finite/tests.rs)
 cover skew, empty input, errors, panics, cancellation, close, an abandoned
 stage and inexact coverage. An

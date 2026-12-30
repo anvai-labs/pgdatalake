@@ -291,6 +291,10 @@ tag input stay unchanged.
 reserves index space only after checking the full width.
 The host still supplies the workers.
 
+2026-12-30 UTC · [Finite Rust stages](modules/06h-lake-io-frame.md#f6-finite-work-in-a-rust-host-2026-12-21)
+gather chunks in the first nonempty worker buffer. Ordering and
+coverage checks still precede delivery.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
