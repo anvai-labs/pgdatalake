@@ -513,6 +513,12 @@ impl RangedReader {
         }
     }
 
+    // Speculation can acquire a length through HEAD. Its consumer must
+    // enforce the same manifest length gate as a serial open.
+    fn descriptor_scope(&self) -> bool {
+        self.read_budget.is_none() && self.io.declared_len() == Some(self.len)
+    }
+
     fn section<T>(
         &self,
         section: crate::cache::descriptors::Section,
@@ -521,10 +527,7 @@ impl RangedReader {
         validate: impl FnOnce(&crate::cache::descriptors::Physical) -> Option<T>,
     ) -> Option<T> {
         use crate::cache::descriptors::Lookup;
-        let lookup = if self.cache.retain_sections()
-            && self.read_budget.is_none()
-            && self.io.declared_len() == Some(self.len)
-        {
+        let lookup = if self.cache.retain_sections() && self.descriptor_scope() {
             self.cache
                 .lookup_descriptor(&self.io, &self.key, self.len, bytes, Some(section))
         } else {
@@ -3723,14 +3726,18 @@ impl ParquetRows {
     ) -> Result<ParsedFooter, StorageError> {
         use crate::cache::descriptors::Lookup;
 
-        crate::read_profile::observe_metadata(|work| {
-            work.opens += 1;
-            work.footer_bytes += footer.bytes.len() as u64;
-        });
-        let lookup =
+        let scoped = ranged.descriptor_scope() && footer.file_len == ranged.len;
+        let lookup = if scoped {
+            crate::read_profile::observe_metadata(|work| {
+                work.opens += 1;
+                work.footer_bytes += footer.bytes.len() as u64;
+            });
             ranged
                 .cache
-                .lookup_footer(&ranged.io, &ranged.key, footer.file_len, &footer.bytes);
+                .lookup_footer(&ranged.io, &ranged.key, footer.file_len, &footer.bytes)
+        } else {
+            Lookup::Parse
+        };
         let (metadata, pin) = match lookup {
             Lookup::Hit(pin) => {
                 let crate::cache::descriptors::Physical::Footer(metadata) = &pin.physical else {
@@ -3739,7 +3746,9 @@ impl ParquetRows {
                 (metadata.clone(), Some(pin))
             }
             lookup => {
-                crate::read_profile::observe_metadata(|work| work.parses += 1);
+                if scoped {
+                    crate::read_profile::observe_metadata(|work| work.parses += 1);
+                }
                 let mut reader = ParquetMetaDataReader::new();
                 reader
                     .try_parse_sized(&footer.bytes, footer.file_len)
@@ -3747,7 +3756,9 @@ impl ParquetRows {
                 let physical = reader
                     .finish()
                     .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
-                crate::read_profile::observe_metadata(|work| work.parsed += 1);
+                if scoped {
+                    crate::read_profile::observe_metadata(|work| work.parsed += 1);
+                }
                 let metadata = Arc::new(physical);
                 let pin = if let Lookup::Load(miss) = lookup {
                     ranged
@@ -14347,6 +14358,37 @@ mod pos_delete_applicability_tests {
         ));
         drop(fixture);
         assert_eq!(cache.metadata_stats().charged, 0);
+    }
+
+    #[test]
+    fn head_derived_lookahead_bypasses_descriptor_scope() {
+        let file = advance_failure_fixture(32);
+        let len = file.len() as u64;
+        let fixture = RangeFixture::new(file);
+        let cache = Box::leak(Box::new(BlockCache::new(256 * 1024)));
+        cache.set_metadata_mode(crate::cache::MetadataMode::Full);
+        let io = &fixture.io;
+        let bytes = io
+            .read(read_footer(
+                io,
+                "data",
+                None,
+                None,
+                FooterFetch::Cached(cache),
+                false,
+            ))
+            .unwrap()
+            .unwrap();
+        let ranged = RangedReader::new(io, cache, "data", len);
+        crate::read_profile::set_enabled(true);
+        let parsed = ParquetRows::parse_footer(&ranged, &bytes, None).unwrap();
+        assert!(
+            parsed.pin.is_none(),
+            "HEAD-derived bytes entered descriptor retention"
+        );
+        assert_eq!(cache.metadata_stats().entries, 0);
+        assert_eq!(crate::read_profile::metadata_work().opens, 0);
+        crate::read_profile::set_enabled(false);
     }
 
     #[test]

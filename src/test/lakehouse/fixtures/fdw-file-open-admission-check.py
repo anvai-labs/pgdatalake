@@ -350,6 +350,24 @@ def check(args, directory):
             GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
             GRANT USAGE ON SCHEMA lakehouse TO batch;
         """)
+        # A consumed speculative footer may have a HEAD-derived length.
+        # Only the manifest-length path qualifies, at either width.
+        for width in (1, 2):
+            observed = sql(f"""
+                CREATE FUNCTION pg_temp.reader_memory() RETURNS jsonb
+                    AS '{args.module}', 'pg_lakehouse_cache_memory_stats' LANGUAGE C;
+                SET max_parallel_workers_per_gather=0;
+                SET lakehouse.parquet_metadata_cache=full;
+                SET lakehouse.read_profile=on;
+                SET lakehouse.skip_file_head=off;
+                SET lakehouse.file_open_concurrency={width};
+                SET ROLE batch;
+                SELECT json_agg(score ORDER BY score) FROM events;
+                RESET ROLE;
+                SELECT pg_temp.reader_memory()->'parquet_metadata';
+            """).splitlines()
+            rows, work = map(json.loads, observed)
+            assert rows == expected and work["opens"] == work["admissions"] == 0, observed
         check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected, args.module)
         age_setting = "SELECT setting FROM pg_settings WHERE name='lakehouse.metadata_validation_ttl_sec';"
         assert sql(age_setting + "SET lakehouse.metadata_validation_ttl_sec='10min';" + age_setting +
