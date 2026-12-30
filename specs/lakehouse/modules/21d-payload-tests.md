@@ -188,6 +188,45 @@ liveness result and ordinary stores. It tests portions of R5 and R6.
 It cannot prove atomic stores on process death, IPC, backend identity,
 or admission before allocation in a live combined budget.
 
+### Host record controls
+
+C2e exercises [host admission](21c-range-payloads.md#admission-through-host-records)
+with the independent and linked arms. Keep C2d as a separate replay
+control. Check each allocation boundary in both Reader profiles.
+
+| Case | Required observation |
+|---|---|
+| [Table](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding/table.rs) | At 1,024 slots, book 991 retention grants, 32 ordinary execution grants and a drain. At one slot only a drain fits. An identical replay cannot create a second receipt. Changed size must fail |
+| [Three gaps](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/drain.rs) | With two islands and a copy, 9, 11 and 13 slots permit 0, 1 and 2 gap allocations before refusal. A fourteenth slot with extra physical pressure tests rollback after the logical grant. At 32 slots repeat with 19 copies. Require the original records and holes after failure |
+| Nine slots | Two scoped files take six logical records after comparison. The linked arm takes five physical records. Two copies fit, a third cannot take the drain record. Test exact byte fit, shrink debt and delayed settlement independently |
+| [RAM loss](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/hosted.rs) | Preflight both tables at exact fit and one byte short. Restart at zero budget with a prepared copy, a comparison and a delayed drain. Reject the old reply and both results. Retry settlement, then regrow and refill |
+
+### Receiver handoff
+
+The [receiver test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/peers.rs)
+keeps the C2d separate copy book on the sender and uses a private
+eight-record host table for synthetic backend generations.
+
+1. Offer three bytes for a four-byte output. Keep the sender funded
+   on refusal. Increase the target to eight. Take fresh credit for
+   the entire vector capacity before consuming the prepared response.
+2. Drop that output and interrupt release before commit. Reuse its PID
+   and key with a different start time. Require two funded generations.
+   Reattach and repeat the live request. A replay adds no record and
+   cannot fund a second output even without local request history.
+3. Restart the owner and reattach the receiver table at a new epoch
+   with four bytes of debt. Check wrong holder, stale epoch, exact
+   replay, changed size and refusal of new work. Confirm only the
+   earlier exit. Keep the paused caller's bytes and grant intact.
+4. Drop the vector before releasing its grant. The stale prepared
+   response can acquire new credit but must fail final validation.
+   Require both sides to return their credit and reattach empty.
+
+Record counts identify a fresh grant only under exclusive access.
+These traces use ordinary stores and unknown liveness. They leave
+authenticated IPC, atomic writes during process loss, simultaneous
+peers, allocator overhead and adapter parity open.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

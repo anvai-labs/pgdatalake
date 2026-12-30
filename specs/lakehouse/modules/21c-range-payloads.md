@@ -699,6 +699,50 @@ prove discovery or fencing of a real grant, or satisfy the remaining
 [owner and host gates](06o-portable-advice.md#order-of-work-and-stop-conditions).
 
 
+### Admission through host records
+
+C2e puts the [host table](#host-records-and-fixed-costs)
+on the allocation path inside the shared Reader test build. The host
+has already approved each synthetic scope. Authorization and equality
+remain separate checks. A successful reservation says nothing about
+access. A match across scopes buys no extra grant or record.
+
+```text
+ 1  check scope, binding and overlap
+                  |
+ 2  for each gap, reserve metadata and bytes in both views
+       logical scope --------+-------- physical backing
+                             |
+                    either refused? ---- yes --> unwind entire plan
+                             |
+ 3  allocate gap, repeat ----+--> reserve comparison allowance if eligible
+                                              |
+ 4  compare pinned inputs -> recheck grant and revision -> publish
+                                              |
+ 5  scoped hit -> fund parts and output in both views -> assemble
+                                              |
+ 6  receiver trace only -> fresh credit -> recheck -> hand off vector
+                                  |            |
+                              refused       stale
+                                  |            |
+                          keep sender     drop both
+```
+
+The [hosted owner](21d-payload-tests.md#host-record-controls) replaces
+each combined ledger with a private table. Reattach on every operation
+to check reconstruction. A restart advances the epoch in both views
+and clears the file directory. Keep unsettled IDs and debit the old
+buffers while copies or comparisons still hold them. A receipt dropped
+now settles under the current epoch. A message captured before restart
+retains its old epoch and cannot settle a record.
+
+The [receiver trace](21d-payload-tests.md#receiver-handoff) isolates
+step 6 with a separate sender budget. It moves one vector under
+overlapping credit. A receiver that allocates a second buffer must
+fund both allocations for the full overlap. These are two test
+configurations, with no live host connection or change to the
+adapter, wire protocol or sharing policy.
+
 ### Host records and fixed costs
 
 C2e repeats [combined admission](21e-cache-sizing.md#combined-admission-control)

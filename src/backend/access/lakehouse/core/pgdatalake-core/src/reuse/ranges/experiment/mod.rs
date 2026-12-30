@@ -8,6 +8,7 @@ mod hosted;
 mod identity;
 mod links;
 mod oracle;
+mod peers;
 mod recovery;
 mod traces;
 
