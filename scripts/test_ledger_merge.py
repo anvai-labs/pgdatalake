@@ -43,7 +43,7 @@ class LedgerMergeTest(unittest.TestCase):
         for name, content in edits.items():
             path = self.root / name
             path.parent.mkdir(exist_ok=True, parents=True)
-            path.write_text(content)
+            path.write_bytes(content if isinstance(content, bytes) else content.encode())
             blob = self.git("hash-object", "-w", name)
             self.git("update-index", "--add", "--cacheinfo", mode, blob, name)
         parents = ["-p", parent] if parent else []
@@ -81,6 +81,15 @@ class LedgerMergeTest(unittest.TestCase):
         for path in [PROGRESS, "code.rs"]:
             wrong = self.commit(self.head, {path: "wrong"})
             self.check(False, target, ci=self.merge(self.base, self.git("rev-parse", wrong + "^{tree}")))
+
+    def test_binary_bytes_after_the_text_prefix(self):
+        # Git can classify both versions as text after sampling only the prefix.
+        for path in (PROGRESS, ADVICE):
+            for suffix in (b"\x00", b"\xff"):
+                with self.subTest(path=path, suffix=suffix):
+                    text = BODY + "text" * 4096
+                    content = text.encode() + suffix
+                    self.check(False, self.commit(self.base, {path: content}))
 
     def test_conflict_or_changed_mode(self):
         self.check(False, self.commit(self.base, {ADVICE: "other\n" + BODY}))

@@ -393,7 +393,9 @@ head, let GitHub decide whether two ledger edits conflict. The only
 eligible paths are `specs/lakehouse/PROGRESS.md` and
 `specs/lakehouse/modules/06o-portable-advice.md`. If GitHub reports
 `MERGEABLE`, allow different before and after blob IDs on these paths
-for ordinary text edits. Keep the full comparison everywhere else,
+for ordinary text edits. Require UTF-8 without NUL throughout each
+eligible file, including beyond Git's binary detection sample.
+Keep the full comparison everywhere else,
 including other specs. Keep the same path set and modes. Additions,
 deletions, renames and mode changes get no exception.
 
@@ -460,7 +462,14 @@ if test "$pr_delta" != "$tested_delta" ||
         for tree in "$tested_base" "$head" "$ci_target" "$ci_merge" \
                     "$tip" "$candidate"; do
             entry=$(git ls-tree "$tree" -- "$path")
-            [[ $entry == '100644 blob '* ]] || ordinary=no
+            if [[ $entry != '100644 blob '* ]] ||
+               ! git cat-file blob "$tree:$path" | python3 -c '
+import sys
+text = sys.stdin.buffer.read().decode("utf-8")
+sys.exit(int(chr(0) in text))
+'; then
+                ordinary=no
+            fi
         done
         for pair in "$tested_base $head" "$ci_target $ci_merge" \
                     "$tip $candidate"; do
