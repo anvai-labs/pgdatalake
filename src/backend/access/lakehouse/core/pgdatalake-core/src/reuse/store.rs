@@ -16,6 +16,9 @@
 //! kept: only the digest.
 
 use crate::cache::recency::RecencyMap;
+use crate::memory::front::{Credit, ReleaseOnDrop};
+
+mod fill;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -129,8 +132,8 @@ impl EntryKey {
 pub(crate) struct Funded(Arc<FundedPayload>);
 
 struct FundedPayload {
-    data: Arc<[u8]>,
-    budget: Option<crate::memory::front::ReleaseOnDrop>,
+    data: Box<[u8]>,
+    budget: Option<ReleaseOnDrop>,
 }
 
 impl std::fmt::Debug for Funded {
@@ -143,15 +146,23 @@ impl std::fmt::Debug for Funded {
 }
 
 impl Funded {
-    pub(crate) fn new(data: Arc<[u8]>, budget: Option<u64>) -> Self {
-        Self(Arc::new(FundedPayload {
-            data,
-            budget: budget.map(crate::memory::front::ReleaseOnDrop::new),
-        }))
+    /// The caller still owns the read result. Only copy for retention
+    /// after the owner agrees, with no cache lock held. Cloning Funded
+    /// shares the one allocation owner and its release receipt.
+    pub(crate) fn copy(bytes: &[u8], acquire: impl FnOnce(u64) -> Credit) -> Option<Self> {
+        let budget = match acquire(bytes.len() as u64) {
+            Credit::Granted(id) => Some(ReleaseOnDrop::new(id)),
+            Credit::Unbudgeted => None,
+            Credit::Refused => return None,
+        };
+        Some(Self(Arc::new(FundedPayload {
+            data: Box::from(bytes),
+            budget,
+        })))
     }
 
     /// Holders of this payload, the store's own included.
-    fn holders(&self) -> usize {
+    pub(super) fn holders(&self) -> usize {
         Arc::strong_count(&self.0)
     }
 }
@@ -179,6 +190,8 @@ pub(crate) const UNQUALIFIED_MEMORY: usize = 1024;
 #[derive(Debug, Default)]
 struct Inner {
     map: RecencyMap<EntryKey, Entry>,
+    /// One optional publisher per active principal and object.
+    pending: HashSet<Arc<EntryKey>>,
     used: u64,
     max_bytes: u64,
     /// Objects whose probe the provider could not answer as a validator
@@ -191,6 +204,19 @@ struct Inner {
     evicted: u64,
     released: u64,
     rejected: u64,
+}
+
+impl Inner {
+    fn remove(&mut self, key: &EntryKey) -> bool {
+        self.pending.remove(key);
+        let Some(entry) = self.map.remove(key) else {
+            return false;
+        };
+        let cost = entry.bytes.len() as u64;
+        self.used -= cost;
+        self.released += cost;
+        true
+    }
 }
 
 /// What the store holds for an object.
@@ -243,6 +269,9 @@ impl Store {
     pub(crate) fn set_max_bytes(&self, max_bytes: u64) {
         let mut inner = self.lock();
         inner.max_bytes = max_bytes;
+        if max_bytes == 0 {
+            inner.pending.clear();
+        }
         while inner.used > max_bytes {
             if !evict_longest_unused(&mut inner) {
                 break;
@@ -276,72 +305,18 @@ impl Store {
         found
     }
 
-    /// Keep `bytes` as `key`'s content, served with the strong `ETag`
-    /// `e_tag`, replacing what was held. An object the provider showed
-    /// unqualified is never filled, nor one past the cap.
-    pub(crate) fn insert(
-        &self,
-        authority: &Authority,
-        key: &str,
-        bytes: Arc<[u8]>,
-        e_tag: Arc<str>,
-        proof: Proof,
-    ) {
-        use crate::memory::front::Credit;
-        let entry_key = EntryKey::new(authority, key);
-        let cost = bytes.len() as u64;
-        if cost == 0 || cost > self.lock().max_bytes {
-            if cost > 0 {
-                self.lock().rejected += cost;
-            }
-            return;
-        }
-        // Credit before the allocation, asked outside the lock: the owner's
-        // answer is a socket round trip.
-        let credit = crate::memory::front::acquire(cost);
+    /// Retire the object we actually checked. Another read may have
+    /// published a different generation while the probe was in flight.
+    pub(crate) fn retire_changed(&self, authority: &Authority, key: &str, checked: &Funded) {
+        let key = EntryKey::new(authority, key);
         let mut inner = self.lock();
-        // A resize may race the credit request.
-        if cost > inner.max_bytes || inner.unqualified.contains(&entry_key) {
-            if cost > inner.max_bytes {
-                inner.rejected += cost;
-            }
-            drop(inner);
-            if let Credit::Granted(reservation) = credit {
-                crate::memory::front::release(reservation);
-            }
-            return;
+        if inner
+            .map
+            .peek(&key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.bytes.0, &checked.0))
+        {
+            inner.remove(&key);
         }
-        if let Some(old) = inner.map.remove(&entry_key) {
-            inner.used -= old.bytes.len() as u64;
-            inner.released += old.bytes.len() as u64;
-            // The old payload's credit stays with it until its last reader
-            // lets go.
-            drop(old);
-        }
-        // A refusal keeps the fresh object out of the store; the stale
-        // entry is gone either way.
-        let budget = match credit {
-            Credit::Granted(reservation) => Some(reservation),
-            Credit::Refused => {
-                inner.rejected += cost;
-                return;
-            }
-            Credit::Unbudgeted => None,
-        };
-        while cost > inner.max_bytes - inner.used {
-            if !evict_longest_unused(&mut inner) {
-                break;
-            }
-        }
-        inner.map.insert(
-            Arc::new(entry_key),
-            Entry {
-                bytes: Funded::new(bytes, budget),
-                e_tag,
-                proof,
-            },
-        );
-        inner.used += cost;
     }
 
     /// The provider showed the bytes held under `e_tag` current. An entry
@@ -358,15 +333,7 @@ impl Store {
     /// Drop what is held for `key`, if anything. Returns whether there was
     /// an entry.
     pub(crate) fn discard(&self, authority: &Authority, key: &str) -> bool {
-        let mut inner = self.lock();
-        match inner.map.remove(&EntryKey::new(authority, key)) {
-            Some(entry) => {
-                inner.used -= entry.bytes.len() as u64;
-                inner.released += entry.bytes.len() as u64;
-                true
-            }
-            None => false,
-        }
+        self.lock().remove(&EntryKey::new(authority, key))
     }
 
     /// Tracked memory of the store (memory plan M0). `served` counts candidate
@@ -424,11 +391,7 @@ impl Store {
                 }
             }
         }
-        if let Some(entry) = inner.map.remove(&entry_key) {
-            let bytes = entry.bytes.len() as u64;
-            inner.used -= bytes;
-            inner.released += bytes;
-        }
+        inner.remove(&entry_key);
     }
 
     /// (entries, payload bytes held).
@@ -615,3 +578,6 @@ pub(crate) fn end_copied_capture() -> u64 {
             .expect("end_copied_capture without a begin_copied_capture")
     })
 }
+
+#[cfg(test)]
+mod retention_tests;

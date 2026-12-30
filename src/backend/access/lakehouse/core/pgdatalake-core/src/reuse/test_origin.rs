@@ -76,6 +76,8 @@ pub(crate) enum Answer {
     Natural,
     /// Hold this response while the server accepts independent requests.
     Hold(std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>),
+    /// Pause a specific error response while a second load starts.
+    HoldStatus(u16, std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>),
     /// `Hold`, but for up to this time instead of ten seconds.
     HoldFor(
         std::time::Duration,
@@ -205,7 +207,7 @@ impl Origin {
                     .get_mut(&path)
                     .and_then(VecDeque::pop_front);
                 let hold = match &answer {
-                    Some(Answer::Hold(sender)) => {
+                    Some(Answer::Hold(sender) | Answer::HoldStatus(_, sender)) => {
                         Some((std::time::Duration::from_secs(10), sender.clone()))
                     }
                     Some(Answer::HoldFor(time, sender)) => Some((*time, sender.clone())),
@@ -535,7 +537,9 @@ fn serve_object(
             Answer::Natural | Answer::Hold(_) | Answer::HoldFor(..) | Answer::Additional(..) => {
                 ranged(object, byte_range, Some(e_tag))
             }
-            Answer::Status(status) => (status, Vec::new(), None, Some(e_tag)),
+            Answer::Status(status) | Answer::HoldStatus(status, _) => {
+                (status, Vec::new(), None, Some(e_tag))
+            }
             Answer::FullBody => (200, object.to_vec(), None, Some(e_tag)),
             Answer::Tag(None) => ranged(object, byte_range, None),
             Answer::Tag(Some(tag)) => ranged(object, byte_range, Some(tag.to_string())),

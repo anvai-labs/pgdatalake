@@ -572,8 +572,8 @@ fn a_reader_holding_the_payload_keeps_its_credit_until_the_last_drop() {
     store.insert(
         &authority,
         "object",
-        std::sync::Arc::from(b"0123456789".as_slice()),
-        std::sync::Arc::from("\"12345678901234567890123456789012\""),
+        b"0123456789",
+        "\"12345678901234567890123456789012\"",
         crate::reuse::metadata_age::asking(),
     );
     assert_eq!(server.memory()["records"], 1);
@@ -1313,4 +1313,101 @@ fn a_lost_prefix_grant_is_released_before_another_reservation() {
     assert_eq!(server.memory()["records"], 1);
     assert_eq!(client.release(next.id), Some(ReleaseOutcome::Released));
     assert_eq!(server.memory()["records"], 0);
+}
+
+/// 21e lifetime experiment. Compare two real indexes and the real owner
+/// with independent copies (shipping) and an explicit test-only link.
+/// Synthetic admission here does not qualify a new serving path.
+#[test]
+fn local_metadata_receipts_follow_the_last_holder_in_every_order() {
+    use crate::cache::BlockCache;
+    use crate::memory::front;
+    use crate::reuse::store::{Held, Store};
+    use crate::storage::{S3Options, StorageIo};
+
+    #[derive(Clone, Copy)]
+    enum Release {
+        Validator,
+        Handle,
+        Pin,
+    }
+    use Release::{Handle, Pin, Validator};
+
+    let table = Table::new();
+    let server = Server::start(1, 100 * MIB, 25 * MIB, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    front::set_enabled(true);
+    let options = S3Options {
+        endpoint: Some("http://fixture.invalid".into()),
+        region: None,
+        access_key_id: None,
+        secret_access_key: None,
+        path_style: true,
+    };
+    let io = StorageIo::test_handle(Box::new(object_store::memory::InMemory::new()), "admitted")
+        .test_with_authority("bucket", &options);
+    let auth = io.reuse_authority().unwrap();
+    for linked in [false, true] {
+        for order in [
+            [Validator, Handle, Pin],
+            [Validator, Pin, Handle],
+            [Handle, Validator, Pin],
+            [Handle, Pin, Validator],
+            [Pin, Validator, Handle],
+            [Pin, Handle, Validator],
+        ] {
+            let store = Store::new(4);
+            let cache = BlockCache::new(4);
+            store.insert(
+                auth,
+                "k",
+                b"body",
+                "v1",
+                crate::reuse::metadata_age::asking(),
+            );
+            let Held::Stored { bytes, .. } = store.held(auth, "k") else {
+                panic!("no candidate")
+            };
+            if linked {
+                cache.test_link_whole(&io, "k", bytes.clone());
+            } else {
+                cache.keep_bytes(&io, "k", &bytes, true);
+            }
+            let mut pin = Some(bytes);
+            let mut validator = true;
+            let mut handle = true;
+            let check = |validator: bool, handle: bool, pinned: bool| {
+                front::flush_all();
+                let shared = validator || pinned;
+                let records = u64::from(shared) + u64::from(handle && (!linked || !shared));
+                let memory = server.memory();
+                assert_eq!(memory["records"], records);
+                assert_eq!(memory["retention_bytes"], records * 4);
+                assert_eq!(store.memory_stats().charged, u64::from(validator) * 4);
+                assert_eq!(cache.memory_stats().charged, u64::from(handle) * 4);
+                assert_eq!(
+                    cache.held_bytes(&io, "k").as_deref(),
+                    handle.then_some(b"body".as_slice())
+                );
+            };
+            check(true, true, true);
+            for release in order {
+                match release {
+                    Validator => {
+                        assert!(store.discard(auth, "k"));
+                        validator = false;
+                    }
+                    Handle => {
+                        cache.set_max_bytes(0);
+                        handle = false;
+                    }
+                    Pin => {
+                        assert_eq!(&*pin.take().unwrap(), b"body");
+                    }
+                }
+                check(validator, handle, pin.is_some());
+            }
+        }
+    }
+    super::set_owner(None);
 }
