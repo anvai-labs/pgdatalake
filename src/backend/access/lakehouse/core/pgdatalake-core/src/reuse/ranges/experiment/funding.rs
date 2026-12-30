@@ -1,11 +1,12 @@
 //! Test-only owner receipts for logical, physical and execution budgets.
+mod table;
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
 use crate::memory::admission::{
-    AdmissionError, AdmissionLedger, Class, Holder, Limits, ReservationId,
+    AdmissionError, AdmissionLedger, Class, Debt, Holder, Limits, ReservationId, Usage,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -22,8 +23,18 @@ struct Grant {
     settlement: Settlement,
 }
 
+enum Ledger {
+    Local(AdmissionLedger),
+    Hosted(table::Table),
+}
+
+enum Request {
+    Ordinary(Class),
+    Drain,
+}
+
 struct State {
-    ledger: AdmissionLedger,
+    ledger: Ledger,
     epoch: u64,
     limits: Limits,
     slots: NonZeroUsize,
@@ -35,6 +46,13 @@ struct State {
 }
 
 impl State {
+    fn stats(&mut self) -> (usize, Usage, Debt) {
+        match &mut self.ledger {
+            Ledger::Local(book) => (book.records(), book.usage(), book.debt()),
+            Ledger::Hosted(table) => table.stats(),
+        }
+    }
+
     fn pending_ids(&self) -> impl Iterator<Item = ReservationId> + '_ {
         self.grants
             .iter()
@@ -42,7 +60,10 @@ impl State {
     }
 
     fn acknowledge(&mut self, epoch: u64, id: ReservationId) -> Result<bool, AdmissionError> {
-        let settled = self.ledger.acknowledge_release(epoch, Holder::Owner, id)?;
+        let settled = match &mut self.ledger {
+            Ledger::Local(book) => book.acknowledge_release(epoch, Holder::Owner, id)?,
+            Ledger::Hosted(table) => table.release(epoch, id)?,
+        };
         if settled {
             assert!(self.grants.remove(&id).unwrap().settlement == Settlement::Pending);
         }
@@ -97,13 +118,19 @@ impl Release {
 impl Book {
     pub fn new(total: u64, execution_reserve: u64, slots: usize) -> Self {
         let limits = Limits::new(total, execution_reserve).unwrap();
-        let epoch = 1;
         let slots = NonZeroUsize::new(slots).unwrap();
-        let ledger = AdmissionLedger::new(epoch, limits, slots);
+        Self::with_ledger(
+            Ledger::Local(AdmissionLedger::new(1, limits, slots)),
+            limits,
+            slots,
+        )
+    }
+
+    fn with_ledger(ledger: Ledger, limits: Limits, slots: NonZeroUsize) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 ledger,
-                epoch,
+                epoch: 1,
                 limits,
                 slots,
                 delay: false,
@@ -115,8 +142,24 @@ impl Book {
     }
 
     pub(super) fn pair(total: u64, slots: usize) -> (Self, Self) {
-        let logical = Self::new(total, 0, slots);
-        let mut physical = Self::new(total, 0, slots);
+        Self::link(Self::new(total, 0, slots), Self::new(total, 0, slots))
+    }
+
+    pub(super) fn hosted_bytes(slots: usize) -> Option<usize> {
+        table::storage_bytes(slots)?.checked_mul(2)
+    }
+
+    pub(super) fn hosted_pair(total: u64, slots: usize) -> Option<(Self, Self)> {
+        let slots = NonZeroUsize::new(slots)?;
+        let limits = Limits::new(total, 0)?;
+        let make = || {
+            let table = table::Table::new(1, limits, slots)?;
+            Some(Self::with_ledger(Ledger::Hosted(table), limits, slots))
+        };
+        Some(Self::link(make()?, make()?))
+    }
+
+    fn link(logical: Self, mut physical: Self) -> (Self, Self) {
         physical.logical = Some(Arc::clone(&logical.state));
         (logical, physical)
     }
@@ -135,12 +178,25 @@ impl Book {
     }
 
     fn grant(&self, class: Class, bytes: u64) -> Option<Receipt> {
+        self.request(Request::Ordinary(class), bytes)
+    }
+
+    pub(super) fn drain(&self, bytes: u64) -> Option<Receipt> {
+        self.request(Request::Drain, bytes)
+    }
+
+    fn request(&self, request: Request, bytes: u64) -> Option<Receipt> {
+        let size = NonZeroU64::new(bytes)?;
         let mut state = self.state.lock().unwrap();
         let epoch = state.epoch;
-        let id = state
-            .ledger
-            .reserve(epoch, Holder::Owner, class, NonZeroU64::new(bytes)?)
-            .ok()?;
+        let id = match (&mut state.ledger, request) {
+            (Ledger::Local(book), Request::Ordinary(class)) => {
+                book.reserve(epoch, Holder::Owner, class, size).ok()?
+            }
+            (Ledger::Local(_), Request::Drain) => return None,
+            (Ledger::Hosted(table), Request::Ordinary(class)) => table.reserve(class, size)?,
+            (Ledger::Hosted(table), Request::Drain) => table.drain(size)?,
+        };
         let grant = Grant {
             bytes,
             settlement: Settlement::Live,
@@ -156,7 +212,10 @@ impl Book {
         let limits = Limits::new(total, execution_reserve).unwrap();
         let mut state = self.state.lock().unwrap();
         let epoch = state.epoch;
-        state.ledger.set_limits(epoch, limits).unwrap();
+        match &mut state.ledger {
+            Ledger::Local(book) => book.set_limits(epoch, limits).unwrap(),
+            Ledger::Hosted(table) => table.resize(limits),
+        }
         state.limits = limits;
     }
 
@@ -213,11 +272,22 @@ impl Book {
         pending.len()
     }
 
+    // RAM loss advances the host epoch without resetting the table, IDs,
+    // or outstanding debits. The local control lacks a persistent table.
+    pub(super) fn reattach(&self) {
+        let mut state = self.state.lock().unwrap();
+        let epoch = state.epoch.checked_add(1).unwrap();
+        if let Ledger::Hosted(table) = &mut state.ledger {
+            assert!(table.advance(epoch));
+            state.epoch = epoch;
+        }
+    }
+
     // A fresh ledger restarts its IDs. This is a drained replacement,
     // distinct from recovery of a book with outstanding reservations.
     pub(super) fn replace_epoch(&self) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.ledger.records() != 0
+        if state.stats().0 != 0
             || self.logical.as_ref().is_some_and(|partner| {
                 partner
                     .lock()
@@ -232,17 +302,24 @@ impl Book {
         let Some(epoch) = state.epoch.checked_add(1) else {
             return false;
         };
-        state.ledger = AdmissionLedger::new(epoch, state.limits, state.slots);
+        match &mut state.ledger {
+            Ledger::Local(_) => {
+                state.ledger =
+                    Ledger::Local(AdmissionLedger::new(epoch, state.limits, state.slots));
+            }
+            Ledger::Hosted(table) => assert!(table.advance(epoch)),
+        }
         state.epoch = epoch;
         true
     }
 
     pub(super) fn snapshot(&self) -> Vec<(ReservationId, u64)> {
-        let state = self.state.lock().unwrap();
-        assert_eq!(state.grants.len(), state.ledger.records());
+        let mut state = self.state.lock().unwrap();
+        let (records, usage, _) = state.stats();
+        assert_eq!(state.grants.len(), records);
         assert_eq!(
             state.grants.values().map(|g| g.bytes).sum::<u64>(),
-            state.ledger.usage().total()
+            usage.total()
         );
         state.grants.iter().map(|(&id, g)| (id, g.bytes)).collect()
     }
@@ -310,7 +387,7 @@ fn reserve_change_blocks_both_classes_until_debt_clears() {
     drop(extra);
     book.resize(8 * GIB, 4 * GIB);
     assert_eq!(book.receipts(), [GIB, GIB, 4 * GIB]);
-    assert_eq!(book.state.lock().unwrap().ledger.debt().retention, GIB);
+    assert_eq!(book.state.lock().unwrap().stats().2.retention, GIB);
     assert!(book.reserve(1).is_none());
     assert!(book.grant(Class::Execution, 1).is_none());
     drop(other);

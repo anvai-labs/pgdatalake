@@ -699,6 +699,89 @@ prove discovery or fencing of a real grant, or satisfy the remaining
 [owner and host gates](06o-portable-advice.md#order-of-work-and-stop-conditions).
 
 
+### Admission through host records
+
+C2e puts the [host table](#host-records-and-fixed-costs)
+on the allocation path inside the shared Reader test build. The host
+has already approved each synthetic scope. Authorization and equality
+remain separate checks. A successful reservation says nothing about
+access. A match across scopes buys no extra grant or record.
+
+```text
+ 1  check scope, binding and overlap
+                  |
+ 2  for each gap, reserve metadata and bytes in both views
+       logical scope --------+-------- physical backing
+                             |
+                    either refused? ---- yes --> unwind entire plan
+                             |
+ 3  allocate gap, repeat ----+--> reserve comparison allowance if eligible
+                                              |
+ 4  compare pinned inputs -> recheck grant and revision -> publish
+                                              |
+ 5  scoped hit -> fund parts and output in both views -> assemble
+                                              |
+ 6  receiver trace only -> fresh credit -> recheck -> hand off vector
+                                  |            |
+                              refused       stale
+                                  |            |
+                          keep sender     drop both
+```
+
+The [hosted owner](21d-payload-tests.md#host-record-controls) replaces
+each combined ledger with a private table. Reattach on every operation
+to check reconstruction. A restart advances the epoch in both views
+and clears the file directory. Keep unsettled IDs and debit the old
+buffers while copies or comparisons still hold them. A receipt dropped
+now settles under the current epoch. A message captured before restart
+retains its old epoch and cannot settle a record.
+
+The [receiver trace](21d-payload-tests.md#receiver-handoff) isolates
+step 6 with a separate sender budget. It moves one vector under
+overlapping credit. A receiver that allocates a second buffer must
+fund both allocations for the full overlap. These are two test
+configurations, with no live host connection or change to the
+adapter, wire protocol or sharing policy.
+
+### Host records and fixed costs
+
+C2e repeats [combined admission](21e-cache-sizing.md#combined-admission-control)
+through [two private host tables](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding/table.rs).
+Both tables consume fixed storage in this test process even though
+they check the same demand. For S records per view, add
+`2 * (table_bytes(S) + align_of(AtomicU64) - 1)` to the fixture
+control floor. Check the sum before allocating. Refuse excess vector
+capacity. Bound S to 1 through 1,024 in the fixture. Keep the extra
+logical table out of production estimates unless that design actually
+uses one. Charge any live quota index by its own measured capacity.
+
+Count **all occupied records** before each new grant, including held
+releases and execution. The host applies these limits in each view.
+
+```text
+   S = 1,024 with one-byte grants and sufficient byte headroom
+   0                    991                    1,023  1,024
+   |---------------------|-----------------------|------|
+   retention can grow    execution can still grow   drain
+   ordinary execution can use any of the first 1,023
+```
+
+For S slots, ordinary execution stops at S - 1. Retention stops
+`min(S - 1, clamp(floor(S / 16), 1, 32))` records earlier.
+A drain may enter earlier and then counts against ordinary requests.
+It still needs execution bytes and a fresh grant. Raising T cannot
+restore an occupied record. At 25% reserve, T = 5,471 supports
+4,104 retained bytes plus 1,367 execution bytes. A linked arm that
+holds only 4,100 physically must refuse a 1,368-byte drain too.
+
+Keep the percentage proportional to T. Keep record counts, table
+bytes and the fixed control floor independent of a byte resize.
+For sizing, observe peak concurrent records by class alongside
+bytes and debt. Include the transient comparison record, cancelled
+copies awaiting settlement and the receiver's overlap at handoff.
+The test rebuilds indexes on attach and omits their allocation cost.
+It establishes neither a memory high-water mark nor a latency bound.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition

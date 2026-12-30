@@ -5,9 +5,9 @@ use crate::memory::admission::{AdmissionError, Class, Holder, Limits};
 use crate::memory::host::{table_bytes, Host, HostError, Interrupt, Liveness};
 use std::num::{NonZeroU64, NonZeroUsize};
 
-const SLOTS: usize = 8;
+pub(super) const SLOTS: usize = 8;
 
-fn attach(table: &mut [u8], epoch: u64, limits: Limits) -> Host<'_> {
+pub(super) fn attach(table: &mut [u8], epoch: u64, limits: Limits) -> Host<'_> {
     Host::attach_with(
         table,
         epoch,

@@ -18,6 +18,13 @@ fragmented copies and retries delayed releases. The
 uses one process. Live aggregate admission, crash recovery and
 adapter qualification remain open.
 
+**C2e · 2026-12-30.** The [Reader test owner](modules/21c-range-payloads.md#admission-through-host-records)
+now reserves through paired host tables before allocating gap bytes
+or copy vectors. A separate [receiver trace](modules/21d-payload-tests.md#receiver-handoff)
+rejects duplicate handoff after reattachment and keeps a paused
+generation funded on PID reuse. These controls leave serving and
+operator settings unchanged. Aggregate costs and live IPC remain open.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)

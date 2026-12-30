@@ -35,6 +35,12 @@ pub(super) struct CopyPin {
 
 pub(super) struct Prepared(CopyPin);
 
+impl Prepared {
+    pub(super) fn capacity(&self) -> usize {
+        self.0.output.capacity()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Allocation {
     Parts,
