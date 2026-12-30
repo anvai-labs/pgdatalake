@@ -1503,8 +1503,8 @@ This last rule ends checks early where it can. It is no guarantee; **the age is
 the only bound to rely on**. Nothing is told of a manifest or a delete file,
 or by a scan that does not read through the instance cache, for example: with
 `lakehouse.instance_cache`, `reuse_scope` or `skip_file_head` off,
-or `cache_max_bytes_kb`, `disk_cache_max_bytes`, `cross_execution_cache` or
-`instance_cache_memory` at zero; without a running owner; of a managed table
+or `cache_max_bytes_kb`, `range_cache_disk_kb`, `range_cache_memory_kb` or
+`instance_cache_memory_kb` at zero; without a running owner; of a managed table
 read through a bound root; or of a table whose storage endpoint and
 credentials are not set on the server and its user mapping. Nor by a backend at zero or in the
 validation-age study, by a cancelled read, or when the owner cannot take the

@@ -11,6 +11,18 @@ import matrix
 
 
 class Matrix(unittest.TestCase):
+    def test_server_limits_are_passed_as_registered_kb_settings(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        args = SimpleNamespace(output=Path("fake"), pg=Path("pg"), warm_waves=1)
+        with patch.object(subprocess, "run", side_effect=RuntimeError("stop before launch")) as launch:
+            with self.assertRaisesRegex(RuntimeError, "stop before launch"):
+                matrix.run_cell(args, "fixture", 1, 1, "budget")
+        argv = launch.call_args.args[0]
+        self.assertEqual([argv[i+1] for i, arg in enumerate(argv) if arg == "--set"],
+                         ["lakehouse.instance_cache_memory_kb=16MB", "lakehouse.memory_total_kb=64MB",
+                          "lakehouse.memory_budget=on"])
+
     def test_pair_order_is_counterbalanced_at_each_concurrency(self):
         cases = list(matrix.schedule([1, 4], 2))
         self.assertEqual(cases, [

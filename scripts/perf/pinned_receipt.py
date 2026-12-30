@@ -42,6 +42,15 @@ TPCDS_PAIRED_WORKLOADS = {
 DEFAULT_CACHE_KB = 256 * 1024
 BLOCK_CACHE = "lakehouse.cache_max_bytes_kb"
 LEGACY_CACHE_SETTINGS = ("lakehouse.cache_enabled", "lakehouse.cache_max_bytes")
+RANGE_MEMORY = "lakehouse.range_cache_memory_kb"
+RANGE_DISK = "lakehouse.range_cache_disk_kb"
+# Both generations expose raw pg_settings values in kB.
+LEGACY_KB_NAMES = {
+    RANGE_MEMORY: "lakehouse.cross_execution_cache",
+    RANGE_DISK: "lakehouse.disk_cache_max_bytes",
+    "lakehouse.instance_cache_memory_kb": "lakehouse.instance_cache_memory",
+    "lakehouse.memory_total_kb": "lakehouse.memory_total",
+}
 # The settings beside the planner's that shape a q35 pair's requests.
 Q35_SETTINGS = [BLOCK_CACHE,
                 "lakehouse.read_window_growth", "lakehouse.read_coalescing",
@@ -136,6 +145,35 @@ def set_block_cache(cur, capacity_kb):
     for setting in settings:
         cur.execute("SELECT set_config(%s, %s, false)", setting)
     return dict(settings)
+
+
+def range_memory_setting(sql):
+    """Resolve the registered kB limit once for a preloaded psql fixture."""
+    old = LEGACY_KB_NAMES[RANGE_MEMORY]
+    registered = sql(f"SELECT name, unit FROM pg_catalog.pg_settings "
+                     f"WHERE name IN ('{RANGE_MEMORY}', '{old}')")
+    for name in (RANGE_MEMORY, old):
+        if registered == f"{name}|kB":
+            return name
+    raise ValueError("missing or ambiguous range cache memory limit")
+
+
+def set_range_cache(cur, memory_kb, disk_kb=None):
+    """Pin only registered private range limits on either generation."""
+    limits = {RANGE_MEMORY: memory_kb}
+    if disk_kb is not None:
+        limits[RANGE_DISK] = disk_kb
+    legacy = {LEGACY_KB_NAMES[k]: v for k, v in limits.items()}
+    cur.execute("SELECT lakehouse.version()")
+    cur.execute("SELECT name, unit FROM pg_catalog.pg_settings WHERE name = ANY(%s)",
+                ([*limits, *legacy],))
+    units = dict(cur.fetchall())
+    if units.keys() == legacy.keys():
+        limits = legacy
+    if units != dict.fromkeys(limits, "kB"):
+        raise ValueError("missing or ambiguous range cache limits")
+    for key, value in limits.items():
+        cur.execute("SELECT set_config(%s, %s, false)", (key, str(value)))
 
 
 def cache_snapshot(cur):

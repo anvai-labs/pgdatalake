@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import psycopg2
 from psycopg2 import sql
 
-from pinned_receipt import result_digest
+from pinned_receipt import result_digest, set_range_cache
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/test/lakehouse/fixtures"))
@@ -175,9 +175,10 @@ def run(bindir, scale, output=None, fixture_images=None):
             uuids[table] = metadata["table-uuid"]
             cur.execute(sql.SQL("CREATE FOREIGN TABLE {} ({}) SERVER lake OPTIONS (table {}, snapshot_id {})").format(
                 sql.Identifier(table), rig.descriptor(fields), sql.Literal(f"{namespace}.{table}"), sql.Literal(pin)))
+        set_range_cache(cur, 256 * 1024)
         cur.execute("""SET default_transaction_read_only=on; SET statement_timeout='120s';
                        SET lakehouse.stats_source=dynamic; SET lakehouse.grouped_membership=off;
-                       SET lakehouse.skip_file_head=on; SET lakehouse.cross_execution_cache='256MB';
+                       SET lakehouse.skip_file_head=on;
                        SET lakehouse.instance_cache=off; SET max_parallel_workers_per_gather=0;
                        SET jit=off; SET work_mem='4MB'""")
         cur.execute("SHOW server_version")

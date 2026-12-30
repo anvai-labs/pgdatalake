@@ -37,6 +37,44 @@ from sweep99 import query_files, summarize
 
 
 class BlockCacheTest(unittest.TestCase):
+    def test_psql_memory_pin_requires_exactly_one_registered_kb_name(self):
+        from pinned_receipt import range_memory_setting
+
+        current = "lakehouse.range_cache_memory_kb"
+        old = "lakehouse.cross_execution_cache"
+        for name in (current, old):
+            sql = Mock(return_value=f"{name}|kB")
+            self.assertEqual(range_memory_setting(sql), name)
+            self.assertIn("pg_catalog.pg_settings", sql.call_args.args[0])
+        for rows in ("", f"{old}|B", f"{current}|kB\n{old}|kB", "other|kB"):
+            with self.assertRaisesRegex(ValueError, "range cache"):
+                range_memory_setting(Mock(return_value=rows))
+
+    def test_range_cache_pins_require_registered_kb_limits_before_either_set(self):
+        from pinned_receipt import set_range_cache
+
+        current = ("lakehouse.range_cache_memory_kb", "lakehouse.range_cache_disk_kb")
+        previous = ("lakehouse.cross_execution_cache", "lakehouse.disk_cache_max_bytes")
+        for memory, disk in (current, previous):
+            cur = Mock()
+            cur.fetchall.return_value = [(memory, "kB"), (disk, "kB")]
+            set_range_cache(cur, 16384, 0)
+            calls = cur.execute.call_args_list
+            self.assertEqual(calls[0].args[0], "SELECT lakehouse.version()")
+            self.assertIn("pg_settings", calls[1].args[0])
+            self.assertEqual([c.args[1] for c in calls[2:]], [(memory, "16384"), (disk, "0")])
+            cur = Mock()
+            cur.fetchall.return_value = [(memory, "kB")]
+            set_range_cache(cur, 0)
+            self.assertEqual(cur.execute.call_args.args[1], (memory, "0"))
+        for names in ([], [(current[0], "kB")], [(current[0], "kB"), (current[1], "B")],
+                      [(current[0], "kB"), (previous[0], "kB"), (current[1], "kB")]):
+            cur = Mock()
+            cur.fetchall.return_value = names
+            with self.assertRaisesRegex(ValueError, "range cache"):
+                set_range_cache(cur, 16384, 0)
+            self.assertEqual(cur.execute.call_count, 2)
+
     def test_selects_only_registered_controls_on_each_build(self):
         key = "lakehouse.cache_max_bytes_kb"
         switch, cap = "lakehouse.cache_enabled", "lakehouse.cache_max_bytes"

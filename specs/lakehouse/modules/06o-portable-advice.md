@@ -654,6 +654,13 @@ stay unchanged.
 
 [cache06o]: 02j-settings-guide.md#block-cache-upgrade
 
+**2026-12-30 · Range and tracked capacity.** Use the [new kB names](02j-settings-guide.md#range-and-memory-upgrade)
+in PostgreSQL settings receipts. Preserve earlier receipt keys when
+reading historical evidence. The execution reserve and the total bound
+tracked retention together. The [coverage threshold](02j-settings-guide.md#relative-settings-and-absolute-limits)
+still operates on compressed ranges. Host admission, join decisions,
+visibility, costing, scheduling, 06l inputs and 08d gates stay unchanged.
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

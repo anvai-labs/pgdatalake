@@ -66,7 +66,7 @@ import time
 from pathlib import Path
 
 import aws_cost
-from pinned_receipt import BLOCK_CACHE, LEGACY_CACHE_SETTINGS, result_fingerprints
+from pinned_receipt import BLOCK_CACHE, LEGACY_CACHE_SETTINGS, LEGACY_KB_NAMES, result_fingerprints
 from read_policy_preference import S3Usage, s3_cost_usd
 from sweep99 import query_files
 
@@ -89,10 +89,8 @@ REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predic
 # A container limit, a tracked reader grant and PostgreSQL spill are distinct.
 # Keep paths out of this tuple. Staged clients compare these values directly.
 MEMORY_SETTINGS = ("shared_buffers", "work_mem", "hash_mem_multiplier", "temp_file_limit",
-                   "lakehouse.memory_budget", "lakehouse.memory_total",
-                   "lakehouse.memory_execution_reserve", BLOCK_CACHE,
-                   "lakehouse.instance_cache_memory", "lakehouse.disk_cache_max_bytes",
-                   "lakehouse.cross_execution_cache", "lakehouse.reuse_max_bytes")
+                   "lakehouse.memory_budget", "lakehouse.memory_execution_reserve",
+                   BLOCK_CACHE, *LEGACY_KB_NAMES, "lakehouse.reuse_max_bytes")
 WORKER_SETTINGS = ("max_worker_processes", "max_parallel_workers", "max_parallel_workers_per_gather",
                    "min_parallel_table_scan_size", "parallel_leader_participation",
                    "parallel_setup_cost", "parallel_tuple_cost", "lakehouse.scan_parallelism",
@@ -106,7 +104,8 @@ READ_PREFERENCES = ("lakehouse.read_window_growth", "lakehouse.read_coalescing",
 # Collect actual legacy switches when comparing an older binary. Their
 # absence on current releases is intentional, not a missing rewrite.
 LEGACY_JOIN_SETTINGS = ("lakehouse.join_count_estimates", "lakehouse.join_count_shadow")
-SETTINGS = (*REWRITES, *LEGACY_JOIN_SETTINGS, *LEGACY_CACHE_SETTINGS,
+CACHE_CONTROLS = {BLOCK_CACHE, *LEGACY_CACHE_SETTINGS, *LEGACY_KB_NAMES, *LEGACY_KB_NAMES.values()}
+SETTINGS = (*REWRITES, *LEGACY_JOIN_SETTINGS, *LEGACY_CACHE_SETTINGS, *LEGACY_KB_NAMES.values(),
             *MEMORY_SETTINGS, *WORKER_SETTINGS, *READ_PREFERENCES,
             "jit", "enable_nestloop", "statement_timeout",
             "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale", "lakehouse.plan_rows_max",
@@ -324,8 +323,8 @@ class Arm:
                     raise ValueError(f"arm {self.name}: invalid or duplicate setting check for {name}")
                 self.expected_settings[name] = value
             else:
-                if key.lower() in (BLOCK_CACHE, *LEGACY_CACHE_SETTINGS):
-                    self.cache_controls.add(key.lower())
+                if key.strip().lower() in CACHE_CONTROLS:
+                    self.cache_controls.add(key.strip().lower())
                 self.set_statements.append(f"SET {key} = '{value}'")
         if self.source not in (None, "dynamic", "recorded"):
             raise ValueError(f"arm {self.name}: source must be dynamic or recorded")

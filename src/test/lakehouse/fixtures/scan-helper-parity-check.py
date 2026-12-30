@@ -224,8 +224,8 @@ def check_caches(db, calls):
     # In a pool smaller than the table, files evict each other's ranges, so
     # the number of requests depends on timing. The rows do not.
     with session(db) as run:
-        run("SET lakehouse.cross_execution_cache = '64kB'")
-        run("SET lakehouse.disk_cache_max_bytes = 0")
+        run("SET lakehouse.range_cache_memory_kb = '64kB'")
+        run("SET lakehouse.range_cache_disk_kb = 0")
         for _ in range(2):
             n = len(calls)
             assert run(query) == kept[0][0], "rows through a small pool"
@@ -233,7 +233,7 @@ def check_caches(db, calls):
         plan = "\n".join(run(ANALYZED + query))
         assert helpers(plan)[1:] == (GRANTED, None), plan
 
-    if sql(db, "SHOW lakehouse.instance_cache_memory") in ("0", "0B"):
+    if sql(db, "SHOW lakehouse.instance_cache_memory_kb") in ("0", "0B"):
         return False
 
     def first(prefix):
@@ -511,7 +511,7 @@ def check_failures(db, objects, damaged):
         states = []
         for prefix in (SERIAL, SERIAL + ON):
             with login(db, os.environ["PGUSER"]) as run:
-                for setting in (prefix + "SET lakehouse.cross_execution_cache = 0").split("; "):
+                for setting in (prefix + "SET lakehouse.range_cache_memory_kb = 0").split("; "):
                     run(setting)
                 run("DO $$ DECLARE n bigint; BEGIN SELECT sum(score) INTO n FROM events; "
                     "RAISE EXCEPTION 'read a bad file as %', n USING ERRCODE = 'ZZ001'; "
@@ -573,7 +573,7 @@ def check_staged_budget(db):
     """Grow by projected batch demand, then force a real overflow."""
     sql(db, "SET lakehouse.write_mode = 'staged'; "
             "INSERT INTO loose SELECT i, repeat('x', 512) FROM generate_series(1, 300) i")
-    kb = int(sql(db, "SELECT pg_size_bytes(current_setting('lakehouse.memory_total')) / 1024"))
+    kb = int(sql(db, "SELECT pg_size_bytes(current_setting('lakehouse.memory_total_kb')) / 1024"))
     settings = ("SET lakehouse.write_mode = 'staged'; SET max_parallel_workers_per_gather = 0; "
                 f"SET work_mem = '{max(64, kb + 1)}kB'; ")
     query = "SELECT sum(score), count(label), sum(length(label)) FROM loose"

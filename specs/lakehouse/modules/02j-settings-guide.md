@@ -74,8 +74,8 @@ unused capacity. PostgreSQL `shared_buffers` is separate.
 | `cache_max_bytes_kb` | Per-backend block limit from 0 to 4194304 kB. Any positive value enables the cache. Zero evicts blocks and bypasses block lookups, validated data ranges and automatic metadata reuse. [Upgrade from two settings](#block-cache-upgrade) |
 | `parquet_metadata_cache` | Experimental. Leave `off` for normal reads. With a positive block limit and eligible manifest-length reads, `shadow` retains and compares but still parses. `footer` reuses exact footer parses. `full` also retains eligible page indexes and Bloom filters on demand. The modes share the block budget and keep the same access checks. For diagnostics and limits see [21b](21b-parquet-metadata.md#evidence-and-rollout). |
 | `skip_file_head` | Use the manifest length for eligible data and deletion-vector opens. A conflicting length is an error. Turning this off also loses the shared range path. A HEAD returns metadata and cannot prove body access. |
-| `cross_execution_cache`, `disk_cache_max_bytes` | Private Parquet memory and Linux spill per backend. Zero memory bypasses all validated range retention. Zero disk selects private memory only, bypassing shared ranges even if the owner has RAM. |
-| `instance_cache`, `instance_cache_memory` | Off selects private retention. Shared use requires positive limits for blocks, private memory, private disk and owner memory, statement sharing, manifest length and eligible mapped credentials. A missing grant or unsupported binding can still bypass sharing. |
+| `range_cache_memory_kb`, `range_cache_disk_kb` | Private Parquet memory and Linux spill per backend. Zero memory purges private memory and spill and bypasses shared ranges. Zero disk closes the private spool and bypasses shared ranges. Positive private memory can still serve ranges in that case. |
+| `instance_cache`, `instance_cache_memory_kb` | Off selects private retention. Shared use requires positive limits for blocks, private memory, private disk and owner memory, statement sharing, manifest length and eligible mapped credentials. A missing grant or unsupported binding can still bypass sharing. |
 | `instance_cache_dirs` | Configure shared spill on the server and reload. Empty selects an automatic temporary directory. `none` disables the shared disk tier. Explicit entries use `dir[:limit]` separated by commas. Protect the volume as table data. A client SET cannot reconfigure an existing owner. |
 
 Setting `lakehouse.cache_max_bytes_kb = 0` keeps the block hit, miss and
@@ -88,7 +88,7 @@ still probe stored metadata.
 
 For a shared RAM-only study use `instance_cache_dirs = 'none'` with
 positive private limits. If *all* private spill is forbidden set
-`disk_cache_max_bytes = 0` too and expect to lose the shared path.
+`range_cache_disk_kb = 0` too and expect to lose the shared path.
 Disabling lakehouse retention does not clear host or provider caches.
 
 ## Workers and I/O
@@ -134,7 +134,7 @@ A busy pool or a serial plan can still launch none.
 
 | Settings | What changes together |
 |---|---|
-| `memory_budget`, `memory_total`, `memory_execution_reserve` | Enable admission at startup on preloaded Linux. Set a positive tracked limit and a fraction reserved from retention, both reloadable. At 8 GiB and 0.25, retention can use at most 6 GiB. Execution can borrow unused space. Zero total under admission can prevent a scan obtaining even its minimum grant. |
+| `memory_budget`, `memory_total_kb`, `memory_execution_reserve` | Enable admission at startup on preloaded Linux. Set a positive tracked limit and a fraction reserved from retention, both reloadable. At 8 GiB and 0.25, retention can use at most 6 GiB. Execution can borrow unused space. Zero total under admission can prevent a scan obtaining even its minimum grant. |
 
 The ledger covers tracked buffers. Leave room for PostgreSQL, Rust
 allocations outside the ledger and other processes. Check SQLSTATE
@@ -240,7 +240,64 @@ control reads.
 
 To turn caching back on, set the desired positive limit or use
 `RESET lakehouse.cache_max_bytes_kb` if the configured default is positive.
-Check `pg_settings` after loading the extension.
+Check `pg_settings` after loading the extension. Review [parameter
+grants](#parameter-grants-on-upgrade) for both old names before
+combining them. Permission to persist an on/off switch alone would
+become permission to persist a size as well.
+
+### Range and memory upgrade
+
+Replace these names before upgrading. Keep each value and any unit
+suffix unchanged. Bare numbers still mean kB. Prefix each name with
+`lakehouse.`.
+
+- `cross_execution_cache` becomes `range_cache_memory_kb` for private
+  Parquet ranges in memory.
+- `disk_cache_max_bytes` becomes `range_cache_disk_kb` for private spill.
+- `instance_cache_memory` becomes `instance_cache_memory_kb` for shared
+  Parquet ranges in memory.
+- `memory_total` becomes `memory_total_kb` for all tracked allocations
+  when admission is enabled.
+
+Update configuration files, role and database defaults, connection
+options and scripts. Remove the retired names and restart. Verify
+`setting`, `unit`, `context` and `source` in `pg_settings` after load.
+The [reference](02i-settings-reference.md) gives the unchanged defaults,
+ranges and setting contexts. [Migrate explicit parameter grants](#parameter-grants-on-upgrade)
+separately.
+
+Each old setting can supply a dynamic default once at shared preload.
+A valid size carries over. Invalid sizes and legacy placeholders found
+at late load give a zero fallback. Explicit new settings take precedence.
+The extension reads retired names only at load. Without shared preload
+the instance memory limit and tracked total remain internal.
+
+### Parameter grants on upgrade
+
+For all six retired cache and memory names, inspect explicit grants
+before replacing the old build. Include any grants already present for
+the new names.
+
+```sql
+SELECT parname, paracl
+FROM pg_catalog.pg_parameter_acl
+WHERE parname LIKE 'lakehouse.%'
+ORDER BY parname;
+```
+
+PostgreSQL keeps `SET` and `ALTER SYSTEM` grants under the original
+parameter name. A migrated value does not transfer either privilege.
+Review grantees and grant options separately for each replacement.
+Revoke obsolete rights and issue only the grants still needed. For
+example, a role allowed to adjust private range RAM in its session
+needs `SET` on `lakehouse.range_cache_memory_kb`. That role can use
+the session setting without `ALTER SYSTEM`. Granting `SET` cannot
+turn a startup or reload parameter into a session setting.
+
+Verify the effective rights with `has_parameter_privilege` for
+each role and privilege. Test a session change as the intended
+role after the extension loads. The block limit already permits
+ordinary session changes.
 
 ### Other retired settings
 
@@ -253,12 +310,14 @@ names even if an old server configuration was imported.
 
 For other names, the most common mistakes involve units and scope.
 
-- **Bytes.** `cache_max_bytes_kb`, `disk_cache_max_bytes` and
-  `publish_target_bytes` take bare numbers in kB. Use explicit units,
+- **Bytes.** The five cache and memory names ending in `_kb` take bare
+  numbers in kB. So do `direct_stage_max_size`, `parquet_row_group_size`,
+  `target_file_size` and `publish_target_bytes`. Use explicit units,
   such as `'128MB'`. `reuse_max_bytes` takes bytes and
-  `parquet_range_gap_bytes` takes a plain integer byte count. A table
-  size option without units uses bytes. Avoid changing the interpretation
-  of a bare number in place.
+  `parquet_range_gap_bytes` takes a plain integer byte count. The writer
+  table options `target_file_size` and `parquet_row_group_size` take bare
+  bytes. The publisher's `publish_target_bytes` takes bare kB even in a
+  table or foreign server option. Keep explicit sizes when moving values.
 - **Names that describe a limit imprecisely.** Read `scan_parallelism`
   as a decoder ceiling, `plan_rows_max` as a raw input rejection limit,
   and `publish_max_lag` as a poll interval. None promises actual worker
@@ -297,10 +356,31 @@ derived answers in the same backend. Zero `cache_max_bytes_kb` also
 evicts the blocks the old switch left in memory. No remaining visible
 Boolean has an equivalent zero in this build.
 
+An administrator can set `instance_cache = off` and keep
+both private RAM and spill. Zero `range_cache_disk_kb` removes
+private spill too. Zero `range_cache_memory_kb` purges both private
+tiers. A zero `instance_cache_memory_kb` applies to the whole server
+and leaves eligible backends on the instance path without a fallback.
+Use `instance_cache_dirs = 'none'` to disable only shared spill.
+
+Likewise, `memory_budget` determines at startup whether the owner
+tracks grants. With tracking active, reloading `memory_total_kb = 0`
+keeps outstanding grants on the books and prevents new positive grants.
+A scan requesting a minimum read window or an eager buffer then fails
+with SQLSTATE `53400` (`configuration_limit_exceeded`). A count served
+from metadata needs no data window. With `memory_budget = off` no such
+grant is required. The owner can resume grants when the limit rises.
+Turning off tracking requires a restart.
+
+Cache entries are optional. With no room to retain
+ranges the reader can fetch them from the authorized source and release
+them after use. The working buffers for those reads still need credit
+when admission is on.
+
 | Switches checked | Why a numeric setting cannot replace them |
 |---|---|
-| `instance_cache` | Session off selects private retention. Owner memory zero is a server decision and can bypass sharing without selecting the private fallback. Disk zero also loses private spill. [Attachment](../../../src/backend/access/lakehouse/instance_cache.c) |
-| `memory_budget` | Off disables admission. Enabled with zero total can reject reads. A zero reserve removes the retention restriction on the reserved fraction only. |
+| `instance_cache` | Selects shared or private ownership per session. Capacity settings change what each owner can retain. [Attachment](../../../src/backend/access/lakehouse/instance_cache.c) |
+| `memory_budget` | Off disables admission. A zero total can refuse reads. A zero execution reserve still enforces the total cap. [Ledger](21a-instance-ranges.md#memory-budget--2026-12-15) |
 | `telemetry`, `telemetry_plan_rows`, `telemetry_storage_attempts` | Zero row target stops pruning and can leave growth unbounded. Zero scan sampling affects separate statistics. The optional event fields can be selected independently. |
 | `publisher_enabled` | A zero cycle interval still polls. Disabling a publication threshold with -1 removes one trigger. Even an empty database on stock can allow a dynamic start from the caller. [Startup checks](../../../src/backend/access/lakehouse/publisher.c) |
 | `read_coalescing`, `parallel_small_ranges` | A zero gap still permits joining adjacent ranges. A zero coverage threshold favors expansion. Small-range overlap can fetch disjoint windows independently of the prefetch width, whose minimum is one. [Selection](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/coalescing.rs) |
@@ -317,3 +397,29 @@ enable switch is needed for helpers, scan sampling, statistics memo
 capacity, direct append buffering, retry count or any of the four TTLs.
 Zero scan parallelism is the exception to watch when tuning concurrency.
 It requests automatic sizing. One requests serial execution.
+
+## Relative settings and absolute limits
+
+The first four rows cover fractions, basis points and a multiplier.
+PostgreSQL stores the absolute row guard as a real number too.
+The shared disk setting accepts either a size or a percentage.
+
+| Setting | Default and range | How the absolute limit applies |
+|---|---|---|
+| `memory_execution_reserve` | 0.25, from 0 to 0.9 | With `memory_budget` on, multiply `memory_total_kb` by 1024 and then by this fraction. Round down to whole bytes. Subtract that reserve from the total to get the ceiling for new tracked retention. Individual cache limits can bind first. Zero leaves the total in force. |
+| `scan_stats_sample_rate` | 0, from 0 to 1 | At 0.1 each eligible scan has a 10% chance of selection. The transaction can buffer at most 1000 scan records and 1000 column rows in total. Even at 1, a scan whose fields do not fit is skipped. `analyze_budget_mb` targets data sampled during ANALYZE. `telemetry_max_rows` controls pruning of a separate event log. |
+| `parquet_whole_group_threshold_bps` | 10000, from 0 to 10000 | `parquet_range_gap_bytes` can merge neighboring ranges first. If several windows remain, required bytes must strictly exceed the chosen share of the compressed span. Whole-group expansion still respects the range ceiling and 64 KiB extra-byte limit. At 8000, exactly 80% fails. At 10000 expansion is off. |
+| `plan_rows_scale` | 1, from 0.0001 to 1000000 | Multiply a snapshot count only after it passes `plan_rows_max`. With a maximum of 1000, a count of 900 and scale 2 yield an estimate of 1800. |
+| `plan_rows_max` | 1e12, from 1 to 1e15 | Absolute guard on the raw count. With the same maximum of 1000, a count of 1100 is rejected even at scale 0.5. The planner keeps its fallback estimate. |
+| `instance_cache_dirs` | Empty for automatic sizing, or a list of mounts, or `none` | Each `dir:limit` chooses one size or 1–100% of total volume. On 1 TiB, `:10%` means about 102.4 GiB and `:32GiB` means 32 GiB. The [automatic rule](21a-instance-ranges.md#disk-tier-on-mounts--2026-12-15) caps this example at 32 GiB. A bare directory takes the whole volume as ceiling. Free-space and inode checks still apply. |
+
+For example, a tracked total of 8 GiB and a reserve of 0.25 leave
+6 GiB for tracked retention across holders. A 512 MiB instance cache
+still has its own 512 MiB limit. Raising it to 7 GiB cannot make the
+ledger admit 7 GiB of retained data. Lowering the total leaves existing
+grants in place until released. Parquet descriptors have a separate
+ceiling inside the block limit. Only actual descriptor charges reduce
+room for blocks. Stored Iceberg metadata uses `reuse_max_bytes` instead.
+
+PostgreSQL separately multiplies
+`work_mem` by `hash_mem_multiplier` for hash operations.

@@ -609,7 +609,7 @@ listing date_dim. Some may have no applicable predicate.
 
 * Cross `lakehouse.join_key_pruning` off/on with validated data reuse
   off/on. For off disable `lakehouse.instance_cache` and set
-  `lakehouse.cross_execution_cache=0` in every participant. Keep static
+  `lakehouse.range_cache_memory_kb=0` in every participant. Keep static
   pruning, metadata policy and statement cache fixed. Verify effective
   settings, owner and counters. Test cold and warm, including a fresh
   session on the same owner. Record eligibility or refusal, bound coverage,

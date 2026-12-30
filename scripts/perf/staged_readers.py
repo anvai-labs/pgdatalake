@@ -17,8 +17,7 @@ from pathlib import Path
 from threading import Barrier
 
 import aws_cost
-from pinned_receipt import result_digest
-from pinned_receipt import BLOCK_CACHE, LEGACY_CACHE_SETTINGS
+from pinned_receipt import BLOCK_CACHE, LEGACY_CACHE_SETTINGS, LEGACY_KB_NAMES, result_digest
 from tpcds_sweep import MEMORY_SETTINGS, ORIGIN_KEYS, ORIGIN_SQL
 
 SQL = {
@@ -145,7 +144,7 @@ def cluster(prefix, root, *, tracked=False):
                    "lakehouse.publisher_enabled = off\nlog_temp_files = 0\n"
                    f"unix_socket_directories = '{root}'\n")
         if tracked:
-            conf.write("lakehouse.memory_budget = on\nlakehouse.memory_total = '16MB'\n")
+            conf.write("lakehouse.memory_budget = on\nlakehouse.memory_total_kb = '16MB'\n")
     log = root / "server.log"
     command("pg_ctl", "-w", "-l", log, "start")
     try:
@@ -234,9 +233,18 @@ def client_settings(clients):
     require(len(clients) == len(STREAMS), "missing client")
     common = {}
     for i, cur in enumerate(clients):
-        cur.execute("SELECT name,setting FROM pg_settings WHERE name=ANY(%s)",
-                    ([*SETTINGS, *LEGACY_CACHE_SETTINGS, "lakehouse.data_validation_max_age"],))
-        settings = dict(cur.fetchall())
+        cur.execute("SELECT name,setting,unit FROM pg_catalog.pg_settings WHERE name=ANY(%s)",
+                    ([*SETTINGS, *LEGACY_CACHE_SETTINGS, *LEGACY_KB_NAMES.values(),
+                      "lakehouse.data_validation_max_age"],))
+        settings = {}
+        for name, value, unit in cur.fetchall():
+            if name in LEGACY_KB_NAMES or name in LEGACY_KB_NAMES.values():
+                require(unit == "kB", f"client {i}: unexpected unit for {name}")
+            settings[name] = value
+        for current, old in LEGACY_KB_NAMES.items():
+            if old in settings:
+                require(current not in settings, f"client {i}: ambiguous {current}")
+                settings[current] = settings[old]
         # Compare effective capacities with pre-consolidation servers. Both
         # old controls are required, and both sizes use raw pg_settings kB.
         if BLOCK_CACHE not in settings:

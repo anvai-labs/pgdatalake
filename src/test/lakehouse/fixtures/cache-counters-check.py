@@ -24,7 +24,7 @@ def statement_cache_receipts(name, query):
              "FROM lakehouse.cache_stats()")
     # This assertion measures the handle LRU in isolation. Default
     # cross-statement origin traffic is checked by origin-stats-check.
-    out = sql(name, "SET lakehouse.cross_execution_cache=0; SET lakehouse.reuse_metadata=off; "
+    out = sql(name, "SET lakehouse.range_cache_memory_kb=0; SET lakehouse.reuse_metadata=off; "
               f"{reads}; {query}; {reads}; {query}; {reads}")
     results = out.splitlines()
     assert [line for line in results if "|" not in line] == ["2001000", "2001000"], out
@@ -71,7 +71,7 @@ def main(shared=None):
             # bypasses reads without resetting the cumulative counters.
             counters = "SELECT hits, misses, fetched_bytes, used_bytes, entries FROM lakehouse.cache_stats()"
             rows = sql(name, f"""
-                SET lakehouse.cross_execution_cache = 0;
+                SET lakehouse.range_cache_memory_kb = 0;
                 SET lakehouse.reuse_metadata = off;
                 SET lakehouse.cache_max_bytes_kb = 0;
                 SELECT count(*) FROM events; {counters};

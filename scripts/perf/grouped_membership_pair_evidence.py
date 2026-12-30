@@ -12,7 +12,7 @@ from avro.datafile import DataFileReader
 from avro.io import DatumReader
 import duckdb
 
-from grouped_membership_matrix import CASES, SETTINGS, fixture, request_counts, signals_objects
+from grouped_membership_matrix import CASES, fixture, membership_settings, request_counts, signals_objects
 
 from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, materialize, write_avro
 
@@ -78,10 +78,12 @@ def run(bindir, module):
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture',s3_secret_key 'fixture-secret',token 'fixture-token'); {ddl}""")
 
+        settings = membership_settings(sql)
+
         def observed(phase, geometry, statement, *, mode="dynamic", enabled=True, error=None):
             mark, body_mark = len(calls), len(responses)
             messages = []
-            setup = (SETTINGS + f"; SET lakehouse.stats_source={mode}; SET lakehouse.grouped_membership=auto;"
+            setup = (settings + f"; SET lakehouse.stats_source={mode}; SET lakehouse.grouped_membership=auto;"
                      f"SET lakehouse.group_estimates={'on' if enabled else 'off'}; SET client_min_messages=debug1; ")
             start = monotonic_ns()
             result = sql(setup + statement, messages=messages, error=error)

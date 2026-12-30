@@ -244,7 +244,7 @@ def check_cursor_identity(db, headers):
     with login(db, os.environ["PGUSER"]) as run:
         run("BEGIN")
         run(SERIAL + "SET LOCAL lakehouse.stats_source = recorded; "
-            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.cross_execution_cache = 0; "
+            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.range_cache_memory_kb = 0; "
             "SET LOCAL lakehouse.catalog_table_ttl_sec = 0")
         run("CREATE ROLE par_peer NOLOGIN")
         run("CREATE USER MAPPING FOR par_peer SERVER catalog OPTIONS "
@@ -377,7 +377,7 @@ def check_cursor_overlay(db, calls, route, total):
         run("SET LOCAL parallel_setup_cost = 1e12; SET LOCAL lakehouse.scan_helpers = 2; "
             "SET LOCAL lakehouse.instance_cache = off; "
             "SET LOCAL lakehouse.stats_source = recorded; "
-            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.cross_execution_cache = 0; "
+            "SET LOCAL lakehouse.reuse_scope = off; SET LOCAL lakehouse.range_cache_memory_kb = 0; "
             "SET LOCAL lakehouse.catalog_table_ttl_sec = 0")
         run("SAVEPOINT outer_write")
         run("UPDATE events SET score = -1 WHERE score = 0")

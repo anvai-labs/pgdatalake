@@ -123,6 +123,13 @@ can elect a replacement. Cold ranges survive owner exit within one
 cluster. Only cache transport failures can fall back. A denied, short, changed or otherwise
 invalid provider response still follows the reader error contract.
 
+The PostgreSQL settings use kB for bare sizes.
+`lakehouse.instance_cache_memory_kb` sets the shared resident ceiling at
+startup. The two private range limits apply per backend and also govern
+eligibility for shared storage. See the [upgrade guide](02j-settings-guide.md#range-and-memory-upgrade)
+for the old names and the [settings reference](02i-settings-reference.md)
+for bounds and privileges.
+
 ## Memory budget · 2026-12-15
 
 The reader's memory is to be capped like Spark's: one hard total for its
@@ -409,7 +416,7 @@ The settings are one cluster configuration authority, never session
 settings. `lakehouse.memory_budget` (off) enables the budget and is a
 restart when the module is preloaded — the owner attaches its table at
 start under its generation — and fixed at load otherwise. With the budget
-on, `lakehouse.memory_total` (bytes) and `lakehouse.memory_execution_reserve`
+on, `lakehouse.memory_total_kb` (kB) and `lakehouse.memory_execution_reserve`
 (0.25) are reload targets the owner applies from its own resolved
 configuration: existing credit stays booked and a lower limit shows as debt
 until it drains, and a cap of zero is a live state that admits nothing, not a
@@ -436,7 +443,7 @@ key is `<name>_bytes` in the document. `lakehouse.cache_memory_stats()`
 (extension 1.48, fork only; EXECUTE revoked from PUBLIC, granted explicitly)
 returns them as one jsonb document for the calling backend — a connection
 that has not scanned reads zero everywhere, and `private_spool.budget` is
-the backend's `disk_cache_max_bytes` — while the owner's counters travel
+the backend's `range_cache_disk_kb` converted to bytes — while the owner's counters travel
 through a `Status` operation on the owner's socket: `cache_memory_stats()`
 reports them under `owner` (null when no owner is published), with the cold
 tier's budget and charged bytes. The owner's `pending` is a between-request
@@ -596,10 +603,13 @@ configured directories. The rules are the owner's (2026-12-15).
   `lakehouse instance cache:` lines. One line per mount at adoption states
   path, limit and origin.
 * **Unchanged.** The private per-backend policy keeps its anonymous spool
-  and `disk_cache_max_bytes`, including the 32,768-span ceiling. The shared
-  tier still requires `disk_cache_max_bytes > 0` and
-  `cross_execution_cache > 0`: zero on either selects private memory only
-  for that backend.
+  and `range_cache_disk_kb`, including the 32,768-span ceiling. The shared
+  tier still requires `range_cache_disk_kb > 0` and
+  `range_cache_memory_kb > 0`. Zero disk selects private memory only.
+  Zero private memory purges both private tiers and bypasses shared
+  ranges for that backend. To keep shared memory and disable only
+  shared disk, use `instance_cache_dirs = 'none'` with positive private
+  limits.
 
 The `--mounts` control of
 [`instance_cache_probe.py`](../../../scripts/perf/instance_cache_probe.py)

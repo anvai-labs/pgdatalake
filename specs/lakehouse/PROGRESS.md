@@ -161,6 +161,11 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · The [range and memory settings](modules/02j-settings-guide.md#range-and-memory-upgrade)
+now name their kB units. The [relative settings audit](modules/02j-settings-guide.md#relative-settings-and-absolute-limits)
+covers reserve, sampling, coverage and sizing. The existing limits
+remain independent. No change to admission or the preferences wire.
+
 2026-12-30 UTC · The [block cache limit][block06p] now controls
 bypass and capacity in kB. Zero drops backend blocks, retains the
 counters and bypasses validated ranges and automatic metadata reuse.

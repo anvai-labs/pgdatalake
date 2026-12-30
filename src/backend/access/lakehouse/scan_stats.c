@@ -66,7 +66,7 @@ void
 lakehouse_scan_stats_guc_init(void)
 {
 	DefineCustomRealVariable("lakehouse.scan_stats_sample_rate",
-							 "Fraction of eligible scans recorded in lakehouse.table_stats and column_stats.",
+							 "Probability of selecting an eligible scan for statistics, subject to transaction limits.",
 							 "Zero skips all scan statistics collection. Independent of query telemetry.",
 							 &sample_rate, 0.0, 0.0, 1.0, PGC_SUSET, 0, NULL, NULL, NULL);
 }

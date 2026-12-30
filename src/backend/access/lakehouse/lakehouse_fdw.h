@@ -184,8 +184,10 @@ extern bool lakehouse_is_fdw_relation(Oid relid, Oid extid);
 extern void ExtractOptionsForPolicy(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts, bool target_overridden);
 extern void ExtractOptions(Oid foreigntableid, Oid checkAsUser, LakehouseOptions *opts);
 
-/* fdw_plan.c */
+/* instance_cache.c */
 extern bool lakehouse_cache_enabled(void);
+
+/* fdw_plan.c */
 extern bool lakehouse_skip_file_head;
 extern bool lakehouse_join_key_pruning;
 extern bool lakehouse_read_coalescing;

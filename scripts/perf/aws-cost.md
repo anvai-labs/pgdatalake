@@ -135,7 +135,7 @@ replacement. This scenario does not change a running server's cache
 settings. Record actual cache limits and media when comparing runs.
 The PostgreSQL receipt distinguishes `instance_cache_dirs` (automatic,
 disabled, or configured per-mount limits without paths) from
-`disk_cache_max_bytes` (private per-backend spill). Check the effective
+`range_cache_disk_kb` (private per-backend spill). Check the effective
 mount capacity and medium independently. In plan mode each observation
 records its connection. The receipt summarizes the last cold and warm
 connections. The reference host is a capacity scenario for local timings.

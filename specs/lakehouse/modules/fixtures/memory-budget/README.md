@@ -35,7 +35,7 @@ To reproduce (an installed build and a systemd user session; nothing else
 needs to be running):
 
     python3 scripts/perf/memory_budget/run.py --pg build/tmp_install/usr/local/pgsql \
-        --label m0-probe --set lakehouse.instance_cache_memory=512kB --pss-seconds 3 \
+        --label m0-probe --set lakehouse.instance_cache_memory_kb=512kB --pss-seconds 3 \
         --output specs/lakehouse/modules/fixtures/memory-budget/probe-managed.json \
         -- python3 scripts/perf/instance_cache_probe.py --managed
 

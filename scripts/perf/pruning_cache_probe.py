@@ -16,6 +16,8 @@ from uuid import uuid4
 
 import psycopg2
 
+from pinned_receipt import set_range_cache
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/test/lakehouse/fixtures"))
 join = import_module("fdw-join-pruning-check")
 origin = import_module("fdw-parallel-check")
@@ -42,7 +44,7 @@ def configure(cur, pruning, reuse):
     cur.execute("SET lakehouse.join_key_pruning = %s", (pruning,))
     cur.execute("SET lakehouse.instance_cache = %s", (reuse,))
     if not reuse:
-        cur.execute("SET lakehouse.cross_execution_cache = 0")
+        set_range_cache(cur, 0)
 
 
 def check_plan(cur, pruning):

@@ -20,6 +20,12 @@ def rows(name):
         return list(csv.DictReader(f))
 
 
+def settings_rows(settings):
+    sizes = {"lakehouse.cache_max_bytes_kb", "lakehouse.cache_max_bytes",
+             *bench.LEGACY_KB_NAMES, *bench.LEGACY_KB_NAMES.values()}
+    return [(k, v, "kB" if k in sizes else None) for k, v in settings.items()]
+
+
 class SharedReaders(unittest.TestCase):
     def test_all_measured_connections_must_share_the_spill_policy(self):
         clients = [unittest.mock.Mock() for _ in bench.STREAMS]
@@ -30,27 +36,56 @@ class SharedReaders(unittest.TestCase):
         self.assertIn("lakehouse.memory_execution_reserve", expected)
         self.assertIn("temp_file_limit", expected)
         for client in clients:
-            client.fetchall.return_value = list(expected.items())
+            client.fetchall.return_value = settings_rows(expected)
         self.assertEqual(bench.client_settings(clients), expected)
         old = expected.copy()
         old["lakehouse.cache_enabled"] = "on"
         old["lakehouse.cache_max_bytes"] = old.pop("lakehouse.cache_max_bytes_kb")
         old["lakehouse.data_validation_max_age"] = old.pop("lakehouse.parquet_validation_ttl_sec")
-        clients[0].fetchall.return_value = list(old.items())
+        clients[0].fetchall.return_value = settings_rows(old)
         self.assertEqual(bench.client_settings(clients), expected)
         old["lakehouse.cache_enabled"] = "off"
-        clients[0].fetchall.return_value = list(old.items())
+        clients[0].fetchall.return_value = settings_rows(old)
         with self.assertRaisesRegex(ValueError, "cache_max_bytes_kb"):
             bench.client_settings(clients)
         del old["lakehouse.cache_enabled"]
-        clients[0].fetchall.return_value = list(old.items())
+        clients[0].fetchall.return_value = settings_rows(old)
         with self.assertRaisesRegex(ValueError, "missing"):
             bench.client_settings(clients)
-        clients[0].fetchall.return_value = list(expected.items())
-        clients[1].fetchall.return_value = list(dict(expected, work_mem="128").items())
+        clients[0].fetchall.return_value = settings_rows(expected)
+        clients[1].fetchall.return_value = settings_rows(dict(expected, work_mem="128"))
         with self.assertRaisesRegex(ValueError, "work_mem"):
             bench.client_settings(clients)
         clients[1].fetchall.return_value = []
+        with self.assertRaisesRegex(ValueError, "missing"):
+            bench.client_settings(clients)
+
+    def test_legacy_limits_compare_only_when_complete_and_equal(self):
+        clients = [unittest.mock.Mock() for _ in bench.STREAMS]
+        expected = dict.fromkeys(bench.SETTINGS, "1")
+        old = expected.copy()
+        for new, prior in (("range_cache_memory_kb", "cross_execution_cache"),
+                           ("range_cache_disk_kb", "disk_cache_max_bytes"),
+                           ("instance_cache_memory_kb", "instance_cache_memory"),
+                           ("memory_total_kb", "memory_total")):
+            old["lakehouse." + prior] = old.pop("lakehouse." + new)
+        for client in clients:
+            client.fetchall.return_value = settings_rows(expected)
+        client = clients[-1]
+        client.fetchall.return_value = settings_rows(old)
+        self.assertEqual(bench.client_settings(clients), expected)
+        self.assertTrue(old.keys() <= set(client.execute.call_args.args[1][0]))
+        for changes in ({"lakehouse.memory_total": "0"}, {"lakehouse.range_cache_disk_kb": "1"}):
+            client.fetchall.return_value = settings_rows(old | changes)
+            with self.assertRaises(ValueError):
+                bench.client_settings(clients)
+        for profile, name in ((expected, "lakehouse.memory_total_kb"), (old, "lakehouse.memory_total")):
+            client.fetchall.return_value = [(k, v, "MB" if k == name else unit)
+                                            for k, v, unit in settings_rows(profile)]
+            with self.assertRaisesRegex(ValueError, "unit"):
+                bench.client_settings(clients)
+        del old["lakehouse.cross_execution_cache"]
+        client.fetchall.return_value = settings_rows(old)
         with self.assertRaisesRegex(ValueError, "missing"):
             bench.client_settings(clients)
 

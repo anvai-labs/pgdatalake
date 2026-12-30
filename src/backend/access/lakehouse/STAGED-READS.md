@@ -30,7 +30,7 @@ schema, scratch space and other executor work still consume memory.
 | Symptom | Control | Scope and tradeoff |
 |---|---|---|
 | Staged batches spill | `work_mem` | Session or transaction, 4 MiB PostgreSQL default. Caps each staged prefix. Also changes workspace for every applicable operation in each process. |
-| Owner refuses retention | `lakehouse.memory_budget` and `lakehouse.memory_total` | Preloaded Linux fork. Tracking defaults off. Choose a nonzero total before enabling at server startup. Reload to adjust the total. Zero under tracking permits no new bytes. |
+| Owner refuses retention | `lakehouse.memory_budget` and `lakehouse.memory_total_kb` | Preloaded Linux fork. Tracking defaults off. Choose a nonzero total before enabling at server startup. Reload to adjust the total. Zero under tracking permits no new bytes. |
 | Other reads need guaranteed headroom | `lakehouse.memory_execution_reserve` | Server reload, 0 to 0.9, default 0.25. Increasing it protects more tracked execution capacity and leaves less space for retention. It cannot supply a PostgreSQL sort. |
 | A hash or sort spills | `work_mem` and `hash_mem_multiplier` | Test a scoped change on the affected query. The multiplier only applies to hashes. Count simultaneous operators, workers and clients before raising defaults. |
 | Temporary disk use must be bounded | `temp_file_limit` | Privileged setting per process. The default of -1 is unlimited. Zero can fail a spilling query with SQLSTATE 53400. Private and instance range caches have separate limits. |
@@ -60,7 +60,7 @@ after a reload.
 SELECT name, setting, unit, context, source, pending_restart
 FROM pg_settings
 WHERE name IN ('work_mem', 'hash_mem_multiplier', 'temp_file_limit',
-               'lakehouse.memory_budget', 'lakehouse.memory_total',
+               'lakehouse.memory_budget', 'lakehouse.memory_total_kb',
                'lakehouse.memory_execution_reserve')
 ORDER BY name;
 

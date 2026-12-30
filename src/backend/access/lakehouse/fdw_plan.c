@@ -287,9 +287,6 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 #define PLAN_ROWS_METADATA 1
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
-#define BLOCK_CACHE_DEFAULT_KB (256 * 1024)
-#define BLOCK_CACHE_MAX_KB (4 * 1024 * 1024)
-static int	cache_max_kb = BLOCK_CACHE_DEFAULT_KB;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = PG_DATALAKE_COALESCING_DEFAULT;
 bool		lakehouse_skip_file_head = true;
@@ -316,53 +313,6 @@ int			lakehouse_read_window_growth;
 bool		lakehouse_read_profile_enabled = false;
 static int	lakehouse_parquet_metadata_cache;
 bool		lakehouse_rowgroup_pruning = true;
-
-bool
-lakehouse_cache_enabled(void)
-{
-	return cache_max_kb > 0;
-}
-
-static void
-assign_cache_capacity(int kb, void *extra)
-{
-	/* Bypass also gates counters, automatic reuse and validated ranges. */
-	if (kb == 0)
-		pg_datalake_core_cache_set_enabled(false);
-	pg_datalake_core_cache_init((int64) kb * 1024);
-	if (kb > 0)
-		pg_datalake_core_cache_set_enabled(true);
-}
-
-/*
- * Import the old pair once, as a fallback below any explicit new value.
- * A late placeholder can belong to SET LOCAL. Never promote its capacity
- * to a session default. Invalid settings also fall back to bypass.
- */
-static void
-import_block_cache_capacity(void)
-{
-	const char *prior = GetConfigOption("lakehouse.cache_max_bytes", true, false);
-	const char *gate = GetConfigOption("lakehouse.cache_enabled", true, false);
-	bool		enabled = true;
-	int			kb = BLOCK_CACHE_DEFAULT_KB;
-	char		value[16];
-
-	if (!prior && !gate)
-		return;
-
-	if (!process_shared_preload_libraries_in_progress ||
-		(gate && (!parse_bool(gate, &enabled) || !enabled)) ||
-		(prior && (!parse_int(prior, &kb, GUC_UNIT_KB, NULL) ||
-				   kb < 32 * 1024 || kb > BLOCK_CACHE_MAX_KB)))
-		kb = 0;
-
-	ereport(WARNING,
-			(errmsg("retired lakehouse block cache settings found"),
-			 errhint("Replace lakehouse.cache_enabled and lakehouse.cache_max_bytes with lakehouse.cache_max_bytes_kb. The fallback is %d kB.", kb)));
-	snprintf(value, sizeof(value), "%d", kb);
-	SetConfigOption("lakehouse.cache_max_bytes_kb", value, PGC_USERSET, PGC_S_DYNAMIC_DEFAULT);
-}
 
 void
 lakehouse_read_policy_capture(LakehouseReadPolicy *policy)
@@ -593,14 +543,6 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 	lakehouse_instance_cache_guc_init();
-	DefineCustomIntVariable("lakehouse.cache_max_bytes_kb",
-							"Maximum immutable block cache size per backend in kilobytes.",
-							"Zero evicts blocks and bypasses the cache, automatic metadata reuse and validated ranges.",
-							&cache_max_kb,
-							BLOCK_CACHE_DEFAULT_KB, 0, BLOCK_CACHE_MAX_KB,
-							PGC_USERSET, GUC_UNIT_KB,
-							NULL, assign_cache_capacity, NULL);
-	import_block_cache_capacity();
 	DefineCustomBoolVariable("lakehouse.transport_pool",
 							 "Reuse direct S3 connections for scoped object reads.",
 							 NULL,
@@ -745,7 +687,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 	DefineCustomRealVariable("lakehouse.plan_rows_max",
-							 "Sanity clamp on metadata-derived row estimates.",
+							 "Reject raw snapshot row counts above this limit before scaling.",
 							 NULL,
 							 &lakehouse_plan_rows_max,
 							 1e12, 1, 1e15,
