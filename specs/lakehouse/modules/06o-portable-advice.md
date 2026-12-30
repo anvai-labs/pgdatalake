@@ -824,6 +824,10 @@ skip both sorts for strictly increasing IDs and task starts.
 Host scheduling, 06l evidence, preferences and 08d gates stay
 unchanged.
 
+**2026-12-30 · Late repeats.** The [F5 plans][slots06o] retain
+order indices only from the first repeated column. Buffer funding,
+06l evidence, preferences and 08d gates stay unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

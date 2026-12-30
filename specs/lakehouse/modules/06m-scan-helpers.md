@@ -737,6 +737,12 @@ an order vector only if an identity repeats. Build each funded array
 directly in its first output slot, then share that array at later
 occurrences. Equal values in different arrays are still distinct.
 
+**2026-12-30 · Late repeats.** Store only the suffix starting at
+the first repeat. Keep absolute output indices. After 1,024 distinct
+arrays, append a repeat, a new array and two repeats. Require four
+entries in both compact and detached plans. Check that delivery
+restores the column order and shares each repeated array.
+
 The tests cover compact and detached arrays, repeated columns
 interleaved with new ones, excess capacity and refusal. This does
 not charge schema metadata, column slots or planning scratch to the

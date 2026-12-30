@@ -245,6 +245,10 @@ The independent Reader graph remains open.
 reference vector and both sorts for increasing task starts and
 partition IDs. The host keeps its dispatch order.
 
+2026-12-30 UTC · [Retained Arrow output](modules/06m-scan-helpers.md)
+skips order entries before the first repeated column. Planning
+scratch remains outside the buffer grant.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

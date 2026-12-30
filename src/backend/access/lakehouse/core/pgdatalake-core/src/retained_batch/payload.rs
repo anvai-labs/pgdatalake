@@ -21,7 +21,7 @@ pub(super) struct Projection {
     schema: SchemaRef,
     rows: usize,
     arrays: Vec<ArrayData>,
-    // Empty unless an array repeats. Each index names its first output slot.
+    // From the first repeat onward, each index names its first output slot.
     order: Vec<usize>,
     slots: Vec<ArrayRef>,
     backing: Backing,
@@ -47,8 +47,7 @@ impl Projection {
             let identity = Arc::as_ptr(column).cast::<()>();
             if let Some(&index) = projections.get(&identity) {
                 if order.is_empty() {
-                    order.reserve_exact(columns.len());
-                    order.extend(0..slot);
+                    order.reserve_exact(columns.len() - slot);
                 }
                 order.push(index);
                 continue;
@@ -132,11 +131,16 @@ impl Projection {
         let grant = Arc::new(reserve(self.bytes)?);
         let mut columns = self.slots;
         columns.reserve_exact(self.schema.fields().len());
-        // First occurrences arrive in output order. Fill any following
-        // repeats from the same funded array before taking the next one.
+        // Before the first repeat every column comes from the next array.
+        // In the suffix, a slot naming itself consumes the next array.
+        let first_repeat = self.schema.fields().len() - self.order.len();
+        let mut order = self.order.into_iter();
         for data in self.arrays {
             columns.push(make_array(retain_data(data, self.backing, &grant)?));
-            while let Some(&first) = self.order.get(columns.len()) {
+            if columns.len() < first_repeat {
+                continue;
+            }
+            for first in order.by_ref() {
                 if first == columns.len() {
                     break;
                 }
@@ -345,6 +349,36 @@ fn distinct_arrays_need_no_order_vector() {
             } else {
                 assert_eq!(projection.slots.capacity(), 0);
             }
+        }
+    }
+}
+
+#[test]
+fn a_late_repeat_records_only_the_remaining_slots() {
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{Field, Schema};
+
+    let mut columns: Vec<ArrayRef> = (0..1024_i64)
+        .map(|value| Arc::new(Int64Array::from(vec![value])) as ArrayRef)
+        .collect();
+    columns.push(columns[17].clone());
+    columns.push(Arc::new(Int64Array::from(vec![1024])));
+    columns.push(columns[0].clone());
+    columns.push(columns[1025].clone());
+    let field = Arc::new(Field::new("key", DataType::Int64, false));
+    let schema = Arc::new(Schema::new(vec![field; columns.len()]));
+    let batch = RecordBatch::try_new(schema, columns).unwrap();
+
+    for backing in [Backing::Compact, Backing::Detached] {
+        let projection = Projection::plan(batch.clone(), backing).unwrap();
+        assert_eq!(projection.order.capacity(), 4);
+        assert_eq!(projection.order, [17, 1025, 0, 1025]);
+        let (output, _) = projection
+            .fund(|_| Ok::<_, RetainedBatchError>(()))
+            .unwrap();
+        assert_eq!(output, batch);
+        for (slot, first) in [(1024, 17), (1026, 0), (1027, 1025)] {
+            assert!(Arc::ptr_eq(output.column(slot), output.column(first)));
         }
     }
 }
