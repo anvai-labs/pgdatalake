@@ -3,11 +3,9 @@
 Track reader optimization in the [predicate ledger](modules/06o-portable-advice.md#predicate-delivery).
 Require [observed mask evidence](modules/06r-scan-predicates.md#shared-arrow-filtering-and-evidence)
 on each adapter before attributing a reduction to Arrow filtering.
-Cut filtering and batch aggregation have separate acceptance gates.
-
-
-Follow the [predicate delivery ledger](modules/06o-portable-advice.md#predicate-delivery)
-for shared scan work. Qualify each adapter separately before enabling it.
+Qualify [published v2 masks](modules/06r-scan-predicates.md#published-v2-masks)
+first. Mixed cuts, protected reads and aggregate execution each need
+their own acceptance evidence before activation.
 
 The [release trains](#release-trains) set the order of work. The milestones keep each item's scope, gate and status.
 
