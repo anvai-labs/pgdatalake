@@ -927,6 +927,30 @@ impl<I: Iterator> Iterator for Advertised<I> {
 impl<I: Iterator> ExactSizeIterator for Advertised<I> {}
 
 #[test]
+fn invalid_data_never_initializes_the_delete_iterator() {
+    struct Deletes;
+    impl IntoIterator for Deletes {
+        type Item = InventoryDelete<'static>;
+        type IntoIter = std::iter::Empty<Self::Item>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            panic!("initialized deletes after invalid data");
+        }
+    }
+    for count in [0, 2] {
+        let result = write_inventory(
+            input().table_uuid,
+            9_007_199_254_740_993,
+            2,
+            Advertised([data("one", Some(1), 1)].into_iter(), count),
+            Deletes,
+            |_| (),
+        );
+        assert_eq!(result, Err(Refusal::InvalidInventory));
+    }
+}
+
+#[test]
 fn inventory_counts_match_the_entries_streamed() {
     let (files, deletes) = inventory_files();
     let write = |tasks, removals| {

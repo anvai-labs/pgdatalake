@@ -793,8 +793,9 @@ remembers positions across batches. No change to 06l facts,
 preferences or 08d gates.
 
 **2026-12-30 · Inventory counts.** [F2 tests][grant06o] check
-declared counts against streamed entries. No extra 06l fact,
-preference change or 08d qualification.
+declared counts against streamed entries. Invalid data stops
+before delete iterator construction. No extra 06l fact, preference
+change or 08d qualification.
 
 **2026-12-30 · Buffer ownership.** [Arrow tests][slots06o]
 check slot reuse and independent validity offsets. No change

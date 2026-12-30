@@ -36,13 +36,13 @@ where
     D: IntoIterator<Item = InventoryFile<'a>, IntoIter: ExactSizeIterator>,
     E: IntoIterator<Item = InventoryDelete<'a>, IntoIter: ExactSizeIterator>,
 {
-    let (data, deletes) = (data.into_iter(), deletes.into_iter());
     sink(LABEL);
     sink(table_uuid.as_bytes());
     number(snapshot_id, &mut sink);
     number(schema_id.into(), &mut sink);
-    write_list(data, &mut sink, file)?;
-    write_list(deletes, &mut sink, |delete, sink| {
+    write_list(data.into_iter(), &mut sink, file)?;
+    // An eager IntoIterator can inspect entries during conversion.
+    write_list(deletes.into_iter(), &mut sink, |delete, sink| {
         file(delete.file, sink)?;
         optional(delete.content_offset, sink)?;
         optional(delete.content_length, sink)

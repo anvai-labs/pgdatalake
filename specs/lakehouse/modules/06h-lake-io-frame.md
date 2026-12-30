@@ -1157,7 +1157,8 @@ reordered and repeated projections and consecutive batches.
 files, check that the reported count fits a signed 64-bit integer
 before writing that count. Require exactly that many entries.
 Refuse a short list or the first excess item as `InvalidInventory`.
-Never emit that excess item. Stop before reading the next list.
+Never emit that excess item. Finish checking the data list before
+even constructing the delete iterator. Conversion can read entries.
 Discard the streamed prefix on any refusal. Exercise both errors
 on each list and keep the v1 byte vectors unchanged.
 
