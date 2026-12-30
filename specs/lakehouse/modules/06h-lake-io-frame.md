@@ -569,6 +569,15 @@ version. A disconnected registry copy of that crate contributes no
 edges. Check both `arrow` and individual `arrow-*` packages. Even
 `arrow-schema` alone would tie the contracts to an Arrow version.
 
+**2026-12-30 · Direct package names.** Check the keys in the
+contracts manifest and the resolved names on its direct lock
+edges. A manifest can alias another package as `uuid`. Require
+one edge each for `serde`, `serde_json` and `uuid`, in any order.
+A second version of the same dependency counts as another edge.
+At the local `anvai-io-plan` root require no edges. Resolve each
+root at its own declared or inherited version. This checks names
+and graph shape. It does not authenticate a source.
+
 Follow dependencies and Cargo replacement edges, including their
 version and source qualifiers. Keep packages with the same name
 and version from different sources distinct.

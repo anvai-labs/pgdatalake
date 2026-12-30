@@ -237,6 +237,10 @@ tests check slot reuse on both transfer and detached copy.
 and range permits on cancellation while a retained text slice
 keeps its batch charged in the Rust fixture.
 
+2026-12-30 UTC · The [packaged graph](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+checks actual direct package names for contracts and the planner.
+The independent Reader graph remains open.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

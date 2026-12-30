@@ -15,6 +15,7 @@ from zipfile import ZipFile
 import reader_conformance as kit
 
 
+CONTRACT_DEPENDENCIES = {"serde", "serde_json", "uuid"}
 HOST_PACKAGES = {"arrow", "parquet", "object_store", "tokio", "reqwest", "pgdatalake-core"}
 
 
@@ -33,7 +34,7 @@ def locked_edges(package):
         yield package["replace"]
 
 
-def names_below(lock, root, version):
+def names_below(lock, root, version, *, direct=None):
     """Follow the local package at the declared version, including the root."""
     packages = lock["package"]
     by_name = {}
@@ -45,6 +46,11 @@ def names_below(lock, root, version):
         raise ValueError(f"expected one local package for {root} {version}")
     seen = set(roots)
     todo = list(locked_edges(packages[roots[0]]))
+    if direct is not None:
+        expected = sorted(direct)
+        names = sorted(edge.split(maxsplit=1)[0] for edge in todo)
+        if names != expected:
+            raise ValueError(f"{root} direct dependencies: expected {expected}, got {names}")
     while todo:
         dependency = todo.pop()
         name, *qualifiers = dependency.split(maxsplit=2)
@@ -66,12 +72,36 @@ def names_below(lock, root, version):
     return {packages[index]["name"] for index in seen}
 
 
-def contract_violations(lock, version):
-    below = names_below(lock, "anvai-io-contracts", version)
+def contract_violations(lock, version, *, direct=None):
+    below = names_below(lock, "anvai-io-contracts", version, direct=direct)
     return {name for name in below if name in HOST_PACKAGES or name.startswith("arrow-")}
 
 
 class LockGraph(unittest.TestCase):
+    def test_direct_dependencies_are_locked_package_names(self):
+        # The manifest can call an unrelated package "uuid". Cargo.lock
+        # records the actual package, even when its version needs a qualifier.
+        root = {"name": "anvai-io-contracts", "version": "1"}
+        lock = {"package": [root, {"name": "serde", "version": "1"},
+                            {"name": "serde_json", "version": "1"},
+                            {"name": "uuid", "version": "1"},
+                            {"name": "uuid", "version": "2"},
+                            {"name": "substitute", "version": "1"}]}
+        for extra in ([], ["substitute"], ["uuid 1", "substitute"], ["uuid 1", "uuid 2"]):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "direct dependencies"):
+                root["dependencies"] = ["serde", "serde_json", *extra]
+                contract_violations(lock, "1", direct=CONTRACT_DEPENDENCIES)
+        root["dependencies"] = ["uuid 1", "serde_json", "serde"]
+        self.assertEqual(contract_violations(lock, "1", direct=CONTRACT_DEPENDENCIES), set())
+
+    def test_planner_has_no_locked_dependencies(self):
+        root = {"name": "anvai-io-plan", "version": "1"}
+        lock = {"package": [root, {"name": "serde", "version": "1"}]}
+        self.assertEqual(names_below(lock, "anvai-io-plan", "1", direct=()), {"anvai-io-plan"})
+        root["dependencies"] = ["serde"]
+        with self.assertRaisesRegex(ValueError, "direct dependencies"):
+            names_below(lock, "anvai-io-plan", "1", direct=())
+
     def test_every_locked_version_is_followed(self):
         def package(name, version, *dependencies):
             return {"name": name, "version": version, "dependencies": list(dependencies)}
@@ -246,19 +276,25 @@ class Distribution(unittest.TestCase):
         contracts = tomllib.loads((lake / "core/anvai-io-contracts/Cargo.toml").read_text())
         self.assertIs(contracts["package"]["publish"], False)
         # A type that needs more than this belongs above the contracts crate.
-        self.assertEqual(set(contracts["dependencies"]), {"serde", "serde_json", "uuid"})
+        self.assertEqual(set(contracts["dependencies"]), CONTRACT_DEPENDENCIES)
         for section in ("features", "build-dependencies", "dev-dependencies", "target"):
             self.assertNotIn(section, contracts)
         # A feature of a shared dependency can still pull one of these in.
         lock = tomllib.loads((lake / "core/Cargo.lock").read_text())
         locked = {package["name"] for package in lock["package"]}
         self.assertEqual(HOST_PACKAGES - locked, set())
+        workspace = tomllib.loads((lake / "core/Cargo.toml").read_text())
+
+        def version(manifest):
+            value = manifest["package"]["version"]
+            if value == {"workspace": True}:
+                return workspace["workspace"]["package"]["version"]
+            return value
+
         self.assertEqual(contracts["package"]["name"], "anvai-io-contracts")
-        version = contracts["package"]["version"]
-        if version == {"workspace": True}:
-            workspace = tomllib.loads((lake / "core/Cargo.toml").read_text())
-            version = workspace["workspace"]["package"]["version"]
-        self.assertEqual(contract_violations(lock, version), set())
+        self.assertEqual(contract_violations(lock, version(contracts), direct=CONTRACT_DEPENDENCIES), set())
+        self.assertEqual(plan["package"]["name"], "anvai-io-plan")
+        self.assertEqual(names_below(lock, "anvai-io-plan", version(plan), direct=()), {"anvai-io-plan"})
         self.assertFalse((lake / "stock").exists())
         self.assertFalse((lake / "tableam.c").exists())
 
