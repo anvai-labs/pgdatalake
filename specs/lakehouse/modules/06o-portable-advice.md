@@ -49,7 +49,10 @@ retain an enabled and disabled control.
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
 | SP8 | SP2–SP5, 06l | [Shared Arrow evidence](06r-scan-predicates.md#shared-arrow-filtering-and-evidence), execution switch parity, delete and open-file controls | Fork and stock 19 controls passed |
 | SP9 | SP6, SP8 | Same-column integer OR membership under one Bloom cost gate, preserving disjunction semantics | Extractor and writer Bloom controls passed |
-| SP10 | SP8, 03c, 06q | Separate proofs for cut row masks and aggregate execution | Open, no activation |
+| SP10a | SP8, 02d, 03c | [Published v2 masks](06r-scan-predicates.md#published-v2-masks) on integer schemas, SQL rechecks and cached plan fallback | Qualification in progress |
+| SP10b | SP10a, 03 | Wider schemas and mixed cuts. Prove conversion errors, overlays and multiplicity independently | Open |
+| SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
+| SP10d | SP8, 06q | Aggregate execution requires profiling, permission, hook and error parity | Open, shadow only |
 
 ### Adapter checks
 

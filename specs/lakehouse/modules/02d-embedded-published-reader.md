@@ -1066,7 +1066,9 @@ ProximaDB and embedded callers now share the Rust file decision. A host
 supplies terms through its adapter and retains the exact predicate. Managed scans bind strict integer hints from PostgreSQL against
 the enrolled schema and retain SQL quals over the visible cut, including
 staged rows. The published and recorded Rust routes accept field IDs.
-Managed cut and published hints are pruning-only. An ordinary FDW predicate
+Published field-ID hints stay pruning-only. Ordinary managed cuts may
+use [published v2 masks](06r-scan-predicates.md#published-v2-masks)
+after the additional schema and visibility proof. An ordinary FDW predicate
 can also compile a row filter. PostgreSQL retains its SQL quals in both
 cases. A managed cut must stay with its PostgreSQL snapshot.
 

@@ -60,7 +60,7 @@ Do not put Arrow dependencies in the contracts or planning crates.
 | --- | --- | --- |
 | Use array comparisons and bitmap composition | Batch operations share work across physical rows. CPU SIMD depends on the kernel, build and hardware. | Compare masked results with exact SQL including sliced arrays, NULLs and incompatible types |
 | Use typed membership strategies | Text lookup and longer integer lists still use per-value hash or binary search. A batch interface alone proves no SIMD. | Keep unsupported OR alternatives, admit independent safe AND terms |
-| Keep pruning-only expressions out of row masks | A file exclusion proof grants no authority over individual rows. | No final mask from a join domain, protected hint or cut predicate |
+| Keep pruning-only expressions out of row masks | A file exclusion proof grants no authority over individual rows. | No final mask from a join domain, protected hint or coverage-only cut |
 | Apply one execution switch to ordinary scans | Operators need a reliable off control even on a reused plan. | Compare the same prepared restriction on FDW and plain managed scans with pruning off and on |
 | Report observed final masks separately | A predicate may reach a reader without matching an Arrow kernel. Filter-first work, deletes and page skips have different denominators. | Count physical input bits and clear bits before deletes, including a partially consumed open file |
 
@@ -95,6 +95,41 @@ has no authority to return SQL results. No change to aggregate execution.
 static predicates even when the pruning switch was off. Honor the setting
 at executor start, as on FDW. Keep the cut's demand-time admission.
 The old fixed FDW projection-only label cannot describe actual delivery.
+
+## Published v2 masks
+
+SP10a supersedes the blanket coverage-only rule for one static scan.
+Use the same typed binder and Arrow compiler as the other adapters.
+The host chooses the permitted operation at each open, including execution
+of a cached plan. Never strip a pruning-only wrapper from a received hint.
+
+```text
+ordinary static SELECT + certified base-only pin + pruning enabled
+                 |
+    v2 single unpartitioned spec, exact descriptor
+    and complete schema proof, all fields int or long
+                 |
+      bind_typed_filter (whole tree)
+                 |
+      existing coverage and Arrow rules
+                 |
+        PostgreSQL exact recheck
+```
+
+| Decision | Reason | Control |
+| --- | --- | --- |
+| Require the whole integer schema initially | Selected or residual columns can require conversions too | Other schemas keep the existing coverage contract |
+| Keep both binder entry points | A guarded read can supply an identical descriptor | Compare the same typed expression under both contracts |
+| Use the published reader's mask | Preserve physical positions and NULL candidates without another evaluator | Compare equality, ranges, OR, LIMIT and pruning off |
+| Recheck pin and overlay on every open | A prepared plan can acquire staged duplicates | Reuse a plan across an append and check both copies |
+
+Apply no new mask to protected hints, mixed inputs, count shortcuts,
+dynamic domains or v3. Keep membership leaves coverage-only. An OR needs
+a usable rule on every arm. Schema mismatches, deletes, absent fields
+and name mappings still fail the full projection proof or fall back.
+A failure to validate the pin or mandatory input remains an error.
+The [security matrix](03c-managed-rls.md#typed-scan-hints) and
+[aggregate contract](06q-postgres-batch-aggregates.md) remain independent.
 
 ## Interface and alternatives
 
@@ -139,7 +174,7 @@ discard rows. This adds no SQL regex or collation translation.
 | --- | --- | --- |
 | Stock and fork FDW | Ordinary predicates and eligible dynamic coverage | Compare both builds with hints disabled, inspect files and exact results |
 | Managed published | Only the selected snapshot and supported schema | Disjoint bounds, schema drift, absent metrics and error-producing siblings |
-| Managed cut | Apply eligible bounds to published inputs | Validate all retained inputs and compare mixed and published-only results |
+| Managed cut | Eligible bounds and [published v2 masks](#published-v2-masks) | Validate all retained inputs and compare mixed and published-only results |
 | Protected managed | Opt-in safe projection and group coverage on eligible v2 reads | Keep every required footer and exact policy. No Arrow row mask or metadata count. Preserve v3 fallback |
 
 For count(*) retain all policy, filter and conversion dependencies. With
