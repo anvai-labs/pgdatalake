@@ -56,6 +56,8 @@ mod direct_tests;
 #[cfg(test)]
 #[path = "parquet/footer_types_tests.rs"]
 mod footer_types_tests;
+#[cfg(test)]
+mod funded_header_tests;
 mod group_ranges;
 mod int96;
 #[cfg(all(test, feature = "host-integration"))]
@@ -457,6 +459,9 @@ enum FundedWindow {
     Candidate(Range<u64>, ParquetRangePath),
     Projection(ReadWindow),
     Header(ReadWindow),
+    // Unread part of one header that reached the end of its chunk.
+    // Only the immediately following sequential refill can consume it.
+    PageTail(ReadWindow),
 }
 
 impl FundedWindow {
@@ -488,6 +493,17 @@ struct ReadWindow {
 impl ReadWindow {
     fn end(&self) -> u64 {
         self.start + self.bytes.len() as u64
+    }
+
+    /// The stream may outlive the slot. Give it the same compact
+    /// debit as a fresh read, without pinning the larger old buffer or
+    /// asking the owner for additional credit to serve a hit.
+    fn compact_refill(&self, budget: &Arc<ReadBudget>, range: &Range<u64>) -> Option<Bytes> {
+        if range.start != self.start || range.end != self.end() {
+            return None;
+        }
+        let permit = budget.claim_local(self.bytes.len() as u64 + 1)?;
+        Some(permit.into_bytes(self.bytes.to_vec()))
     }
 
     fn intersection(&self, range: Range<u64>) -> Option<(u64, Bytes)> {
@@ -642,6 +658,7 @@ impl RangedReader {
         // Use the single-window slot only within this open. Consume it
         // before another debit, and never hold the lock across storage I/O.
         let slot = self.ahead.funded.lock().unwrap().take();
+        let mut tail = None;
         let previous = match slot {
             Some(FundedWindow::Candidate(run, source)) => {
                 if matches!(path, ParquetRangePath::SequentialExact) {
@@ -664,7 +681,21 @@ impl RangedReader {
                 }
                 Some(window)
             }
-            Some(FundedWindow::Header(header)) => Some(header),
+            Some(FundedWindow::Header(header)) => {
+                if matches!(path, ParquetRangePath::Exact) {
+                    tail = self.page_tail(&header, &range);
+                }
+                Some(header)
+            }
+            Some(FundedWindow::PageTail(window)) => {
+                if matches!(path, ParquetRangePath::SequentialExact) {
+                    if let Some(bytes) = window.compact_refill(budget, &range) {
+                        self.remember_header(range.start, &bytes);
+                        return Ok(bytes);
+                    }
+                }
+                None
+            }
             None => None,
         };
         let mut reread = 0;
@@ -673,6 +704,9 @@ impl RangedReader {
                 reread = overlap.len() as u64;
                 if start == range.start {
                     if let Some(body) = self.reuse_funded_prefix(budget, &range, overlap)? {
+                        if let Some(window) = tail {
+                            self.remember_funded(FundedWindow::PageTail(window));
+                        }
                         return Ok(body);
                     }
                 }
@@ -680,6 +714,7 @@ impl RangedReader {
         } else {
             drop(previous);
         }
+        drop(tail);
         // A tiered socket reply carries a trailing tier byte. It is
         // removed before handoff, but its capacity remains live.
         let permit = budget
@@ -693,12 +728,39 @@ impl RangedReader {
             read_profile::add_exact_overlap(0, reread);
         }
         if matches!(path, ParquetRangePath::SequentialExact) && self.chunk_end(start).is_some() {
-            *self.ahead.funded.lock().unwrap() = Some(FundedWindow::Header(ReadWindow {
-                start,
-                bytes: bytes.clone(),
-            }));
+            self.remember_header(start, &bytes);
         }
         Ok(bytes)
+    }
+
+    // A dictionary body can end in the middle of a header read. The
+    // next sequential refill is covered in full only at the chunk end.
+    fn page_tail(&self, header: &ReadWindow, body: &Range<u64>) -> Option<ReadWindow> {
+        if body.start < header.start
+            || body.end >= header.end()
+            || self.chunk_end(body.end) != Some(header.end())
+        {
+            return None;
+        }
+        Some(ReadWindow {
+            start: body.end,
+            bytes: header.bytes.slice((body.end - header.start) as usize..),
+        })
+    }
+
+    fn remember_header(&self, start: u64, bytes: &Bytes) {
+        self.remember_funded(FundedWindow::Header(ReadWindow {
+            start,
+            bytes: bytes.clone(),
+        }));
+    }
+
+    fn remember_funded(&self, window: FundedWindow) {
+        // A concurrent read may already have occupied the slot.
+        let mut slot = self.ahead.funded.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(window);
+        }
     }
 
     /// Parquet asks for a contiguous body after parsing a streaming header.
@@ -11680,7 +11742,7 @@ mod pos_delete_applicability_tests {
         assert_eq!(count, 64);
     }
 
-    fn funded_reader(io: &StorageIo, len: u64, credit: u64) -> RangedReader {
+    pub(super) fn funded_reader(io: &StorageIo, len: u64, credit: u64) -> RangedReader {
         let cache = Box::leak(Box::new(BlockCache::new(0)));
         let mut reader = RangedReader::new(io, cache, "data", len);
         reader.read_budget = Some(ReadBudget::for_test(credit));
