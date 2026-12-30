@@ -78,6 +78,27 @@ miss can exclude a group. A hit still needs evaluation. A page index
 can cost more requests than it saves. Count file opens, requests,
 bytes and decoded rows separately from mask rejections.
 
+### Decimal bounds before decoding
+
+Compare signed unscaled integers at the column scale. Never compare
+encoded bytes lexicographically or round a literal to force a match.
+The following are reader capabilities when the caller can admit the
+predicate. Managed PostgreSQL numeric cuts retain conversions under
+[scalar conversion parity](#scalar-conversion-parity).
+
+| Layer | Evidence and action |
+| --- | --- |
+| Iceberg data file | Schema-bound lower and upper metrics can rule out the object before a data GET |
+| Parquet footer | Exact column bounds for a row group can exclude that group. Decode INT32, INT64 and supported signed big-endian bounds |
+| Parquet page index | The footer locates optional column and offset indexes. Check page locations, NULL counts and agreement with the group. Use INT32 and INT64 decimal bounds when admitted. Byte-encoded page bounds may be shortened, so use only NULL evidence there |
+| Arrow | Compare surviving Decimal128 arrays at the correct scale. Preserve unknowns for the host |
+
+For `amount > 100.00` at scale 2, an upper bound of 9000 excludes
+the region. A bound of 12000 keeps it for finer evaluation. Computing
+a minimum after decoding cannot avoid reading those bytes. SQL
+`MIN` and `MAX` results separately require exact snapshot, predicate,
+delete, NULL and policy semantics.
+
 **Future decimal admission.** A shared reader could consume trusted
 validation tied to immutable object identity, physical field ID, logical
 precision and scale, and the exact covered ranges. It must cover all

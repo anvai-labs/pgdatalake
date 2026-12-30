@@ -1182,6 +1182,21 @@ mod tests {
         assert_eq!((found.len(), chosen), (3, false));
         println!("pages {reads} reads {bytes} bytes, group {whole_reads} reads {whole} bytes");
         assert!(bytes * 2 < whole, "{bytes} of {whole}");
+
+        // Exact negative cents straddle a page boundary in the middle group.
+        // The same row must survive with only footer statistics.
+        let cent = ScanPredicate::Eq {
+            field: "money".into(),
+            value: json!({"decimal": "-0.01"}),
+        };
+        let (found, chosen, reads, bytes) = cost(&indexed, &cent, RowDeletes::default());
+        assert_eq!((found, chosen), (vec![11_999], true));
+        let (found, chosen, whole_reads, whole) = cost(&bare, &cent, RowDeletes::default());
+        assert_eq!((found, chosen), (vec![11_999], false));
+        println!(
+            "decimal pages {reads} reads {bytes} bytes, group {whole_reads} reads {whole} bytes"
+        );
+        assert!(bytes < whole, "{bytes} of {whole}");
         let mut deletes = RowDeletes::default();
         deletes.positions.extend([12_001, 500]);
         let (found, chosen, _, _) = cost(&indexed, &one, deletes);

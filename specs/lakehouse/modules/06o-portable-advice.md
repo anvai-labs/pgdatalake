@@ -87,6 +87,11 @@ retain an enabled and disabled control.
   22003 on published, mixed and protected controls. Ordinary float and
   double validity masks preserve SQL comparisons and both signs of zero.
   Protected masks remain disabled.
+- SP10b.3 evidence. The [reader range test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/pages.rs)
+  compares a signed decimal equality at -0.01 with page statistics
+  and group statistics alone. Both keep physical row 11,999. This
+  exercises the portable kernel independently of managed admission.
+  [Decimal bounds](06r-scan-predicates.md#decimal-bounds-before-decoding).
 - SP9. The [Bloom extractor](02g-predicate-evidence.md#implemented-optional-bloom-strategy)
   originally found no membership for two integer chunks. Accept only a
   complete bounded union. Exercise a hit in the last chunk, all misses,
