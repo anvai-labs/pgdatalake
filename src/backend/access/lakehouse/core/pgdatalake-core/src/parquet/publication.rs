@@ -24,6 +24,13 @@ pub struct Generation {
 }
 
 impl Generation {
+    /// The generation `id` under `prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when `id` is nil, when `prefix` is longer
+    /// than 900 bytes, or when a piece of `prefix` between slashes is empty or
+    /// has a byte other than an ASCII letter, a digit, `-` or `_`.
     pub fn new(prefix: &str, id: Uuid) -> Result<Self, StorageError> {
         if id.is_nil()
             || prefix.len() > 900
@@ -53,6 +60,15 @@ impl Generation {
 
     /// Authorize the generation and obtain its exact pin independently
     /// before opening. Never treat a listed or unpinned manifest as trusted.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when the length of `pin` is zero or above
+    /// the manifest limit, the provider's read error when the manifest cannot
+    /// be read within 30 seconds, `StorageError::Precondition` when its length
+    /// or SHA-256 is not that of `pin`, and `StorageError::Decode` or
+    /// `StorageError::Config` when it is not a manifest of this generation
+    /// within `limits`.
     pub fn open<'a>(
         &self,
         io: &'a StorageIo,
@@ -102,6 +118,12 @@ impl Dataset<'_> {
 
     /// Recheck the current grant before every object, including a reopen.
     /// The host budgets one whole file plus retained output and decode state.
+    ///
+    /// # Errors
+    ///
+    /// Fails at once as [`DirectSetReader::open`] does. Each item of the
+    /// iterator is the error of `authorize`, of the exact read of the part, or
+    /// of its decoding; the whole result is then void.
     pub fn scan<'a>(
         &'a self,
         projection: &'a [&'a str],

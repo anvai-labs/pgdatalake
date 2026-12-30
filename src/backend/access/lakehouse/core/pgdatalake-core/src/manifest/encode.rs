@@ -212,6 +212,12 @@ fn manifest_writer<'a>(
 
 /// Serialize one manifest: ADDED entries for `files` plus DELETED entries
 /// for `deleted` (v2 shape, unpartitioned).
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when the write schema does not parse or the
+/// Avro writer refuses a record or the header; none of these depends on the
+/// storage.
 pub fn build_manifest_bytes(
     files: &[NewDataFile],
     deleted: &[DeletedDataFile],
@@ -347,6 +353,11 @@ pub(crate) fn build_manifest_bytes_with_header(
 /// commits. Unpartitioned only: a partitioned entry cannot be re-emitted
 /// without the partition spec's field-id mapping, and the managed write
 /// gate rejects partitioned tables.
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when the write schema does not parse or the
+/// Avro writer refuses a record or the header.
 pub fn build_manifest_bytes_entries(
     entries: &[crate::manifest::ManifestEntry],
 ) -> Result<Vec<u8>, StorageError> {
@@ -479,6 +490,11 @@ pub(crate) fn build_manifest_bytes_entries_with_header(
 /// Serialize a manifest-list (v2 shape). Content/count fields take the
 /// ADDS of this snapshot (existing/deleted are 0; a compaction commit
 /// builder will populate them for EXISTING entries in M4).
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when the write schema does not parse or the
+/// Avro writer refuses a record or cannot close the container.
 pub fn build_manifest_list_bytes(
     entries: &[crate::manifest::ManifestListEntry],
 ) -> Result<Vec<u8>, StorageError> {

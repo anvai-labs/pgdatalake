@@ -71,6 +71,12 @@ pub struct ManifestListEntry {
 /// Parse a manifest-list Avro blob. Avro files embed their own writer
 /// schema; we validate it against the spec shape rather than trusting the
 /// embedded schema blindly (metadata fuzz target, doc 10 §4).
+///
+/// # Errors
+///
+/// Returns `StorageError::Decode` when `bytes` are not an Avro container, when
+/// the embedded schema does not have the shape of a manifest list, or when an
+/// entry lacks a required field or holds a value out of range.
 pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, StorageError> {
     parse_manifest_list_impl(bytes, None, false, false)
 }
@@ -350,6 +356,12 @@ fn container_meta_i64(raw: &[u8]) -> Option<i64> {
 /// the partition struct is per-table). Known fields are mapped by name;
 /// unknown extra fields are ignored. Legacy callers without a manifest list
 /// may inherit `snapshot_id` from `added-snapshot-id` container metadata.
+///
+/// # Errors
+///
+/// Returns `StorageError::Decode` when `bytes` are not an Avro container, when
+/// the embedded schema or a record lacks a required manifest field or gives it
+/// another type, or when an entry's values are out of range.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, StorageError> {
     parse_manifest_impl(bytes, None, None).map(|(entries, _)| entries)
 }

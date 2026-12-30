@@ -22,6 +22,15 @@ impl DirectParquet {
     /// Take ownership of one complete object without copying it. The host
     /// admits its allocation and grants all physical rows before calling.
     /// Select distinct, exact column names in order, or all with an empty list.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Precondition` when the length or the SHA-256 of
+    /// `bytes` is not that of `pin`, `StorageError::Decode` when they are not a
+    /// Parquet file, and `StorageError::Config` when `projection` names a
+    /// column that the file lacks or names one twice, or the file has ambiguous
+    /// names. Returns the error of the cancellation check when the read is
+    /// cancelled.
     pub fn open(
         bytes: Vec<u8>,
         pin: DirectFilePin,
@@ -180,6 +189,13 @@ where
 {
     /// Authorize each complete object in load, including cached content.
     /// Abort use of the entire result on any error, including after a prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the cancellation check when the read is already
+    /// cancelled, and `StorageError::Config` when `projection` names a column
+    /// that `physical` lacks or names one twice, or `physical` has ambiguous
+    /// names.
     pub fn open(
         inventory: &'a DirectInventory,
         physical: &'a SchemaRef,

@@ -69,6 +69,17 @@ pub struct PuffinFile<'a> {
 impl<'a> PuffinFile<'a> {
     /// Parse the container: magic bytes, footer location (trailing
     /// [payload][size: int32 LE][flags: int32 LE][magic]), JSON footer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Decode` when `bytes` are shorter than 12 bytes or
+    /// lack the magic at either end, when the footer is compressed or its size
+    /// overruns the file, or when the footer is not the expected JSON.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic: the `unwrap` is on the first four bytes of a slice of
+    /// exactly four.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, StorageError> {
         if bytes.len() < 12 || &bytes[..4] != MAGIC || &bytes[bytes.len() - 4..] != MAGIC {
             return Err(StorageError::Decode("puffin: bad magic bytes".into()));
@@ -114,6 +125,15 @@ impl<'a> PuffinFile<'a> {
 
     /// Raw payload of blob `idx` (still compressed if `compression_codec`
     /// says so — deletion-vector-v1 blobs are written uncompressed).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Decode` when the blob is compressed or its offset
+    /// and length do not lie inside the file.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `idx` is not below the number of blobs.
     pub fn blob_payload(&self, idx: usize) -> Result<&'a [u8], StorageError> {
         let b = &self.blobs[idx];
         if b.compression_codec.is_some() {
@@ -134,6 +154,13 @@ impl<'a> PuffinFile<'a> {
 
 /// Ordinary descriptor-free reads can encounter either standard framing
 /// or the historical DV1 fixture. Both require an exact length and CRC.
+///
+/// # Errors
+///
+/// Returns `StorageError::Decode` when `payload` exceeds the supported size, is
+/// too short, declares another length than it has, has neither magic, fails its
+/// CRC, or holds bitmaps that are truncated, unordered or not portable Roaring
+/// bitmaps.
 pub fn decode_dv_payload(payload: &[u8]) -> Result<RoaringTreemap, StorageError> {
     if payload.len() as u64 > MAX_DV_BLOB_BYTES {
         return Err(StorageError::Decode(
@@ -144,6 +171,13 @@ pub fn decode_dv_payload(payload: &[u8]) -> Result<RoaringTreemap, StorageError>
 }
 
 /// Decode every `deletion-vector-v1` blob in the container.
+///
+/// # Errors
+///
+/// Fails as [`PuffinFile::parse`], [`PuffinFile::blob_payload`] and
+/// [`decode_dv_payload`] do, and returns `StorageError::Decode` when a vector
+/// names no data file or its cardinality property differs from the positions
+/// decoded.
 pub fn decode_dv_container(bytes: &[u8]) -> Result<Vec<DeletionVector>, StorageError> {
     let pf = PuffinFile::parse(bytes)?;
     let mut out = Vec::new();

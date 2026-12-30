@@ -2218,6 +2218,11 @@ impl LoadedDeletes {
     /// slice 20): position deletes are file-scoped (exact path match);
     /// equality deletes apply to data files with a strictly lower sequence
     /// number. Scoped admission verifies that equality deletes are global.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when `partitioned` is set and the loaded
+    /// equality deletes are not known to be global.
     pub fn for_task(
         &self,
         file_path: &str,
@@ -3837,6 +3842,13 @@ impl ParquetRows {
     /// Open a parquet object with a projection (column names, in the
     /// requested order). Unknown columns are a Config error (doc 03 §5:
     /// schema drift surfaces cleanly).
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error unchanged when the footer or a range cannot be
+    /// read, `StorageError::Decode` when the object is not a Parquet file this
+    /// reader decodes, and `StorageError::Config` when a projected column is
+    /// not in the file.
     pub fn open(io: &StorageIo, key: &str, projection: &[&str]) -> Result<Self, StorageError> {
         Self::open_internal(
             io,
@@ -3852,6 +3864,11 @@ impl ParquetRows {
     /// Open with delete filters applied (slice 20, doc 07). Equality-delete
     /// columns outside the projection join the internal read set (never
     /// exposed); an eq column missing from the file is a Config error.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::open`] does, and returns `StorageError::Config` when an
+    /// equality-delete column is not in the file.
     pub fn open_with_deletes(
         io: &StorageIo,
         key: &str,
@@ -4976,6 +4993,12 @@ impl ParquetRows {
     }
 
     /// Open with ALL columns of the file's own schema (no projection).
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error unchanged when the object cannot be read, and
+    /// `StorageError::Decode` when it is not a Parquet file this reader
+    /// decodes.
     pub fn open_all(io: &StorageIo, key: &str) -> Result<Self, StorageError> {
         Self::open_eager_with_field_ids(io, key, None)
     }
@@ -5173,6 +5196,13 @@ impl ParquetRows {
     /// Advance to the next row across batch boundaries. `Ok(false)` means
     /// EOF. An error terminates the cursor and is returned on every
     /// subsequent advance. After `Ok(true)`, `value()` accesses the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error unchanged when a range cannot be read, and
+    /// `StorageError::Decode` when a row group does not decode or a batch has
+    /// other columns than the file's schema promised. The same error is
+    /// returned again on every later call.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<bool, StorageError> {
         loop {
@@ -5342,6 +5372,11 @@ impl ParquetRows {
     /// `next_batch`/`next` call or drop. Deletes/DVs are already applied
     /// via `live_idx`; the C consumer never sees dead rows.
     /// An error terminates the cursor and is returned on subsequent advances.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::next`] does, and with `StorageError::Decode` when a
+    /// column of the batch cannot be presented as its typed view.
     pub fn next_batch(&mut self) -> Result<Option<BatchView>, StorageError> {
         let Some(LiveIndices { rows, credit: () }) = self.next_live_indices(|_| Ok(()))? else {
             return Ok(None);

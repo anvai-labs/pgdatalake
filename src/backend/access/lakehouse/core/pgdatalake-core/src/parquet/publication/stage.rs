@@ -11,6 +11,13 @@ use std::io::Write;
 pub trait StageGeneration {
     /// Use a fresh generation and an authorized create-only destination.
     /// All parts remain provisional until commit. On failure abandon them.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when the schema has a type or field
+    /// metadata the manifest cannot carry, or when the writer refuses the
+    /// schema, a batch or the limits. Returns the storage error unchanged when
+    /// a part cannot be created, an object already at its key included.
     fn stage<'a>(
         &self,
         io: &'a StorageIo,
@@ -74,6 +81,13 @@ impl Prepared<'_> {
 
     /// Only a confirmed create or exact replay is success. After an unknown
     /// outcome retain this attempt. Do not restart under a new identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Http` when the local spool file cannot be
+    /// written. When the create fails, returns `StorageError::Conflict` if
+    /// another manifest is at the key and `StorageError::CommitStateUnknown` if
+    /// the key cannot be read back.
     pub fn commit(&self) -> Result<(), StorageError> {
         let mut file = tempfile::tempfile().map_err(|e| StorageError::Http(e.to_string()))?;
         file.write_all(&self.bytes)

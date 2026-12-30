@@ -19,6 +19,14 @@ pub struct EncodedDeletionVector {
 /// Encode the complete deleted position set for one data file. The caller must
 /// establish the file's membership and include any deletes that continue to apply.
 /// Positions are zero-based physical row ordinals in that file.
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `referenced_data_file` is empty or
+/// longer than the footer limit, when `data_record_count` exceeds an Iceberg
+/// long, when `positions` is empty or holds a position at or beyond the record
+/// count, when the blob exceeds its byte limit, or when the bitmaps or the
+/// footer cannot be written.
 pub fn encode_deletion_vector(
     referenced_data_file: &str,
     data_record_count: u64,
