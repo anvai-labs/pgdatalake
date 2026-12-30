@@ -113,15 +113,57 @@ rows. Keep existing source and recovery paths available. Never infer
 stock compatibility, direct object isolation or a performance improvement
 from fork query parity alone.
 
+## Restart and physical restore
+
+The reader drill runs without Trino. It owns a socket-only disposable
+postmaster, a heap control and a loopback catalog and object emulator.
+Take a streaming physical base backup with the protected path enabled
+and verify its manifest and WAL with `pg_verifybackup`. Change the two
+policies from `id=1` to `id=2` after the backup. Require the new policy,
+published pin and staged overlay to survive a clean fast restart.
+
+| Phase | Heap payloads | Expected managed result |
+| --- | --- | --- |
+| Backup | 11, 12, 14 | Same three values |
+| Restart | 13, 15 | Same two values |
+| Restored, still isolated | 11, 12, 14 | Refuse projection and count before Parquet access |
+| Current policy reapplied | 13, 15 | Reopen and check both results and the original cut |
+| Server opt-in withdrawn | 13, 15 | Refuse the next projection |
+
+Close the server opt-in **before** starting the restored copy. This
+is an explicit recovery step in the fixture. A backup can restore old
+authorization and the enabled setting together. Keep **all** application
+traffic isolated, including heap reads, until current authority has been
+reconciled from a trusted source. The drill supplies the expected policy
+independently. It does not reconstruct production grants. It retains the
+object origin throughout, so loss of external objects, crash recovery
+and recovery time objectives need separate qualification.
+
 ## Resource observations
 
-For P3 use separate fresh Linux cgroup v2 leaves for the actual disposable
-postmaster and Trino container. Verify the fixture identities and network
-isolation before starting. A second database launched by the memory harness
-cannot measure a postmaster created inside a fixture. Run the
+P3 measures the PostgreSQL client path through pgdatalake and Arrow
+to object storage. Compare the same authorized answers and data
+distribution against heap controls. Declare budgets before running.
+Record actual reader settings, successful and failed operations,
+client latency, CPU, peak memory, object requests and bytes per correct
+result. Keep warm-up, retries and background work identifiable. Report
+end-to-end application latency separately when a consumer is present.
+
+Use Trino only for independent Iceberg interoperability and publication
+verification. Exclude it from the timed path, capacity targets and
+deployment dependencies. For standalone Parquet use an independent
+reader such as PyArrow without requiring a catalog. The recovery
+fixture reports accepted response body sizes including Parquet ranges
+for each projection and count pair. These synthetic sizes exclude
+transport overhead and cannot establish throughput or provider cost.
+
+Use a fresh Linux cgroup v2 leaf for the actual disposable postmaster
+and its children. Verify fixture identity and network isolation before
+starting. A separate database launched by a harness cannot measure the
+fixture postmaster. Run the
 [observer](../../../scripts/perf/memory_budget/fixture_cpu.py) outside
-both leaves in the host PID and cgroup namespaces. For each service, pass
-the absolute path of its populated domain leaf and keep it alive throughout.
+the leaf in the host PID and cgroup namespaces. Pass the absolute path
+of the populated domain leaf and keep it alive throughout.
 
 ```sh
 python3 scripts/perf/memory_budget/fixture_cpu.py "$fixture_leaf" --interval 1 --windows 5
@@ -148,7 +190,8 @@ before collecting benchmark evidence.
 ## Reproduce the functional check
 
 Run `python3 src/test/lakehouse/fixtures/managed-rls-check.py` with the
-installed fork binaries on PATH and the reader fixture dependencies.
+installed fork binaries (including `pg_basebackup`, `pg_verifybackup`
+and `pg_waldump`) on PATH and the reader fixture dependencies.
 It creates a disposable Unix-socket-only cluster with a loopback object
 fixture. No shared server is needed. The two controls are
 `lakehouse.managed_rls = on` in the server configuration followed by

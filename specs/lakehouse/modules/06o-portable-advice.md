@@ -53,6 +53,13 @@ suites. Its historical comparisons separate DuckDB proxy counts from
 PostgreSQL logical reads. It changes no 06l scan fact, 08d gate, authorization policy,
 consumer pin or preferences field. The planning work remains in shadow.
 
+## 2026-12-29 · Protected recovery checks
+
+[Recovery](03c-managed-rls.md#restart-and-physical-restore) compares
+authorized results and the managed cut across fresh PostgreSQL sessions.
+Keep fixture response bytes separate from Arrow scan evidence and
+independent Iceberg verification outside the timed workload.
+
 ## 2026-12-29 · Fixture resource accounting
 
 [CPU and thread observations](03c-managed-rls.md#resource-observations)
