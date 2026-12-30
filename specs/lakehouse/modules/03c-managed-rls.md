@@ -154,7 +154,9 @@ verification. Exclude it from the timed path, capacity targets and
 deployment dependencies. For standalone Parquet use an independent
 reader such as PyArrow without requiring a catalog. The recovery
 fixture reports accepted response body sizes including Parquet ranges
-for each projection and count pair. These synthetic sizes exclude
+separately for each projection and count. Each starts with empty cut
+evidence in a fresh restricted session and must install its own matching
+cut and fetch Parquet data. These synthetic sizes exclude
 transport overhead and cannot establish throughput or provider cost.
 
 Use a fresh Linux cgroup v2 leaf for the actual disposable postmaster

@@ -76,7 +76,9 @@ include = 'gate.conf'
 
 
 def current_cut(run):
-    return json.loads(run("SELECT lakehouse.managed_read_cut_evidence()")[0])
+    evidence, = run("SELECT lakehouse.managed_read_cut_evidence()")
+    assert evidence, "missing managed cut evidence"
+    return json.loads(evidence)
 
 
 def check_plan(run, statement, table, visible, hidden, policy, phase, *, count=False, cut=None):
@@ -269,22 +271,31 @@ def check_recovery():
                     COMMIT;
                 """)
 
+            def observe(query, expected, phase):
+                # The backend remembers its last installed cut. Start each
+                # statement in a fresh backend so it cannot inherit evidence.
+                with login(db, role) as reader:
+                    assert reader("SHOW lakehouse.managed_rls") == ["on"]
+                    assert reader("SELECT lakehouse.managed_read_cut_evidence() IS NULL") == ["t"]
+                    calls.clear()
+                    responses.clear()
+                    assert sorted(reader(f"SELECT {query} FROM managed")) == expected
+                    cut = current_cut(reader)
+                    assert cut["pin"] == fixture.analyze.HEAD and len(cut["overlay"]) == 1
+                    parquet = sum(n for _, path, n in responses if path.endswith(".parquet"))
+                    assert parquet > 0 and len(calls) == len(responses)
+                    print(json.dumps({"case": "protected-object-reads", "phase": phase,
+                                      "query": query, "requests": len(calls),
+                                      "parquet_bytes": parquet, "cut": cut,
+                                      "response_bytes": sum(n for _, _, n in responses)}), flush=True)
+                    return cut
+
             def compare(run, rows, phase):
-                assert run("SHOW lakehouse.managed_rls") == ["on"]
                 assert sorted(run("SELECT extra FROM reference_rows")) == rows
-                assert run("SELECT count(*) FROM reference_rows") == [str(len(rows))]
-                calls.clear()
-                responses.clear()
-                assert sorted(run("SELECT extra FROM managed")) == rows
-                cut = current_cut(run)
-                assert cut["pin"] == fixture.analyze.HEAD and len(cut["overlay"]) == 1
-                assert run("SELECT count(*) FROM managed") == [str(len(rows))]
-                assert current_cut(run) == cut
-                parquet = sum(n for _, path, n in responses if path.endswith(".parquet"))
-                assert parquet > 0 and len(calls) == len(responses)
-                print(json.dumps({"case": "protected-object-reads", "phase": phase,
-                                  "requests": len(calls), "parquet_bytes": parquet,
-                                  "response_bytes": sum(n for _, _, n in responses)}), flush=True)
+                count = [str(len(rows))]
+                assert run("SELECT count(*) FROM reference_rows") == count
+                cut = observe("extra", rows, phase)
+                assert observe("count(*)", count, phase) == cut
                 return cut
 
             with login(db, role) as run:
