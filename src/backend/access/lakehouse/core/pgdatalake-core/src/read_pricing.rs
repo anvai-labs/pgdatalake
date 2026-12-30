@@ -272,6 +272,13 @@ impl Default for PriceCatalog {
 impl PriceCatalog {
     /// An external profile replaces the entire matching built-in profile.
     /// Other built-in profiles remain available.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PricingError::Invalid` when `bytes` exceed 1 MiB, when the
+    /// version or revision is not supported, or when a profile is invalid or
+    /// its scope repeated, and `PricingError::Json` when `bytes` are not a
+    /// pricing document.
     pub fn from_json(bytes: &[u8]) -> Result<Self, PricingError> {
         let mut configured = Self::decode(bytes)?;
         let defaults = Self::default();
@@ -319,6 +326,13 @@ impl PriceCatalog {
         })
     }
 
+    /// Read a catalog from the file at `path`, as [`Self::from_json`] reads its
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PricingError::Io` when the file cannot be opened or read, and
+    /// every error of [`Self::from_json`] for its content.
     pub fn from_file(path: &Path) -> Result<Self, PricingError> {
         let mut bytes = Vec::new();
         File::open(path)
@@ -444,6 +458,11 @@ impl PricingHandle {
         Self(RwLock::new(Arc::new(catalog)))
     }
 
+    /// The built-in catalog, or the one in the file at `path` if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`PriceCatalog::from_file`] does when `path` is given.
     pub fn load(path: Option<&Path>) -> Result<Self, PricingError> {
         path.map_or_else(
             || Ok(Self::default()),
@@ -458,12 +477,23 @@ impl PricingHandle {
 
     /// Validate a replacement before swapping it in. Existing snapshots and
     /// the current catalog on parse failure remain usable.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`PriceCatalog::from_json`] does; the current catalog then
+    /// stays.
     pub fn refresh_json(&self, bytes: &[u8]) -> Result<(), PricingError> {
         let next = Arc::new(PriceCatalog::from_json(bytes)?);
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
         Ok(())
     }
 
+    /// As [`Self::refresh_json`], from the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`PriceCatalog::from_file`] does; the current catalog then
+    /// stays.
     pub fn refresh_file(&self, path: &Path) -> Result<(), PricingError> {
         let next = Arc::new(PriceCatalog::from_file(path)?);
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;

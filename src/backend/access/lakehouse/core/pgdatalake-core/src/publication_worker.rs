@@ -116,18 +116,53 @@ pub struct PublicationDispatchHint {
 /// A load observes the claim and attempt in the same database snapshot.
 /// Acquire, authorize and finalize use the DB's generation and state fences.
 pub trait PublicationLedger {
+    /// The claim of `operation`, with its attempt, as one database snapshot
+    /// shows them.
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error when the claim cannot be read. The
+    /// worker reports it at stage `load_claim`, or `load_acquired_claim` after
+    /// an acquisition.
     fn load(&self, operation: Uuid) -> LedgerResult<PublicationClaim>;
+    /// Take ownership of the claim as observed and return its new generation.
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error when the claim is no longer as
+    /// `claim` shows it or the acquisition did not commit. The worker reports
+    /// it at stage `acquire_claim`.
     fn acquire(&self, claim: &PublicationClaim) -> LedgerResult<i64>;
+    /// The captured members of the claim, in ascending segment order.
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error when the members cannot be read. The
+    /// worker reports it at stage `load_members`.
     fn members(&self, claim: &PublicationClaim) -> LedgerResult<Vec<CapturedMember>>;
 
     /// Success means the standalone send authorization committed and the
     /// database confirmed that the exact request body is locally durable.
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error when the authorization did not commit
+    /// under the claim's generation and state, or its durability is not
+    /// confirmed. The worker reports it at stage `authorization_unconfirmed`
+    /// and sends nothing.
     fn authorize(
         &self,
         claim: &PublicationClaim,
         intent: AuthorizedPublication<'_>,
     ) -> LedgerResult<()>;
 
+    /// Record the accepted attempt as final and return the number of members.
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error when the finalization did not commit
+    /// under the claim's generation and state. The worker reports it at stage
+    /// `finalization_unconfirmed`.
     fn finalize(
         &self,
         claim: &PublicationClaim,
@@ -409,6 +444,16 @@ impl PreparedManagedSend {
 /// at, for the ledger to adopt before the remainder is claimed again. Writer
 /// options or properties that cannot be followed fail with
 /// `WritePolicyRefused` at stage `write_policy`, only when a file is needed.
+///
+/// # Errors
+///
+/// Returns a `WorkerFailure` at stage `prepare_unsent` when `admitted` is not a
+/// send hint for this claim and generation, when the claim is not unsent with a
+/// valid owner, when `cancelled` is set, when the transport fails to prepare,
+/// or when the prepared request does not match the claim; at stage
+/// `load_members` when the members exceed the batch limits or do not match the
+/// claimed input digest; and at the stages `carrier_ahead`, `carrier_adoption`
+/// and `write_policy` as described above.
 pub fn prepare_publication_send(
     catalog: &ScopedPublisher,
     admitted: PublicationDispatchHint,
@@ -431,6 +476,16 @@ pub fn prepare_publication_send(
 /// Try an admitted send wake. If its hint is stale or an intent is retained
 /// before or during acquisition, return to discovery for a fresh lookup wake.
 /// As with direct dispatch, the ledger and catalog enforce current admission.
+///
+/// # Errors
+///
+/// Returns a `WorkerFailure` naming the stage that failed: `load_claim`,
+/// `acquire_claim` or `load_acquired_claim` when the ledger fails or gives
+/// another claim than the one observed, `load_members`, `prepare_unsent`,
+/// `carrier_ahead`, `carrier_adoption` or `write_policy` when no proposal
+/// results, `authorization_unconfirmed` when the send is not authorized, and
+/// `finalization_unconfirmed` when an accepted send cannot be finalized. A
+/// refused or unanswered send is a pending outcome, not an error.
 pub fn dispatch_publication_send(
     ledger: &impl PublicationLedger,
     catalog: &impl PublicationCatalog,
@@ -451,6 +506,14 @@ pub fn dispatch_publication_send(
 
 /// Try a discovered lookup wake using only its lookup capability. If the
 /// operation has moved since discovery or is unsent, return to discovery.
+///
+/// # Errors
+///
+/// Returns a `WorkerFailure` at stage `load_claim` when the ledger cannot load
+/// the operation or gives another one, at `acquire_claim` or
+/// `load_acquired_claim` when ownership cannot be taken or the claim changed
+/// meanwhile, and at `finalization_unconfirmed` when an accepted attempt cannot
+/// be finalized. A failing `lookup` is a pending outcome, not an error.
 pub fn dispatch_publication_lookup(
     ledger: &impl PublicationLedger,
     hint: PublicationDispatchHint,
@@ -472,6 +535,14 @@ pub fn dispatch_publication_lookup(
 /// An unsent claim returns None without acquiring ownership or contacting the
 /// catalog. The caller supplies only a lookup operation; an accepted attempt
 /// still needs a generation-fenced local finalization.
+///
+/// # Errors
+///
+/// Returns a `WorkerFailure` at stage `load_claim` when the ledger cannot load
+/// `operation` or gives another one, at `acquire_claim` or
+/// `load_acquired_claim` when ownership cannot be taken or the claim changed
+/// meanwhile, and at `finalization_unconfirmed` when an accepted attempt cannot
+/// be finalized. A failing `lookup` is a pending outcome, not an error.
 pub fn reconcile_publication(
     ledger: &impl PublicationLedger,
     operation: Uuid,
@@ -512,6 +583,12 @@ fn reconcile_reserved(
 /// Drive one existing claim through the durable one-POST boundary.
 /// The caller owns scheduling, active-grant admission and the binding
 /// supplied to the adapters. Restart by loading the same operation again.
+///
+/// # Errors
+///
+/// Returns a `WorkerFailure` naming the stage that failed, as
+/// [`dispatch_publication_send`] does. A refused or unanswered send and a
+/// failing lookup are pending outcomes, not errors.
 pub fn drive_publication(
     ledger: &impl PublicationLedger,
     catalog: &impl PublicationCatalog,

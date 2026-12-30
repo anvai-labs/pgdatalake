@@ -246,6 +246,16 @@ impl ManifestFacts {
 /// length and counts its list declares. Nothing in table metadata declares
 /// a manifest list's length, so the caller's `fetch` must itself refuse a
 /// body shorter than the length the provider reported for the object.
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when the metadata exceeds
+/// `limits.metadata_bytes` or names more than `limits.objects` objects. Returns
+/// `StorageError::Decode` when the metadata does not decode, when a path it
+/// names is not a plainly spelled object under the table's location, when a
+/// manifest names a partition spec the metadata lacks, or when a manifest does
+/// not decode or disagrees with the length and counts its list declares.
+/// Returns the error of `fetch` unchanged.
 pub fn reachable_objects(
     metadata_bytes: &[u8],
     metadata_location: &str,
@@ -341,6 +351,12 @@ pub fn reachable_objects(
 /// location that is a whole bucket or not plain, more than `limit` objects,
 /// and any key a manifest could spell differently. `interrupt` ends the
 /// listing between and during its requests.
+///
+/// # Errors
+///
+/// Returns `StorageError::Decode` for each refusal named above, and the storage
+/// error unchanged when `location` does not parse, the handle cannot be opened,
+/// or the listing fails or is interrupted.
 pub fn list_table_objects(
     location: &str,
     s3: Option<&S3Options>,
@@ -429,6 +445,12 @@ fn list_under(
 ///
 /// `metadata/version-hint.text`, which a file-system catalog keeps beside
 /// the metadata and no metadata references, is never a candidate.
+///
+/// # Errors
+///
+/// Returns `StorageError::Decode` when the location of `reachable` or the URI
+/// of a listed object is not in the canonical spelling, or is not an object
+/// under that location.
 pub fn orphan_candidates(
     reachable: &Reachable,
     listed: &[TableObject],

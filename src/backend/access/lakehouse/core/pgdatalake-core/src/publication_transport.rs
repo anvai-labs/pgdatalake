@@ -139,6 +139,15 @@ fn canonical_endpoint(endpoint: &str, storage: bool) -> Result<String, StorageEr
 impl ScopedPublisher {
     /// Credentials are resolved independently for the immutable descriptor.
     /// The caller supplies the source PostgreSQL column order and types.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::ReadDenied` when `credentials` were resolved for
+    /// another target or purpose or have expired. Returns
+    /// `StorageError::Config` when the target, the credentials or the limits
+    /// are malformed, when the storage root is not a canonical S3 root, when
+    /// the catalog or object endpoint is not canonical, or when the catalog
+    /// client cannot be created.
     pub fn new(
         target: PublicationTarget,
         purpose: PublicationPurpose,
