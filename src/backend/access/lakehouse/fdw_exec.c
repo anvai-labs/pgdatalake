@@ -694,7 +694,11 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 														 list_length(fscan->fdw_private) >= 3 ?
 														 lthird(fscan->fdw_private) : NIL),
 						es);
-	ExplainPropertyText("Lakehouse Pushdown", "projection only; quals evaluated locally (M1)",
+	/* Translation alone does not establish that a batch mask ran. */
+	ExplainPropertyText("Lakehouse Pushdown",
+						state->predicate_json && state->predicate_json[0] ?
+						"static predicate candidate; PostgreSQL recheck" :
+						"no static predicate; PostgreSQL recheck",
 						es);
 }
 

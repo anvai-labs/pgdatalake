@@ -484,6 +484,23 @@ def exercise(db, directory):
         assert sql(db, preload + "SHOW lakehouse.join_key_pruning") == "on"
         off, on = "SET lakehouse.join_key_pruning = off; ", ""
 
+        # One ordinary predicate exercises metadata pruning and an Arrow
+        # mask on both stock and fork builds. The comparison keeps NULLs.
+        examined = "Iceberg Arrow mask rows examined"
+        rejected = "Iceberg Arrow mask rows rejected"
+        for clause, masks in (("d_date_sk=250", True), ("d_date_sk=250 OR pad ~ 'ZZZ'", False)):
+            query = "SELECT amt FROM fact WHERE " + clause
+            for switch in ("off", "on"):
+                settings = serial + f"SET lakehouse.rowgroup_pruning={switch}; "
+                scan = scan_node(json.loads(sql(db, settings + ex + query))[0]["Plan"], "fact")
+                assert scan["Actual Rows"] == 3, scan
+                if masks and switch == "on":
+                    assert (scan[examined], scan[rejected], scan["Rows Removed by Filter"]) == (203, 199, 1), scan
+                    assert scan["Lakehouse Pushdown"] == "static predicate candidate; PostgreSQL recheck"
+                else:
+                    assert examined not in scan and rejected not in scan, scan
+                    assert scan["Rows Removed by Filter"] == 2400, scan
+
         def par_shapes(plan, label):
             nodes = list(iter_plans(plan))
             assert any(n["Node Type"] == "Hash Join" and n.get("Parallel Aware") for n in nodes), (label, plan)

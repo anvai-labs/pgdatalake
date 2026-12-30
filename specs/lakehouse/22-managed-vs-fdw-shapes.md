@@ -218,6 +218,21 @@ or drop it, so it keeps its candidate and applied column counts.
 `Lakehouse Projection` names the plan's list, not every column the reader
 decodes: the key columns of an equality delete, for example, are read as well.
 
+**Final Arrow mask evidence (2026-12-30).** The fixed FDW projection-only
+label is superseded. `Lakehouse Pushdown` indicates whether a static
+predicate candidate was supplied. This line alone establishes no pruning.
+For ordinary FDW and managed CustomScan, `EXPLAIN ANALYZE` prints
+`Iceberg Arrow mask rows examined` and `Iceberg Arrow mask rows rejected`
+when this participant evaluated at least one nonempty final mask. A zero
+rejection count is meaningful. Missing lines mean no observed final mask
+here. They say nothing about other workers or helper batches.
+
+Count all mask bits of decoded batches, including an open file at LIMIT,
+across rescans. Count cleared bits before applying deletes. Do not add
+these counts to page skips, early filter-column savings or rows removed
+by the PostgreSQL filter. Each stage sees different inputs. No aggregate
+worker total or new event schema is implied. See [shared filtering](modules/06r-scan-predicates.md#shared-arrow-filtering-and-evidence).
+
 Telemetry reads the same report. Each face fills it in one function, and
 `scan_report.c` writes the scan's record from it, so an entry of the event's
 `scans` array has the same keys whichever face it describes

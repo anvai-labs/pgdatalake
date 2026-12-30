@@ -31,11 +31,23 @@ retain an enabled and disabled control.
 | SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
 | SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe locally tested, 1,000 pairs and managed-cut proof open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
-| SP8 | SP2–SP5, 06l | [Shared Arrow evidence](06r-scan-predicates.md#shared-arrow-filtering-and-evidence), execution switch parity, delete and open-file controls | In progress |
-| SP9 | SP6, SP8 | Same-column integer OR membership under one Bloom cost gate, preserving disjunction semantics | Open |
+| SP8 | SP2–SP5, 06l | [Shared Arrow evidence](06r-scan-predicates.md#shared-arrow-filtering-and-evidence), execution switch parity, delete and open-file controls | Fork and stock 19 controls passed |
+| SP9 | SP6, SP8 | Same-column integer OR membership under one Bloom cost gate, preserving disjunction semantics | Extractor and writer Bloom controls passed |
 | SP10 | SP8, 03c, 06q | Separate proofs for cut row masks and aggregate execution | Open, no activation |
 
 ### Adapter checks
+
+- SP8. The original FDW label reported projection only for an equality
+  that excluded rows. Plain managed pruning also stayed active after
+  disabling it. Compare both faces on one 1,000-row group and one match.
+  With the switch on, both final masks examine 1,000 and reject 999.
+  The published cut leaves 999 rejections to PostgreSQL. The mixed cut
+  retains a duplicate and leaves 1,000 rejections to PostgreSQL.
+  [Control](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+- SP9. The [Bloom extractor](02g-predicate-evidence.md#implemented-optional-bloom-strategy)
+  originally found no membership for two integer chunks. Accept only a
+  complete bounded union. Exercise a hit in the last chunk, all misses,
+  mixed columns, unsupported alternatives and overflow.
 
 - SP6. The 16 KiB candidate initially fetched file 02 at 65 observations
   on the FDW and file 03 on a plain managed probe. On the fork and stock

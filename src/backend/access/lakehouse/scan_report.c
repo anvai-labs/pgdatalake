@@ -20,6 +20,11 @@ lakehouse_scan_report_explain_counts(const LakehouseScanReport *report,
 {
 	if (report->counts_rescans)
 		ExplainPropertyUInteger("Iceberg rescan calls", NULL, report->rescan_calls, es);
+	if (es->analyze && report->mask.examined > 0)
+	{
+		ExplainPropertyUInteger("Iceberg Arrow mask rows examined", NULL, report->mask.examined, es);
+		ExplainPropertyUInteger("Iceberg Arrow mask rows rejected", NULL, report->mask.rejected, es);
+	}
 	if (report->counts_row_groups)
 	{
 		ExplainPropertyUInteger("Iceberg row groups examined", NULL, report->row_groups_examined, es);
@@ -111,6 +116,7 @@ lakehouse_scan_report_source(LakehouseScanReport *report,
 							 const LakehouseBatchSource *source)
 {
 	report->tasks = source->tasks;
+	report->mask = lakehouse_batch_source_mask(source);
 	report->files_opened = source->opens.files;
 	report->opened_bytes = source->opens.bytes;
 	report->row_groups_examined = source->opens.groups;

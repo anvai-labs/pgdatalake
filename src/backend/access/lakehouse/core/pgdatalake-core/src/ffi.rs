@@ -2773,6 +2773,24 @@ pub unsafe extern "C" fn pg_datalake_rows_decode_rows_skipped(rows: *const RowsH
     unsafe { rows.as_ref() }.map_or(0, |rows| rows.rows.decode_rows_skipped())
 }
 
+/// Physical rows examined by final batch masks so far. Zero means no evidence.
+///
+/// # Safety
+/// `rows` is NULL or a live row handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_mask_examined(rows: *const RowsHandle) -> u64 {
+    unsafe { rows.as_ref() }.map_or(0, |rows| rows.rows.mask_examined)
+}
+
+/// Physical rows rejected by final batch masks before applying deletes.
+///
+/// # Safety
+/// `rows` is NULL or a live row handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_mask_rejected(rows: *const RowsHandle) -> u64 {
+    unsafe { rows.as_ref() }.map_or(0, |rows| rows.rows.mask_rejected)
+}
+
 /// Number of row groups in this opened data file's footer.
 ///
 /// # Safety

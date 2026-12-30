@@ -522,9 +522,10 @@ the candidate. Literal and serialized lists retain their 64-value limit.
 The set follows the same physical checks as positive integer membership,
 including identity partitions, file bounds, Parquet group bounds and
 [eligible optional evidence](#optional-acceleration-contract). A packed Bloom
-filter can cost a separate read under the usual reader policy. For more
-than 64 distinct keys the OR of integer lists bypasses flat-list Bloom
-checks. The OR extractor for Bloom handles text equality only. Widely
+filter can cost a separate read under the usual reader policy. The shared
+[optional Bloom strategy](02g-predicate-evidence.md#implemented-optional-bloom-strategy)
+can test a whole OR of same-column integer chunks as one membership.
+Reject partial or mixed alternatives. Widely
 overlapping file and group ranges can leave all work in place.
 Deduplication affects coverage alone. The host still evaluates the join
 with original row multiplicities after deletes. Embedded Python callers

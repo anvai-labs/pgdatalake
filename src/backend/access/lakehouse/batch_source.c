@@ -29,12 +29,26 @@ lakehouse_batch_source_stop_provider(LakehouseBatchSource *source)
 	source->provider->stop(source);
 }
 
+LakehouseMaskCounts
+lakehouse_batch_source_mask(const LakehouseBatchSource *source)
+{
+	LakehouseMaskCounts counts = source->closed_mask;
+
+	if (source->rows != NULL)
+	{
+		counts.examined += pg_datalake_rows_mask_examined(source->rows);
+		counts.rejected += pg_datalake_rows_mask_rejected(source->rows);
+	}
+	return counts;
+}
+
 /* Close this process's file. */
 static void
 close_file(LakehouseBatchSource *source)
 {
 	RowsHandle *rows = source->rows;
 
+	source->closed_mask = lakehouse_batch_source_mask(source);
 	source->rows = NULL;
 	source->valid = false;
 	source->decode_rows_skipped += pg_datalake_rows_decode_rows_skipped(rows);

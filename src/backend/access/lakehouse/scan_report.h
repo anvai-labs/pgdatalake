@@ -89,6 +89,7 @@ struct LakehouseScanReport
 	uint64		row_groups_pruned;
 	uint64		page_rows_skipped;
 	uint64		decode_rows_skipped;
+	LakehouseMaskCounts mask;
 
 	/* The runtime join filter (join_filter.c), when one is attached. */
 	bool		join;

@@ -485,7 +485,12 @@ equality or a finite membership and whose column has usable filters. Of several,
 take the one whose filters speak of the most groups, then the one that needs the
 fewest requests, then the first. If groups are left, ask one more condition, on
 another column, where each request covers at least 1 MiB of it. A
-list of texts comes as an `OR` of equalities on one column. An `OR` with any
+list of texts comes as an `OR` of equalities on one column. For integers
+also accept a nonempty OR of bounded `IntegerIn` lists on the same
+column, up to 256 input keys in total. Collect the complete union as one
+membership before applying the usual request and byte gates. Test the
+same Bloom bits against every alternative until a possible hit. Only an
+all-absent result can skip the group. An `OR` with any
 other part takes no filter, because that part may hold for rows the filter does
 not speak of. Check Arrow and Parquet physical width. Hash the little
 endian physical value of an integer. A promoted int32 still uses four bytes.
