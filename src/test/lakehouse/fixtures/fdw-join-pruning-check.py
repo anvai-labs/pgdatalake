@@ -671,7 +671,7 @@ def exercise(db, directory):
         for restriction, expected, expect_file in [
             ("d.pos <= 64", "0", False),  # both marginals match, no pair does
             ("d.pos BETWEEN 64 AND 65", "2", True),  # matching pair within budget
-            ("d.pos <= 65", "2", True),  # the last row exceeds the cap
+            ("d.pos <= 65", "2", True),  # the matching pair arrives after observation 64
             ("d.pos BETWEEN 66 AND 68", "2", True),  # equal key counts but misaligned NULLs
         ]:
             q = ("SELECT count(*) FROM fact f WHERE EXISTS (SELECT 1 FROM dim_pair d "

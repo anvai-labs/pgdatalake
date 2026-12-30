@@ -97,8 +97,10 @@ retain an enabled and disabled control.
   an inner join with a uniqueness step. The bounded position interval now
   exercises a single hash semi join build on the fork and stock 19. Both
   observed two scalar keys per row and opened file 02 in each case.
-  This verifies range fallback. Require measured cost and a separately
-  accounted memory budget before increasing the cap.
+  This verifies range fallback. The [join cost control](02d-embedded-published-reader.md#join-observation-cost-control)
+  records the 256-observation change against the 64-observation build.
+  Require new measured cost and separately accounted memory before
+  increasing the cap again.
 - SP7. Keep the recovery, reserved performance comparison, release tests
   and review gates open. Do not infer a deployment decision from local I/O.
 

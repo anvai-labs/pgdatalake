@@ -522,11 +522,16 @@ the candidate. Literal and serialized lists retain their 64-value limit.
 The set follows the same physical checks as positive integer membership,
 including identity partitions, file bounds, Parquet group bounds and
 [eligible optional evidence](#optional-acceleration-contract). A packed Bloom
-filter can cost a separate read under the usual reader policy. Widely
+filter can cost a separate read under the usual reader policy. For more
+than 64 distinct keys the OR of integer lists bypasses flat-list Bloom
+checks. The OR extractor for Bloom handles text equality only. Widely
 overlapping file and group ranges can leave all work in place.
 Deduplication affects coverage alone. The host still evaluates the join
 with original row multiplicities after deletes. Embedded Python callers
-can supply the equivalent necessary set explicitly with `IntegerIn`.
+can supply a single necessary `IntegerIn` list with at most 64 keys.
+For larger domains use a complete range or omit the hint. Never split a
+set into separate Python terms. They combine with AND and could exclude
+a valid match.
 Python does not discover joins or collect build keys automatically.
 
 #### PostgreSQL runtime join pruning · 2026-12-13
@@ -545,8 +550,9 @@ below are unchanged.
 [Event scope and training features](../19-query-shape-taxonomy-and-cost-model.md#reader-event-and-training-columns)
 
 2026-12-21 · The managed face takes the filter: both ends of an eligible
-join may be managed `CustomScan`s, and the faces may be mixed. That face
-prunes by range only and declines every table that is not a plain base read.
+join may be managed `CustomScan`s, and the faces may be mixed. The managed
+probe requires a plain base read. Since 2026-12-30, safe serial integer
+probes can also prune gaps after checking the open column map.
 [The managed plug](../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
 
 - **Admission.** Require SELECT with no modifying CTE, row marks or role
@@ -568,8 +574,9 @@ prunes by range only and declines every table that is not a plain base read.
   is skipped only on proof of disjointness. An empty or all-NULL build
   contributes no range. Both faces install a range whatever the projected
   columns' types, so a value its column cannot receive raises an error only
-  when its row is read. Set coverage, which only the foreign probe offers,
-  needs its projection proof. Keys never go into a provider request.
+  when its row is read. Both faces require a lossless projection proof
+  before installing a sparse set. Only direct serial FDW semi joins
+  can also use aligned pairs for file coverage. Keys never go into a provider request.
 - **Parallel.** The leader publishes each slot's probe attribute, build node,
   build attribute, type and date interpretation in the probe's DSM. Workers
   verify agreement before participating. Disagreement disables narrowing.
@@ -1186,9 +1193,38 @@ byte budget divided by accounted bytes per tuple. Two 64-bit values
 alone need 16,000 bytes at 1,000 pairs before any bookkeeping. This
 exceeds the 4 KiB share of two slots. Do not borrow other slots
 without a grant covering all participating keys. On overflow or
-incomplete input discard
-the exact set, retain only independently proved ranges or a full scan,
+incomplete input discard the exact set, retain only independently
+proved ranges or a full scan,
 and recheck every match. Do not widen the live cap without cost evidence.
+
+#### Join observation cost control
+
+Run [join-observation-cost.py](../../../src/test/lakehouse/fixtures/join-observation-cost.py)
+from this revision with each fork installation first on PATH. The
+script owns a disposable cluster and loopback origin. It checks exact
+results with pruning off and on. Count only GETs and body bytes of
+probe Parquet files during the enabled SELECT. A separate EXPLAIN
+execution checks a single build and the observed keys.
+
+| Probe | Observations | #814 GETs / bytes | 16 KiB candidate GETs / bytes |
+| --- | --- | --- | --- |
+| Plain managed scalar | 64, 65, 256 | 18 / 13,363 | 12 / 8,665 |
+| FDW scalar | 64 | 12 / 8,665 | 12 / 8,665 |
+| FDW scalar | 65, 256 | 18 / 13,363 | 12 / 8,665 |
+| Both scalar paths | 257 | 18 / 13,363 | 18 / 13,363 |
+| FDW paired | 64 | 6 / 4,763 | 6 / 4,763 |
+| FDW paired | 65, 256 | 15 / 13,866 | 6 / 4,763 |
+| FDW paired | 257 | 15 / 13,866 | 15 / 13,866 |
+
+These local observations compare fork trees `6b9206d5f9a` and
+`fa6f65dab68`. The managed difference includes admitting safe sparse
+sets. The FDW controls isolate the larger observation limit. For this
+step count physical I/O cost alongside the retained-value and work
+ceilings above. Accept the larger fixed budget when the gap cases
+reduce probe traffic with unchanged answers and the overflow control
+keeps the baseline traffic. The synthetic cases meet that gate.
+No CPU, latency, peak memory or deployment claim follows. A larger
+collector still needs separate budget and cost qualification.
 
 ### Operator and data type admission
 
@@ -1288,6 +1324,11 @@ validator policy, Arrow leases and cache scope unchanged. A caller that
 requires retry equivalence must bind the exact predicate to its job.
 
 ## Superseded
+
+2026-12-30 · The serial observer previously retained 64 observations per
+column and managed probes only installed ranges. The 256-observation
+budget and managed projection proof apply to sparse sets. The earlier
+range rule for unsafe conversions stays in force.
 
 2026-12-22 · A managed probe proved, since 2026-12-21, that every projected
 column converts losslessly before it installed a range. Text, `DATE` and
