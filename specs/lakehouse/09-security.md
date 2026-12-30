@@ -1,5 +1,9 @@
 # 09 — Security: Credentials, Cloud Auth, RBAC
 
+[Parquet metadata access](modules/21b-parquet-metadata.md#who-can-use-what)
+includes column statistics, indexes and filters. A shared storage identity
+cannot grant SQL rights to another role or reveal hidden fields.
+
 ## 1. Golden rule: no secrets in SQL text or system catalogs
 
 Credentials enter the server only through:

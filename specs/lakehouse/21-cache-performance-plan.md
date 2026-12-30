@@ -1,5 +1,9 @@
 # 21 — Cache performance plan: attribution, in-execution reuse, provider-validated cross-execution reuse
 
+[21b · Parquet metadata](modules/21b-parquet-metadata.md) extends the
+range admission design with separate retention of parsed descriptors.
+Account for CPU saved on a byte hit separately from provider operations.
+
 Diagrams in this document are Mermaid (rendered natively by GitHub;
 `mmdc` renders them for offline review) and are the canonical visual
 record — update the diagram with the text whenever behavior changes.

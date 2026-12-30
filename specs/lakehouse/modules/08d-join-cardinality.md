@@ -346,6 +346,15 @@ integration, plan execution or change to the qualification gates.
 [sparse-filter]: #sf10-q28-filtered-overlap
 [prior-filter]: #bounded-acquisition-and-refresh
 
+## Parquet metadata qualification
+
+[21b](21b-parquet-metadata.md#evidence-and-rollout) contributes physical
+observations to gate 3 through [06l](06l-scan-controls.md#parquet-reuse-observations).
+Start with PostgreSQL shadow checks under gate 2. Repeating a footer
+cannot establish join cardinality, supply missing coverage or authorize
+a planner read. Require the existing result and cost gates before using
+new observations to influence a plan.
+
 ## Implementation gates
 
 **2026-12-27 · Owner decision.** The [06f assessment](06f-portable-planning.md#filtered-references-to-a-grouped-producer)

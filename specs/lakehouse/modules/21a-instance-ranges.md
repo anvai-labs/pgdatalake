@@ -1,5 +1,9 @@
 # Instance-owned immutable Parquet ranges · 2026-12-13
 
+[21b](21b-parquet-metadata.md) proposes locally parsed descriptors
+under retention accounting. The instance owner can share admitted
+bytes. Each process still owns and funds its local representation.
+
 ## Transport decision · 2026-12-14
 
 Keep direct process handles and the private PostgreSQL owner. The
