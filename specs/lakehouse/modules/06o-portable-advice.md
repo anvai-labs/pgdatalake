@@ -594,6 +594,15 @@ host decisions or 08d gates.
 
 [map06o]: 06m-scan-helpers.md#fund-column-map-names
 
+**2026-12-30 · File predicates.** [Reader tests][pred06o] cover
+immutable join hints, late replacement and release at file open.
+The shared reader borrows each predicate root for row-group, Bloom,
+page and Arrow decisions. Tests keep the four integer chunks in one
+alternative and check physical positions after filtering. No change
+to 06l facts, the preferences wire, host decisions or 08d gates.
+
+[pred06o]: 06m-scan-helpers.md#borrow-predicates-during-file-open
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

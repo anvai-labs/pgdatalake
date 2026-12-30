@@ -74,6 +74,19 @@ pub(super) struct RowFilter {
 }
 
 impl RowFilter {
+    /// Compile each root into the same flat conjunction as a nested AND.
+    pub(super) fn compile_all(predicates: super::FilePredicates<'_>, projection: &[&str]) -> Self {
+        let mut roots = predicates.iter();
+        let Some(first) = roots.next() else {
+            return Self::default();
+        };
+        let mut filter = Self::compile(first, projection);
+        for root in roots {
+            Rule::append(&mut filter.rules, root, projection);
+        }
+        filter
+    }
+
     /// Conditions on fields outside the projection stay with the host.
     pub(super) fn compile(predicate: &ScanPredicate, projection: &[&str]) -> Self {
         let rules = match Rule::compile(predicate, projection) {
@@ -130,6 +143,13 @@ fn all_keep(rules: &[Rule], batch: &RecordBatch, columns: &[usize]) -> Option<Bo
 }
 
 impl Rule {
+    fn append(rules: &mut Vec<Self>, part: &ScanPredicate, projection: &[&str]) {
+        match Self::compile(part, projection) {
+            Some(Self::All(more)) => rules.extend(more),
+            rule => rules.extend(rule),
+        }
+    }
+
     /// `None` for a condition the filter cannot decide. A list of integers is
     /// evidence for files and row groups: the host sends the equalities it
     /// stands for beside it.
@@ -141,10 +161,7 @@ impl Rule {
             P::And(parts) => {
                 let mut rules = Vec::with_capacity(parts.len());
                 for part in parts {
-                    match Self::compile(part, projection) {
-                        Some(Self::All(more)) => rules.extend(more),
-                        rule => rules.extend(rule),
-                    }
+                    Self::append(&mut rules, part, projection);
                 }
                 return if rules.len() > 1 {
                     Some(Self::All(rules))

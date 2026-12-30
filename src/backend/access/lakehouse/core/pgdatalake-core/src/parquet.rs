@@ -2681,6 +2681,34 @@ pub(crate) struct SchemaColumn {
 /// that ([`logical_field_index`]).
 pub(crate) type SchemaColumns<'a> = &'a BTreeMap<String, SchemaColumn>;
 
+/// Conjuncts borrowed only for file open. Keep the original trees intact
+/// so every visitor sees the same OR and pruning-only boundaries.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FilePredicates<'a> {
+    base: Option<&'a ScanPredicate>,
+    join: Option<&'a ScanPredicate>,
+    guarded: Option<&'a ScanPredicate>,
+}
+
+impl<'a> FilePredicates<'a> {
+    pub(crate) fn new(base: Option<&'a ScanPredicate>, join: Option<&'a ScanPredicate>) -> Self {
+        Self {
+            base,
+            join,
+            guarded: None,
+        }
+    }
+
+    // Only the Parquet opener can admit this root, after the schema checks.
+    fn with_guarded(self, guarded: Option<&'a ScanPredicate>) -> Self {
+        Self { guarded, ..self }
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a ScanPredicate> {
+        [self.base, self.join, self.guarded].into_iter().flatten()
+    }
+}
+
 /// A shared CTE restriction can prune rows only when the file's projection
 /// agrees with the logical schema on which the SQL conversion was proved.
 pub(crate) struct GuardedRowGroups<'a> {
@@ -3609,7 +3637,14 @@ impl ParquetRows {
         columns: Option<SchemaColumns<'_>>,
     ) -> Result<Self, StorageError> {
         Self::open_with_guarded_row_groups(
-            io, key, projection, deletes, predicate, binding, columns, None,
+            io,
+            key,
+            projection,
+            deletes,
+            FilePredicates::new(predicate, None),
+            binding,
+            columns,
+            None,
         )
     }
 
@@ -3619,7 +3654,7 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&ScanPredicate>,
+        predicate: FilePredicates<'_>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
@@ -3683,7 +3718,7 @@ impl ParquetRows {
             builder,
             projection,
             RowDeletes::default(),
-            None,
+            FilePredicates::default(),
             Some(binding),
             None,
             None,
@@ -3694,7 +3729,7 @@ impl ParquetRows {
         footer: crate::read_parallel::PreparedFooter,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&ScanPredicate>,
+        predicate: FilePredicates<'_>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
@@ -3784,7 +3819,7 @@ impl ParquetRows {
         parsed: ParsedFooter,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&ScanPredicate>,
+        predicate: FilePredicates<'_>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
@@ -3810,7 +3845,15 @@ impl ParquetRows {
         binding: Option<ScopedFields<'_>>,
     ) -> Result<Self, StorageError> {
         Self::open_internal_columns(
-            io, key, projection, deletes, predicate, cache, binding, None, None,
+            io,
+            key,
+            projection,
+            deletes,
+            FilePredicates::new(predicate, None),
+            cache,
+            binding,
+            None,
+            None,
         )
     }
 
@@ -3824,7 +3867,7 @@ impl ParquetRows {
         key: &str,
         projection: &[&str],
         deletes: RowDeletes,
-        predicate: Option<&ScanPredicate>,
+        predicate: FilePredicates<'_>,
         cache: &'static BlockCache,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
@@ -3887,7 +3930,7 @@ impl ParquetRows {
         builder: ParquetRecordBatchReaderBuilder<RangedReader>,
         projection: &[&str],
         mut deletes: RowDeletes,
-        predicate: Option<&ScanPredicate>,
+        predicate: FilePredicates<'_>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
         guarded: Option<GuardedRowGroups<'_>>,
@@ -4068,15 +4111,8 @@ impl ParquetRows {
                     })
             })
         };
-        let combined;
-        let predicate = match (predicate, shared) {
-            (Some(own), Some(shared)) => {
-                combined = ScanPredicate::And(vec![own.clone(), shared.predicate.clone()]);
-                Some(&combined)
-            }
-            (None, Some(shared)) => Some(shared.predicate),
-            (own, None) => own,
-        };
+        let roots = predicate.with_guarded(shared.map(|guard| guard.predicate));
+        let predicate = roots.iter().next().map(|_| roots);
 
         // A funded helper already owns the read-order vector. Strictly
         // increasing roots are also the sorted, unique physical projection.
@@ -4329,9 +4365,10 @@ impl ParquetRows {
                 }
                 let mut keep = Vec::with_capacity(group_capacity);
                 for rg_idx in 0..md.num_row_groups() {
-                    match rg_pred_truth(pred, md.row_group(rg_idx), names) {
-                        RgTruth::NoMatch => {}
-                        _ => keep.push(rg_idx),
+                    if pred.iter().all(|root| {
+                        rg_pred_truth(root, md.row_group(rg_idx), names) != RgTruth::NoMatch
+                    }) {
+                        keep.push(rg_idx);
                     }
                 }
                 if !budgeted {
@@ -4416,7 +4453,7 @@ impl ParquetRows {
             // The columns of the file that the filter asks, by their place among
             // those that are read. One the file lacks stays with the host.
             let known = &read_names[..projected_fields];
-            let mut asked: Vec<(usize, &str)> = RowFilter::compile(pred, known)
+            let mut asked: Vec<(usize, &str)> = RowFilter::compile_all(pred, known)
                 .columns()
                 .into_iter()
                 .map(|place| (physical.rank(read_order[place]), known[place]))
@@ -4424,7 +4461,7 @@ impl ParquetRows {
             asked.sort_unstable();
             asked.dedup_by_key(|(place, _)| *place);
             let names: Vec<&str> = asked.iter().map(|(_, name)| *name).collect();
-            let filter = RowFilter::compile(pred, &names);
+            let filter = RowFilter::compile_all(pred, &names);
             let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
             let metadata = ArrowReaderMetadata::try_new(builder.metadata().clone(), options);
             if let Some(metadata) = metadata.ok().filter(|_| !filter.is_empty()) {
@@ -4582,7 +4619,7 @@ impl ParquetRows {
         // projection. Predicate fields outside the projection are dropped
         // (PG re-checks every row); conservative by construction.
         let row_filter = predicate
-            .map(|p| RowFilter::compile(p, projection))
+            .map(|p| RowFilter::compile_all(p, projection))
             .filter(|f| !f.is_empty());
 
         // eq columns resolve within the masked batch too (they may be
@@ -6516,6 +6553,69 @@ mod tests {
         writer.close().unwrap();
     }
 
+    #[test]
+    fn file_predicates_borrow_each_root_and_respect_the_file_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "ids", Some([1, 2]), None);
+        write_evolution_file(dir.path(), "legacy", None, None);
+        let io = evolution_io(dir.path());
+        let lower = |n: i64| ScanPredicate::Ge {
+            field: "id".into(),
+            value: n.into(),
+        };
+        let base = lower(2);
+        let join = ScanPredicate::Le {
+            field: "id".into(),
+            value: 2.into(),
+        };
+        let ordinary = FilePredicates::new(Some(&base), Some(&join));
+        let only = ScanPredicate::PruningOnly(Box::new(lower(3)));
+        let mut roots = ordinary.with_guarded(Some(&only)).iter();
+        for expected in [&base, &join, &only] {
+            assert!(std::ptr::eq(roots.next().unwrap(), expected));
+        }
+        assert!(roots.next().is_none());
+
+        let read = |file: &str, ty: &str, guard: &ScanPredicate| {
+            let schema = serde_json::from_value(serde_json::json!({
+                "type":"struct", "schema-id":0, "fields":[
+                    {"id":1, "name":"id", "required":false, "type":ty}
+                ]
+            }))
+            .unwrap();
+            let mut rows = ParquetRows::open_with_guarded_row_groups(
+                &io,
+                file,
+                &["id"],
+                RowDeletes::default(),
+                ordinary,
+                None,
+                None,
+                Some(GuardedRowGroups {
+                    predicate: guard,
+                    schema: &schema,
+                }),
+            )
+            .unwrap();
+            let mut ids = Vec::new();
+            while let Some(view) = rows.next_batch().unwrap() {
+                for i in view.live_idx {
+                    ids.push((view.start_abs + u64::from(i), view.cols[0].i64s[i as usize]));
+                }
+            }
+            (rows.row_groups_pruned, ids)
+        };
+        // Both ordinary roots filter rows. A pruning-only root can reject
+        // the whole group, but cannot remove row 2 from a surviving group.
+        let middle = || (0, vec![(1, 2)]);
+        assert_eq!(read("ids", "long", &only), middle());
+        assert_eq!(read("ids", "long", &lower(3)), (0, vec![]));
+        let reject = ScanPredicate::PruningOnly(Box::new(lower(4)));
+        assert_eq!(read("ids", "long", &reject), (1, vec![]));
+        assert_eq!(read("legacy", "long", &reject), middle());
+        assert_eq!(read("ids", "string", &reject), middle());
+    }
+
     #[cfg(feature = "host-integration")]
     #[test]
     fn helper_read_set_caps_slots_at_the_number_of_roots() {
@@ -6636,7 +6736,7 @@ mod tests {
                     "ids.parquet",
                     &[],
                     RowDeletes::default(),
-                    (!guarded).then_some(&predicate),
+                    FilePredicates::new((!guarded).then_some(&predicate), None),
                     None,
                     (!guarded).then_some(&columns),
                     guarded.then_some(GuardedRowGroups {
@@ -6963,7 +7063,7 @@ mod tests {
             builder,
             &["extra", "val", "val"],
             RowDeletes::default(),
-            None,
+            FilePredicates::default(),
             None,
             Some(&columns),
             None,
@@ -12362,7 +12462,7 @@ mod pos_delete_applicability_tests {
                 md.metadata(),
                 md.schema(),
                 &["t", "n", "u"],
-                &ScanPredicate::And(vec![text("t", yes), second]),
+                FilePredicates::new(Some(&text("t", yes)), Some(&second)),
                 &mut keep,
                 budget,
             )
@@ -13012,7 +13112,7 @@ mod pos_delete_applicability_tests {
                     },
                     &["id"],
                     RowDeletes::default(),
-                    None,
+                    FilePredicates::default(),
                     None,
                     None,
                     None,
@@ -13150,7 +13250,7 @@ mod pos_delete_applicability_tests {
             builder,
             &["id", "score"],
             RowDeletes::default(),
-            None,
+            FilePredicates::default(),
             None,
             None,
             None,

@@ -3,7 +3,8 @@
 //! and the place of each page. Both are optional: one that is absent, does not
 //! fit the footer or does not pay leaves the row group whole.
 use super::{
-    row_positions::SelectedRows, BatchReader, RangeBatch, RangedReader, RgTruth, StorageError,
+    row_positions::SelectedRows, BatchReader, FilePredicates, RangeBatch, RangedReader, RgTruth,
+    StorageError,
 };
 use crate::cache::descriptors::{Kind, Physical, Section};
 use crate::read_profile::ParquetRangePath;
@@ -84,7 +85,7 @@ struct Places {
 pub(super) struct Question<'a> {
     md: &'a Arc<ParquetMetaData>,
     names: &'a [&'a str],
-    pred: &'a ScanPredicate,
+    predicates: FilePredicates<'a>,
     keep: &'a [usize],
     /// The columns to read.
     leaves: BTreeSet<usize>,
@@ -138,6 +139,20 @@ fn common(left: &[Range<u64>], right: &[Range<u64>]) -> Rows {
     out
 }
 
+/// Intersect the candidates of the file roots or the children of an AND.
+/// A single condition already owns the result.
+fn conjunction<'a>(
+    parts: impl Iterator<Item = &'a ScanPredicate>,
+    names: &[&str],
+    pages: &BTreeMap<usize, Vec<Page>>,
+    count: u64,
+) -> Rows {
+    parts
+        .map(|part| candidates(part, names, pages, count))
+        .reduce(|left, right| common(&left, &right))
+        .unwrap_or_else(|| std::iter::once(0..count).collect())
+}
+
 /// The rows for which the condition may hold. An AND leaves what each part
 /// leaves, an OR what any part leaves: the pages of two columns need not end at
 /// the same row. A column without pages says nothing.
@@ -151,11 +166,7 @@ fn candidates(
     let every = || std::iter::once(0..count).collect::<Rows>();
     let field = match pred {
         P::PruningOnly(inner) => return candidates(inner, names, pages, count),
-        P::And(parts) => {
-            return parts.iter().fold(every(), |left, part| {
-                common(&left, &candidates(part, names, pages, count))
-            })
-        }
+        P::And(parts) => return conjunction(parts.iter(), names, pages, count),
         P::Or(parts) if parts.is_empty() => return every(),
         P::Or(parts) => {
             let any = parts
@@ -367,13 +378,13 @@ impl<'a> Question<'a> {
         md: &'a Arc<ParquetMetaData>,
         projection: &ProjectionMask,
         names: &'a [&'a str],
-        pred: &'a ScanPredicate,
+        predicates: FilePredicates<'a>,
         keep: &'a [usize],
     ) -> Self {
         Self {
             md,
             names,
-            pred,
+            predicates,
             keep,
             leaves: (0..names.len())
                 .filter(|&leaf| projection.leaf_included(leaf))
@@ -393,7 +404,9 @@ impl<'a> Question<'a> {
             return Ok(None);
         };
         let mut asked = BTreeSet::new();
-        fields(self.pred, &mut asked);
+        for pred in self.predicates.iter() {
+            fields(pred, &mut asked);
+        }
         let asked: BTreeSet<usize> = asked
             .into_iter()
             .filter_map(|field| position(self.names, field))
@@ -549,7 +562,7 @@ impl<'a> Question<'a> {
                 }
                 places.insert(leaf, (places_of, rows));
             }
-            let rows = candidates(self.pred, self.names, &pages, count);
+            let rows = conjunction(self.predicates.iter(), self.names, &pages, count);
             if rows.is_empty() {
                 continue;
             }
@@ -1369,6 +1382,38 @@ mod tests {
         // Another type than the footer says.
         let short = Statistics::int32(Some(1), Some(9), None, Some(12), false);
         assert!(!used(&good, short));
+    }
+
+    #[test]
+    fn file_predicates_intersect_pages_without_splitting_alternatives() {
+        let pages = (1..=5)
+            .map(|n| Page {
+                rows: n - 1..n,
+                column: column(
+                    Type::INT64,
+                    Statistics::int64(Some(n as i64), Some(n as i64), None, Some(0), false),
+                ),
+                empty: false,
+            })
+            .collect();
+        let pages = BTreeMap::from([(0, pages)]);
+        let at = |n: i64| ScanPredicate::Eq {
+            field: "k".into(),
+            value: n.into(),
+        };
+        let base = ScanPredicate::Or(vec![at(1), at(3), at(5)]);
+        let join = ScanPredicate::Le {
+            field: "k".into(),
+            value: 3.into(),
+        };
+        let guard = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Ge {
+            field: "k".into(),
+            value: 2.into(),
+        }));
+        let parts = FilePredicates::new(Some(&base), Some(&join));
+        let left = |parts: FilePredicates<'_>| conjunction(parts.iter(), &["k"], &pages, 5);
+        assert_eq!(left(parts), vec![0..1, 2..3]);
+        assert_eq!(left(parts.with_guarded(Some(&guard))), vec![2..3]);
     }
 
     #[test]

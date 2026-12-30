@@ -120,7 +120,7 @@ impl HelperPlan {
         Some(Self {
             read: read.helper_read(&token)?,
             projection,
-            join: Mutex::new(options.join_predicate.cloned().map(Arc::new)),
+            join: Mutex::new(options.join_predicate.cloned()),
             options: ReadTaskOptions {
                 interrupt: None,
                 cancellation: None,
@@ -158,11 +158,11 @@ impl HelperPlan {
 
     /// Bound the files that are not open yet. One already open is read in
     /// full, as the serial reader does.
-    pub(super) fn narrow(&self, join: Option<&ScanPredicate>) {
+    pub(super) fn narrow(&self, join: Option<&Arc<ScanPredicate>>) {
         *self
             .join
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = join.cloned().map(Arc::new);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = join.cloned();
     }
 
     #[cfg(test)]
@@ -178,7 +178,7 @@ impl HelperPlan {
     fn file_options<'a>(
         &'a self,
         earlier: Earlier,
-        join: Option<&'a ScanPredicate>,
+        join: Option<&'a Arc<ScanPredicate>>,
     ) -> ReadTaskOptions<'a> {
         ReadTaskOptions {
             cancellation: Some(&self.token),
@@ -201,9 +201,11 @@ impl HelperPlan {
         // The cursor is local to the unwind boundary and is never resumed.
         catch_unwind(AssertUnwindSafe(|| {
             self.token.check()?;
-            let join = self.join();
-            let options = self.file_options(earlier, join.as_deref());
             let mut rows = {
+                // A later narrowing can retire this snapshot. Keep it
+                // only through open, never across output backpressure.
+                let join = self.join();
+                let options = self.file_options(earlier, join.as_ref());
                 // Only the references are new. Drop them before their debit
                 // on every exit from open, before reporting the open.
                 let _permit = reserve_projection(self.projection.len())?;
@@ -244,6 +246,81 @@ mod tests {
     use super::*;
     use crate::memory::read::ReadBudget;
     use crate::read_task_tests::scan_helpers::ffi_fixture;
+
+    #[test]
+    fn helper_join_snapshots_share_the_session_tree_across_replacement() {
+        let (read, _requests) = ffi_fixture(false, None);
+        let hint = |value: i64| {
+            Arc::new(ScanPredicate::PruningOnly(Box::new(ScanPredicate::Ge {
+                field: "score".into(),
+                value: value.into(),
+            })))
+        };
+        let first = hint(10);
+        let plan = HelperPlan::new(
+            &read,
+            vec![],
+            ReadTaskOptions {
+                join_predicate: Some(&first),
+                ..Default::default()
+            },
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        let opening = plan.join().unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &opening),
+            "helper copied the initial hint"
+        );
+        let retired = Arc::downgrade(&first);
+        drop(first);
+        let next = hint(20);
+        plan.narrow(Some(&next));
+        assert!(Arc::ptr_eq(&next, &plan.join().unwrap()));
+        assert!(retired.upgrade().is_some());
+        drop(opening);
+        assert!(retired.upgrade().is_none());
+        plan.narrow(None);
+        assert!(plan.join().is_none());
+        assert_eq!(Arc::strong_count(&next), 1);
+    }
+
+    #[test]
+    fn helper_join_snapshot_ends_before_open_notification() {
+        let (read, _requests) = ffi_fixture(false, None);
+        let plan = HelperPlan::new(
+            &read,
+            vec!["score".into()],
+            ReadTaskOptions::default(),
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        let hint = Arc::new(ScanPredicate::NotNull {
+            field: "score".into(),
+        });
+        plan.narrow(Some(&hint));
+        drop(hint);
+        let retired = Arc::downgrade(&plan.join().unwrap());
+        assert!(matches!(
+            plan.run_file(u64::MAX, |_| unreachable!()),
+            Err(UnitError::Task(TaskOpenError::IndexOutOfRange(_)))
+        ));
+        assert_eq!(retired.strong_count(), 1);
+        let mut held = None;
+        let result = plan.run_admitted(
+            0,
+            Earlier::default(),
+            |_, _, _| {
+                plan.narrow(None);
+                held = Some(retired.strong_count());
+                plan.token().cancel();
+            },
+            |_| unreachable!(),
+        );
+        assert!(matches!(result, Err(UnitError::Cancelled)));
+        assert_eq!(held, Some(0), "opened file still retained the retired hint");
+        assert!(retired.upgrade().is_none());
+    }
 
     #[test]
     fn a_file_is_told_what_the_scan_did_before_it() {

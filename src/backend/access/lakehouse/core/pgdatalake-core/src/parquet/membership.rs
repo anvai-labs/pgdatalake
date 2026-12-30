@@ -1,6 +1,8 @@
 //! Optional evidence for flat membership of signed integers and of texts. A missing or
 //! unsupported section leaves coverage intact. An actual read failure is fatal.
-use super::{ParquetMetaData, ParquetRangePath, RangeBatch, RangedReader, StorageError};
+use super::{
+    FilePredicates, ParquetMetaData, ParquetRangePath, RangeBatch, RangedReader, StorageError,
+};
 use crate::cache::descriptors::{Kind, Physical, Section};
 use anvai_io_contracts::predicate::{ScanPredicate, JOIN_BUILD_MAX};
 use anvai_io_plan::parquet::{bloom_filter_pays, BLOOM_FILTER_MIN_PAYLOAD};
@@ -60,6 +62,16 @@ impl Keys<'_> {
             Self::Texts(keys) => keys.iter().any(|text| filter.check(text.as_bytes())),
         }
     }
+}
+
+/// All roots compete for the same probes and byte budget. Preserve their
+/// order to break ties between equally useful filters.
+fn file_memberships(predicates: FilePredicates<'_>) -> Vec<(&str, Keys<'_>)> {
+    let mut found = Vec::new();
+    for pred in predicates.iter() {
+        memberships(pred, &mut found);
+    }
+    found
 }
 
 /// The memberships that must all hold, each by itself, in their order.
@@ -293,15 +305,14 @@ pub(super) fn prune(
     md: &ParquetMetaData,
     schema: &Schema,
     names: &[&str],
-    pred: &ScanPredicate,
+    predicates: FilePredicates<'_>,
     keep: &mut Vec<usize>,
     mut budget: u64,
 ) -> Result<(), StorageError> {
     let Some(&footer) = ranged.ahead.footer_start.get() else {
         return Ok(());
     };
-    let mut found = Vec::new();
-    memberships(pred, &mut found);
+    let mut found = file_memberships(predicates);
     if found.is_empty() || !trusted(md.file_metadata()) {
         return Ok(());
     }
@@ -385,6 +396,38 @@ mod tests {
     use parquet::file::statistics::Statistics;
     use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
     use std::sync::Arc;
+
+    #[test]
+    fn file_predicates_share_one_ordered_list_of_bloom_candidates() {
+        use anvai_io_contracts::predicate::IntegerSet;
+        let text = |s: &str| ScanPredicate::Eq {
+            field: "label".into(),
+            value: s.into(),
+        };
+        let base = ScanPredicate::Or(vec![text("a"), text("b")]);
+        let chunks = (0_i64..256)
+            .step_by(64)
+            .map(|start| ScanPredicate::IntegerIn {
+                field: "k".into(),
+                keys: IntegerSet::try_from((start..start + 64).collect::<Vec<_>>()).unwrap(),
+            })
+            .collect();
+        let join = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Or(chunks)));
+        let guard = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Eq {
+            field: "id".into(),
+            value: 9.into(),
+        }));
+        let parts = FilePredicates::new(Some(&base), Some(&join)).with_guarded(Some(&guard));
+        let found = file_memberships(parts);
+        let [("label", Keys::Texts(labels)), ("k", Keys::Integers(keys)), ("id", Keys::Integers(ids))] =
+            &found[..]
+        else {
+            panic!("each root contributes one candidate in order");
+        };
+        assert_eq!(labels, &["a", "b"]);
+        assert!(keys.iter().copied().eq(0..256));
+        assert_eq!(ids, &[9]);
+    }
 
     #[test]
     fn integer_chunks_are_one_bloom_probe_or_no_probe() {

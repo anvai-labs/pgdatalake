@@ -161,6 +161,14 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · [Reader file opens][pred06p] now borrow predicate
+trees. Helper plans share immutable join hints with the session.
+Tests cover replacement, release and guarded pruning. Compiled rules,
+plans and decoder storage still need bounds. Real budgeted helpers
+remain disabled.
+
+[pred06p]: modules/06m-scan-helpers.md#borrow-predicates-during-file-open
+
 2026-12-30 UTC · [Reader column maps][map06p] now charge funded
 helpers for copied names and eligible string defaults together.
 Tests include dropped keys, empty output and overlapping Parquet

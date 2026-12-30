@@ -542,7 +542,7 @@ impl ScanPool {
     }
 
     /// Apply the caller's present join bounds to the files not opened yet.
-    pub(crate) fn narrow(&self, join: Option<&crate::scan::ScanPredicate>) {
+    pub(crate) fn narrow(&self, join: Option<&Arc<crate::scan::ScanPredicate>>) {
         if let Some(plan) = &self.plan {
             plan.narrow(join);
         }
