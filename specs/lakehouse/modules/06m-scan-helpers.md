@@ -1770,6 +1770,13 @@ entry. Shared replacements, prepared plans, compiled rules, map nodes,
 escaping metadata and decoder storage still need bounds. Retain the
 pre-open refusal for real budgeted helpers.
 
+The shared Parquet reader borrows a text literal from the predicate
+and both exact text bounds from the footer during a row-group
+comparison. Tests check the original three pointers and compare
+multibyte strings with common prefixes. An inexact upper bound
+still yields an unknown result in this case. This adds no new
+page pruning or text type support.
+
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 
 ### Transfer the projected batch

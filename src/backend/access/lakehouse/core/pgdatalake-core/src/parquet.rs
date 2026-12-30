@@ -2327,20 +2327,25 @@ enum RgTruth {
     Unknown,
 }
 
-/// Typed comparison value for row-group statistics.
-#[derive(Debug, Clone)]
-enum RgVal {
+/// Borrow text from the predicate and footer for one comparison.
+#[derive(Debug)]
+enum RgVal<'a> {
     I(i64),
     /// A value changed of unit, in a width no stored value can overflow.
     W(i128),
-    S(Vec<u8>),
+    S(&'a [u8]),
     B(bool),
 }
 
 /// Could ANY value in [min, max] satisfy `op: value`?
-fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Option<bool> {
+fn rg_interval_satisfies(
+    op: &str,
+    v: &RgVal<'_>,
+    min: &RgVal<'_>,
+    max: &RgVal<'_>,
+) -> Option<bool> {
     use std::cmp::Ordering;
-    let ord = |a: &RgVal, b: &RgVal| -> Option<std::cmp::Ordering> {
+    let ord = |a: &RgVal<'_>, b: &RgVal<'_>| -> Option<std::cmp::Ordering> {
         match (a, b) {
             (RgVal::I(x), RgVal::I(y)) => Some(x.cmp(y)),
             (RgVal::W(x), RgVal::W(y)) => Some(x.cmp(y)),
@@ -2365,11 +2370,11 @@ fn rg_interval_satisfies(op: &str, v: &RgVal, min: &RgVal, max: &RgVal) -> Optio
     }
 }
 
-fn rg_json_val(v: &serde_json::Value) -> Option<RgVal> {
+fn rg_json_val(v: &serde_json::Value) -> Option<RgVal<'_>> {
     Some(match v {
         serde_json::Value::Bool(b) => RgVal::B(*b),
         serde_json::Value::Number(n) => RgVal::I(n.as_i64()?),
-        serde_json::Value::String(st) => RgVal::S(st.as_bytes().to_vec()),
+        serde_json::Value::String(st) => RgVal::S(st.as_bytes()),
         _ => return None,
     })
 }
@@ -2385,7 +2390,7 @@ fn rg_column<'a>(
     rg.columns().get(index)
 }
 
-fn rg_bounds(column: &ColumnChunkMetaData) -> Option<(RgVal, RgVal)> {
+fn rg_bounds(column: &ColumnChunkMetaData) -> Option<(RgVal<'_>, RgVal<'_>)> {
     use parquet::basic::{ConvertedType, LogicalType};
     use parquet::file::statistics::Statistics;
     let st = column.statistics()?;
@@ -2452,7 +2457,7 @@ fn rg_bounds(column: &ColumnChunkMetaData) -> Option<(RgVal, RgVal)> {
         }
         Statistics::ByteArray(t) if is_text => {
             let (a, b) = exact_bounds!(t);
-            (RgVal::S(a.data().to_vec()), RgVal::S(b.data().to_vec()))
+            (RgVal::S(a.data()), RgVal::S(b.data()))
         }
         // Finite float statistics cannot exclude NaN matches under host ordering.
         Statistics::ByteArray(_)
@@ -9867,6 +9872,53 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn row_group_text_comparisons_borrow_the_literal_and_exact_bounds() {
+        use parquet::basic::{ConvertedType, Type as Physical};
+        use parquet::file::statistics::{Statistics, ValueStatistics};
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let field = Type::primitive_type_builder("city", Physical::BYTE_ARRAY)
+            .with_converted_type(ConvertedType::UTF8)
+            .build()
+            .unwrap();
+        let root = Type::group_type_builder("schema").with_fields(vec![Arc::new(field)]);
+        let schema = SchemaDescriptor::new(Arc::new(root.build().unwrap()));
+        let chunk = |exact| {
+            let stats =
+                ValueStatistics::new(Some("Å".into()), Some("Århus".into()), None, Some(0), false)
+                    .with_max_is_exact(exact);
+            ColumnChunkMetaData::builder(schema.column(0))
+                .set_statistics(Statistics::ByteArray(stats))
+                .build()
+                .unwrap()
+        };
+        let column = chunk(true);
+        let literal = serde_json::json!("År");
+        let Some(RgVal::S(value)) = rg_json_val(&literal) else {
+            panic!("expected text literal");
+        };
+        let Some((RgVal::S(lo), RgVal::S(hi))) = rg_bounds(&column) else {
+            panic!("expected exact text bounds");
+        };
+        let stats = column.statistics().unwrap();
+        assert_eq!(
+            (value.as_ptr(), lo.as_ptr(), hi.as_ptr()),
+            (
+                literal.as_str().unwrap().as_ptr(),
+                stats.min_bytes_opt().unwrap().as_ptr(),
+                stats.max_bytes_opt().unwrap().as_ptr()
+            )
+        );
+        assert_eq!(rg_leaf_truth("eq", &literal, Some(&column)), RgTruth::Match);
+        let above = serde_json::json!("Århus!");
+        assert_eq!(rg_leaf_truth("ge", &above, Some(&column)), RgTruth::NoMatch);
+        assert_eq!(
+            rg_leaf_truth("ge", &above, Some(&chunk(false))),
+            RgTruth::Unknown
+        );
     }
 
     /// A host may declare another type than the file's: `text` over a decimal,
