@@ -107,8 +107,9 @@ def exercise(db, directory):
             run("SET max_parallel_workers_per_gather = 0")
             rows, cold = asked(run)
             assert rows == [TOTAL] and cold > FILES, (rows, cold)
-            for _ in range(2):
-                assert asked(run) == ([TOTAL], FILES), "off: one request for each file"
+            for mode in ("off", "full", "full"):
+                run(f"SET lakehouse.parquet_metadata_cache={mode}")
+                assert asked(run) == ([TOTAL], FILES), "zero TTL requires one request per file"
             run("SET lakehouse.parquet_validation_ttl_sec = '5min'")
             assert asked(run) == ([TOTAL], FILES), "no check was recorded before"
             if ledger:
@@ -149,6 +150,7 @@ def exercise(db, directory):
                 other("SET lakehouse.parquet_validation_ttl_sec = '5min'")
                 other("SET max_parallel_workers_per_gather = 0")
                 assert asked(other) == ([TOTAL], 0), "a new backend"
+                other("SET lakehouse.parquet_metadata_cache=full")
                 for setting in PARALLEL:
                     other(f"SET {setting}")
                 lines, sent = asked(other, "EXPLAIN (ANALYZE, FORMAT JSON) " + SCAN)

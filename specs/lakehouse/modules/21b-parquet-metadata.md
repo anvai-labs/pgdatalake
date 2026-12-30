@@ -160,6 +160,16 @@ page. A one-page chunk offers no within-group split. The compact list
 prefix only declines caching. It cannot establish validity or skip
 decoding.
 
+The local PostgreSQL qualification uses
+[FDW admission](../../../src/test/lakehouse/fixtures/fdw-file-open-admission-check.py),
+[shared ranges](../../../src/test/lakehouse/fixtures/data-age-check.py)
+and [protected projection](../../../src/test/lakehouse/fixtures/managed-rls-projection.py).
+A new worker sees its own parsed directory. Only the existing instance
+byte path can satisfy a different worker's read. The fixture compares
+zero and positive TTLs with the existing write-epoch restrictions.
+These checks do not qualify concurrent live catalog commits or relax
+the deployment gates.
+
 Require these controls before enabling each path.
 
 - Test shared code without PostgreSQL. Compare fork and stock FDW and

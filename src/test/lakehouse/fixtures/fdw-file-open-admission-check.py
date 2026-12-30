@@ -76,6 +76,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
     # attachment qualifies for retained Parquet ranges in this fixture.
     conditional = []
     requests = []
+    reject_probe = None
 
     def static_catalog(method, path, headers):
         if method == "GET" and path.split("?")[0] == "/v1/config":
@@ -93,6 +94,8 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
             if method == "GET" and path in data_paths and headers.get("If-Match") == tag:
                 if headers.get("Range") == "bytes=0-0" and status == 206:
                     conditional.append(path)
+                    if reject_probe:
+                        return reject_probe, [("Content-Length", "0")], b""
         return status, response, body
 
     with recorder(static_catalog) as endpoint, recorder(static_objects) as storage:
@@ -163,6 +166,77 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
         control = observe("off")
         for mode in ("off", "shadow", "footer", "full"):
             assert observe("on", mode) == control, mode
+
+        # A shared storage principal never grants a SQL column. Keep all
+        # checks in the same backend through a prepared statement and DDL.
+        setup = """
+            SET lakehouse.parquet_metadata_cache=full;
+            SET lakehouse.skip_file_head=on;
+            SET lakehouse.cross_execution_cache=256000;
+            SET lakehouse.file_open_concurrency=1;
+            SET lakehouse.stats_source=dynamic;
+            SET max_parallel_workers_per_gather=0;
+        """
+        statements = f"""
+            CREATE FUNCTION pg_temp.reader_memory() RETURNS jsonb
+                AS '{module}', 'pg_lakehouse_cache_memory_stats' LANGUAGE C;
+            SET lakehouse.read_profile=on;
+            SET ROLE batch;
+            SELECT json_agg(score ORDER BY score) FROM age_events;
+            RESET ROLE;
+            SET ROLE limited;
+            PREPARE allowed AS SELECT json_agg(score ORDER BY score) FROM age_events;
+            EXECUTE allowed;
+            DO $$ BEGIN
+                PERFORM score FROM age_events WHERE disjoint_key < 0;
+                RAISE EXCEPTION 'unauthorized predicate succeeded';
+            EXCEPTION WHEN insufficient_privilege THEN NULL; END $$;
+            RESET ROLE;
+            REVOKE SELECT(score) ON age_events FROM limited;
+            SET ROLE limited;
+            DO $$ BEGIN
+                EXECUTE 'EXECUTE allowed';
+                RAISE EXCEPTION 'revoked projection succeeded';
+            EXCEPTION WHEN insufficient_privilege THEN NULL; END $$;
+            RESET ROLE;
+            GRANT SELECT(score) ON age_events TO limited;
+            SET ROLE limited;
+            EXECUTE allowed;
+            RESET ROLE;
+            SELECT pg_temp.reader_memory()->'parquet_metadata';
+            ALTER USER MAPPING FOR limited SERVER age_source OPTIONS (SET s3_secret_key 'rotated-fixture');
+            SET ROLE limited;
+            EXECUTE allowed;
+            RESET ROLE;
+            SELECT pg_temp.reader_memory()->'parquet_metadata';
+        """
+        sql("""
+            CREATE ROLE limited;
+            CREATE USER MAPPING FOR limited SERVER age_source OPTIONS
+                (s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
+            GRANT USAGE ON FOREIGN SERVER age_source TO limited;
+            GRANT SELECT(score) ON age_events TO limited;
+        """)
+        for instance in ("off", "on"):
+            output = sql(setup + f"SET lakehouse.instance_cache={instance};" + statements).splitlines()
+            assert list(map(json.loads, output[:3] + output[4:5])) == [expected] * 4, output
+            before, after = map(json.loads, (output[3], output[5]))
+            assert before["hits"] >= len(data_paths), before
+            assert before["hits"] == after["hits"], (before, after)
+            assert after["parsed"] - before["parsed"] == len(data_paths), (before, after)
+            sql("ALTER USER MAPPING FOR limited SERVER age_source OPTIONS (SET s3_secret_key 'fixture-secret')")
+        # Deny only the mandatory conditional validation on a warm file.
+        # A stale descriptor must never turn either failure into success.
+        for reject_probe in (403, 412):
+            states = []
+            for mode in ("off", "full"):
+                conditional.clear()
+                messages = []
+                sql(setup + f"SET lakehouse.parquet_metadata_cache={mode};"
+                    "SET lakehouse.instance_cache=off;" + turn * 2, error="ERROR", messages=messages)
+                assert conditional, reject_probe
+                states.append(next(line.split()[1].rstrip(":") for line in messages if "ERROR:" in line))
+            assert states[0] == states[1], states
 
 
 # What a foreign scan's EXPLAIN ANALYZE prints from the executor's own state,

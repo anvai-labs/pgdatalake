@@ -20,7 +20,7 @@ class TracedFile(bytes):
         return super().__getitem__(key)
 
 
-def multiple_files(fixture, login, reload_gate):
+def multiple_files(fixture, login, reload_gate, mode="off"):
     # A concurrent open may prefetch footers. Every file still needs
     # the same group guard, even when manifest bounds exclude the file.
     responses, objects = [], {}
@@ -30,6 +30,7 @@ def multiple_files(fixture, login, reload_gate):
         fixture.sql(db, f"""
             ALTER ROLE {role} LOGIN;
             ALTER TABLE managed SET (managed_rls=on);
+            ALTER ROLE {role} SET lakehouse.parquet_metadata_cache={mode};
             INSERT INTO managed VALUES (1, NULL, 99);
             ALTER TABLE managed ENABLE ROW LEVEL SECURITY;
             ALTER TABLE managed FORCE ROW LEVEL SECURITY;
@@ -38,6 +39,7 @@ def multiple_files(fixture, login, reload_gate):
         with login(db, role) as reader:
             reload_gate(reader, "on", hints="on")
             reader("SET max_parallel_workers_per_gather=0")
+            assert reader("SHOW lakehouse.parquet_metadata_cache") == [mode]
             files = {key for key in objects if key.endswith(".parquet")}
             for width in (1, 4):
                 reader(f"SET lakehouse.file_open_concurrency={width}")
@@ -48,6 +50,17 @@ def multiple_files(fixture, login, reload_gate):
                     footer = pq.read_metadata(pa.BufferReader(objects[key])).serialized_size + 8
                     assert (size > footer if key.endswith("band-0.parquet") else size == footer), (
                         width, size, footer)
+            # A concurrent staged commit is invisible to an old snapshot.
+            # Then check the new snapshot and a policy change on the same files.
+            reader("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            assert sorted(reader("SELECT extra FROM managed")) == ["11", "12", "13", "99"]
+            fixture.sql(db, "INSERT INTO managed VALUES (1, NULL, 88)")
+            assert sorted(reader("SELECT extra FROM managed")) == ["11", "12", "13", "99"]
+            reader("COMMIT")
+            assert sorted(reader("SELECT extra FROM managed")) == ["11", "12", "13", "88", "99"]
+            fixture.sql(db, "ALTER POLICY visible ON managed USING (id < 1)")
+            assert reader("SELECT extra FROM managed") == []
+            fixture.sql(db, "ALTER POLICY visible ON managed USING (id < 3)")
             # A staged answer and a disjoint manifest cannot hide a missing file.
             del objects[next(key for key in files if key.endswith("band-50.parquet"))]
             reader("SELECT count(*) FROM managed", "LD001")
@@ -365,6 +378,7 @@ def check():
         v3_fallback(fixture, login, reload_gate)
         truth_table(fixture, login, reload_gate)
         multiple_files(fixture, login, reload_gate)
+        multiple_files(fixture, login, reload_gate, mode="full")
         indexed_pages(fixture, login, reload_gate)
         bloom_membership(fixture, login, reload_gate)
         objects, responses = {}, []
