@@ -55,7 +55,7 @@ read path. Keep bound, catalog-vended, different-bucket, delete, and local
 reads outside this change. A cache candidate never grants access. Require
 the same signed conditional response against the strong validator and exact
 length as in §6.5 before lookup. *(Amended 2026-12-27: where a superuser sets
-`lakehouse.data_validation_max_age`, one that any process received within the
+`lakehouse.parquet_validation_ttl_sec`, one that any process received within the
 age may stand for it. The owner keeps when, and the reader decides,
 [spec 23 §6](../23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27).)* Denial fails the read. Pin all later misses even
 when the owner disappears. Every lookup includes the validated generation.
@@ -944,7 +944,7 @@ error that disables a private pool must leave the independent owner usable.
 An embedded failure forgets only the affected object. An instance client
 cannot invalidate server entries, even after a denial. Each subsequent
 open still needs successful provider validation. *(Amended 2026-12-27: with
-`lakehouse.data_validation_max_age` above zero an earlier one may serve, and
+`lakehouse.parquet_validation_ttl_sec` above zero an earlier one may serve, and
 a denial ends the record of them, [spec 23 §6](../23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27).)* Through the range-cache
 path, a leader starts the owner only after an eligible data plan exists.
 Budget-enabled session preparation can start the ledger owner earlier so

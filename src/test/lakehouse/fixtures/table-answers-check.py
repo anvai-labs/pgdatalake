@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Table answers across statements (spec 23 §4): what lakehouse.table_max_age
+"""Table answers across statements (spec 23 §4): what lakehouse.catalog_table_ttl_sec
 keeps, and the three rules that bound it.
 
 One fixture database and one table, written by Trino and through the foreign
@@ -15,7 +15,7 @@ ledger (lakehouse.request_stats()).
   the long-lived backend reads it in its next statement.
 - Changing the setting drops what was kept.
 - EXPLAIN ANALYZE says where each scan had its table's answer, and its age.
-- Within lakehouse.validation_max_age (spec 23 §6) a statement also sends the
+- Within lakehouse.metadata_validation_ttl_sec (spec 23 §6) a statement also sends the
   object store no check of the metadata it stored but the manifest list's,
   whether or not the catalog was asked; a commit of this instance, a statement that writes, and the age
   at zero bring the checks back.
@@ -24,7 +24,7 @@ ledger (lakehouse.request_stats()).
 
 The CI clusters run at the default age. A fixture that pins per-statement
 request shapes, or reads another engine's commit in one backend, sets
-lakehouse.table_max_age = 0 for itself; most fixtures run each statement in a
+lakehouse.catalog_table_ttl_sec = 0 for itself; most fixtures run each statement in a
 backend of its own and never see a kept answer. This fixture sets the age
 itself.
 """
@@ -58,7 +58,7 @@ CHECKS = ("SELECT (s->>'validate_gets')::int, (s->'delivery_v1'->>'validation_pr
 
 
 def metadata_checks(run, name, ns, receipt):
-    """What lakehouse.validation_max_age saves, and what ends it."""
+    """What lakehouse.metadata_validation_ttl_sec saves, and what ends it."""
     def checks(query="SELECT count(k) FROM events"):
         """One statement's checks: of metadata, of data files, and of
         metadata an earlier check stood for."""
@@ -68,13 +68,13 @@ def metadata_checks(run, name, ns, receipt):
         return every - data, data, skipped
 
     for table_age in ("5min", "0"):
-        run(f"SET lakehouse.table_max_age = '{table_age}'")
-        run("SET lakehouse.validation_max_age = 0")
+        run(f"SET lakehouse.catalog_table_ttl_sec = '{table_age}'")
+        run("SET lakehouse.metadata_validation_ttl_sec = 0")
         checks()
         zero = sent, data, skipped = checks()
         # metadata.json, the manifest list and at least one manifest
         assert sent >= 3 and data > 0 and skipped == 0, ("age zero checks every object", zero)
-        run("SET lakehouse.validation_max_age = '5min'")
+        run("SET lakehouse.metadata_validation_ttl_sec = '5min'")
         first = checks()
         assert first == zero, ("a new age starts with a check", table_age, zero, first)
         within = checks()
@@ -83,7 +83,7 @@ def metadata_checks(run, name, ns, receipt):
             "manifest list and the data files are still checked",
             table_age, zero, within)
         receipt[f"checks_table_age_{table_age}"] = {"zero": zero, "within": within}
-    # The catalog is asked every time now (table_max_age = 0): what a commit
+    # The catalog is asked every time now (catalog_table_ttl_sec = 0): what a commit
     # does to the checks is seen alone.
     sql(name, "INSERT INTO events SELECT x FROM generate_series(211, 215) x")
     after = checks()
@@ -95,17 +95,17 @@ def metadata_checks(run, name, ns, receipt):
         "another backend's commit ends the checks", carried, data, after)
     again = checks()
     assert again[0] == 1 and again[2] > 0, again
-    # Data files (lakehouse.data_validation_max_age, off by default): a check
+    # Data files (lakehouse.parquet_validation_ttl_sec, off by default): a check
     # of any backend stands for a new one until this instance commits, to any
     # table (a commit to this one makes a snapshot with nothing cached).
-    run("SET lakehouse.data_validation_max_age = '5min'")
+    run("SET lakehouse.parquet_validation_ttl_sec = '5min'")
     checks()
     assert checks()[1] == 0, "a recent check of each data file"
     sql(name, f"CREATE FOREIGN TABLE elsewhere (k bigint) SERVER s OPTIONS (table '{ns}.others', writable 'true'); "
               "INSERT INTO elsewhere VALUES (5000); DROP FOREIGN TABLE elsewhere")
     assert checks()[1] > 0, "another backend's commit ends the checks of data files"
     assert checks()[1] == 0
-    run("RESET lakehouse.data_validation_max_age")
+    run("RESET lakehouse.parquet_validation_ttl_sec")
     # A statement that fails in the executor's last phase, where foreign keys
     # are checked, ends the checks as any failed statement does.
     run("CREATE TABLE parent (id int PRIMARY KEY)")
@@ -123,7 +123,7 @@ def metadata_checks(run, name, ns, receipt):
     # A volatile function makes the statement one that asks.
     asks = checks("SELECT count(k) FROM events WHERE random() >= 0")
     assert asks[0] > 0 and asks[2] == 0, ("a statement that asks", asks)
-    run("RESET lakehouse.validation_max_age")
+    run("RESET lakehouse.metadata_validation_ttl_sec")
 
 
 def explained_answers(run, ns, receipt):
@@ -136,7 +136,7 @@ def explained_answers(run, ns, receipt):
         assert node["Node Type"] == "Foreign Scan", node
         return node.get("Iceberg table answer"), node.get("Iceberg table answer age")
 
-    run("SET lakehouse.table_max_age = 0")
+    run("SET lakehouse.catalog_table_ttl_sec = 0")
     planned = answer()
     assert planned[0] == "planned" and 0 <= planned[1] < 300_000, planned
     # A plan made earlier: its later runs ask the catalog themselves.
@@ -146,12 +146,12 @@ def explained_answers(run, ns, receipt):
     fetched = answer("EXECUTE again")
     assert fetched == ("fetched", None), fetched
     run("RESET plan_cache_mode")
-    run("SET lakehouse.table_max_age = '5min'")
+    run("SET lakehouse.catalog_table_ttl_sec = '5min'")
     assert answer()[0] == "planned", "a new age starts with nothing kept"
     # Two foreign tables over one remote table, nothing kept: one request, by
     # this statement's planning, answers both scans.
-    run("SET lakehouse.table_max_age = 0")
-    run("SET lakehouse.table_max_age = '5min'")
+    run("SET lakehouse.catalog_table_ttl_sec = 0")
+    run("SET lakehouse.catalog_table_ttl_sec = '5min'")
     run(f"CREATE FOREIGN TABLE twin (k bigint) SERVER s OPTIONS (table '{ns}.events')")
     run("SELECT lakehouse.request_stats_reset()")
     lines = run("EXPLAIN (ANALYZE, FORMAT JSON) SELECT e.k, t.k FROM events e JOIN twin t ON e.k = t.k")
@@ -181,7 +181,7 @@ def lists_together(name, ns, receipt):
     def second_run(settings, query=join, between=""):
         """The second run of `query` in one backend: its rows, its checks, and
         how many lists each wave checked."""
-        script = ("SET lakehouse.table_max_age = '5min'; SET lakehouse.validation_max_age = '5min'; "
+        script = ("SET lakehouse.catalog_table_ttl_sec = '5min'; SET lakehouse.metadata_validation_ttl_sec = '5min'; "
                   f"{settings} {query}; {between} SELECT lakehouse.request_stats_reset(); "
                   f"SET client_min_messages = debug1; {query}; RESET client_min_messages; {CHECKS};")
         done = subprocess.run([os.getenv("PSQL", "psql"), "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", name],
@@ -233,7 +233,7 @@ def main():
             """)
             receipt = {"case": "table-answers"}
             with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
-                run("SET lakehouse.table_max_age = '5min'")
+                run("SET lakehouse.catalog_table_ttl_sec = '5min'")
 
                 def statement(query):
                     """One statement's rows and its (config, load-table) requests."""
@@ -255,7 +255,7 @@ def main():
                 trino(f"INSERT INTO {events} SELECT x + 100 FROM UNNEST(sequence(1, 10)) u(x)")
                 stale = statement(count)
                 assert stale == (["100"], (0, 0)), ("another engine's commit within the age", stale)
-                run("SET lakehouse.table_max_age = 0")
+                run("SET lakehouse.catalog_table_ttl_sec = 0")
                 fresh = statement(count)
                 assert fresh[0] == ["110"] and fresh[1][1] == 1, ("age zero asks again", fresh)
                 again = statement(count)
@@ -263,7 +263,7 @@ def main():
 
                 # Changing the age drops what was kept; a kept answer then
                 # serves again.
-                run("SET lakehouse.table_max_age = '5min'")
+                run("SET lakehouse.catalog_table_ttl_sec = '5min'")
                 assert statement(count)[1][1] == 1
                 assert statement(count) == (["110"], (0, 0))
 

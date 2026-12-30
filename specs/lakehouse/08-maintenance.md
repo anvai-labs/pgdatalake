@@ -346,7 +346,33 @@ to scope a trial.
 
 ### 4.3 Join counts
 
-Experimental on the fork and stock PG19. The default is off. In an
+Experimental on the fork and stock PG19. Use `lakehouse.join_count_mode`
+to choose one behavior for fresh plans. The collector and planner
+require a superuser in a transaction block.
+
+| Mode | Where to set it | Effect |
+|---|---|---|
+| `off` (default) | Server or session | Leave PostgreSQL sizing alone and skip join count collection. |
+| `shadow` | Explicit session SET or SET LOCAL | Report eligible counts at DEBUG1 and preserve host estimates. |
+| `estimate` | Server or session | Apply eligible scalar inner join estimates. |
+
+**Upgrade.** Replace `join_count_estimates = on` with
+`join_count_mode = estimate`, and its off value with `join_count_mode = off`.
+Replace diagnostic use of `join_count_shadow = on` with
+`join_count_mode = shadow`. If both were on, `estimate` preserves the
+old precedence. The experimental switches have no aliases. Leaving
+only the retired sizing key selects the safe default of off. Replace
+server settings before restarting. Migrate role, database and session
+settings and review parameter grants separately.
+A grant on the combined setting can now select either mode. Check
+`pg_settings` after loading the module. Stock PostgreSQL can accept a
+retired name as an ineffective placeholder.
+
+`join_count_capture` controls collection during scans. `join_count_session`
+controls retention of sizing evidence. `reader_shadow` independently
+observes Arrow scans and CTE costs. All three default off.
+
+In an
 isolated superuser session use two distinct foreign tables prepared as
 in §4.1. Both need statistics, an expected table UUID, a positive pin
 and a dedicated user mapping. Budget each full refresh separately.
@@ -356,32 +382,33 @@ BEGIN;
 SET LOCAL lakehouse.stats_source = recorded;
 SET LOCAL max_parallel_workers_per_gather = 0;
 SET LOCAL lakehouse.join_key_pruning = on;
-SET LOCAL lakehouse.join_count_estimates = on;
+SET LOCAL lakehouse.join_count_mode = estimate;
 SELECT * FROM lakehouse.refresh_distinct(
     'sales', ARRAY['date_id'], 5120);
 SELECT * FROM lakehouse.refresh_distinct(
     'calendar', ARRAY['date_id','year_no'], 64);
 EXPLAIN SELECT s.date_id FROM sales s JOIN calendar d
     ON s.date_id = d.date_id WHERE d.year_no = 1998;
-SET LOCAL lakehouse.join_count_estimates = off;
+SET LOCAL lakehouse.join_count_mode = off;
 EXPLAIN SELECT s.date_id FROM sales s JOIN calendar d
     ON s.date_id = d.date_id WHERE d.year_no = 1998;
 ROLLBACK;
 ```
 
-For a shadow check skip the first EXPLAIN. After the two refreshes
-turn `lakehouse.join_count_estimates` off as above. Before the
-second EXPLAIN run the following in that transaction.
+To observe the same scalar pair, collect it in estimate mode as above.
+Skip the first EXPLAIN and replace the switch to off with these commands
+before the second EXPLAIN. For a transaction that stays in shadow
+throughout, use the scan collection example below instead of refreshes.
 
 ```sql
 SET LOCAL client_min_messages = debug1;
-SET LOCAL lakehouse.join_count_shadow = on;
+SET LOCAL lakehouse.join_count_mode = shadow;
 ```
 
 This session-only diagnostic defaults off. It reports the current
 join rows and equal lower and upper pair counts before PostgreSQL's
 one-row floor. A missing report means no observation. Use fresh
-plans. The existing sizing switch takes precedence if both are on.
+plans.
 The setting alone starts no scan. Keep diagnostics
 private because counts may reveal data distributions.
 [Eligibility and limits](modules/08d-join-cardinality.md#gate-2-shadow)
@@ -431,7 +458,7 @@ a different path or build side can change the work pruned.
 
 Both plans see the same refreshed distinct estimates. ROLLBACK also
 undoes those catalog writes. Use short transactions and fresh plans.
-Keep the setting on through collection and the first plan. A one-column
+Keep estimate mode through collection and the first plan. A one-column
 refresh supplies fact frequencies. A two-column refresh supplies the
 dimension key and its filter column, in that order. A new eligible
 refresh replaces that side. Overrunning a limit discards the summary.
@@ -473,7 +500,7 @@ SET lakehouse.join_count_session = on;
 Collect both sides as the authenticated user with sizing on. To keep
 the pair, COMMIT instead of rolling back. This also commits the
 refreshed marginal statistics. Later explicit transactions can use
-the pair with `SET LOCAL lakehouse.join_count_estimates = on` and
+the pair with `SET LOCAL lakehouse.join_count_mode = estimate` and
 the same role, tables and pins. No refresh call is required. A fresh
 query takes ordinary relation locks. The previous transaction's
 refresh locks have been released.
@@ -511,8 +538,15 @@ SELECT sum(date_id), sum(year_no) FROM calendar;
 SET LOCAL lakehouse.join_count_capture = off;
 ```
 
-Capture defaults off and requires join sizing and a transaction
-block. Use explicit BEGIN for clarity. PostgreSQL also groups
+Capture defaults off. It requires `estimate` or `shadow` in a transaction
+block. To observe without ever enabling sizing, set the mode to `shadow`
+and enable DEBUG1 before these scans, then EXPLAIN the join in the
+same transaction. Captured shadow counts occupy separate bounded slots.
+They expire at transaction end even with retention on. A partial pair
+cannot borrow a side from sizing. Keeping both kinds of evidence at
+once can cost another fact hash and dimension buffer.
+
+In estimate mode, retention can extend a captured pair's lifetime. Use explicit BEGIN for clarity. PostgreSQL also groups
 multiple statements sent in one simple query into an implicit
 block. With session settings enabled, such a batch can collect
 and replace counts, and a complete pair can survive its commit
@@ -524,13 +558,15 @@ column supplies fact frequencies. Two supply the dimension key and
 filter in table order, regardless of SELECT order. Use a direct
 unfiltered serial scan of one pinned foreign table per statement.
 The executor must exhaust the scan and end it without a rescan.
+Changing the mode or disabling capture while a cursor is open discards
+its pending summary even if the original value is restored before CLOSE.
 An early LIMIT can leave even the first batch incomplete. Avoid
 parallel plans, cursors, savepoints, role changes and time travel.
 
 Capture counts live rows in existing batches. It neither refreshes
 marginal statistics nor takes the refresh lock. It adds CPU and
 can hold one extra bounded summary while a scan is open. A successful
-capture replaces that side locally or discards a previously committed
+estimate capture replaces that side locally or discards a previously committed
 pair before installing the new side. A partial or over-budget scan
 cannot supply a new summary. Previous counts may still be available.
 Turning capture off leaves completed summaries in place. See the
@@ -730,3 +766,9 @@ SELECT * FROM pg_lakehouse.maintenance_log WHERE relid = 'public.sessions'::regc
 
 Alerting threshold guidance ships in docs: act when `small_files_pct > 30` or
 `dv_rows_pending / reltuples > 0.1`.
+
+## Superseded · 2026-12-30
+
+Two booleans previously allowed sizing to mask observation. One mode
+now makes that precedence explicit. Separate scalar shadow slots let
+operators observe without enabling a plan change during collection.

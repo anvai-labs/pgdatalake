@@ -299,7 +299,7 @@ enum Operation {
     Release,
     Register,
     /// Checks of data files (spec 23 §6), sent only under
-    /// `lakehouse.data_validation_max_age`: a candidate with its last check,
+    /// `lakehouse.parquet_validation_ttl_sec`: a candidate with its last check,
     /// a check that succeeded, and one that did not. The time travels in
     /// `start` and the write epoch in `epoch`. An older owner answers none.
     CandidateChecked,

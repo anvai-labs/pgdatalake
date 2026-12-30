@@ -6,7 +6,7 @@
  *
  * Every commit or table creation this PostgreSQL instance sends to a
  * catalog moves one counter in a named DSM segment. A backend keeps each
- * table's load-table answer for at most lakehouse.table_max_age, and never
+ * table's load-table answer for at most lakehouse.catalog_table_ttl_sec, and never
  * one kept under an older epoch: a backend, the publisher and every other
  * backend of the instance read this instance's writes at once. The counter
  * only moves forward and has no owner; a backend that exits gives nothing
@@ -24,7 +24,7 @@
  * A change whose outcome is unknown (no reply, a timeout, a 5xx, a
  * redirect, a success that cannot be read, a 409 whose type does not say
  * that nothing was applied, a table that cannot be read after a 409) may
- * still be applied later: until the ceiling of lakehouse.table_max_age has
+ * still be applied later: until the ceiling of lakehouse.catalog_table_ttl_sec has
  * passed, reading returns a value no kept answer matches, so no backend keeps
  * or uses one.
  *
@@ -130,9 +130,9 @@ catalog_epoch_bump(bool unknown_outcome)
 	}
 	if (unknown_outcome)
 	{
-		/* the ceiling of lakehouse.table_max_age, from now */
+		/* the ceiling of lakehouse.catalog_table_ttl_sec, from now */
 		TimestampTz until = TimestampTzPlusSeconds(GetCurrentTimestamp(),
-												   PG_DATALAKE_TABLE_MAX_AGE_MAX);
+												   PG_DATALAKE_MAX_READER_TTL_SEC);
 		uint64		seen = pg_atomic_read_u64(&catalog_epoch->unsettled_until);
 
 		/* only ever later */

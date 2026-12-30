@@ -248,15 +248,15 @@ timeline
   previously-authorized handle. The provider-revocation regression
   test is the pin; no slice may weaken it.
   *(2026-12-24)* For stored, uniquely named `metadata.json` and manifests alone, a decision the provider
-  made within `lakehouse.validation_max_age` stands for a new one, by the
+  made within `lakehouse.metadata_validation_ttl_sec` stands for a new one, by the
   owner's decision of 2026-12-22 (the Superseded section). Manifest lists and data files keep I1.
   *(2026-12-27)* Data files too depart from it where a superuser sets
-  `lakehouse.data_validation_max_age`, off by default ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).
+  `lakehouse.parquet_validation_ttl_sec`, off by default ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)).
 - **I2 (planner neutrality)**: cache/reuse changes are execution-level
   only — they never alter plans, rows, or results. Exact result digests
   must be identical across configs.
   *(2026-12-22)* One setting alters rows, by the owner's decision on that
-  date: `lakehouse.table_max_age` (I4 below, and the Superseded section).
+  date: `lakehouse.catalog_table_ttl_sec` (I4 below, and the Superseded section).
 - **I3 (measurement honesty)**: every performance claim carries origin
   counters (slice A) and the rebaseline protocol (slice B). No claim
   from overlapping per-scan EXPLAIN deltas.
@@ -267,16 +267,16 @@ timeline
   are on by default ([spec 23](23-reader-reuse.md) §9). A/B stays
   restart-free, since a session sets either off.
   *(2026-12-17)* A third, by the owner's decision on this date:
-  `lakehouse.cache_catalog_config` is on by default ([spec 23](23-reader-reuse.md)
+  `lakehouse.catalog_config_ttl_sec` defaults to 600 seconds ([spec 23](23-reader-reuse.md)
   §4 and §9). The invariant binds every later setting.
   *(2026-12-22)* A fourth, by the owner's decision on this date:
-  `lakehouse.table_max_age` is 300 s by default ([spec 23](23-reader-reuse.md)
+  `lakehouse.catalog_table_ttl_sec` is 300 s by default ([spec 23](23-reader-reuse.md)
   §4, "Table answers across statements"). This one alters rows, so it
   departs from I2 as well, for that one setting and by the same decision: a
   plain `SELECT` within the age does not see another engine's commit, and
   nothing else is altered.
   *(2026-12-24)* A fifth, by the owner's decision of 2026-12-22:
-  `lakehouse.validation_max_age`, 300 s by default, takes effect for stored
+  `lakehouse.metadata_validation_ttl_sec`, 300 s by default, takes effect for stored
   manifests and uniquely named `metadata.json` ([spec 23](23-reader-reuse.md)
   §6), and departs from I1 for them. The invariant binds every later
   setting.
@@ -1716,9 +1716,9 @@ demand. Use the SF10 measurements in §3 for the qualified workload.
 
 ## Superseded
 
-2026-12-27 · I1 held for data files at any setting until this date. It holds by default; a superuser's `lakehouse.data_validation_max_age` lets a check by any process of the server stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)). Manifest lists keep it at any setting.
+2026-12-27 · I1 held for data files at any setting until this date. It holds by default; a superuser's `lakehouse.parquet_validation_ttl_sec` lets a check by any process of the server stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-of-data-files-that-count-for-a-while--2026-12-27)). Manifest lists keep it at any setting.
 
-2026-12-24 · I1 held for every object until this date. `lakehouse.validation_max_age` now lets a check of stored, uniquely named `metadata.json` and manifests stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)). With the setting at zero, and for manifest lists and data files at any setting, I1 is as it was.
+2026-12-24 · I1 held for every object until this date. `lakehouse.metadata_validation_ttl_sec` now lets a check of stored, uniquely named `metadata.json` and manifests stand for later ones within the age ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)). With the setting at zero, and for manifest lists and data files at any setting, I1 is as it was.
 
 2026-12-17 · The attribution note asked for five paired samples per arm, the pinned-control gate for a lower five-pair median, the receipts list allowed percentile claims at 100 samples per arm, and the rebaseline asked for at least three samples. RULES §10 caps each at three samples per arm, with median and range only.
 
@@ -1757,7 +1757,7 @@ session sets it off. I4 binds every setting after it.
 
 **I4's default, for a fourth gate, and I2 for it (2026-12-22).** “I4 binds
 every setting after it”, and I2's “they never alter plans, rows, or
-results”, are superseded for one setting. `lakehouse.table_max_age`
+results”, are superseded for one setting. `lakehouse.catalog_table_ttl_sec`
 ([spec 23](23-reader-reuse.md) §4, "Table answers across statements") is
 300 s by default since 2026-12-22, by the owner's decision: with the
 configuration kept and a level's lookups sent together, every statement

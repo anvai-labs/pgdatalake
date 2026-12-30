@@ -4326,13 +4326,13 @@ pub struct PgDatalakeRequestStats {
     /// Probes answered 401 or 403.
     pub auth_failures: u64,
     /// Table answers kept across statements that a lookup used instead of
-    /// a load-table request (spec 23 §4, `lakehouse.table_max_age`).
+    /// a load-table request (spec 23 §4, `lakehouse.catalog_table_ttl_sec`).
     pub table_answers_used: u64,
     /// Stored metadata served without a probe (spec 23 §6,
-    /// `lakehouse.validation_max_age`).
+    /// `lakehouse.metadata_validation_ttl_sec`).
     pub validations_skipped: u64,
     /// Data files whose cached ranges were served without a probe (spec 23
-    /// §6, `lakehouse.data_validation_max_age`).
+    /// §6, `lakehouse.parquet_validation_ttl_sec`).
     pub data_checks_skipped: u64,
 }
 
@@ -4583,11 +4583,11 @@ pub extern "C" fn pg_datalake_catalog_batch_open() -> bool {
     contained("catalog batch open", false, crate::catalog_batch::open)
 }
 
-/// The default of `lakehouse.table_max_age`, in seconds.
-pub const PG_DATALAKE_TABLE_MAX_AGE_DEFAULT: i32 = 300;
+/// The default of `lakehouse.catalog_table_ttl_sec`, in seconds.
+pub const PG_DATALAKE_DEFAULT_CATALOG_TABLE_TTL_SEC: i32 = 300;
 
-/// The ceiling of `lakehouse.table_max_age`, in seconds.
-pub const PG_DATALAKE_TABLE_MAX_AGE_MAX: i32 = 600;
+/// Common upper bound for the four PostgreSQL reader TTL settings.
+pub const PG_DATALAKE_MAX_READER_TTL_SEC: i32 = 600;
 
 /// The most lake tables a statement served from kept answers may read: it
 /// remembers what it observed of no more, so another scan of one past them
@@ -4598,13 +4598,15 @@ pub const PG_DATALAKE_STATEMENT_TABLES_MAX: i32 = 256;
 const _: () = {
     use crate::reuse::{scope, table_answers};
     assert!(scope::CAPACITY == PG_DATALAKE_STATEMENT_TABLES_MAX as usize);
-    assert!(table_answers::MAX_AGE.as_secs() == PG_DATALAKE_TABLE_MAX_AGE_MAX as u64);
-    assert!(table_answers::DEFAULT_AGE.as_secs() == PG_DATALAKE_TABLE_MAX_AGE_DEFAULT as u64);
+    assert!(table_answers::MAX_AGE.as_secs() == PG_DATALAKE_MAX_READER_TTL_SEC as u64);
+    assert!(
+        table_answers::DEFAULT_AGE.as_secs() == PG_DATALAKE_DEFAULT_CATALOG_TABLE_TTL_SEC as u64
+    );
 };
 
 /// How long this backend keeps each table's load-table answer across its
 /// statements (spec 23 §4, "Table answers across statements";
-/// `lakehouse.table_max_age`). Zero keeps nothing. Any change drops what
+/// `lakehouse.catalog_table_ttl_sec`). Zero keeps nothing. Any change drops what
 /// was kept.
 ///
 /// # Safety
@@ -4620,8 +4622,8 @@ pub extern "C" fn pg_datalake_table_answers_max_age_set(seconds: i32) {
 }
 
 /// How long this backend takes an earlier check of a stored metadata object
-/// for a new one (spec 23 §6; `lakehouse.validation_max_age`), at most the
-/// ceiling of `lakehouse.table_max_age`. Zero always asks the provider.
+/// for a new one (spec 23 §6; `lakehouse.metadata_validation_ttl_sec`), at most the
+/// ceiling of `lakehouse.catalog_table_ttl_sec`. Zero always asks the provider.
 ///
 /// # Safety
 /// No pointers; always safe.
@@ -4636,8 +4638,8 @@ pub extern "C" fn pg_datalake_metadata_max_age_set(seconds: i32) {
 }
 
 /// How long a check of a data file that any process of the instance made
-/// stands for a new one (spec 23 §6; `lakehouse.data_validation_max_age`),
-/// at most the ceiling of `lakehouse.table_max_age`. Zero always asks the
+/// stands for a new one (spec 23 §6; `lakehouse.parquet_validation_ttl_sec`),
+/// at most the ceiling of `lakehouse.catalog_table_ttl_sec`. Zero always asks the
 /// provider. Read when a scan is prepared.
 ///
 /// # Safety
@@ -4656,7 +4658,7 @@ pub extern "C" fn pg_datalake_data_max_age_set(seconds: i32) {
 /// moves it after every commit or table creation this process sends, with
 /// `true` when the change's outcome is unknown (the host then makes `read`
 /// return a value no kept answer matches, its top bit set, for the ceiling
-/// of `lakehouse.table_max_age`; a settled epoch never has that bit). Both are called on the calling thread from
+/// of `lakehouse.catalog_table_ttl_sec`; a settled epoch never has that bit). Both are called on the calling thread from
 /// inside the core and must never throw. Called once when the library loads;
 /// until it is, the core keeps no table answer.
 ///
@@ -4794,26 +4796,8 @@ pub extern "C" fn pg_datalake_core_plan_loads_drop() {
     });
 }
 
-/// Whether this backend keeps each catalog's configuration response from one
-/// statement to the next (spec 23 §4): the setting
-/// `lakehouse.cache_catalog_config`. Read whenever a scan needs a
-/// configuration, so it takes effect at once.
-///
-/// # Safety
-/// No pointers; always safe.
-#[no_mangle]
-pub extern "C" fn pg_datalake_core_catalog_config_cache_set(enabled: bool) {
-    crate::reuse::config_cache::set_enabled(enabled);
-}
-
-/// Boot policy for a host that opts into configuration reuse.
-pub const PG_DATALAKE_CATALOG_CONFIG_DEFAULT: bool = true;
-
-/// Seconds are the operator-facing unit for all four reuse ages.
-pub const PG_DATALAKE_CATALOG_CONFIG_MAX_SECONDS: i32 = 600;
-const _: () = assert!(
-    crate::reuse::config_cache::MAX_AGE.as_secs() == PG_DATALAKE_CATALOG_CONFIG_MAX_SECONDS as u64
-);
+const _: () =
+    assert!(crate::reuse::config_cache::MAX_AGE.as_secs() == PG_DATALAKE_MAX_READER_TTL_SEC as u64);
 
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_catalog_config_age_set(seconds: i32) {

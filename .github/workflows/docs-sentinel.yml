@@ -35,6 +35,7 @@ jobs:
           python3 -B -m unittest discover -s scripts -p test_markdown_blocks.py -v
           python3 -B -m unittest discover -s scripts -p test_spec_paths.py -v
           python3 scripts/check_spec_paths.py
+          python3 -B scripts/test_lakehouse_settings.py
       - name: Check that shipped C code calls each export of the Rust core
         run: python3 -B -m unittest discover -s scripts -p test_ffi_exports.py -v
       - name: Check both table faces plan reads through the shared model

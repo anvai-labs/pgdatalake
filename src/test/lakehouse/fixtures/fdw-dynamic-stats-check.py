@@ -685,13 +685,13 @@ def main():
                 # so is its memory of the configuration (spec 23 §4): the first
                 # look asks for it, the later ones take what was learned.
                 # The ledgers below pin the memo with no table answers kept
-                # (lakehouse.table_max_age = 0); the last ones turn them on.
+                # (lakehouse.catalog_table_ttl_sec = 0); the last ones turn them on.
                 # Stored metadata is checked on every read throughout
-                # (lakehouse.validation_max_age = 0): the counts are the walks'.
+                # (lakehouse.metadata_validation_ttl_sec = 0): the counts are the walks'.
                 with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
                     run(DYNAMIC)
-                    run("SET lakehouse.table_max_age = 0")
-                    run("SET lakehouse.validation_max_age = 0")
+                    run("SET lakehouse.catalog_table_ttl_sec = 0")
+                    run("SET lakehouse.metadata_validation_ttl_sec = 0")
 
                     def ledger(plan_sql, expected, note):
                         before = (len(catalog_requests), len(object_requests))
@@ -710,27 +710,27 @@ def main():
                     ledger(two_tables, (2, 0), "two tables served")
                     # Without the backend's memory of the configuration, a walk
                     # that finds no scope asks for it again.
-                    run("SET lakehouse.cache_catalog_config = off")
+                    run("SET lakehouse.catalog_config_ttl_sec = 0")
                     ledger(one_table, (2, 0), "the configuration is asked for again")
                     ledger(two_tables, (3, 0), "once per plan: the cycle's walks share it")
                     # On again, the memory starts empty: nothing replaced what
                     # it held while it was off. The next plan asks once more.
-                    run("SET lakehouse.cache_catalog_config = on")
+                    run("SET lakehouse.catalog_config_ttl_sec = 600")
                     ledger(one_table, (2, 0), "on again, the memory starts empty")
                     ledger(one_table, (1, 0), "the memory is back in use")
                     # Every way back to the default reaches the core (spec 23
                     # §9): the memory is emptied when the setting turns and is
                     # in use again after it. Inside a transaction that sets it
                     # off locally, two plans in a row both ask.
-                    for way in ("RESET lakehouse.cache_catalog_config",
-                                "SET lakehouse.cache_catalog_config = DEFAULT"):
-                        run("SET lakehouse.cache_catalog_config = off")
+                    for way in ("RESET lakehouse.catalog_config_ttl_sec",
+                                "SET lakehouse.catalog_config_ttl_sec = DEFAULT"):
+                        run("SET lakehouse.catalog_config_ttl_sec = 0")
                         run(way)
                         ledger(one_table, (2, 0), f"{way}: the memory starts empty")
                         ledger(one_table, (1, 0), f"{way}: the memory is in use")
                     for end in ("ROLLBACK", "COMMIT"):
                         run("BEGIN")
-                        run("SET LOCAL lakehouse.cache_catalog_config = off")
+                        run("SET LOCAL lakehouse.catalog_config_ttl_sec = 0")
                         ledger(one_table, (2, 0), f"off locally before {end}")
                         ledger(one_table, (2, 0), f"off locally before {end}, again")
                         run(end)
@@ -742,11 +742,11 @@ def main():
                     # age on, a plan of tables this backend read within it
                     # makes no catalog request at all. Turning the age on
                     # drops what was kept, so the first plan still asks.
-                    run("SET lakehouse.table_max_age = '5min'")
+                    run("SET lakehouse.catalog_table_ttl_sec = '5min'")
                     ledger(two_tables, (2, 0), "the age on: the first plan asks")
                     ledger(two_tables, (0, 0), "kept table answers: no catalog request")
                     ledger(one_table, (0, 0), "kept table answers: one table")
-                    run("SET lakehouse.table_max_age = 0")
+                    run("SET lakehouse.catalog_table_ttl_sec = 0")
                     ledger(two_tables, (2, 0), "the age at zero asks again")
                     receipt["table_answer_requests"] = {"first": [2, 0], "kept": [0, 0]}
 

@@ -89,11 +89,11 @@ def main(shared=None):
             # table inside one statement share one walk. A statement with two
             # scans of `events` therefore fetches no metadata object again and
             # sends no HEAD either. Checks of stored metadata are not kept
-            # (lakehouse.validation_max_age = 0): each is counted. Parallel workers have scopes of their own,
+            # (lakehouse.metadata_validation_ttl_sec = 0): each is counted. Parallel workers have scopes of their own,
             # so the planner is kept serial: the shape is one statement's.
             defaults = sql(name, """
                 SET max_parallel_workers_per_gather = 0;
-                SET lakehouse.validation_max_age = 0;
+                SET lakehouse.metadata_validation_ttl_sec = 0;
                 SELECT lakehouse.origin_stats_reset();
                 SELECT sum(id) FROM events;
                 SELECT head_gets, whole_gets, range_gets, range_bytes
@@ -128,7 +128,7 @@ def main(shared=None):
             profiled = sql(name, """
                 SET lakehouse.cache_enabled = off;
                 SET lakehouse.skip_file_head = off;
-                SET lakehouse.table_max_age = 0;
+                SET lakehouse.catalog_table_ttl_sec = 0;
                 SELECT lakehouse.read_profile(true);
                 SELECT lakehouse.origin_stats_reset();
                 SELECT sum(id) FROM events;

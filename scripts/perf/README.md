@@ -542,7 +542,7 @@ python3 scripts/perf/tpcds_sweep.py --dsn "$DSN" --cohort sf10-smoke10 --out rec
   requests are reported separately.
 - Each query proves its arm. Under `dynamic` planning must load at least one
   foreign table, or use an answer its backend kept from an earlier query
-  (`table_answers_used`; add `|lakehouse.table_max_age=0` to an arm to have
+  (`table_answers_used`; add `|lakehouse.catalog_table_ttl_sec=0` to an arm to have
   every query ask, as before 2026-12-24) (tables whose columns enter no restriction, join, or group-by
   — such as unrestricted `UNION ALL` legs — do not invoke
   `get_relation_stats_hook`) and must not ask for the configuration twice: a

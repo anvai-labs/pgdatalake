@@ -16,17 +16,17 @@ SELECT lakehouse.version() = lakehouse.version() AS stable;
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_settings
-                  WHERE name = 'lakehouse.join_count_estimates'
+                  WHERE name = 'lakehouse.join_count_mode'
+                    AND enumvals = ARRAY['off','shadow','estimate']
                     AND boot_val = 'off' AND context = 'superuser'
                     AND short_desc LIKE '%before grouping%'
                     AND extra_desc LIKE '%runtime join-key pruning%'
                     AND extra_desc LIKE '%input relation changes%') THEN
     RAISE EXCEPTION 'unexpected join count experiment settings';
   END IF;
-  IF NOT EXISTS (SELECT FROM pg_settings
-                  WHERE name = 'lakehouse.join_count_shadow'
-                    AND boot_val = 'off' AND context = 'superuser') THEN
-    RAISE EXCEPTION 'join shadow must be opt-in';
+  IF EXISTS (SELECT FROM pg_settings
+              WHERE name IN ('lakehouse.join_count_shadow','lakehouse.join_count_estimates')) THEN
+    RAISE EXCEPTION 'retired join switches are still visible';
   END IF;
 END
 $$;
@@ -259,7 +259,7 @@ BEGIN
                     AND boot_val = 'off' AND context = 'superuser') THEN
     RAISE EXCEPTION 'session join counts must be opt-in';
   END IF;
-  IF current_setting('lakehouse.join_count_estimates') <> 'off' THEN
+  IF current_setting('lakehouse.join_count_mode') <> 'off' THEN
     RAISE EXCEPTION 'join count estimates must be opt-in';
   END IF;
 END

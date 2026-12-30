@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks of data files that count for a while (spec 23 §6): what
-lakehouse.data_validation_max_age saves, for whom, and what ends it.
+lakehouse.parquet_validation_ttl_sec saves, for whom, and what ends it.
 
 A loopback catalog and object store that sees every request and can refuse
 single objects; one table of six files, warm in the instance cache. The
@@ -109,7 +109,7 @@ def exercise(db, directory):
             assert rows == [TOTAL] and cold > FILES, (rows, cold)
             for _ in range(2):
                 assert asked(run) == ([TOTAL], FILES), "off: one request for each file"
-            run("SET lakehouse.data_validation_max_age = '5min'")
+            run("SET lakehouse.parquet_validation_ttl_sec = '5min'")
             assert asked(run) == ([TOTAL], FILES), "no check was recorded before"
             if ledger:
                 run("SELECT lakehouse.request_stats_reset()")
@@ -135,18 +135,18 @@ def exercise(db, directory):
                           "SELECT sum(score) FROM events WHERE random() >= 0"):
                 assert asked(run, query)[1] == FILES, query
             assert asked(run) == ([TOTAL], 0), "they end no check"
-            run("SET lakehouse.data_validation_max_age = 0")
+            run("SET lakehouse.parquet_validation_ttl_sec = 0")
             assert asked(run) == ([TOTAL], FILES), "zero"
             # Use the analytics profile's upper bound for the revocation
             # cases. The second backend still uses a shorter window.
-            run("SET lakehouse.data_validation_max_age = 600")
+            run("SET lakehouse.parquet_validation_ttl_sec = 600")
             assert asked(run) == ([TOTAL], 0), "a changed setting ends no check"
 
             with backend() as other:
                 # A backend that loads the library during its first statement
                 # planned that one without it, and asks.
                 other(f"LOAD '{'lakehouse' if ledger else 'anvai_lake_fdw'}'")
-                other("SET lakehouse.data_validation_max_age = '5min'")
+                other("SET lakehouse.parquet_validation_ttl_sec = '5min'")
                 other("SET max_parallel_workers_per_gather = 0")
                 assert asked(other) == ([TOTAL], 0), "a new backend"
                 for setting in PARALLEL:
@@ -154,10 +154,10 @@ def exercise(db, directory):
                 lines, sent = asked(other, "EXPLAIN (ANALYZE, FORMAT JSON) " + SCAN)
                 launched = workers_launched(lines)
                 assert launched > 0 and sent == 0, ("fresh workers", launched, sent)
-                other("SET lakehouse.data_validation_max_age = 0")
+                other("SET lakehouse.parquet_validation_ttl_sec = 0")
                 lines, sent = asked(other, "EXPLAIN (ANALYZE, FORMAT JSON) " + SCAN)
                 assert workers_launched(lines) > 0 and sent == FILES, ("workers, off", sent)
-                other("SET lakehouse.data_validation_max_age = '5min'")
+                other("SET lakehouse.parquet_validation_ttl_sec = '5min'")
                 other("SET max_parallel_workers_per_gather = 0")
                 receipt["workers"] = launched
 

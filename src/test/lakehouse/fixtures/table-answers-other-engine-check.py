@@ -849,8 +849,8 @@ def one_answer_a_statement(t):
             f"BEGIN INSERT INTO {t.name}_log VALUES (-1), (-1); EXCEPTION WHEN unique_violation THEN NULL; END",
             f"BEGIN DROP TABLE {t.name}_none; EXCEPTION WHEN undefined_table THEN NULL; END",
             f"INSERT INTO {t.name}_log SELECT max(k) FROM {t.name}",
-            "PERFORM set_config('lakehouse.table_max_age', '0', true)")):
-        t.run("SET lakehouse.table_max_age = '5min'")
+            "PERFORM set_config('lakehouse.catalog_table_ttl_sec', '0', true)")):
+        t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
         t.run(f"CREATE FUNCTION {t.name}_f{n}() RETURNS bigint LANGUAGE plpgsql STABLE AS "
               f"$$ DECLARE v bigint; BEGIN {before}; SELECT max(k) INTO v FROM {t.name}; RETURN v; END $$"
               .replace("STABLE", "VOLATILE" if "INSERT" in before or "DROP" in before else "STABLE"))
@@ -858,7 +858,7 @@ def one_answer_a_statement(t):
         for source in ("dynamic", "recorded"):
             t.run(f"SET lakehouse.stats_source = {source}")
             t.run(f"DELETE FROM {t.name}_log")
-            t.run("SET lakehouse.table_max_age = '5min'")
+            t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
             t.keep()
             value += 1
             t.commit(str(value))
@@ -891,8 +891,8 @@ def two_readers(t):
             for source in ("dynamic", "recorded"):
                 t.run(f"SET lakehouse.stats_source = {source}")
                 # only `left` has a kept answer: a new setting drops the others
-                t.run("SET lakehouse.table_max_age = 0")
-                t.run("SET lakehouse.table_max_age = '5min'")
+                t.run("SET lakehouse.catalog_table_ttl_sec = 0")
+                t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
                 kept = t.run(f"SELECT max(k) FROM {left}")
                 value += 1
                 trino(f"INSERT INTO {t.remote} VALUES {value}")
@@ -958,7 +958,7 @@ def role_changes_in_a_portal(t):
             if t.stock:
                 send(*command("LOAD 'anvai_lake_fdw'"))
             for query, age, last in ((count, "5min", 4), (count, "0", 5), (lock, "5min", 6), (lock, "0", 7)):
-                send(*command(f"SET lakehouse.table_max_age = '{age}'"))
+                send(*command(f"SET lakehouse.catalog_table_ttl_sec = '{age}'"))
                 assert send(*command(count)) == [f"{last - 1}|{last - 1}"]
                 trino(f"INSERT INTO {t.remote} VALUES {last}")
                 send(*command("BEGIN"))
@@ -1121,8 +1121,8 @@ def runs_nothing_inside(t):
                     assert got == [str(old)], ("served", query, got)
             else:
                 t.asks(query, [str(value)])
-            t.run("SET lakehouse.table_max_age = 0")
-            t.run("SET lakehouse.table_max_age = '5min'")
+            t.run("SET lakehouse.catalog_table_ttl_sec = 0")
+            t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
 
 
 def clients_text_in_a_function(t):
@@ -1211,14 +1211,14 @@ def managed_unread_column(t):
     t.commit("4")
     t.served(f"SELECT max(a.k) FROM {t.name} a, (SELECT 1 FROM {t.name} LIMIT 1) x", ["3"])
     t.asks(f"SELECT max(a.k) FROM {t.name} a, (SELECT 1 FROM {t.name}_typed LIMIT 1) x", ["4"])
-    t.run("SET lakehouse.table_max_age = 0")
-    t.run("SET lakehouse.table_max_age = '5min'")
+    t.run("SET lakehouse.catalog_table_ttl_sec = 0")
+    t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
     t.keep()
     t.commit("5")
     t.served(f"SELECT count(*), max(k) FROM {t.name}", ["4|4"])
     t.asks(f"SELECT count(*) FROM {t.name}", ["5"])
-    t.run("SET lakehouse.table_max_age = 0")
-    t.run("SET lakehouse.table_max_age = '5min'")
+    t.run("SET lakehouse.catalog_table_ttl_sec = 0")
+    t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
     t.keep()
     t.commit("6")
     # the client's text is the very one the function's statement has
@@ -1247,8 +1247,8 @@ def catalog_column_hides_a_type(t):
         t.keep()
         t.commit(str(value))
         t.asks(query, [f"{value}|{theirs}"])
-        t.run("SET lakehouse.table_max_age = 0")
-        t.run("SET lakehouse.table_max_age = '5min'")
+        t.run("SET lakehouse.catalog_table_ttl_sec = 0")
+        t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
 
 
 def many_tables(t):
@@ -1272,8 +1272,8 @@ def many_tables(t):
                      f"SELECT max(k) FROM {t.name} UNION ALL SELECT max(k) FROM {t.name}) z WHERE c > 0")
             got = t.run(query)
             assert got == [f"{value - 1 if serve else value}|1"], ("one snapshot", tables, got)
-            t.run("SET lakehouse.table_max_age = 0")
-            t.run("SET lakehouse.table_max_age = '5min'")
+            t.run("SET lakehouse.catalog_table_ttl_sec = 0")
+            t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
     finally:
         trino(f"DROP TABLE IF EXISTS {other}")
 
@@ -1307,8 +1307,8 @@ def other_code_reads(t):
         t.commit(str(value))
         t.served(f"SELECT max(k) FROM {name}, {name}_heap", [str(value - 1)])
         t.asks(query, [str(value)])
-        t.run("SET lakehouse.table_max_age = 0")
-        t.run("SET lakehouse.table_max_age = '5min'")
+        t.run("SET lakehouse.catalog_table_ttl_sec = 0")
+        t.run("SET lakehouse.catalog_table_ttl_sec = '5min'")
 
 
 def nothing_is_kept(t):
@@ -1317,13 +1317,13 @@ def nothing_is_kept(t):
     commit, also where the setting's name was given a value."""
     t.foreign()
     try:
-        sql(t.run("SELECT current_database()")[0], "LOAD 'anvai_lake_fdw'; SHOW lakehouse.table_max_age")
+        sql(t.run("SELECT current_database()")[0], "LOAD 'anvai_lake_fdw'; SHOW lakehouse.catalog_table_ttl_sec")
     except RuntimeError as error:
-        assert 'unrecognized configuration parameter "lakehouse.table_max_age"' in str(error), error
+        assert 'unrecognized configuration parameter "lakehouse.catalog_table_ttl_sec"' in str(error), error
     else:
-        raise AssertionError("lakehouse.table_max_age exists before PostgreSQL 19")
+        raise AssertionError("lakehouse.catalog_table_ttl_sec exists before PostgreSQL 19")
     names = t.run("SELECT name FROM pg_settings WHERE name LIKE 'lakehouse.%' AND "
-                  "short_desc || extra_desc ~ 'table_max_age|answer the backend kept'")
+                  "short_desc || extra_desc ~ 'catalog_table_ttl_sec|answer the backend kept'")
     assert names == [], ("a description names what is not there", names)
     for value in (3, 4, 5):
         if value > 3:
@@ -1380,7 +1380,7 @@ def main():
                 with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
                     if stock:
                         run("LOAD 'anvai_lake_fdw'")
-                    run("SET lakehouse.table_max_age = '5min'")
+                    run("SET lakehouse.catalog_table_ttl_sec = '5min'")
                     try:
                         case(Case(ns, run, f"t{n}", stock))
                     except AssertionError as error:

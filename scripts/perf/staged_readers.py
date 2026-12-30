@@ -38,7 +38,7 @@ GRANTS = ("SELECT", "SELECT", "SELECT (id,name)", "SELECT (id)")
 ARMS = ("before", "after")
 SETTINGS = ("server_version", *MEMORY_SETTINGS, "jit",
             "max_parallel_workers_per_gather", "lakehouse.instance_cache",
-            "lakehouse.cache_enabled", "lakehouse.data_validation_max_age",
+            "lakehouse.cache_enabled", "lakehouse.parquet_validation_ttl_sec",
             "lakehouse.reuse_metadata", "lakehouse.write_mode")
 now = time.monotonic_ns
 
@@ -233,8 +233,11 @@ def client_settings(clients):
     require(len(clients) == len(STREAMS), "missing client")
     common = {}
     for i, cur in enumerate(clients):
-        cur.execute("SELECT name,setting FROM pg_settings WHERE name=ANY(%s)", (list(SETTINGS),))
+        cur.execute("SELECT name,setting FROM pg_settings WHERE name=ANY(%s)", ([*SETTINGS, "lakehouse.data_validation_max_age"],))
         settings = dict(cur.fetchall())
+        # Historical servers reported the same seconds under the old name.
+        if "lakehouse.parquet_validation_ttl_sec" not in settings and "lakehouse.data_validation_max_age" in settings:
+            settings["lakehouse.parquet_validation_ttl_sec"] = settings["lakehouse.data_validation_max_age"]
         for name in SETTINGS:
             require(settings.get(name) is not None, f"client {i}: missing {name}")
             require(common.setdefault(name, settings[name]) == settings[name],

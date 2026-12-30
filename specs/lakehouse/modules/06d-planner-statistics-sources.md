@@ -8,16 +8,16 @@ Where the planner's statistics for a lakehouse foreign or managed table come fro
 
 | Source | Supplies | Plan-time cost | Drifts |
 |---|---|---|---|
-| `dynamic` (default) | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | one load-table request per table per plan and one configuration request per plan (the walks of a planning cycle share it; since 2026-12-17, with `lakehouse.cache_catalog_config` on by default, a backend asks a catalog for its configuration at most once per ten minutes while a kept answer serves (one that carries no storage keys and whose loads succeed), spec 23 §4; since 2026-12-18 the statement that runs the plan, in the client message that planned it, loads none of those tables again; since 2026-12-22 a backend that kept a table's answer sends neither request for it while the answer may be used, within `lakehouse.table_max_age`, with no commit of this instance since and for a plain `SELECT`, spec 23 §4); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
+| `dynamic` (default) | the snapshot's manifest metrics: row count, null fraction, bounds, and the distinct count of a dense integer or date column; recorded statistics for everything else | one load-table request per table per plan and one configuration request per plan (the walks of a planning cycle share it; since 2026-12-17, with `lakehouse.catalog_config_ttl_sec` at 600 seconds by default, a backend asks a catalog for its configuration at most once per ten minutes while a kept answer serves (one that carries no storage keys and whose loads succeed), spec 23 §4; since 2026-12-18 the statement that runs the plan, in the client message that planned it, loads none of those tables again; since 2026-12-22 a backend that kept a table's answer sends neither request for it while the answer may be used, within `lakehouse.catalog_table_ttl_sec`, with no commit of this instance since and for a plain `SELECT`, spec 23 §4); metadata, the manifest list and the manifests once per catalog pointer per backend (`lakehouse.stats_memo_tables`, default 64 tables, first in first out) | not for what the metadata supplies: it is the metadata of the snapshot being planned |
 | `recorded` | `pg_statistic` as `ANALYZE` wrote it (spec 19 §6.5) | no request to the table's origin | with the table, until the next `ANALYZE` |
 
 The statistics are a planning input only (spec 19 §6.1): they change estimates, never rows.
 
-Why a load-table request is the floor of a plan that asks: a plan must learn which snapshot the catalog points at. The configuration is the warehouse's, not the table's: one planning cycle asks for it once (2026-12-17, spec 23 §4). Everything the statistics take beyond that — metadata, the manifest list, the manifests — depends only on the `metadata-location` the load-table answer names, so it is read once per pointer and kept. A commit moves the pointer, so a plan that asks is a miss by construction and its statistics can never describe a snapshot the catalog no longer answers. Since 2026-12-22 a plan whose backend kept the table's answer asks for none of it within `lakehouse.table_max_age` (spec 23 §4): a commit of this instance ends that answer, and another engine's commit in between leaves the plan on the snapshot kept before, until the age has passed.
+Why a load-table request is the floor of a plan that asks: a plan must learn which snapshot the catalog points at. The configuration is the warehouse's, not the table's: one planning cycle asks for it once (2026-12-17, spec 23 §4). Everything the statistics take beyond that — metadata, the manifest list, the manifests — depends only on the `metadata-location` the load-table answer names, so it is read once per pointer and kept. A commit moves the pointer, so a plan that asks is a miss by construction and its statistics can never describe a snapshot the catalog no longer answers. Since 2026-12-22 a plan whose backend kept the table's answer asks for none of it within `lakehouse.catalog_table_ttl_sec` (spec 23 §4): a commit of this instance ends that answer, and another engine's commit in between leaves the plan on the snapshot kept before, until the age has passed.
 
 The pointer's path is the one name a writer may use again (spec 23 §1): a table dropped and recreated where metadata names are reused answers it as another table. An entry is therefore served only to the table whose UUID the metadata at the pointer named, wherever the catalog's answer names the table (it carries the metadata; a catalog that does not leaves the pointer to decide).
 
-This memo serves what the pointer's target yielded without asking the object store again, however long ago it was read. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1), except uniquely named `metadata.json` files and manifests checked within `lakehouse.validation_max_age` (spec 23 §6, 2026-12-24). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
+This memo serves what the pointer's target yielded without asking the object store again, however long ago it was read. It is allowed for a planning input, not for rows: the entry is the caller's own earlier answer, released under the rule below, and it can misestimate, never misread. A scan's first read of every object still reaches the provider (spec 23 §3, I1), except uniquely named `metadata.json` files and manifests checked within `lakehouse.metadata_validation_ttl_sec` (spec 23 §6, 2026-12-24). The composed metrics are the [core export](../19-query-shape-taxonomy-and-cost-model.md#4b-physical-and-storage-statistics-catalogue-l0-collector) of spec 19 §4b.
 
 ### Explicit distinct maintenance
 
@@ -68,8 +68,8 @@ The backend can retain manifest bytes read while collecting statistics.
 The executor rechecks them under [spec 23 §6](../23-reader-reuse.md#metadata-proof),
 even for a prepared plan, unless their last check, planning's own included,
 [still counts](../23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)
-(`lakehouse.validation_max_age`, 2026-12-24). The manifest list is always
-rechecked. To isolate response size, set `lakehouse.validation_max_age = 0`
+(`lakehouse.metadata_validation_ttl_sec`, 2026-12-24). The manifest list is always
+rechecked. To isolate response size, set `lakehouse.metadata_validation_ttl_sec = 0`
 and vary `reuse_metadata` between `auto` and `auto_prefix` with the statistics source, data probe
 setting, snapshot, cache state and projection held fixed. Use fresh
 backends to avoid a planner memo hit masking the second metadata walk.
@@ -111,7 +111,7 @@ A format layer that cannot supply column metrics reports no file with metrics, a
 
 With `dynamic` as the default, for a foreign table an unbound server serves:
 
-- every plan makes one load-table request per table, except a count the count path serves, which plans none and, at its first fetch, loads the table itself; the statement that runs a plan first, in the client message that planned it, makes none for the tables the plan loaded (spec 23 §4, 2026-12-18); its walks share one configuration response, and a backend that keeps the catalog's configuration asks for none until the kept answer is ten minutes old (spec 23 §4, 2026-12-17), and a backend's first look at a catalog pointer reads metadata and the manifests once; since 2026-12-22 a backend that kept a table's answer sends no load-table request for it within `lakehouse.table_max_age` (default 300 s), until a commit of this instance ends it, for a plain `SELECT` (spec 23 §4);
+- every plan makes one load-table request per table, except a count the count path serves, which plans none and, at its first fetch, loads the table itself; the statement that runs a plan first, in the client message that planned it, makes none for the tables the plan loaded (spec 23 §4, 2026-12-18); its walks share one configuration response, and a backend that keeps the catalog's configuration asks for none until the kept answer is ten minutes old (spec 23 §4, 2026-12-17), and a backend's first look at a catalog pointer reads metadata and the manifests once; since 2026-12-22 a backend that kept a table's answer sends no load-table request for it within `lakehouse.catalog_table_ttl_sec` (default 300 s), until a commit of this instance ends it, for a plain `SELECT` (spec 23 §4);
 - a table `ANALYZE` never touched is estimated from its metadata — row count, null fraction, bounds — and is sized for a parallel scan, so plans for such tables differ from what the 1,000-row default produced;
 - an origin that cannot be reached while planning costs the failed attempts and nothing more (a table route the catalog no longer knows, under a kept or lent configuration, costs one more configuration and load-table request, spec 23 §4): the statement plans as `recorded` would plan it (Conduct, fail open);
 - a backend that has not loaded the library plans its first statement without the hooks, on `recorded` statistics (Limitation).
@@ -163,10 +163,10 @@ describes the last fully initialized connection. If a reconnect fails,
 the affected query has no connection identity.
 `unavailable_rewrites` lists tracked planner switches absent from that view.
 This separates an unavailable hook from a registered switch set to off.
-Include `lakehouse.join_count_shadow` alongside the other join count
-switches. It controls observation only. Its value cannot establish
-whether a count was available. If an older receipt omits it from
-both `settings` and `unavailable_rewrites`, its state is unknown.
+Record `lakehouse.join_count_mode` with its source. For older binaries
+retain the values of any registered `join_count_estimates` and
+`join_count_shadow` switches. Missing historical settings are unknown.
+A selected mode alone cannot establish that evidence was available.
 The plan must still show that a rewrite fired. Check lazy first use separately.
 
 For paired and diagnostic runs, `attempts` records each sample, warm-up and
@@ -217,14 +217,14 @@ the same input pins.
 - recorded most common values standing in for the text column under `dynamic`; the exact null fraction with recorded statistics present;
 - beside recorded most common values, the recorded histogram: a range over the non-common values of a skewed column estimates 1,020 rows under `dynamic` for a truth of 1,020 (the recorded source gives 1,029; the synthesized full-range histogram beside the common values gave 524);
 - a file committed after `ANALYZE`: the metadata moves, the recording does not;
-- the memo, in one backend: a plan's first look at a table costs 2 catalog and 22 object requests and the next costs 1 and 0 (the load-table; the configuration is the backend's, spec 23 §4); two tables cost 2 and 3, then 2 and 0; with `lakehouse.cache_catalog_config = off` the configuration is asked for again, 2 and 0 for one table and 3 and 0 for two, and with it on again the memory starts empty, 2 and 0 and then 1 and 0; a commit makes the next look 1 and 23, then 1 and 0 again; with `lakehouse.stats_memo_tables = 0` every look reads, 1 and 23 twice;
+- the memo, in one backend: a plan's first look at a table costs 2 catalog and 22 object requests and the next costs 1 and 0 (the load-table; the configuration is the backend's, spec 23 §4); two tables cost 2 and 3, then 2 and 0; with `lakehouse.catalog_config_ttl_sec = 0` the configuration is asked for again, 2 and 0 for one table and 3 and 0 for two, and with it on again the memory starts empty, 2 and 0 and then 1 and 0; a commit makes the next look 1 and 23, then 1 and 0 again; with `lakehouse.stats_memo_tables = 0` every look reads, 1 and 23 twice;
 - a pinned snapshot, through the table's `snapshot_id` option: its own entry in the memo, 1 and 22 then 1 and 0, and 100,000 rows estimated for the twenty files it has while the table is at 105,000.
 
 Two pins live in the fixtures that own those tables. `fdw-count-check.py`'s mixed-format inventory estimates the same rows under `recorded` and `dynamic` with either row-estimate mode: an inventory the reader cannot admit gives no dynamic estimate (module 02f). `scoped-read-check.py` plans a scoped attachment under `dynamic` with no catalog and no object request.
 
 The default itself is pinned beside the fixtures that noticed it change:
 
-- `gucs`: `SHOW lakehouse.stats_source` answers `dynamic`, `recorded` is accepted, and `RESET` returns to `dynamic`; `SHOW lakehouse.cache_catalog_config` answers `on`, `off` is accepted, and `RESET` returns to `on`;
+- `gucs`: `SHOW lakehouse.stats_source` answers `dynamic`, `recorded` is accepted, and `RESET` returns to `dynamic`; the regression checks that `current_setting('lakehouse.catalog_config_ttl_sec')` returns `10min`, accepts a local override of zero and returns `10min` after `RESET`.
 - `reader-reuse-smoke.py` (`probe_config_memory`), with the statement scope off and the configuration memory on: a backend's first statement costs 1 configuration and 1 load-table request, the statement after it 0 and 1, two tables of one warehouse in one statement 0 and 2, a table of another warehouse 1 and 1 and then 0 and 1; with the memory off 1 and 1, and 2 and 2;
 - `analyze-check.py`: before `ANALYZE`, an equality on a 5,000-row table estimates 25 rows under the default and 1,000 under `recorded`;
 - `relsize-check.py`: before `ANALYZE`, 5,000 rows under the default with the operator's mode at its default, and 1,000 under `recorded`; the operator's row clamp declines the default's rows as it declines the metadata mode's;
@@ -244,7 +244,7 @@ The qualification rig is re-baselined under the new default and against `recorde
 2026-12-22 · A plan made one load-table request per table per plan, its
 floor: every commit was a miss by construction, so the statistics could
 never describe a snapshot the catalog no longer answered. A backend now
-keeps a table's answer within `lakehouse.table_max_age` (default 300 s),
+keeps a table's answer within `lakehouse.catalog_table_ttl_sec` (default 300 s),
 ended by any commit of this instance (spec 23 §4). Within that age a plan
 sends no request for the table, and across another engine's commit its
 statistics describe the snapshot kept before.
@@ -252,7 +252,7 @@ statistics describe the snapshot kept before.
 2026-12-17 · A plan made two catalog requests per table (configuration,
 load-table). The walks of one planning cycle now share one configuration
 response, and a backend keeps a catalog's configuration across its
-statements unless `lakehouse.cache_catalog_config` is off (spec 23 §4).
+statements unless `lakehouse.catalog_config_ttl_sec` is zero (spec 23 §4).
 
 2026-12-15 · The early membership cost check previously declined on
 every missing dynamic head. A scoped UUID-bound pin deliberately lacks

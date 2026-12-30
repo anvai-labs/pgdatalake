@@ -3,7 +3,7 @@
 //! for a while").
 //!
 //! A handle asks the provider about each data file before it serves cached
-//! ranges of it. Within `lakehouse.data_validation_max_age`, off unless a
+//! ranges of it. Within `lakehouse.parquet_validation_ttl_sec`, off unless a
 //! superuser sets it, a [`Check`] any process of the instance made stands
 //! for a new one. The instance cache's owner keeps them ([`Checks`]) and
 //! decides nothing: [`DataAge::counts`] is the one place that does.

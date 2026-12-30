@@ -2,7 +2,7 @@
 //! (specs/lakehouse/23-reader-reuse.md §6, "Checks that count for a while").
 //!
 //! The validator asks the provider before it serves a stored object. Within
-//! `lakehouse.validation_max_age` of the last request that showed the stored
+//! `lakehouse.metadata_validation_ttl_sec` of the last request that showed the stored
 //! bytes current, it need not: a [`Proof`] says when that request was about
 //! to be sent, and [`counts`] is the one place that decides.
 //!

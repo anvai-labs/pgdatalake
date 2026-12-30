@@ -108,7 +108,7 @@ class ArmDefectTests(unittest.TestCase):
 
     def test_a_kept_answer_proves_dynamic_planning(self):
         # from its second query on a backend may have every table's answer
-        # (lakehouse.table_max_age, spec 23 §4): no request, still dynamic
+        # (lakehouse.catalog_table_ttl_sec, spec 23 §4): no request, still dynamic
         kept = dict(NO_CATALOG, table_answers_used=2)
         self.assertIsNone(arm_defect("dynamic", kept, self.relations))
         self.assertIsNone(arm_defect("dynamic", kept, self.relations, scope_off=True))
@@ -117,10 +117,11 @@ class ArmDefectTests(unittest.TestCase):
 
     def test_a_receipt_shows_whether_metadata_checks_were_skipped(self):
         self.assertIn("validations_skipped", CATALOG_KEYS)
+        self.assertIn("lakehouse.metadata_validation_ttl_sec", SETTINGS)
         self.assertIn("lakehouse.validation_max_age", SETTINGS)
 
     def test_a_receipt_records_the_age_of_data_file_checks(self):
-        self.assertIn("lakehouse.data_validation_max_age", SETTINGS)
+        self.assertIn("lakehouse.parquet_validation_ttl_sec", SETTINGS)
 
     def test_dynamic_with_a_second_configuration_request_is_not_in_effect(self):
         # a planning cycle shares one configuration response (spec 23 §4)
@@ -225,7 +226,7 @@ class ArmSpecTests(unittest.TestCase):
                     "file_open_concurrency", "file_open_server_limit", "transport_pool",
                     "read_window_growth", "read_coalescing", "decode_batch_rows", "parallel_small_ranges",
                     "range_prefetch_concurrency", "parquet_range_gap_bytes", "parquet_whole_group_threshold_bps",
-                    "validation_age_shadow", "catalog_config_max_age", "catalog_config_ttl"):
+                    "validation_age_shadow", "catalog_config_ttl_sec", "catalog_config_ttl"):
             self.assertIn("lakehouse." + key, SETTINGS)
         for name in ("max_worker_processes", "min_parallel_table_scan_size", "parallel_leader_participation",
                      "shared_buffers", "temp_file_limit"):
@@ -271,8 +272,8 @@ class ArmSpecTests(unittest.TestCase):
         policy = {"lakehouse.reuse_metadata": ["auto_prefix", "database"],
                   "lakehouse.manifest_validation_concurrency": ["4", "session"]}
         for name in ("cte_pivot", "cte_predicate_pushdown", "group_estimates", "agg_pullup",
-                     "join_count_estimates", "join_count_session", "join_count_capture",
-                     "join_count_shadow", "reader_shadow", "nestloop_guard"):
+                     "join_count_mode", "join_count_session", "join_count_capture",
+                     "reader_shadow", "nestloop_guard"):
             policy["lakehouse." + name] = ["off", "default"]
         policy["lakehouse.plan_rows_mode"] = ["default", "default"]
         policy["lakehouse.plan_rows_scale"] = ["1.5", "session"]
@@ -296,20 +297,23 @@ class ArmSpecTests(unittest.TestCase):
         self.assertEqual(arm.identity()["settings"]["lakehouse.cte_pivot"], ["off", "default"])
         self.assertEqual(arm.identity()["before_planning"], "lakehouse.version()")
 
-    def test_join_count_shadow_is_distinct_from_an_unavailable_hook(self):
-        name = "lakehouse.join_count_shadow"
+    def test_join_count_mode_is_distinct_from_an_unavailable_hook(self):
+        name = "lakehouse.join_count_mode"
         driver = mock.Mock()
         cur = driver.connect.return_value.cursor.return_value
-        cur.fetchone.side_effect = [(101,), (True,), (102,), (True,), (103,), (True,)]
+        cur.fetchone.side_effect = [(101,), (True,), (102,), (True,), (103,), (True,), (104,), (True,)]
         arm = Arm("probe")
         available = {}
         cur.fetchall.side_effect = lambda: [
             (key, *available[key]) for key in cur.execute.call_args.args[1][0] if key in available]
-        for state in (["off", "default"], ["on", "session"], None):
+        for state in (["off", "default"], ["shadow", "session"], ["estimate", "configuration file"], None):
             with self.subTest(state=state), mock.patch.dict("sys.modules", psycopg2=driver):
                 available.clear()
                 if state:
                     available[name] = state
+                else:
+                    available["lakehouse.join_count_estimates"] = ["off", "default"]
+                    available["lakehouse.join_count_shadow"] = ["on", "session"]
                 arm.open("fixture")
                 identity = arm.identity()
                 self.assertEqual(identity["settings"], available)

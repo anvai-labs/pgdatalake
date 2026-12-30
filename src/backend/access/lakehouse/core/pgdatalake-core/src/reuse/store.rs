@@ -478,10 +478,10 @@ pub struct Counters {
     /// Probes answered 401 or 403. The entry is dropped and the read denied.
     pub auth_failures: u64,
     /// Stored metadata served without a probe, an earlier one still counting
-    /// (`lakehouse.validation_max_age`).
+    /// (`lakehouse.metadata_validation_ttl_sec`).
     pub validations_skipped: u64,
     /// Data files whose cached ranges were served without a probe, one of
-    /// some process still counting (`lakehouse.data_validation_max_age`).
+    /// some process still counting (`lakehouse.parquet_validation_ttl_sec`).
     pub data_checks_skipped: u64,
 }
 

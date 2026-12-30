@@ -51,7 +51,7 @@ pub(crate) fn read(io: &StorageIo, key: &str) -> Result<Vec<u8>, StorageError> {
 /// Whether an earlier check may stand for one of this read.
 #[derive(Clone, Copy)]
 enum Checks {
-    /// Within `lakehouse.validation_max_age` ([`metadata_age::counts`]).
+    /// Within `lakehouse.metadata_validation_ttl_sec` ([`metadata_age::counts`]).
     Count,
     /// Never: the provider is asked.
     Asked,

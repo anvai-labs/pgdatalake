@@ -221,7 +221,7 @@ that is not a validator's never serves stored bytes. With the setting off
 
 *(Amended 2026-12-24.)* On PostgreSQL 19 and in the fork a recent answer of
 the provider for `metadata.json` or a manifest stands for a new one within
-`lakehouse.validation_max_age` (300 seconds by default, ten minutes at most
+`lakehouse.metadata_validation_ttl_sec` (300 seconds by default, ten minutes at most
 in effect), for the same credentials and for plain `SELECT`s only
 ([spec 23 §6](23-reader-reuse.md#checks-that-count-for-a-while--2026-12-24)).
 Each handle still asks about the snapshot's manifest list and every data
@@ -233,7 +233,7 @@ age has passed. Any role may set the age for itself: it is a cost setting,
 not an access control.
 
 *(Amended 2026-12-27.)* "Each handle still asks about … every data file" holds
-unless a superuser sets `lakehouse.data_validation_max_age` (0 by default, 600
+unless a superuser sets `lakehouse.parquet_validation_ttl_sec` (0 by default, 600
 seconds at most). Then a check of a data file by any process of the server
 stands for a new one, for the same database, role mapping and credentials and
 for plain `SELECT`s only. A policy that refuses data files but not the

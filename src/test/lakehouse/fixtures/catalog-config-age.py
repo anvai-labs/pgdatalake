@@ -1,11 +1,11 @@
-"""Exercise the old-to-new catalog setting across real fork restarts."""
+"""Exercise removed catalog and join settings across real fork restarts."""
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
 OLD = "lakehouse.catalog_config_ttl"
-AGE = "lakehouse.catalog_config_max_age"
+AGE = "lakehouse.catalog_config_ttl_sec"
 
 
 def exercise(root):
@@ -27,13 +27,48 @@ unix_socket_directories = '{root}'
 shared_preload_libraries = 'lakehouse'
 lakehouse.publisher_enabled = off
 """
-    for old, new, expected in (
-        (None, None, 600), ("0", None, 0), ("499", None, 0),
-        ("500ms", None, 1), ("1499ms", None, 1), ("1500", None, 2),
-        ("15s", None, 15), ("599999", None, 600), ("10min", None, 600),
-        ("600001", None, 0), ("invalid", None, 0), ("1500", 12, 12),
-    ):
+    # Check catalog migration and join mode selection across the same restarts.
+    join_cases = [
+        (None, None, "off"), ("on", None, "off"), ("off", None, "off"),
+        ("true", "off", "off"), ("off", "estimate", "estimate"),
+        ("invalid", None, "off"), ("on", "shadow", "off"),
+        (None, "shadow", "off"), ("on", "invalid", "off"),
+    ]
+    # Retired server opt-outs cannot silently adopt a longer window.
+    metadata = [(None, None, 300), ("0", None, 0), ("2min", None, 120),
+                ("700", None, 600), ("bad", None, 0), ("0", 30, 30)]
+    # Old milliseconds, old switch, explicit seconds, expected seconds.
+    for index, (old, keep, new, expected) in enumerate((
+        (None, None, None, 600), ("0", None, None, 0), ("499", None, None, 0),
+        ("500ms", None, None, 1), ("1499ms", None, None, 1), ("1500", None, None, 2),
+        ("15s", None, None, 15), ("599999", None, None, 600), ("10min", None, None, 600),
+        ("600001", None, None, 0), ("invalid", None, None, 0), ("1500", None, 12, 12),
+        (None, "off", None, 0), (None, "on", None, 600), (None, "bad", None, 0),
+        ("15s", "off", None, 0), ("15s", "on", None, 15), ("15s", "off", 12, 12),
+        (None, "off", None, 0), (None, None, None, 60), (None, None, 10, 10),
+    )):
         text = base
+        if index >= 18:
+            text += "lakehouse.catalog_config_max_age = 60\n"
+            text += "lakehouse.table_max_age = 42\n"
+            text += "lakehouse.data_validation_max_age = 15\n"
+        if index == 20:
+            text += "lakehouse.catalog_table_ttl_sec = 0\n"
+            text += "lakehouse.parquet_validation_ttl_sec = 0\n"
+        data_age = "15s" if index in (18, 19) else "0"
+        table = "42s" if index in (18, 19) else ("0" if index == 20 else "5min")
+        prior, setting, age = metadata[index % len(metadata)]
+        if prior is not None:
+            text += f"lakehouse.validation_max_age = '{prior}'\n"
+        if setting is not None:
+            text += f"lakehouse.metadata_validation_ttl_sec = {setting}\n"
+        if keep is not None:
+            text += f"lakehouse.cache_catalog_config = '{keep}'\n"
+        legacy, mode, effective = join_cases[index % len(join_cases)]
+        if legacy is not None:
+            text += f"lakehouse.join_count_estimates = '{legacy}'\n"
+        if mode is not None:
+            text += f"lakehouse.join_count_mode = '{mode}'\n"
         if old is not None:
             text += f"{OLD} = '{old}'\n"
         if new is not None:
@@ -41,16 +76,25 @@ lakehouse.publisher_enabled = off
         conf.write_text(text)
         run("pg_ctl", "-w", "-l", root / "server.log", "start")
         try:
-            result = subprocess.check_output(
-                ["psql", "-XqAt", "-h", root, "-p", "5432", "-U", "postgres",
-                 "-d", "postgres", "-v", "ON_ERROR_STOP=1"], text=True, env=env,
+            psql = ["psql", "-XqAt", "-h", root, "-p", "5432", "-U", "postgres",
+                    "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
+            result = subprocess.check_output(psql, text=True, env=env,
                 input=f"""
-                SHOW lakehouse.data_validation_max_age;
+                SHOW lakehouse.join_count_mode;
+                SET lakehouse.join_count_mode = shadow;
+                SHOW lakehouse.join_count_mode;
+                RESET lakehouse.join_count_mode;
+                SHOW lakehouse.join_count_mode;
+                SHOW lakehouse.parquet_validation_ttl_sec;
                 {profile}
-                SHOW lakehouse.data_validation_max_age;
-                RESET lakehouse.data_validation_max_age;
-                SHOW lakehouse.data_validation_max_age;
-                SELECT name, setting, unit FROM pg_settings WHERE name IN ('{AGE}', '{OLD}');
+                SHOW lakehouse.parquet_validation_ttl_sec;
+                RESET lakehouse.parquet_validation_ttl_sec;
+                SHOW lakehouse.parquet_validation_ttl_sec;
+                SHOW lakehouse.catalog_table_ttl_sec;
+                SELECT setting FROM pg_settings WHERE name='lakehouse.metadata_validation_ttl_sec';
+                SELECT name, setting, unit FROM pg_settings WHERE name IN
+                    ('{AGE}', '{OLD}', 'lakehouse.validation_max_age',
+                     'lakehouse.catalog_config_max_age', 'lakehouse.table_max_age', 'lakehouse.data_validation_max_age', 'lakehouse.cache_catalog_config');
                 BEGIN;
                 SET LOCAL {AGE} = 3;
                 SELECT setting FROM pg_settings WHERE name = '{AGE}';
@@ -61,10 +105,13 @@ lakehouse.publisher_enabled = off
                 SELECT setting FROM pg_settings WHERE name = '{AGE}';
                 """)
             assert result.splitlines() == [
-                "0", "10min", "0", f"{AGE}|{expected}|s", "3",
+                effective, "shadow", effective, data_age, "10min", data_age, table, str(age), f"{AGE}|{expected}|s", "3",
                 str(expected), str(expected),
-            ], (old, new, result)
-            print(old, new, expected)
+            ], (old, keep, new, prior, setting, legacy, mode, result)
+            if index == 0:
+                matrix = Path(__file__).with_name("settings-check.sql")
+                subprocess.run([*psql, "-f", matrix], check=True, env=env)
+            print(old, keep, new, expected)
         finally:
             run("pg_ctl", "-w", "-m", "fast", "stop")
 
