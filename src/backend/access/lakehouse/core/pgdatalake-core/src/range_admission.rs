@@ -116,3 +116,94 @@ impl Drop for RangePermit<'_> {
         stats.active_bytes -= self.len;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{RangeAdmission, RangeStats};
+    use futures_util::FutureExt;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+
+    #[derive(Default)]
+    struct Signal(AtomicBool);
+
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn queued<F: Future>(operation: F) -> (Pin<Box<F>>, Arc<Signal>) {
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        let mut operation = Box::pin(operation);
+        assert!(operation
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        (operation, signal)
+    }
+
+    #[test]
+    fn dropping_a_range_waiter_passes_capacity_to_its_queued_successor() {
+        // With one slot both wait for a slot. With three slots both wait
+        // for bytes: the first waiter already holds the three free bytes.
+        for slots in [1, 3] {
+            for after_wake in [false, true] {
+                let pool = RangeAdmission::new(slots, 8).unwrap();
+                let mut held = Some(pool.acquire(5).now_or_never().unwrap().unwrap());
+                let (cancelled, first) = queued(pool.acquire(8));
+                assert_eq!(
+                    pool.0.bytes.available_permits(),
+                    if slots == 1 { 3 } else { 0 }
+                );
+                let (next, second) = queued(pool.acquire(3));
+
+                if after_wake {
+                    drop(held.take());
+                }
+                assert_eq!(first.0.load(Ordering::Relaxed), after_wake);
+                assert!(!second.0.load(Ordering::Relaxed));
+                // Cancel before the first waiter can poll again.
+                drop(cancelled);
+                if slots == 1 && !after_wake {
+                    assert!(!second.0.load(Ordering::Relaxed));
+                    drop(held.take());
+                }
+                assert!(second.0.load(Ordering::Relaxed), "successor not woken");
+
+                // Even an assigned permit is not an admission until polled.
+                let active = usize::from(held.is_some());
+                assert_eq!(
+                    pool.stats(),
+                    RangeStats {
+                        admitted: 1,
+                        active_requests: active,
+                        active_bytes: active * 5,
+                        peak_requests: 1,
+                        peak_bytes: 5,
+                    }
+                );
+                let permit = next.now_or_never().unwrap().unwrap();
+                let running = pool.stats();
+                assert_eq!(running.active_requests, active + 1);
+                assert_eq!(running.active_bytes, active * 5 + 3);
+                drop((held, permit));
+                assert_eq!(
+                    pool.stats(),
+                    RangeStats {
+                        admitted: 2,
+                        peak_requests: active + 1,
+                        peak_bytes: 5 + active * 3,
+                        ..RangeStats::default()
+                    }
+                );
+                assert_eq!(pool.0.slots.available_permits(), slots);
+                assert_eq!(pool.0.bytes.available_permits(), 8);
+            }
+        }
+    }
+}

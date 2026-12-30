@@ -267,6 +267,22 @@ scratch remains outside the buffer grant.
 after grant loss on direct and REST reads. An earlier slice
 keeps its charge. This covers the Rust test host.
 
+2026-12-30 UTC · The [ScanUnit record][sequence06p] borrows one
+message for signing and reopening. The v1 wire stays unchanged.
+This adds no executor.
+
+2026-12-30 UTC · [Schema checks][sequence06p] reject a later field
+and hint on a pinned snapshot before payload reads. This covers
+the Rust host fixture.
+
+2026-12-30 UTC · [Rust admission](modules/06h-lake-io-frame.md#admission-port)
+shares eviction snapshots and keeps callbacks outside the lock.
+The host still chooses when to evict.
+
+2026-12-30 UTC · [Range tests][ftile06p] drop a queued request
+before or after wakeup and verify successor progress, exact peaks
+and full return of capacity in both Rust profiles.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

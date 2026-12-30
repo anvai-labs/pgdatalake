@@ -899,6 +899,18 @@ cached bytes.
   either if the host evicts, and nobody reserves while holding a lock that
   a consumer takes.
 
+**2026-12-30 · Eviction snapshots.** In the Rust admission port,
+create the list on first registration. Skip the lock for zero bytes.
+For other requests share the current list under the lock, then
+visit live targets oldest first after releasing it. Registration
+copies the list only while another reference still holds it.
+
+Exercise two concurrent evictions in the same callback. Neither
+snapshot keeps a later target alive. A replacement registered
+during those evictions joins the next round. Check that a panic
+releases its snapshot and leaves admission usable. This does not
+enable a consumer or change the host's eviction policy.
+
 Until a host funds them, `Execution` and `Retention` refuse every request
 for more than zero bytes. Nothing in the Reader reserves these two classes
 yet. Once it does, it maps a refusal to `Unavailable` for its caller.
@@ -1055,6 +1067,16 @@ Reader can still use field 11 for an equality delete and return
 the five visible keys from field 17. These separate checks define
 no evidence encoding or executor.
 
+**2026-12-30 · F2 schema evolution.** Rename field 17 and
+reuse its old name, type and nullability for field 19 in the
+current schema. Keep the same snapshot and manifest list. A
+synthetic hint with the new spelling matches its digest and binds
+on the current schema. Neither that hint nor field 19 binds on
+the pinned schema. Check the field IDs in the Arrow metadata and
+require no delete or data request before these checks. The ordinary
+read of pinned field 17 still returns all five keys. This Rust host
+test exercises no ScanUnit executor.
+
 **2026-12-30 · F5 and F6 local acquisition.** In both Linux Rust
 profiles cancel a recorded open inside the directory callback while
 it holds the only stream slot. Return an acquisition failure from
@@ -1067,14 +1089,26 @@ runtime dispatch.
 
 **2026-12-30 · F2 encoding limit.** The v1 encoder borrows the
 claims and checks the remaining byte count before appending each
-piece of JSON. Limit growth requests for that buffer to 1 MiB too.
-The host still owns its inputs and receives a separate message with
-the label and JSON for signing. No tag callback runs on overflow.
+piece of JSON. Limit growth requests to the fixed label plus
+1 MiB of JSON. No tag callback runs on overflow.
 
 Round-trip a statement with a multibyte character and an escaped
 quote at exactly 1 MiB. Reject one more byte inside the encoder.
 Keep the wide field list and independent v1 byte vectors as controls.
 This changes no record or execution version.
+
+**2026-12-30 · F2 message storage.** Encode the JSON after the
+fixed label in one buffer. Give the host that complete message for
+signing and expose only the JSON suffix on the wire, with its tag
+alongside. On receipt check both lengths before forming the message.
+Use the supplied JSON buffer if the label fits in spare capacity
+and the allocation is within the message limit. Otherwise copy the
+received bytes once, even for a unit that is never opened.
+
+On every open pass the same stored bytes to the host before decoding.
+Test the backing addresses through signing and two opens of minted
+and received records. Preserve the independent byte vectors and the
+host's authority over every attempt.
 
 **2026-12-30 · F5 repeated fields.** During visible plan preparation,
 the Rust Reader resolves each projected ID against the selected schema.
@@ -1364,6 +1398,18 @@ new grant check, request or completion observation. A fresh attempt
 must return all five keys. This tests delivery after the reply.
 It does not require transport to interrupt a pending request on
 grant loss.
+
+**2026-12-30 · F6 pending range admission.** Hold five of eight
+bytes, then queue requests for eight and three. With one slot both
+wait for a slot. With three slots the first waiter holds the three
+free bytes. Drop that waiter before wake or after wake but before
+polling it again. Require the successor to wake when capacity permits.
+
+Only the held request and its successor count as admissions. They
+overlap only on cancellation during partial byte acquisition. Then
+the peaks are two requests and eight bytes. Otherwise they are one
+request and five bytes. Recover all slots and bytes. This checks the
+Rust admission component in both profiles without a transport.
 
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.

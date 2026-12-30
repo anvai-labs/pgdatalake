@@ -156,13 +156,29 @@ impl<C: Send + Sync> Consumer for Registered<C> {
     }
 }
 
+// Share a snapshot across evictions. Only registration may need to copy
+// the list. Leave it absent until the first consumer registers.
+type ConsumerList = Vec<Arc<dyn Consumer>>;
+
 #[derive(Clone, Default)]
-pub(super) struct Consumers(Arc<Mutex<Vec<Arc<dyn Consumer>>>>);
+pub(super) struct Consumers(Arc<Mutex<Option<Arc<ConsumerList>>>>);
 
 #[cfg(test)]
 impl Consumers {
-    pub(super) fn len(&self) -> usize {
-        crate::lock::lock(&self.0).len()
+    pub(super) fn list_owners(&self) -> usize {
+        crate::lock::lock(&self.0)
+            .as_ref()
+            .map_or(0, Arc::strong_count)
+    }
+
+    pub(super) fn registration_owners(&self) -> Vec<usize> {
+        let consumers = crate::lock::lock(&self.0);
+        consumers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(Arc::strong_count)
+            .collect()
     }
 
     pub(super) fn poisoned(&self) -> bool {
@@ -245,7 +261,8 @@ impl ReaderAdmission {
         consumer: &Arc<C>,
         evict: fn(&C, usize) -> usize,
     ) {
-        let mut consumers = crate::lock::lock(&self.consumers.0);
+        let mut current = crate::lock::lock(&self.consumers.0);
+        let consumers = Arc::make_mut(current.get_or_insert_with(Arc::default));
         consumers.retain(|known| !known.gone());
         consumers.push(Arc::new(Registered {
             target: Arc::downgrade(consumer),
@@ -262,10 +279,16 @@ impl ReaderAdmission {
         reason = "A host may just evict and try its own reservation again."
     )]
     pub fn evict(&self, bytes: usize) -> usize {
-        // Release the lock before any consumer runs.
-        let consumers = crate::lock::lock(&self.consumers.0).clone();
+        if bytes == 0 {
+            return 0;
+        }
+        // Release the lock before any callback. A concurrent registration
+        // affects only later snapshots, even if made from a callback.
+        let Some(consumers) = crate::lock::lock(&self.consumers.0).clone() else {
+            return 0;
+        };
         let mut released = 0_usize;
-        for consumer in consumers {
+        for consumer in consumers.iter() {
             if released >= bytes {
                 break;
             }
