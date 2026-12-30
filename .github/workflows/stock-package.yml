@@ -37,8 +37,9 @@
 # ghcr.io/anvai-labs/anvai-lake as <version>-pg<major>, where <version> is
 # the tag without its "v". It pushes no other tag. It pushes only when the
 # registry answers that the tag is absent; any other answer stops the job.
-# On a branch the input does nothing, and on another tag the job fails
-# before it builds. Treat a pushed image as public at once and for good.
+# On a branch, and on a tag that does not begin with "v", the input does
+# nothing; on another tag that begins with "v" the job fails before it
+# builds. Treat a pushed image as public at once and for good.
 name: stock-package
 
 on:
@@ -449,7 +450,7 @@ jobs:
               || { echo "FAIL: refused, but not with gh's text for an attestation that does not meet the signer and digest asked for" >&2; exit 1; }
           echo "refused; gh's text is the one expected for an attestation that does not meet the signer and digest asked for"
 
-  # The draft release of a version tag. It runs on the push of a tag v* alone,
+  # The draft release of a version tag. It runs on the push of a release tag alone,
   # after every major's files were verified and their signatures checked. It
   # builds nothing, checks out nothing and runs no file of the repository or
   # of an artifact: it downloads the run's own artifacts, checks them once
@@ -521,7 +522,8 @@ jobs:
 
       # The one step of this job that gets the token. It refuses a tag that
       # no longer names the commit the files were built and signed from, and
-      # a tag that already has a release it can see.
+      # a tag that has a release: it goes on only when the answer is that
+      # there is none, and stops on any other answer or none.
       - name: Create the draft release for the tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -531,10 +533,13 @@ jobs:
               || { echo "FAIL: the commit of the tag $GITHUB_REF_NAME could not be read" >&2; exit 1; }
           [ "$at" = "$GITHUB_SHA" ] \
               || { echo "FAIL: the tag $GITHUB_REF_NAME names $at now, and the files are of $GITHUB_SHA" >&2; exit 1; }
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>"$RUNNER_TEMP/view.err"; then
               echo "FAIL: the tag $GITHUB_REF_NAME already has a release; delete it first if it is a stale draft" >&2
               exit 1
           fi
+          grep -qx 'release not found' "$RUNNER_TEMP/view.err" \
+              || { echo "FAIL: no answer that the tag $GITHUB_REF_NAME has no release:" >&2
+                   cat "$RUNNER_TEMP/view.err" >&2; exit 1; }
           expected="draft=true assets=$(ls -A | grep -c .)"
           {
               echo "Draft made by the package workflow for the tag $GITHUB_REF_NAME, at commit $GITHUB_SHA"
@@ -565,7 +570,8 @@ jobs:
   # recipe and not the same bytes. It pushes one tag, <version>-pg<major>,
   # and only when the registry answers that the tag is absent: an answer it
   # does not know, a refusal or no answer stops the job. Two runs for one tag
-  # and major wait for each other, so the second finds the first one's tag.
+  # and major wait for each other, so the second finds the first one's tag;
+  # of more than two, GitHub cancels all waiting ones but the newest.
   # The texts the registry gives for an absent tag are taken from the
   # registry protocol's error names and have not been seen from this
   # registry; if they differ, the job refuses and pushes nothing. The job holds the permission to
