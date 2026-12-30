@@ -73,6 +73,7 @@ struct LakehouseJoinCounts
 	int64		nulls;
 	DimensionRow *rows;
 	PgDatalakeFilteredKey *triples;
+	int			nnull_selectors;
 	int			used;
 	bool		overflow;
 	char	   *prefix;
@@ -92,6 +93,7 @@ static uint64 collecting_generation;
 static uint64 generation;
 #if LAKEHOUSE_PG_HAS_PATH_STRATEGY
 static bool shadow;
+static bool reader_shadow;
 static joinrel_setup_hook_type previous_hook;
 static planner_shutdown_hook_type previous_shutdown;
 static int	counts_id;
@@ -452,6 +454,13 @@ lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
 		if (cols[0].nulls[r] || (c->composite && cols[1].nulls[r]) ||
 			(c->triples && cols[2].nulls[r]))
 		{
+			/*
+			 * A selected NULL key survives an anti join. Store only its
+			 * selector at the other end of the same bounded allocation. used
+			 * + nulls above guarantees the two ends cannot cross.
+			 */
+			if (c->triples && !cols[2].nulls[r])
+				c->triples[PG_DATALAKE_FILTERED_LIMIT - ++c->nnull_selectors].selector = ((const int64 *) cols[2].values)[r];
 			c->nulls++;
 			continue;
 		}
@@ -724,6 +733,27 @@ finish_counts(PlannerGlobal *glob, Query *parse, const char *query_string,
 	glob->dependsOnRole = true;
 }
 
+/* Only the outer side is preserved by EXISTS / NOT EXISTS. */
+static void
+observe_membership(JoinType kind, LakehouseJoinCounts *left, int64 lv,
+				   LakehouseJoinCounts *right, int64 rv, double host)
+{
+	KeyOverlap	stats;
+	uint64		selected = 0;
+
+	if (!pg_datalake_shadow_overlap(left->triples, left->used, lv,
+									right->triples, right->used, rv, &stats))
+		return;
+	for (int i = 0; i < left->used; i++)
+		selected += left->triples[i].selector == lv;
+	for (int i = 0; i < left->nnull_selectors; i++)
+		selected += left->triples[PG_DATALAKE_FILTERED_LIMIT - 1 - i].selector == lv;
+	elog(DEBUG1, "membership shadow %s rows=" UINT64_FORMAT " shared_keys=" UINT64_FORMAT " host=%.17g",
+		 kind == JOIN_SEMI ? "semi" : "anti",
+		 kind == JOIN_SEMI ? stats.matching_left : selected - stats.matching_left,
+		 stats.shared_keys, host);
+}
+
 static void
 size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *inner,
 		  SpecialJoinInfo *sjinfo, List *clauses)
@@ -738,6 +768,7 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	StringInfoData input;
 	double		estimate;
 	Query	   *q = root->parse;
+	bool		membership = sjinfo->jointype == JOIN_SEMI || sjinfo->jointype == JOIN_ANTI;
 
 	if (previous_hook)
 		previous_hook(root, join, outer, inner, sjinfo, clauses);
@@ -745,21 +776,28 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	composite = shadow && !enabled && list_length(clauses) == 2;
 	lhs = composite ? joint[0] : fact;
 	rhs = composite ? joint[1] : dimension;
-	/* Decline if another plugin has taken over our finalization hook. */
+
+	/*
+	 * Decline if another plugin has taken over our finalization hook. An anti
+	 * join has its own outer-join relid in all_query_rels.
+	 */
 	if ((!enabled && !shadow) || planner_shutdown_hook != finish_counts ||
 		!lhs || !rhs || !counts_context() ||
-		join->reloptkind != RELOPT_JOINREL || sjinfo->jointype != JOIN_INNER ||
+		join->reloptkind != RELOPT_JOINREL ||
+		(sjinfo->jointype != JOIN_INNER && !(membership && composite)) ||
 		f->reloptkind != RELOPT_BASEREL || d->reloptkind != RELOPT_BASEREL ||
 		lhs->relid == rhs->relid || root->query_level != 1 ||
-		q->commandType != CMD_SELECT || q->hasRowSecurity || q->hasSubLinks ||
+		q->commandType != CMD_SELECT || q->hasRowSecurity || (q->hasSubLinks && !membership) ||
 		q->cteList || q->rowMarks || root->glob->boundParams ||
-		!bms_equal(join->relids, root->all_baserels) ||
+		!bms_equal(join->relids, membership ? root->all_query_rels : root->all_baserels) ||
 		list_length(q->rtable) > (root->group_rtindex ? 4 : 3))
 		return;
 	foreach_node(RangeTblEntry, rte, q->rtable)
 	{
 		/* Ordinary GROUP BY adds a grouping step, not another join input. */
 		if (rte->rtekind == RTE_GROUP && q->groupClause && !q->groupingSets)
+			continue;
+		if (membership && rte->rtekind == RTE_JOIN && rte->jointype == sjinfo->jointype)
 			continue;
 		if (rte->rtekind != RTE_RELATION &&
 			(rte->rtekind != RTE_JOIN || rte->jointype != JOIN_INNER))
@@ -775,6 +813,10 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 		return;
 	if (composite)
 	{
+		if (membership && (!lhs->triples || !rhs->triples ||
+						   !bms_equal(outer->relids, sjinfo->min_lefthand) ||
+						   !bms_equal(inner->relids, sjinfo->min_righthand)))
+			return;
 		if (lhs->overflow || rhs->overflow ||
 			!matches_pair(clauses, f->relid, d->relid))
 			return;
@@ -787,6 +829,17 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 				!filter_value(f, lhs->selector, &left_value) ||
 				!filter_value(d, rhs->selector, &right_value))
 				return;
+			if (membership)
+			{
+				if (lhs->generation == generation && rhs->generation == generation)
+				{
+					if (f == outer)
+						observe_membership(sjinfo->jointype, lhs, left_value, rhs, right_value, join->rows);
+					else
+						observe_membership(sjinfo->jointype, rhs, right_value, lhs, left_value, join->rows);
+				}
+				return;
+			}
 			estimate = pg_datalake_shadow_filtered_join(lhs->triples, lhs->used, left_value,
 														rhs->triples, rhs->used, right_value);
 			goto report;
@@ -849,6 +902,17 @@ report:
 
 #endif
 
+bool
+lakehouse_reader_shadow_active(void)
+{
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+	return reader_shadow && superuser() && !InSecurityRestrictedOperation() &&
+		GetUserId() == GetAuthenticatedUserId();
+#else
+	return false;
+#endif
+}
+
 void
 lakehouse_join_counts_init(void)
 {
@@ -866,6 +930,11 @@ lakehouse_join_counts_init(void)
 	DefineCustomBoolVariable("lakehouse.join_count_estimates",
 							 "Size eligible integer joins before grouping using complete frequencies.",
 							 "Compatible with runtime join-key pruning. Refresh both summaries after input relation changes.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.reader_shadow",
+							 "Report eligible Arrow scan and CTE work at DEBUG1.",
+							 "Observation only. Requires an explicit session setting.",
+							 &reader_shadow, false, PGC_SUSET, GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST,
+							 check_session_counts, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.join_count_shadow",
 							 "Log counts at DEBUG1.",
 							 "Report eligible join counts without applying them when join_count_estimates is off.",

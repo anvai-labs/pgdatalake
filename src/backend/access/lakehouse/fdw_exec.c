@@ -351,6 +351,9 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 	lakehouse_helper_source_attach(&state->source, state->helpers);
 #endif
 	lakehouse_capture_begin(node, state, before);
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+	lakehouse_shadow_begin(node, state);
+#endif
 }
 
 /*
@@ -543,11 +546,19 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		{
 			/* Only a scan that read every task itself saw the whole table. */
 			state->capture_eof = state->shared == NULL;
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+			if (state->shadow)
+				lakehouse_shadow_batch(state, true);
+#endif
 			return ExecClearTuple(slot);
 		}
 		state->join.preserve_first_slot = false;
 		state->batch_cursor = 0;
 		lakehouse_row_builder_set_source(&state->row, tupdesc, source);
+#if LAKEHOUSE_PG_HAS_PATH_STRATEGY
+		if (state->shadow)
+			lakehouse_shadow_batch(state, false);
+#endif
 		if (state->capture)
 			lakehouse_capture_batch(state);
 	}

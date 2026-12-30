@@ -240,8 +240,8 @@ PRICES_OTHER_WORK = {
         "the plain scan and its cost from lakehouse_read_cost",
         ("create_material_path",)),
     ("planner_rewrites.c", "cte_work_cost"): (
-        "a CTE's sort and spool, priced by core's cost_sort and cost_material",
-        ("cost_sort", "cost_material", "cpu_tuple_cost")),
+        "a CTE's sort and spool, including speculative sequential spool rereads",
+        ("cost_sort", "cost_material", "cpu_tuple_cost", "seq_page_cost")),
 }
 
 COST_PARAMETERS = re.compile(

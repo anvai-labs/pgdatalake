@@ -195,8 +195,6 @@ impl IntegerJoinSample {
     }
 }
 
-pub(crate) mod filtered;
-
 #[cfg(test)]
 mod tests {
     use super::*;

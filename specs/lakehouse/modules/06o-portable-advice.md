@@ -14,6 +14,22 @@
     authorized batches  --------->  join, filter, spool and schedule
 ```
 
+## 2026-12-30 UTC · PostgreSQL shadow checks
+
+The owner reopened observation for six candidates. Stock 19 and the
+fork share the same join setup, grouped membership and FDW entry
+points. PostgreSQL checks SQL eligibility, owns visibility and compares
+costs. Anvai Lake I/O computes filtered composite overlap, live Arrow
+selection and scalar partials, and candidate task geometry. Both Rust
+profiles expose those calculations. See [membership](08d-join-cardinality.md#membership-observation),
+[scan observations](06l-scan-controls.md#observing-selected-rows)
+and [the adapter](06q-postgres-batch-aggregates.md#serial-observer).
+
+The local fixtures compare plans, results and requests. No new server
+hook, path, scheduling decision, cache, preference field or consumer pin.
+No qualification for the multiway SF10 workload. Python and ProximaDB
+adoption, serving changes and timed comparisons remain separate gates.
+
 The proposed [PostgreSQL batch aggregates][batch] consume authorized
 batches in the host. Their design leaves the scan evidence and join
 gates below unchanged.

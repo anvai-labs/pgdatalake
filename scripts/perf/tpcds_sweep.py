@@ -85,7 +85,7 @@ REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predic
             "lakehouse.cte_stats_hook", "lakehouse.group_estimates", "lakehouse.grouped_membership",
             "lakehouse.nestloop_guard", "lakehouse.join_count_estimates",
             "lakehouse.join_count_session", "lakehouse.join_count_capture",
-            "lakehouse.join_count_shadow")
+            "lakehouse.join_count_shadow", "lakehouse.reader_shadow")
 # A container limit, a tracked reader grant and PostgreSQL spill are distinct.
 # Keep paths out of this tuple. Staged clients compare these values directly.
 MEMORY_SETTINGS = ("shared_buffers", "work_mem", "hash_mem_multiplier", "temp_file_limit",
