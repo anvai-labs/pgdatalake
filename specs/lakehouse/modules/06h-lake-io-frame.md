@@ -1077,6 +1077,21 @@ in both Rust profiles. This avoids duplicate field bodies at the cost
 of larger temporary lookup entries. Charging fields that survive
 buffer release remains open.
 
+**2026-12-30 · F2 tile progress.** After checking the trusted
+inventory, consume planner boundaries from task zero through the
+unit's end. Refuse a zero-width, reversed or over-limit tile with
+`MisalignedInterval`. Stop at the first tile that skips the start
+or end. Leave later boundaries unread. The caller must still derive
+the actual boundaries with the portable planner, including the byte
+target and the rules for missing or oversized files. These prefix
+checks cannot detect every incorrect subdivision.
+
+Check all intervals and subdivisions of six tasks under file limits
+of one, two and six. In both Rust profiles remove the first boundary
+from the fourteen-file fixture. The first merged tile exceeds the
+file limit even though the digest and final end match. This exercises
+the record checks only. ScanUnit execution remains open.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the

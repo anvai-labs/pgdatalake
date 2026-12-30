@@ -178,9 +178,10 @@ impl ScanUnit {
         }
     }
 
-    /// Steps 5 and 6. `tile_ends` are the ascending ends of the tiles that this
-    /// unit's limits give for the trusted inventory. They are read only as far
-    /// as the unit reaches.
+    /// Steps 5 and 6. Supply the planner's tile ends from task zero,
+    /// including the effects of the byte target and unknown file sizes.
+    /// Check progress and the file cap only through this unit's end.
+    /// A valid prefix alone cannot establish how the tiles were planned.
     pub fn check_inventory(
         &self,
         trusted: &TrustedInventory<'_>,
@@ -200,15 +201,22 @@ impl ScanUnit {
         if claims.inventory != trusted.sha256 || claims.tasks != trusted.tasks {
             return Err(ScanUnitRefusal::InventoryMismatch);
         }
-        let mut begins = claims.start == 0;
+        let mut previous = 0;
         for end in tile_ends {
-            if end >= claims.end {
-                if begins && end == claims.end {
-                    return Ok(());
-                }
+            if end <= previous || end - previous > claims.max_files {
                 break;
             }
-            begins |= end == claims.start;
+            // Once a tile straddles the start, no later end can repair it.
+            if previous < claims.start && claims.start < end {
+                break;
+            }
+            if end == claims.end {
+                return Ok(());
+            }
+            if end > claims.end {
+                break;
+            }
+            previous = end;
         }
         Err(ScanUnitRefusal::MisalignedInterval)
     }

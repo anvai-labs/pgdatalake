@@ -111,6 +111,16 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
     whole.check_inventory(&trusted, &mut boundaries).unwrap();
     assert_eq!(boundaries.len(), 0);
 
+    // Losing the first boundary joins two valid tiles into one that
+    // exceeds the recorded file limit. The digest and final end still match.
+    assert!(ends[1] > claims.max_files);
+    let mut skipped = ends.iter().copied().skip(1);
+    assert_eq!(
+        whole.check_inventory(&trusted, &mut skipped),
+        Err(ScanUnitRefusal::MisalignedInterval)
+    );
+    assert_eq!(skipped.len(), ends.len() - 2);
+
     // Vary one data path, data sequence, delete offset or delete length.
     // Step 5 must reject before step 6 consumes any tile boundaries.
     let mut replaced = files.clone();
