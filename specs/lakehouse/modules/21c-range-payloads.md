@@ -555,6 +555,98 @@ this prerequisite to separating receipts. The existing scope, clocks,
 validation, disk format and serving decisions stay in force.
 
 
+### Isolated RAM ownership
+
+**2026-12-30 · C1b, C2b and C2c evidence.** The
+[experiment](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/mod.rs)
+runs under `cfg(test)` in both Reader profiles. It uses the existing
+gap iterator and admission ledger. Its synthetic owner has no route
+from `ReaderCache`, PostgreSQL, Python, Rust applications or ProximaDB.
+[21d](21d-payload-tests.md#multi-extent-controls) maps the controls.
+
+```text
+       A verified fill                        B verified fill
+             |                                      |
+   pay for A file + gaps                  pay for B file + gaps
+             |                                      |
+      A scoped entry                     one complete new interval?
+             |                                  /        \
+             |                               no           yes
+             |                               |        compare credit
+             |                               |             |
+             |                               |      exact fields + bytes
+             |                               |        /     |      \
+             |                               |     miss   equal   conflict
+             |                               |       |      |         |
+             |                               +-------+      |       fence
+             |                                  |           |       object
+             |                            separate B    recheck plan
+             |                                              |
+             +----> immutable backing <---- B scoped entry -+
+                          |
+            last scoped edge and last pin gone
+                          |
+                  free, then acknowledge
+```
+
+1. **Inputs.** A scope number stands for an already admitted grant and
+   file. Both callers must supply their own complete response. The
+   binding uses separate synthetic values for trust, authority, object
+   coordinates, representation, generation, tag and length. A missing
+   domain cannot link. Stale evidence or a weak validator fails this
+   exact-read harness. It never makes a provider call.
+2. **Funding.** Two ledger instances measure logical and physical
+   reservations independently. Each gap gets an extent receipt and
+   a body receipt. The first extent also pays for the file. Compare
+   every intersection with the same scope before clipping, even for a
+   covered replay or when new credit would be refused. A contradiction
+   in an isolated scope fences only that scope. The test harness has
+   immutable access during this check. A synchronized implementation
+   must pin the intersecting extents and compare outside the lock. Stage all
+   missing ranges privately. A failed reservation drops prior receipts.
+   A retired extent leaves its logical payload charge with the last
+   scoped copy. The backing owns the physical receipt. The matched
+   control and the linking arm both reserve one extra logical body
+   during a possible comparison, even when no candidate exists.
+   The ordinary partitioned trace has no enrollment. Enter the synthetic
+   profile with a new RAM epoch and discard earlier entries. Inside the
+   profile, zero fanout prevents new links. The matched control still
+   compares approved exact candidates and keeps independent storage.
+   Existing references, charges and object fences remain intact.
+   Lowering or raising the limit cannot grant a new domain or clear
+   evidence of a conflict.
+3. **Matching.** Search at most 256 live scoped files for one complete
+   response with matching coordinates. Only an entire response forming
+   one new gap can enter comparison across scopes. A clipped fill checks
+   overlap within its own file and funds the remaining gaps independently.
+   It cannot establish agreement with another scope. Compare complete
+   candidates outside the owner borrow. At full fanout
+   keep an independently funded copy. The fixture scans live edges
+   to avoid stale directory state. It does not qualify an indexed
+   directory or its performance.
+4. **Recheck.** A new reference-counted revision invalidates all
+   pending plans on publication, removal or configuration change.
+   Restart also replaces the delivery epoch. A trusted revocation
+   invalidates a scope and its pending deliveries. An evidence
+   contradiction fences the full bound object across the simulated
+   restart, including overlapping reads. If the bounded fence list
+   fills and another contradiction arrives, close the enrolled profile.
+   Independent, ineligible objects remain outside that shutdown.
+   This deliberately tests stricter exact-read refusal than the
+   [single-interval model](fixtures/range-payloads/README.md), which
+   can still retain independent copies after a conflict.
+5. **Limits.** The owner exercises explicit LRU victim requests,
+   ledger shrink and bounded simultaneous copy slots. A slot is a
+   test unit. Neither it nor the metadata constants measure actual
+   heap, transfer buffers, directory costs or execution headroom.
+   See [21e](21e-cache-sizing.md#charge-the-right-quantity).
+
+Keep the live file guard, eviction and receipt grouping unchanged.
+This tests transition rules. It does not run the service under lock,
+prove discovery or fencing of a real grant, or satisfy the remaining
+[owner and host gates](06o-portable-advice.md#order-of-work-and-stop-conditions).
+
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition

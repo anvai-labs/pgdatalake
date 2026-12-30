@@ -1324,6 +1324,10 @@ impl Lease {
 }
 
 #[cfg(test)]
+#[path = "ranges/experiment/mod.rs"]
+mod experiment;
+
+#[cfg(test)]
 #[path = "ranges_tests.rs"]
 mod ranges_tests;
 

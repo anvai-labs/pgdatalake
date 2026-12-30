@@ -405,6 +405,24 @@ number. Do not introduce a second writable alias. Follow the
 including former zero combinations and preload-only fallback. Make
 every route or authority change a separate opt-in.
 
+### Isolated receipt evidence
+
+**2026-12-30.** The [test ledgers](21d-payload-tests.md#multi-extent-controls)
+exercise the Reader's execution reserve, record limit and shrink debt.
+The [linked example](21d-payload-tests.md#linked-ram-controls) retains
+two scoped four-byte fills at 4,104 logical bytes and 4,100 modeled
+physical bytes. The difference is one four-byte payload. Each scoped
+file and extent still costs 1,024. With both staged copies and the
+comparison allowance, the logical book must first cover 4,108 bytes
+and seven records, plus a slot for execution. No admission can spend
+the four bytes saved.
+
+The harness bounds copy count with separate synthetic units. It
+neither prices real buffers nor applies the host drain reserve. Live
+index, allocator and transfer costs could outweigh the four bytes.
+Use this as a lifetime check only. The evidence does not choose a
+new fixed ceiling, demand fraction or resize rule.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
