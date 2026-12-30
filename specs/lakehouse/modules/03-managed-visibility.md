@@ -112,8 +112,10 @@ exercise the Arrow API with host integration disabled. PostgreSQL is the
 only integrated consumer of this overlay.
 
 Each scan process requests the [tracked retention budget](21a-instance-ranges.md#memory-budget--2026-12-15)
-when enabled. Refusal spills every batch. PostgreSQL enforces
-temp_file_limit. The budget accounts for retained Arrow arrays and batch
+when enabled. A refused growth request can still yield a smaller grant.
+If the next complete batch cannot be funded, the stored prefix stays
+in memory and the rest spills. Only a failure to retain the first batch
+makes the entire scan spill. PostgreSQL enforces `temp_file_limit`. The budget accounts for retained Arrow arrays and batch
 slots. Schema, SPI pages, detoasting, decode and delivery scratch, the
 largest row, IPC buffers, tuple storage overhead, allocator overhead and
 transaction-owned writes can require additional memory.

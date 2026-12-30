@@ -17,7 +17,7 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
-- **Tracked staged reads grow in Arrow batches.** See the
+- **Tracked staged reads grow in Arrow batches** ([#800](https://github.com/anvai-labs/pgdatalake/pull/800)). See the
   [memory guide and reproducible spill check](STAGED-READS.md).
   With tracked admission enabled, `work_mem` is a per-scan ceiling.
   A scan can retain a smaller prefix when the full ceiling is unavailable.
