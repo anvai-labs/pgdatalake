@@ -1399,6 +1399,18 @@ must return all five keys. This tests delivery after the reply.
 It does not require transport to interrupt a pending request on
 grant loss.
 
+**2026-12-30 · F6 pending range admission.** Hold five of eight
+bytes, then queue requests for eight and three. With one slot both
+wait for a slot. With three slots the first waiter holds the three
+free bytes. Drop that waiter before wake or after wake but before
+polling it again. Require the successor to wake when capacity permits.
+
+Only the held request and its successor count as admissions. They
+overlap only on cancellation during partial byte acquisition. Then
+the peaks are two requests and eight bytes. Otherwise they are one
+request and five bytes. Recover all slots and bytes. This checks the
+Rust admission component in both profiles without a transport.
+
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.
 

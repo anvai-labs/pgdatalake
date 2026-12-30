@@ -850,6 +850,10 @@ Keep the same 06l facts, preferences and 08d gates.
 shares a list across calls while retaining weak targets. No change
 to host policy, 06l facts, preferences or 08d gates.
 
+**2026-12-30 · Pending ranges.** The [F6 tests][hold06o]
+check cancellation around wakeup in both admission queues. Keep
+host scheduling, 06l facts, preferences and 08d gates unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

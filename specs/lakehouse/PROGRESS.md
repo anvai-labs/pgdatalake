@@ -272,6 +272,10 @@ the Rust host fixture.
 shares eviction snapshots and keeps callbacks outside the lock.
 The host still chooses when to evict.
 
+2026-12-30 UTC · [Range tests][ftile06p] drop a queued request
+before or after wakeup and verify successor progress, exact peaks
+and full return of capacity in both Rust profiles.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
