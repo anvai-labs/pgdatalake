@@ -47,6 +47,11 @@ impl Book {
         self.grant(Class::Retention, bytes)
     }
 
+    // One synthetic unit per simultaneous copy, independent of retained bytes.
+    pub fn copy_slot(&self) -> Option<Receipt> {
+        self.grant(Class::Execution, 1)
+    }
+
     fn grant(&self, class: Class, bytes: u64) -> Option<Receipt> {
         let mut state = self.0.lock().unwrap();
         let id = state

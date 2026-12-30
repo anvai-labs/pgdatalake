@@ -69,6 +69,31 @@ fit. Also constrain physical slots after logical funding. During
 replacement, model spill as a held copy and require a new file
 reservation on retry. There is no disk write, backend or IPC here.
 
+### Linked RAM controls
+
+**2026-12-30 · C2c test build.** The
+[linked tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/links.rs)
+apply the [isolated owner rules](21c-range-payloads.md#isolated-ram-ownership).
+These are partial A4, A6 and R1–R4 controls.
+
+| Injection | Observation required |
+|---|---|
+| Two independent equal four-byte responses | Six logical grants, five physical grants, one four-byte backing. Removing both scopes while copying retains the last body. A new fill cannot find it |
+| Different representation, generation, tag, unknown domain or a clipped fill | Separate physical grants. A retained tail of a partial fill is ineligible even when a later demand covers exactly the tail |
+| Final byte differs, including after retirement | Conflict takes precedence over an obsolete plan. Block affected deliveries and future exact links after RAM restart. An unrelated object remains usable. Exhaust the fence table separately |
+| Revoke one grant or restart during a copy | Refuse the affected delivery and release its pin. A peer survives revocation. Restart invalidates every old delivery |
+| Reference limit, suspended comparison, refusal or shrink | The independent and linked arms keep identical logical headroom and victim order. Stop when no live victim remains, including while a copy pins the last backing |
+| Worker thread compares after unlink and replacement | Reject the old revision and require a fresh independent response. Release receipts on every path |
+| 512 deterministic events over four scopes | Compare admission and LRU order between arms. Recompute independent receipts and linked logical charges with the byte oracle. Compare selected deliveries, require a physical saving and drain all bodies |
+
+The oracle checks committed independent state and held bodies. Explicit
+vectors check pending funding and selected linked lifetimes. The trace
+uses synthetic responses, an in-memory fence and a simulated spill pin.
+It cannot measure provider requests, prove concurrent host recovery or
+validate allocation sizes. Keep failures of real allocation, transfer,
+ledger replay and persisted spill under their separate gates.
+
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

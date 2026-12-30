@@ -1,12 +1,13 @@
 //! Isolated owner experiments. No production entry point, lease or provider.
 mod funding;
 mod identity;
+mod links;
 mod oracle;
 mod traces;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::{gaps, OVERHEAD};
 use funding::{Book, Receipt};
@@ -18,6 +19,8 @@ enum Error {
     Covered,
     Full,
     Stale,
+    Denied,
+    Conflict,
 }
 
 // Both books use the real admission ledger. The logical control never
@@ -39,6 +42,7 @@ struct Payload {
 }
 
 struct Extent {
+    complete: bool,
     payload: Arc<Payload>,
     _metadata: Metadata,
 }
@@ -55,7 +59,37 @@ struct File {
     _metadata: Metadata,
 }
 
+struct Candidate {
+    body: Arc<Body>,
+    link: bool,
+}
+
+// The synthetic host remembers contradictions for the whole bound object,
+// including overlapping reads. If it loses room, stop the enrolled profile.
+struct Fences {
+    objects: BTreeSet<Binding>,
+    limit: usize,
+    closed: bool,
+}
+
+impl Fences {
+    fn record(&mut self, binding: Binding) {
+        if self.objects.len() < self.limit {
+            self.objects.insert(binding);
+        } else if !self.objects.contains(&binding) {
+            self.closed = true;
+        }
+    }
+
+    fn blocks(&self, binding: &Binding) -> bool {
+        self.objects.contains(binding) || (self.closed && binding.candidate(0, 1).is_some())
+    }
+}
+
 struct Pending {
+    conflict: Arc<Mutex<Fences>>,
+    candidate: Option<Candidate>,
+    _comparison: Option<Receipt>,
     revision: Arc<()>,
     scope: u8,
     binding: Binding,
@@ -63,9 +97,42 @@ struct Pending {
     extents: BTreeMap<u64, Extent>,
 }
 
-struct CopyPin(Vec<(Arc<Payload>, Range<usize>)>);
+struct Compared(Pending);
+
+impl Pending {
+    // No owner borrow, ledger lock or directory walk during comparison.
+    // The host fence survives cancellation, unrelated mutations and restart.
+    fn compare(mut self) -> Compared {
+        if let Some(candidate) = self.candidate.take() {
+            let extent = self.extents.values_mut().next().unwrap();
+            let incoming = Arc::get_mut(&mut extent.payload).unwrap();
+            if incoming.body.bytes != candidate.body.bytes {
+                self.conflict.lock().unwrap().record(self.binding);
+            } else if candidate.link {
+                incoming.body = candidate.body;
+            }
+        }
+        Compared(self)
+    }
+}
+
+struct CopyPin {
+    binding: Binding,
+    scope: u8,
+    epoch: Arc<()>,
+    parts: Vec<(Arc<Payload>, Range<usize>)>,
+    _slot: Receipt,
+}
 
 struct Owner {
+    // None is the ordinary partitioned trace. Some(0) is its matched
+    // experimental control with identical worst-case comparison funding.
+    limit: Option<usize>,
+    epoch: Arc<()>,
+    revoked: [bool; 256],
+    conflict: Arc<Mutex<Fences>>,
+    order: VecDeque<u8>,
+    pins: Book,
     logical: Book,
     physical: Book,
     files: BTreeMap<u8, File>,
@@ -76,11 +143,48 @@ struct Owner {
 impl Owner {
     fn new(total: u64, slots: usize) -> Self {
         Self {
+            limit: None,
+            epoch: Arc::new(()),
+            revoked: [false; 256],
+            conflict: Arc::new(Mutex::new(Fences {
+                objects: BTreeSet::new(),
+                limit: slots,
+                closed: false,
+            })),
+            pins: Book::new(slots as u64, 0, slots),
+            order: VecDeque::new(),
             logical: Book::new(total, 0, slots),
             physical: Book::new(total, 0, slots),
             files: BTreeMap::new(),
             revision: Arc::new(()),
         }
+    }
+
+    fn set_limit(&mut self, maximum: usize) {
+        self.limit = Some(maximum);
+        self.changed();
+    }
+
+    fn authorized(&self, scope: u8, binding: &Binding) -> Result<(), Error> {
+        if self.revoked[usize::from(scope)] {
+            return Err(Error::Denied);
+        }
+        if self.conflict.lock().unwrap().blocks(binding) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn revoke(&mut self, scope: u8) {
+        self.revoked[usize::from(scope)] = true;
+        self.discard(scope);
+    }
+
+    fn restart(&mut self) {
+        self.epoch = Arc::new(());
+        self.files.clear();
+        self.order.clear();
+        self.changed();
     }
 
     fn changed(&mut self) {
@@ -100,6 +204,25 @@ impl Owner {
         })
     }
 
+    // The fixture uses at most 256 visible files. Search their live edges
+    // directly so no directory entry or pin can resurrect retired storage.
+    fn candidate(&self, key: identity::Key, start: u64, limit: usize) -> Option<Candidate> {
+        if limit == 0 {
+            return None;
+        }
+        let mut matches = self.files.values().filter_map(|file| {
+            let extent = file.extents.get(&start)?;
+            (extent.complete && file.binding.candidate(start, extent.len() as u64) == Some(key))
+                .then_some(&extent.payload.body)
+        });
+        let body = matches.next()?;
+        let count = 1 + matches.filter(|other| Arc::ptr_eq(other, body)).count();
+        Some(Candidate {
+            body: body.clone(),
+            link: count < limit,
+        })
+    }
+
     // The response is borrowed from an already admitted and independently
     // verified demand. Nothing staged here is visible to a lookup.
     fn stage(
@@ -109,6 +232,10 @@ impl Owner {
         start: u64,
         data: &[u8],
     ) -> Result<Pending, Error> {
+        self.authorized(scope, binding)?;
+        if !binding.proof_current || binding.tag == 0 {
+            return Err(Error::Denied);
+        }
         let end = start.checked_add(data.len() as u64).ok_or(Error::Invalid)?;
         let file = self.files.get(&scope);
         if data.is_empty() || end > binding.len || file.is_some_and(|f| f.binding != *binding) {
@@ -129,6 +256,7 @@ impl Owner {
                 _physical: physical,
             });
             let extent = Extent {
+                complete: range.start == start && range.end == end,
                 payload: Arc::new(Payload {
                     body,
                     _logical: logical,
@@ -140,7 +268,21 @@ impl Owner {
         if extents.is_empty() {
             return Err(Error::Covered);
         }
+        let size = end - start;
+        let eligible = self
+            .limit
+            .zip(binding.candidate(start, size))
+            .filter(|_| extents.get(&start).is_some_and(|e| e.complete));
+        // Charge the same comparison headroom before consulting any other
+        // file, including when the matched control never takes a pin.
+        let comparison = eligible
+            .map(|_| self.logical.reserve(size).ok_or(Error::Full))
+            .transpose()?;
+        let candidate = eligible.and_then(|(limit, key)| self.candidate(key, start, limit));
         Ok(Pending {
+            conflict: self.conflict.clone(),
+            candidate,
+            _comparison: comparison,
             revision: self.revision.clone(),
             scope,
             binding: *binding,
@@ -149,10 +291,12 @@ impl Owner {
         })
     }
 
-    fn commit(&mut self, plan: Pending) -> Result<(), Error> {
+    fn commit(&mut self, Compared(plan): Compared) -> Result<(), Error> {
+        self.authorized(plan.scope, &plan.binding)?;
         if !Arc::ptr_eq(&plan.revision, &self.revision) {
             return Err(Error::Stale);
         }
+        self.touch(plan.scope);
         let file = self.files.entry(plan.scope).or_insert_with(|| File {
             binding: plan.binding,
             extents: BTreeMap::new(),
@@ -163,7 +307,25 @@ impl Owner {
         Ok(())
     }
 
+    fn touch(&mut self, scope: u8) {
+        self.order.retain(|id| *id != scope);
+        self.order.push_back(scope);
+    }
+
+    fn access(&mut self, scope: u8, start: u64, end: u64) -> Option<CopyPin> {
+        let copy = self.hold(scope, start, end)?;
+        self.touch(scope);
+        Some(copy)
+    }
+
+    fn evict_oldest(&mut self) -> Option<u8> {
+        let scope = *self.order.front()?;
+        self.discard(scope);
+        Some(scope)
+    }
+
     fn discard(&mut self, scope: u8) {
+        self.order.retain(|id| *id != scope);
         self.files.remove(&scope);
         self.changed();
     }
@@ -172,7 +334,7 @@ impl Owner {
         if let Some(file) = self.files.get_mut(&scope) {
             file.extents.remove(&start);
             if file.extents.is_empty() {
-                self.files.remove(&scope);
+                self.discard(scope);
             }
         }
         self.changed();
@@ -180,9 +342,11 @@ impl Owner {
 
     fn hold(&self, scope: u8, mut start: u64, end: u64) -> Option<CopyPin> {
         let file = self.files.get(&scope)?;
+        self.authorized(scope, &file.binding).ok()?;
         if start >= end || end > file.binding.len {
             return None;
         }
+        let slot = self.pins.copy_slot()?;
         let mut parts = Vec::new();
         while start < end {
             let (&base, extent) = file.extents.range(..=start).next_back()?;
@@ -196,14 +360,30 @@ impl Owner {
             ));
             start = limit;
         }
-        Some(CopyPin(parts))
+        Some(CopyPin {
+            binding: file.binding,
+            _slot: slot,
+            scope,
+            epoch: self.epoch.clone(),
+            parts,
+        })
     }
 
-    fn deliver(pin: CopyPin) -> Vec<u8> {
+    fn deliver(&self, pin: CopyPin) -> Option<Vec<u8>> {
+        self.authorized(pin.scope, &pin.binding).ok()?;
+        if !Arc::ptr_eq(&self.epoch, &pin.epoch) {
+            return None;
+        }
         let mut result = Vec::new();
-        for (payload, range) in pin.0 {
+        for (payload, range) in pin.parts {
             result.extend_from_slice(&payload.body.bytes[range]);
         }
-        result
+        self.authorized(pin.scope, &pin.binding).ok()?;
+        Some(result)
     }
+}
+
+fn fill(owner: &mut Owner, scope: u8, start: u64, bytes: &[u8]) -> Result<(), Error> {
+    let pending = owner.stage(scope, &Binding::approved(), start, bytes)?;
+    owner.commit(pending.compare())
 }
