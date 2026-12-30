@@ -595,7 +595,7 @@ from `ReaderCache`, PostgreSQL, Python, Rust applications or ProximaDB.
    coordinates, representation, generation, tag and length. A missing
    domain cannot link. Stale evidence or a weak validator fails this
    exact-read harness. It never makes a provider call.
-2. **Funding.** Two ledger instances measure logical and physical
+2. **Funding.** Separate ledger instances measure logical and physical
    reservations independently. Each gap gets an extent receipt and
    a body receipt. The first extent also pays for the file. Compare
    every intersection with the same scope before clipping, even for a
@@ -636,10 +636,50 @@ from `ReaderCache`, PostgreSQL, Python, Rust applications or ProximaDB.
    [single-interval model](fixtures/range-payloads/README.md), which
    can still retain independent copies after a conflict.
 5. **Limits.** The owner exercises explicit LRU victim requests,
-   ledger shrink and bounded simultaneous copy slots. A slot is a
-   test unit. Neither it nor the metadata constants measure actual
-   heap, transfer buffers, directory costs or execution headroom.
-   See [21e](21e-cache-sizing.md#charge-the-right-quantity).
+   ledger shrink and bounded simultaneous copies. See the
+   [capacity calculation](21e-cache-sizing.md#isolated-receipt-evidence)
+   for the modeled costs and the measurements still needed.
+
+### Expiry and copy ownership
+
+**2026-12-30 · C2, isolated Rust tests.** A synthetic host has already
+admitted each test scope. Generation zero supplies the original traces'
+non-expiring grant. Reissue starts an empty file with a fresh generation
+even at the same deadline. The explicit revocation bit and any conflict
+fence survive reissue. The grant clock only advances. Reaching a deadline
+detaches that file and invalidates publications that depended on it.
+Other scopes with valid grants can still deliver a pinned copy. The
+deadline is independent of provider validation age.
+
+```text
+    independently verified response
+                  |
+       check grant and overlaps
+                  |
+       reserve every missing gap ---- refusal --> drop staged receipts
+                  |                                      |
+        compare, recheck, publish                        |
+                  |                                      v
+  scoped read -> count intersecting parts       free -> pending release
+                  |                                      |
+       fund slot + parts + destination                   v
+                  |                            acknowledge original ID
+        pin -> check -> assemble                         |
+                  |                                return credit
+        check at handoff
+           /          \
+     valid           stale, expired, revoked or fenced
+       |                          |
+    caller owns output      discard output and pins
+```
+
+Count and pin against one immutable view. Hold copy credit across
+assembly until cancellation, refusal or handoff. At handoff the caller
+takes responsibility for its vector. A real client needs separate
+funding for any overlapping destination. During shrink refuse new
+work that exceeds the changed budget, preserve outstanding receipts
+and recheck authority even if output is complete. A pending release
+still occupies its original record. See [delayed release controls](21d-payload-tests.md#delayed-release-controls).
 
 Keep the live file guard, eviction and receipt grouping unchanged.
 This tests transition rules. It does not run the service under lock,

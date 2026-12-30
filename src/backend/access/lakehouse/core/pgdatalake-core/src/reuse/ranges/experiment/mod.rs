@@ -1,15 +1,18 @@
 //! Isolated owner experiments. No production entry point, lease or provider.
+mod capacity;
+mod copies;
 mod funding;
+mod grants;
 mod identity;
 mod links;
 mod oracle;
 mod traces;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ops::Range;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::{gaps, OVERHEAD};
+use copies::CopyPin;
 use funding::{Book, Receipt};
 use identity::Binding;
 
@@ -87,16 +90,19 @@ struct Candidate {
 // including overlapping reads. If it loses room, stop the enrolled profile.
 struct Fences {
     isolated: [bool; 256],
-    objects: BTreeSet<Binding>,
+    objects: Vec<Binding>,
     limit: usize,
     closed: bool,
 }
 
 impl Fences {
     fn record(&mut self, binding: Binding) {
+        if self.objects.contains(&binding) {
+            return;
+        }
         if self.objects.len() < self.limit {
-            self.objects.insert(binding);
-        } else if !self.objects.contains(&binding) {
+            self.objects.push(binding);
+        } else {
             self.closed = true;
         }
     }
@@ -138,23 +144,17 @@ impl Pending {
     }
 }
 
-struct CopyPin {
-    binding: Binding,
-    scope: u8,
-    epoch: Arc<()>,
-    parts: Vec<(Arc<Payload>, Range<usize>)>,
-    _slot: Receipt,
-}
-
 struct Owner {
     // None is the ordinary partitioned trace. Some(0) is its matched
     // experimental control with identical worst-case comparison funding.
     limit: Option<usize>,
     epoch: Arc<()>,
     revoked: [bool; 256],
+    grants: grants::Grants,
     conflict: Arc<Mutex<Fences>>,
     order: VecDeque<u8>,
     pins: Book,
+    copy_bytes: Book,
     logical: Book,
     physical: Book,
     files: BTreeMap<u8, File>,
@@ -164,23 +164,49 @@ struct Owner {
 
 impl Owner {
     fn new(total: u64, slots: usize) -> Self {
-        Self {
+        Self::try_new(total, slots, Self::control_bytes(slots).unwrap()).unwrap()
+    }
+
+    // Fixed control storage in this fixture, separate from both variable
+    // receipt budgets. Include the inline grant table and the fence mutex.
+    fn control_bytes(slots: usize) -> Option<usize> {
+        size_of::<Self>()
+            .checked_add(size_of::<Mutex<Fences>>())?
+            .checked_add(slots.min(256))?
+            .checked_add(slots.checked_mul(size_of::<CopyPin>())?)?
+            .checked_add(slots.checked_mul(size_of::<Binding>())?)
+    }
+
+    fn try_new(total: u64, slots: usize, control: usize) -> Option<Self> {
+        if slots == 0 || Self::control_bytes(slots)? > control {
+            return None;
+        }
+        let mut objects = Vec::new();
+        let mut order = VecDeque::new();
+        objects.try_reserve_exact(slots).ok()?;
+        order.try_reserve_exact(slots.min(256)).ok()?;
+        if objects.capacity() > slots || order.capacity() > slots.min(256) {
+            return None;
+        }
+        Some(Self {
             limit: None,
             epoch: Arc::new(()),
             revoked: [false; 256],
+            grants: grants::Grants::default(),
             conflict: Arc::new(Mutex::new(Fences {
                 isolated: [false; 256],
-                objects: BTreeSet::new(),
+                objects,
                 limit: slots,
                 closed: false,
             })),
             pins: Book::new(slots as u64, 0, slots),
-            order: VecDeque::new(),
+            copy_bytes: Book::new(total, 0, slots),
+            order,
             logical: Book::new(total, 0, slots),
             physical: Book::new(total, 0, slots),
             files: BTreeMap::new(),
             revision: Arc::new(()),
-        }
+        })
     }
 
     fn set_limit(&mut self, maximum: usize) {
@@ -194,7 +220,7 @@ impl Owner {
     }
 
     fn authorized(&self, scope: u8, binding: &Binding) -> Result<(), Error> {
-        if self.revoked[usize::from(scope)] {
+        if self.revoked[usize::from(scope)] || !self.grants.permits(scope) {
             return Err(Error::Denied);
         }
         if self.conflict.lock().unwrap().blocks(scope, binding) {
@@ -222,6 +248,7 @@ impl Owner {
     fn resize(&mut self, total: u64) {
         self.logical.resize(total, 0);
         self.physical.resize(total, 0);
+        self.copy_bytes.resize(total, 0);
         self.changed();
     }
 
@@ -266,6 +293,17 @@ impl Owner {
         start: u64,
         data: &[u8],
     ) -> Result<Pending, Error> {
+        self.stage_with(scope, binding, start, data, || true)
+    }
+
+    fn stage_with(
+        &self,
+        scope: u8,
+        binding: &Binding,
+        start: u64,
+        data: &[u8],
+        mut allow_allocation: impl FnMut() -> bool,
+    ) -> Result<Pending, Error> {
         self.authorized(scope, binding)?;
         if !binding.proof_current || binding.tag == 0 {
             return Err(Error::Denied);
@@ -298,8 +336,19 @@ impl Owner {
             let logical = self.logical.reserve(size).ok_or(Error::Full)?;
             let physical = self.physical.reserve(size).ok_or(Error::Full)?;
             let part = (range.start - start) as usize..(range.end - start) as usize;
+            if !allow_allocation() {
+                return Err(Error::Full);
+            }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(part.len())
+                .map_err(|_| Error::Full)?;
+            if bytes.capacity() > part.len() {
+                return Err(Error::Full);
+            }
+            bytes.extend_from_slice(&data[part]);
             let body = Arc::new(Body {
-                bytes: Box::from(&data[part]),
+                bytes: bytes.into_boxed_slice(),
                 _physical: physical,
             });
             let extent = Extent {
@@ -385,48 +434,6 @@ impl Owner {
             }
         }
         self.changed();
-    }
-
-    fn hold(&self, scope: u8, mut start: u64, end: u64) -> Option<CopyPin> {
-        let file = self.files.get(&scope)?;
-        self.authorized(scope, &file.binding).ok()?;
-        if start >= end || end > file.binding.len {
-            return None;
-        }
-        let slot = self.pins.copy_slot()?;
-        let mut parts = Vec::new();
-        while start < end {
-            let (&base, extent) = file.extents.range(..=start).next_back()?;
-            let limit = end.min(base + extent.len() as u64);
-            if limit <= start {
-                return None;
-            }
-            parts.push((
-                extent.payload.clone(),
-                (start - base) as usize..(limit - base) as usize,
-            ));
-            start = limit;
-        }
-        Some(CopyPin {
-            binding: file.binding,
-            _slot: slot,
-            scope,
-            epoch: self.epoch.clone(),
-            parts,
-        })
-    }
-
-    fn deliver(&self, pin: CopyPin) -> Option<Vec<u8>> {
-        self.authorized(pin.scope, &pin.binding).ok()?;
-        if !Arc::ptr_eq(&self.epoch, &pin.epoch) {
-            return None;
-        }
-        let mut result = Vec::new();
-        for (payload, range) in pin.parts {
-            result.extend_from_slice(&payload.body.bytes[range]);
-        }
-        self.authorized(pin.scope, &pin.binding).ok()?;
-        Some(result)
     }
 }
 

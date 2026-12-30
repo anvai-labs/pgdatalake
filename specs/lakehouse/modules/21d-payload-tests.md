@@ -112,6 +112,24 @@ validate allocation sizes. Keep failures of real allocation, transfer,
 ledger replay and persisted spill under their separate gates.
 
 
+### Expiry and allocation controls
+
+Run these cases in both profiles with the [range suites](#c2a-partitioned-owner-cases).
+They extend A3, A6 and R2–R5 for an isolated owner.
+
+| Injection | Required result |
+|---|---|
+| [Grant expiry](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/grants.rs) before publication or after assembly | Reject at the deadline even if the clock retreats. Reissuing the same deadline cannot revive a file, plan or pin. A live peer keeps its own copy |
+| Donor expires after comparison | Reject the stale plan. Require fresh funding before publishing independently |
+| [Control storage](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/capacity.rs) one byte short, overflow or no slots | Decline initialization. Exact fit can initialize with zero payload credit |
+| Fail the first, middle or final gap allocation | Discard every staged extent. Preserve both existing islands and a peer's complete response. Retry with fresh funding |
+| [Fragmented copy](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/copies.rs) one byte short or refused at either allocation | Acquire no usable handle. Return pins, slot and bytes through the release path |
+| Two concurrent prepared copies, then discard both files | Fund both outputs, even for a linked backing. Release the final payload after the last handoff. Shrink to zero separately and refuse new buffers |
+| Interrupt simulated spill while a peer tries to fill | Keep the scoped debit after unlink and through delayed release. Both profiles admit the peer after settlement with the same victim order |
+
+These failures are injected at the allocation boundary. There is no
+OS memory exhaustion test, persisted spill or actual provider time.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
