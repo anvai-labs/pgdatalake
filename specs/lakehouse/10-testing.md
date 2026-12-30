@@ -66,6 +66,7 @@ push to any branch  -> contract-smoke (source list, sync tests and contract vect
 PR to either tier   -> sentinel
                     -> changes -> rust-checks
                                -> macos-core
+                               -> fixture-examples (optional)
                                -> aws-storage-contract -+
                                -> fork-tests (2 lanes) -+-> build-and-test
                                -> stock-tests ----------+
@@ -186,10 +187,42 @@ through extension script hygiene. Keep separate failure logs and allow
 the other lane to finish after a failure. This repeats setup and builds
 to overlap the long fixture sequences.
 
-Stock PG19 builds PGXS, the embedded wheel and its own Reader examples.
+Stock PG19 builds PGXS and the embedded wheel from the pinned candidate.
 PG17 and PG18 each build their release tag and package and run their
 stock fixtures ([module 06n](modules/06n-pg-compat.md)). Stock runners
 remain independent of the fork. Keep stock artifact names stable.
+
+**Rust fixture examples (2026-12-30).** Start one optional Ubuntu build
+of six locked release examples from the verified Reader workspace at
+the same time as the integration jobs. Each fork lane and stock PG19
+tries one download after building its own server, Rust archive, generated
+header and C module. Allow a minute for the download. Never wait for the
+producer to finish. Keep publication's local Cargo dependencies for the
+instrumented backend. Build the recorded stream example offline in a
+second Cargo invocation with default features disabled. This reuses
+the test dependencies from the other five examples without enabling
+host integration. Keep the wheel build and feature check on stock PG19.
+
+Use only the current workflow run and attempt. The
+[example helper](../../scripts/ci_rust_examples.py) compares the checkout
+or unpacked workspace bytes, compiler versions, flags, target and runner
+identity. PG19 also checks its own candidate manifest digest. Check the
+six file names and digests before copying the required files to a fresh
+directory with executable permissions. These checks detect drift and
+damage. Origin relies on the same-run Actions transfer. Never use the
+examples for release or across runs. A failed transfer or mismatch
+requires the lane's normal locked local build to succeed. Keep the
+producer, upload, download and validation or fallback in separate steps
+to report their durations and log each hit or miss.
+
+**Build dependencies (2026-12-30).** The three source-built stock
+servers disable ICU and readline and omit XML. Skip their development
+packages, including libxml2-dev which pulls in ICU, and the fork's
+NUMA headers and ccache. Keep the full fork setup as the default.
+This does not change the packaged stock builds against ICU-enabled
+server headers. Install cbindgen for the integration jobs that
+generate headers. The Rust checks need only the pinned toolchain
+and their audit tool.
 
 Keep the four required check names. Only a successful classifier finding
 an unaffected PR may skip integration. On selected runs `build-and-test`
@@ -569,6 +602,14 @@ staging >5% of pipeline, or the columnar-batch staging refactor
 stays `#[ignore]`d for explicit re-runs.
 
 ## Superseded
+
+2026-12-30 · Each fork lane and stock PG19 previously compiled its own
+default-feature Rust examples. The repeated builds delayed fixtures.
+Share verified examples within one attempt and retain local builds on
+a miss. The recorded stream example previously built after the wheel
+on PG19. Building it beside the other examples avoids a second cold
+build of test dependencies. Every server and extension still builds
+independently.
 
 2026-12-29 · The two fork lanes previously kept all fixtures sequential
 to isolate restarts and publisher state. Independent clusters now let
