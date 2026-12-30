@@ -66,6 +66,14 @@ The fixture cannot derive or authenticate them for a real deployment.
   units exclude allocator capacity, index growth, execution windows,
   wire copies, reserve enforcement and actual ledger settlement.
 
+## Sizing examples
+
+Five independent [arithmetic tests](sizing.rs) check the [21e examples](../../21e-cache-sizing.md).
+They calculate byte and record headroom, shrink debt, a fixed instance
+ceiling, aggregate demand targets and integer rounding. They use the
+1,024-slot layout and a supplied reserve in bytes. They do not run
+the host ledger, predict demand or change the retention trace.
+
 ## Evidence boundary
 
 This exercises parts of A2–A6 and R1–R4 with synthetic inputs. It

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod sizing;
 mod tests;
 
 type Id = u64;

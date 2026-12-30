@@ -247,3 +247,182 @@ but the default instance ceiling still stops at 512 MiB.
    and latency goals inside the envelope. Report uncertainty when misses,
    peaks or repeat demand are censored. A high occupancy alone provides
    no evidence for growth. No fleet estimate follows from this audit.
+
+## Proposal · one total and elastic RAM targets
+
+Keep fixed mode for existing deployments. Offer an explicit server
+opt-in to elastic sizing only with functioning tracked admission and
+a trusted owner. Keep all current eligibility checks and zero semantics
+for this experiment. A change to routing needs its own review.
+Untracked or unsupported hosts keep fixed limits. Never fall back to
+untracked allocation on owner loss.
+
+```text
+ tracked T  +-------------------+---------------------------+
+            | S for execution   | P maximum retention       |
+            +-------------------+------------+--------------+
+              execution may use free bytes   |
+                                +------------+--------------+
+                                | F immovable| A adjustable |
+                                +------------+--------------+
+                                             | demand shares
+                                  +----------+----------+
+                                  |                     |
+                            shared ranges        private totals
+                                           blocks / ranges / Iceberg
+                                                 |          |
+                                           active holders and pins
+```
+
+### Compute targets without stranding memory
+
+Use P as defined above. F counts outstanding retention that cannot
+participate in redistribution. Include pinned and retired allocations,
+pending spill, nonparticipating stores, committed staging and unknown
+holders once. Never subtract a configured maximum or count a pinned
+subset twice. Keep outstanding reclaimable residents in the adjustable
+set. Include both logical and actual constraints from [21c](21c-range-payloads.md#funding-and-fairness)
+if that separate experiment ever runs. Use independent prices for
+decisions. Savings from equality must never fund a different decision.
+
+For each participating class estimate reusable bytes d[i] over the next
+observation interval, **including reclaimable residents** and eligible
+repeat misses. Exclude bytes already in F. Clip each holder's estimate
+to its hard ceiling less its own fixed usage, floored at zero, before
+aggregating. Apply parent constraints too. Use bounded samples from
+the previous complete interval with an explicit error range. Bound
+samples per authorized scope and decay inactive demand. Include refused
+requests in shadow to avoid learning only from winners. Reject stale,
+incomplete or untrusted samples for automatic growth.
+
+```text
+ A = max(0, P - F)                   D = sum(d[i])
+ target[i] = d[i]                    when D <= A (including D = 0)
+           = floor(A * d[i] / D)     otherwise, using wide arithmetic
+```
+
+Targets describe the **total reclaimable working set** per class.
+A target is neither reserved space nor permission to allocate. Idle
+shares and rounding remainders stay available. Split each private total
+again across eligible holders by the same rule inside the host's
+fairness limits. Account for multiple backends of the same principal
+together before dividing its share. Opening sessions must not multiply
+a quota. Never give every backend a fraction of the whole machine.
+Keep descriptors inside the block parent. Initially retain the 13%
+guard. Test a borrowable descriptor target separately against parser
+heap error, raw hit rate and pinned input costs before lifting it.
+
+**Worked example.** With fraction 0.25, F = 1 GiB and demand of
+8, 4, 2 and 2 GiB respectively after clipping, no lower safety cap
+and no extra execution pressure, the [offline arithmetic](fixtures/range-payloads/sizing.rs)
+gives the following targets. These are hypothetical simultaneous demands.
+
+| T | P | A | Instance ranges | All blocks incl. descriptors | All private ranges | All Iceberg |
+|---|---|---|---|---|---|---|
+| 8 GiB | 6 GiB | 5 GiB | 2,560 MiB | 1,280 MiB | 640 MiB | 640 MiB |
+| 16 GiB | 12 GiB | 11 GiB | 5,632 MiB | 2,816 MiB | 1,408 MiB | 1,408 MiB |
+
+With only 8 GiB of shared demand on the smaller system, shared can
+target 5 GiB. An explicit shared maximum of 512 MiB instead clips that
+demand to 512 MiB and leaves the rest available elsewhere. Even with
+over 5 GiB of byte room, 330 modeled files at three receipts each
+plus one execution receipt leave zero retention slots. Measure the
+slot distribution before separately proposing larger tables or bounded
+group receipts. Grouping delays release until the final member exits.
+
+### Grow, borrow and shrink
+
+1. Apply a validated total and reserve together at one generation. On
+   reload or material demand change recompute targets. Publish bounds,
+   source, epoch, actual use, borrowed bytes and reason for refusal to
+   privileged diagnostics. Retain the last safe policy on missing
+   demand evidence, applying any tighter safety limits immediately.
+   Bootstrap with bounded trial fills under the existing fixed limits.
+   Require two complete windows of change beyond estimation error and
+   a complete useful entry before shifting shares for demand alone.
+2. Let a new or busy class borrow genuinely free room even at zero
+   predicted demand. Admit only a complete eligible plan within
+   operator, domain, principal, local safety, byte and slot limits.
+   Zero hard cap stays disabled. A minimum useful fill is a test for
+   feasibility, never a guaranteed floor. Reject oversize entries
+   without flushing smaller useful ones. Bound trials and frequency
+   per principal to resist churn and large one-use scans.
+3. On pressure first trim the requesting holder's replaceable entries,
+   then ask borrowers above target for voluntary surrender at safe
+   points. Within each class prefer oldest eligible victims. Protect
+   pinned work and active leases. Bound work per attempt and rotate
+   among holders. Never wait for a backend while holding an owner lock
+   or servicing its blocking request. Count actual releases of both
+   bytes and slots before retry. Defer an optional fill if a borrower
+   is idle. A request to shrink does not free a receipt.
+4. On shrink freeze growth through any debt. Keep the existing refusal
+   and drain rules. Confirm settlement, retain unknown generations,
+   recheck totals and recover from the authoritative ledger after restart.
+   Never revoke active buffers by timeout. Rebuild demand observations
+   cold. On rollback stop borrowing, retire excess safely and restore
+   fixed limits and the original routes. Avoid mass reallocation.
+5. Begin within one approved trust and fairness domain. Pressure and
+   changing targets can disclose another tenant's work. Require separate
+   partitions or keep fixed mode across incompatible domains. Compare
+   denied traffic, grants, evictions, provider activity and latency
+   against fixed controls before considering wider use.
+
+## Naming and units under review
+
+These are possible **future** names, unavailable for SET today.
+Minimize migration by changing a name only alongside a reviewed change
+in meaning or a demonstrated ambiguity. Publish computed targets as
+read-only diagnostics. Avoid separate byte and percentage knobs for
+the same boundary.
+
+| Current setting or policy | Proposed treatment | Reason |
+|---|---|---|
+| `memory_budget` | One startup selector `memory_admission` with off, fixed and elastic | Preserve startup authority and off behavior. A single selector prevents contradictory admission and sizing modes |
+| `memory_total_kb` | Keep absolute kB | The host owns the approved envelope. Avoid fractions of ambiguous host or container RAM |
+| `memory_execution_reserve` | `execution_reserve_fraction`, keep 0–0.9 and show effective bytes | Scales with T. Recheck E* on shrink. Fixed windows, record counts, headers, pin and allocator costs stay in their native units |
+| `cache_max_bytes_kb` | `block_cache_kb` after separating the legacy gate | Mixed unit suffix obscures the block parent. Keep one limit including local descriptors |
+| `parquet_metadata_cache` | `parquet_descriptor_cache` | This selects parsed structures and proof inputs. Keep it independent of Iceberg validation and expose its derived byte allowance |
+| `reuse_max_bytes` | `iceberg_metadata_cache_bytes` | Retain exact bytes and per-backend scope. Do not round an existing small cap up to kB |
+| `range_cache_memory_kb`, `instance_cache_memory_kb` | `private_range_cache_kb`, `shared_range_cache_kb` | In elastic mode each explicit RAM value is a hard override. System defaults become derived targets only on opt-in |
+| `instance_cache` | Separately consider `range_cache_scope` with off, private, instance | A route should not require positive private disk to request shared RAM. Keep unavailable shared service a bypass. No implicit private copy |
+| `range_cache_disk_kb`, `instance_cache_dirs` | `private_range_spill_kb`, `shared_range_spill_dirs` | Keep private per-process quotas absolute and aggregate them in capacity planning. Shared volumes support absolute or mount-relative limits. Preserve empty and `none` |
+| `reuse_scope`, `reuse_metadata`, `catalog_config_ttl_sec`, `catalog_table_ttl_sec`, `metadata_validation_ttl_sec`, `parquet_validation_ttl_sec` | Keep policy enums and explicit seconds | Authorization and freshness require separate decisions. Pressure must never relax them |
+| `range_validation_prefix`, `manifest_validation_concurrency`, `range_prefetch_concurrency`, `parquet_range_gap_bytes`, `parquet_whole_group_threshold_bps` | Keep probe, count, byte and coverage units | Inputs to peak execution and request estimates. Reprice any change independently of T |
+| `validation_age_shadow`, `validation_age_stats`, delivery and memory reports | Keep observation separate | A measurement switch cannot select a serving policy or change limits |
+
+For **all** elastic RAM controls distinguish an explicitly configured
+value equal to the old default from an untouched default. Track source
+through reload, session overrides, RESET and rollback. Preserve any
+stricter administrator bound. A session can request less, never raise
+the server's safety ceiling. Keep implementation maxima and checked unit
+conversion. Reject ambiguous migration rather than infer intent from a
+number. Do not introduce a second writable alias. Follow the
+[configuration and ACL rehearsal](21c-range-payloads.md#routing-and-migration)
+including former zero combinations and preload-only fallback. Make
+every route or authority change a separate opt-in.
+
+## Delivery gates
+
+- **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
+  with real ledger outcomes in future isolated tests. Exercise zero,
+  one byte short, exact fit, slot exhaustion, missing holders, pinned
+  replacement, simultaneous transfers and reload during a paused read.
+  Expose fixed versus estimated bytes and refused reasons separately.
+- **Remove one duplicate at a time.** In shared Anvai Lake I/O test
+  local metadata references with either index off, stale proof, overwrite,
+  failure between insertions, invalidation and every last-pin order.
+  Compare direct reads, validation counts, payload lifetime and actual
+  peak allocation with separate copies. Leave cross-grant links off.
+- **Shadow targets before applying them.** Test demand error, skew,
+  alias churn, idle backends, hard overrides equal to defaults, session
+  rollback, repeated grow and shrink, peer refusal, OS pressure and restart.
+  Check ledger replay, no oversubscription, bounded convergence after
+  confirmed releases, no starvation or information leak and no extra
+  mandatory failures under the approved workload. Require explicit
+  resource, disclosure and latency thresholds before trials.
+- **Adopt separately.** Test reusable logic without PostgreSQL. Keep
+  authority, fairness, configuration, host accounting and execution in
+  PostgreSQL. Check adapter parity for rows, errors, requests, cleanup
+  and unchanged Arrow boundaries. Require reviewed scope, rollback and
+  [host controls](21d-payload-tests.md) before any serving change.
+  No adapter consumes the offline arithmetic.
