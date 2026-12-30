@@ -1087,6 +1087,17 @@ Test three slots on 1,008 fields and 1,024 IDs on two fields. Both
 lookups hold two entries. This bounds the entry count only. The map
 and surviving Arrow metadata still need funding.
 
+**2026-12-30 · Recorded projections.** During recorded Rust
+admission, borrow the signed 32-bit field IDs from the run input.
+Widen on lookup and when checking whether the projection covers
+a pruning term. Direct reads keep their 64-bit IDs until validation.
+Both use the same transport schema and membership checks.
+
+Compare empty, narrow and repeated projections and the largest
+positive signed 32-bit ID. A wider direct ID cannot name a valid
+field by its low bits. Nor may such a hint match a recorded ID.
+The lookup and surviving Arrow metadata still need funding.
+
 **2026-12-30 · F2 tile progress.** After checking the trusted
 inventory, consume planner boundaries from task zero through the
 unit's end. Refuse a zero-width, reversed or over-limit tile with

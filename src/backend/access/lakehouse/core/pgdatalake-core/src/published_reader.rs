@@ -626,9 +626,9 @@ enum TransportBinding<'a> {
     Projected(usize),
 }
 
-fn transport_bindings<'a>(
+fn transport_bindings<'a, I: Copy + Into<i64>>(
     schema: &'a IcebergSchema,
-    ids: &[i64],
+    ids: &[I],
 ) -> BTreeMap<i64, TransportBinding<'a>> {
     if ids.len() >= schema.fields.len() {
         return schema
@@ -645,7 +645,7 @@ fn transport_bindings<'a>(
         return by_id;
     }
     for &id in ids {
-        by_id.insert(id, TransportBinding::Missing);
+        by_id.insert(id.into(), TransportBinding::Missing);
     }
     for field in &schema.fields {
         if let Some(binding) = by_id.get_mut(&field.id) {
@@ -655,14 +655,17 @@ fn transport_bindings<'a>(
     by_id
 }
 
-pub(crate) fn transport_schema(
+// Recorded inputs use i32 and direct requests use i64. Widen on lookup
+// so admission needs no separate projection vector for the recorded route.
+pub(crate) fn transport_schema<I: Copy + Into<i64>>(
     schema: &IcebergSchema,
-    ids: &[i64],
+    ids: &[I],
 ) -> Result<SchemaRef, VisibleReadError> {
     let mut by_id = transport_bindings(schema, ids);
     let mut fields: Vec<Arc<Field>> = Vec::with_capacity(ids.len());
-    for id in ids {
-        if *id <= 0 || i32::try_from(*id).is_err() {
+    for &id in ids {
+        let id = id.into();
+        if id <= 0 || i32::try_from(id).is_err() {
             return Err(VisibleReadError::Unsupported(format!(
                 "invalid transport field ID {id}"
             )));
@@ -672,7 +675,7 @@ pub(crate) fn transport_schema(
                 "transport field ID {id} is absent from the selected schema"
             ))
         };
-        let binding = by_id.get_mut(id).ok_or_else(missing)?;
+        let binding = by_id.get_mut(&id).ok_or_else(missing)?;
         // Reuse only within this projection. A new scan must resolve its
         // own pinned name, type and requiredness for the same ID.
         let field = match *binding {
@@ -754,7 +757,7 @@ mod transport_tests {
         let ids = [1025, 19, 1025];
         let bindings = transport_bindings(&pinned, &ids);
         assert_eq!(bindings.len(), 2);
-        assert!(transport_bindings(&pinned, &[]).is_empty());
+        assert!(transport_bindings::<i64>(&pinned, &[]).is_empty());
         let fields = transport_schema(&pinned, &ids).unwrap();
         assert_eq!(fields.field(0).name(), "date_1025");
         assert_eq!(fields.field(1).name(), "sold");
@@ -801,10 +804,31 @@ mod transport_tests {
         let other = transport_schema(&pinned, &[7]).unwrap();
         assert_eq!(projected[1], other.fields()[0]);
         assert!(!Arc::ptr_eq(&projected[1], &other.fields()[0]));
-        assert!(transport_schema(&pinned, &[]).unwrap().fields().is_empty());
+        assert!(transport_schema::<i64>(&pinned, &[])
+            .unwrap()
+            .fields()
+            .is_empty());
         assert!(matches!(
             transport_schema(&pinned, &[19, 19, 0, 8]),
             Err(VisibleReadError::Unsupported(reason)) if reason == "invalid transport field ID 0"
+        ));
+    }
+
+    #[test]
+    fn transport_borrows_recorded_and_direct_id_slices() {
+        let mut pinned = schema("decimal(38, 9)");
+        pinned.fields[0].id = i64::from(i32::MAX);
+        let recorded = [19_i32, i32::MAX, 19];
+        let direct = recorded.map(i64::from);
+        for width in 0..=recorded.len() {
+            let fields = transport_schema(&pinned, &recorded[..width]).unwrap();
+            assert_eq!(fields, transport_schema(&pinned, &direct[..width]).unwrap());
+        }
+        // A direct ID with the low bits of a valid field must not alias it.
+        let oversized = (1_i64 << 32) + 19;
+        assert!(matches!(
+            transport_schema(&pinned, &[oversized]),
+            Err(VisibleReadError::Unsupported(reason)) if reason == format!("invalid transport field ID {oversized}")
         ));
     }
 

@@ -775,6 +775,10 @@ share immutable field maps within one admission. Worker imports
 rebuild their own. No change to 06l evidence, preferences or 08d
 gates.
 
+**2026-12-30 · Projection widths.** [Recorded reads][grant06o]
+borrow field IDs. Direct reads keep full-width validation. No
+change to 06l facts, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
