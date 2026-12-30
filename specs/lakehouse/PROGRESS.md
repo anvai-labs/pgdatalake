@@ -8,7 +8,9 @@ avoid the second transfer. [C1](modules/06o-portable-advice.md#shared-range-payl
 has a [test-only model](modules/fixtures/range-payloads/README.md).
 It exercises one interval per scope with synthetic grants and compares
 independent and linked retention. Owner and adapter gates remain open.
-Existing per-mapping cold starts, owner routing, accounting
+The [capacity audit](modules/21e-cache-sizing.md) traces duplicate
+metadata and resize constraints. Existing per-mapping cold starts,
+owner routing, accounting
 and release criteria continue to apply.
 
 ## PostgreSQL membership observation

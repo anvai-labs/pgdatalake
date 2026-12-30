@@ -9,6 +9,9 @@ only after independent completed reads. Keep the scoped file and its
 cold start. The [route map](21c-range-payloads.md#routing-and-migration)
 distinguishes zero private RAM from zero disk across setting names.
 
+[21e](21e-cache-sizing.md) maps each representation to its owner and
+explains which byte limits and record limits bind after a resize.
+
 ## Transport decision · 2026-12-14
 
 Keep direct process handles and the private PostgreSQL owner. The

@@ -314,10 +314,12 @@ publication. Roll back partial reservations on any refusal.
  S = floor(T * execution reserve fraction)
 
  new retention <= max(0, min(T - S - R, T - R - E))
- new execution <= max(0, T - R - E)
+ new execution <= max(0, T - R - E) if R <= T - S, otherwise 0
 ```
 
-These are upper bounds before reclaim under enabled admission. Count a
+These are upper bounds before reclaim under enabled admission.
+[Retention debt](21e-cache-sizing.md#where-headroom-stops-today)
+can block both classes even when total bytes remain. Count a
 retired pinned body or pending spill in P only once. Count a demand
 inside its funded window only once. Fund both sides of IPC, overlapping
 replies and verification scratch separately where they allocate.
@@ -333,7 +335,7 @@ capacity, metadata and slack to estimate net retention. Peak execution
 can increase during comparison. With independent bodies count N × b.
 Bound per-grant and domain logical bytes, files, edges and total records,
 aliases per body, pending work and comparisons per operation even for
-one-byte ranges. A full reference list stops linking. Keep an
+one-byte ranges. A full reference list stops linking. Keep a
 separate funded copy when the ordinary policy would admit it. Never
 reveal a match by refusing only the would-be alias. No unbounded candidate chains.
 Choose finite limits before a trial and test both boundaries.

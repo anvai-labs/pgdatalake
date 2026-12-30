@@ -67,7 +67,8 @@ use up to **13% of the Lakehouse block budget per backend**. At the
 unused capacity. PostgreSQL `shared_buffers` is separate.
 
 [PostgreSQL attachment checks](../../../src/backend/access/lakehouse/instance_cache.c) ·
-[Range ownership and counters](21a-instance-ranges.md)
+[Range ownership and counters](21a-instance-ranges.md) ·
+[Estimating demand and headroom](21e-cache-sizing.md#estimate-from-observations)
 
 | Settings | What changes together |
 |---|---|
