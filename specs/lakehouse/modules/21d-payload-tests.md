@@ -130,6 +130,16 @@ They extend A3, A6 and R2–R5 for an isolated owner.
 These failures are injected at the allocation boundary. There is no
 OS memory exhaustion test, persisted spill or actual provider time.
 
+### Combined budget cases
+
+Repeat the same two fills with a [single target per view](21e-cache-sizing.md#combined-admission-control).
+One byte short of the logical total plus one copy, both arms must
+decline. Exact fit permits one copy. Shrinking the reserve-adjusted
+retention ceiling below the scoped balance blocks new execution.
+Check the rounding boundary with four slots and the final record
+reserved for execution. Delay just the physical copy acknowledgement.
+A failed physical grant must roll back its logical counterpart.
+
 ### Host table replay
 
 The [checkpoint test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/recovery.rs)

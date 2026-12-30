@@ -180,7 +180,7 @@ fn expiry_before_handoff_denies_assembled_bytes_even_after_regrant() {
         assert_eq!(owner.pins.receipts(), [1]);
         assert!(owner.finish(transfer).is_none());
         assert_eq!(owner.pins.receipts(), Vec::<u64>::new());
-        assert_eq!(owner.copy_bytes.receipts(), Vec::<u64>::new());
+        assert_eq!(owner.separate_copies().receipts(), Vec::<u64>::new());
         owner.discard(1);
         assert_eq!(owner.logical.receipts(), Vec::<u64>::new());
         assert_eq!(owner.physical.receipts(), Vec::<u64>::new());

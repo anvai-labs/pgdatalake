@@ -437,6 +437,42 @@ counts, tree nodes, ledger internals and caller buffers after handoff.
 The books model separate limits. Satisfying each individually cannot
 establish that one process or host has room for their sum.
 
+### Combined admission control
+
+In a second [copy trace](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/copies.rs),
+use one total T and the same reservation count in each of two views.
+The logical ledger preserves the per-scope cost of independent retention.
+The physical ledger tracks actual backing lifetimes with modeled metadata.
+A copy must fit as execution in **both** views before allocating either
+vector. These are parallel checks on one demand. Never sum their totals.
+The separate copy book is absent in this trace. The independent slot
+limit and fixed control allowance still apply.
+
+```text
+                 read n bytes from k extents
+                            |
+               n + k * size_of(part) bytes
+                            |
+            +---------------+---------------+
+            |                               |
+   logical T - scoped R - E       physical T - backing R - E
+            |                               |
+       require credit in both, including free records
+                            |
+                 allocate, pin and copy
+```
+
+Both views apply the [existing debt rules](#where-headroom-stops-today)
+with a synthetic percentage. Resize recomputes the reserve as
+`floor(T * percent / 100)` with a widened product. For example,
+at 25% a target of 5,472 bytes allows 4,104 in retention. Shrinking
+to 5,468 lowers that ceiling to 4,101. The three-byte debt stops
+even a one-byte read requiring a new copy, despite idle bytes.
+A previously funded copy may still complete with valid authority.
+The test values illustrate rounding and debt. They propose no new
+defaults. Real host drain and execution slot policy must still be
+applied before allocation, alongside measured non-payload costs.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)

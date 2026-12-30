@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::{gaps, OVERHEAD};
-use copies::CopyPin;
+use copies::{CopyBudget, CopyPin};
 use funding::{Book, Receipt};
 use identity::Binding;
 
@@ -155,7 +155,7 @@ struct Owner {
     conflict: Arc<Mutex<Fences>>,
     order: VecDeque<u8>,
     pins: Book,
-    copy_bytes: Book,
+    copies: CopyBudget,
     logical: Book,
     physical: Book,
     files: BTreeMap<u8, File>,
@@ -201,7 +201,7 @@ impl Owner {
                 closed: false,
             })),
             pins: Book::new(slots as u64, 0, slots),
-            copy_bytes: Book::new(total, 0, slots),
+            copies: CopyBudget::Separate(Book::new(total, 0, slots)),
             order,
             logical: Book::new(total, 0, slots),
             physical: Book::new(total, 0, slots),
@@ -246,10 +246,25 @@ impl Owner {
         self.revision = Arc::new(());
     }
 
+    fn separate_copies(&self) -> &Book {
+        let CopyBudget::Separate(book) = &self.copies else {
+            panic!("this trace requires separate execution receipts");
+        };
+        book
+    }
+
     fn resize(&mut self, total: u64) {
-        self.logical.resize(total, 0);
-        self.physical.resize(total, 0);
-        self.copy_bytes.resize(total, 0);
+        let reserve = match &self.copies {
+            CopyBudget::Separate(book) => {
+                book.resize(total, 0);
+                0
+            }
+            CopyBudget::Combined { reserve_percent } => {
+                u64::try_from(u128::from(total) * u128::from(*reserve_percent) / 100).unwrap()
+            }
+        };
+        self.logical.resize(total, reserve);
+        self.physical.resize(total, reserve);
         self.changed();
     }
 

@@ -52,7 +52,8 @@ ProximaDB behind separate restarts and pins.
                         +--------------------------------------------+
                         v
  C2b lifetime and receipts -> C2c isolated equality and pressure
-                        -> C2d recovery checks -> C3 shadow -> C4 RAM decision
+                        -> C2d recovery and combined admission
+                        -> C3 PostgreSQL shadow -> C4 RAM decision
                                                    |
                                                    +--> disk decision
 
@@ -77,8 +78,9 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 **2026-12-30 · Next C2 checks.** Keep the experiment test-only.
 C2d exercises synthetic grant deadlines, delayed acknowledgements,
 injected allocation failure, simultaneous delivery and interrupted
-spill pins. Next couple retention and transfers to a single enforced
-host budget before allocation. Qualify real index and allocator costs,
+spill pins. The [combined control](21e-cache-sizing.md#combined-admission-control)
+checks retention and copies under one target per view before allocation.
+Next enforce the host record and drain policy in the same path. Qualify real index and allocator costs,
 concurrent owner loss, authenticated backend reconciliation, privacy
 and cancellation. Require the
 [remaining A and R controls](21d-payload-tests.md#authority-and-equality)

@@ -24,7 +24,7 @@ fn attach(table: &mut [u8], epoch: u64, limits: Limits) -> Host<'_> {
 fn requests(owner: &Owner) -> Vec<(u32, Class, NonZeroU64)> {
     [
         (Class::Retention, &owner.physical),
-        (Class::Execution, &owner.copy_bytes),
+        (Class::Execution, owner.separate_copies()),
     ]
     .into_iter()
     .flat_map(|(class, book)| {
@@ -46,7 +46,7 @@ fn restored_table_charges_copies_and_lost_releases_until_settlement() {
         fill(&mut owner, 2, 0, b"abcd").unwrap();
         let prepared = owner.prepare(owner.hold(1, 0, 4).unwrap()).unwrap();
         let requests = requests(&owner);
-        let execution = owner.copy_bytes.receipts()[0];
+        let execution = owner.separate_copies().receipts()[0];
         let retained = if limit == 0 { 4104 } else { 4100 };
         let limits = Limits::new(4104 + execution + 1, execution + 1).unwrap();
         let mut table = vec![0; table_bytes(SLOTS).unwrap()];
@@ -76,13 +76,13 @@ fn restored_table_charges_copies_and_lost_releases_until_settlement() {
         // Lose RAM before any release reaches the host. A delayed
         // delivery cannot escape even though the output was prepared.
         owner.physical.delay_releases(true);
-        owner.copy_bytes.delay_releases(true);
+        owner.separate_copies().delay_releases(true);
         owner.restart();
         assert!(owner.finish(prepared).is_none());
         assert_eq!(owner.physical.pending(), owner.physical.receipts());
-        assert_eq!(owner.copy_bytes.pending(), [execution]);
+        assert_eq!(owner.separate_copies().pending(), [execution]);
         assert!(!owner.physical.replace_epoch());
-        assert!(!owner.copy_bytes.replace_epoch());
+        assert!(!owner.separate_copies().replace_epoch());
         host.inject(Interrupt::BeforeCommit);
         assert_eq!(host.release(holder, ids[0]), Err(HostError::Interrupted));
 
@@ -108,7 +108,7 @@ fn restored_table_charges_copies_and_lost_releases_until_settlement() {
             assert_eq!(restored.reservation(id), Some((holder, class, bytes.get())));
         }
         let mut released = owner.physical.pending_releases();
-        released.extend(owner.copy_bytes.pending_releases());
+        released.extend(owner.separate_copies().pending_releases());
         assert_eq!(released.len(), ids.len());
         for (release, id) in released.iter().zip(ids).rev() {
             assert!(restored.release(holder, id).unwrap());
@@ -121,13 +121,13 @@ fn restored_table_charges_copies_and_lost_releases_until_settlement() {
                     .physical
                     .receipts()
                     .iter()
-                    .chain(&owner.copy_bytes.receipts())
+                    .chain(&owner.separate_copies().receipts())
                     .sum::<u64>()
             );
         }
         assert_eq!(attach(restored.into_table(), 3, limits).records(), 0);
         assert!(owner.physical.replace_epoch());
-        assert!(owner.copy_bytes.replace_epoch());
+        assert!(owner.separate_copies().replace_epoch());
         assert_eq!(released[0].acknowledge(), Err(AdmissionError::StaleEpoch));
     }
 }

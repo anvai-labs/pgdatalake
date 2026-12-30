@@ -4,6 +4,23 @@ use std::ops::Range;
 
 type Part = (Arc<Payload>, Range<usize>);
 
+// A separate execution book isolates the cost of copies. The combined
+// control applies the same total to each view of the same allocations.
+pub(super) enum CopyBudget {
+    Separate(Book),
+    Combined { reserve_percent: u8 },
+}
+
+enum CopyCredit {
+    Separate {
+        _bytes: Receipt,
+    },
+    Combined {
+        _logical: Receipt,
+        _physical: Receipt,
+    },
+}
+
 pub(super) struct CopyPin {
     binding: Binding,
     scope: u8,
@@ -12,7 +29,7 @@ pub(super) struct CopyPin {
     // Drop the storage before either receipt on cancellation or refusal.
     parts: Vec<Part>,
     output: Vec<u8>,
-    _bytes: Receipt,
+    _bytes: CopyCredit,
     _slot: Receipt,
 }
 
@@ -81,7 +98,16 @@ impl Owner {
         let count = file.walk(start, end, |_, _| {})?;
         let cost = count.checked_mul(size_of::<Part>())?.checked_add(len)?;
         let slot = self.pins.copy_slot()?;
-        let bytes = self.copy_bytes.execution(u64::try_from(cost).ok()?)?;
+        let cost = u64::try_from(cost).ok()?;
+        let bytes = match &self.copies {
+            CopyBudget::Separate(book) => CopyCredit::Separate {
+                _bytes: book.execution(cost)?,
+            },
+            CopyBudget::Combined { .. } => CopyCredit::Combined {
+                _logical: self.logical.execution(cost)?,
+                _physical: self.physical.execution(cost)?,
+            },
+        };
         let mut parts = allocate(count, fail == Some(Allocation::Parts))?;
         file.walk(start, end, |payload, range| {
             parts.push((payload.clone(), range));
@@ -128,7 +154,7 @@ fn drained(owner: &Owner) {
     for book in [
         &owner.logical,
         &owner.physical,
-        &owner.copy_bytes,
+        owner.separate_copies(),
         &owner.pins,
     ] {
         assert_eq!(book.receipts(), Vec::<u64>::new());
@@ -141,13 +167,13 @@ fn fragmented_copy_charges_parts_and_destination_before_hold() {
     fill(&mut owner, 1, 0, b"abc").unwrap();
     fill(&mut owner, 1, 3, b"def").unwrap();
     let cost = 2 * size_of::<Part>() as u64 + 4;
-    owner.copy_bytes.resize(cost - 1, 0);
+    owner.separate_copies().resize(cost - 1, 0);
     assert!(owner.hold(1, 1, 5).is_none());
     assert_eq!(owner.pins.receipts(), Vec::<u64>::new());
-    assert_eq!(owner.copy_bytes.receipts(), Vec::<u64>::new());
-    owner.copy_bytes.resize(cost, 0);
+    assert_eq!(owner.separate_copies().receipts(), Vec::<u64>::new());
+    owner.separate_copies().resize(cost, 0);
     let pin = owner.hold(1, 1, 5).unwrap();
-    assert_eq!(owner.copy_bytes.receipts(), [cost]);
+    assert_eq!(owner.separate_copies().receipts(), [cost]);
     assert_eq!(pin.parts.capacity(), 2);
     assert_eq!(pin.output.capacity(), 4);
     owner.discard(1);
@@ -164,12 +190,15 @@ fn allocation_failure_releases_the_full_grant_and_every_pin() {
     for failure in [Allocation::Parts, Allocation::Output] {
         // Stall the acknowledgement to observe what was funded before
         // the failed allocation, even when no handle escaped.
-        owner.copy_bytes.delay_releases(true);
+        owner.separate_copies().delay_releases(true);
         assert!(owner.hold_with(1, 0, 3, Some(failure)).is_none());
-        assert_eq!(owner.copy_bytes.receipts(), [size_of::<Part>() as u64 + 3]);
-        owner.copy_bytes.delay_releases(false);
-        assert_eq!(owner.copy_bytes.retry_releases(), 1);
-        assert_eq!(owner.copy_bytes.receipts(), Vec::<u64>::new());
+        assert_eq!(
+            owner.separate_copies().receipts(),
+            [size_of::<Part>() as u64 + 3]
+        );
+        owner.separate_copies().delay_releases(false);
+        assert_eq!(owner.separate_copies().retry_releases(), 1);
+        assert_eq!(owner.separate_copies().receipts(), Vec::<u64>::new());
         assert_eq!(owner.pins.receipts(), Vec::<u64>::new());
     }
     let pin = owner.hold(1, 0, 3).unwrap();
@@ -187,8 +216,8 @@ fn prepared_output_keeps_debt_until_cancel_or_refused_handoff() {
         let first = prepare();
         let second = prepare();
         let cost = size_of::<Part>() as u64 + 3;
-        owner.copy_bytes.resize(cost - 1, 0);
-        assert_eq!(owner.copy_bytes.receipts(), [cost, cost]);
+        owner.separate_copies().resize(cost - 1, 0);
+        assert_eq!(owner.separate_copies().receipts(), [cost, cost]);
         drop(first);
         assert!(owner.hold(1, 0, 1).is_none());
         if restart {
@@ -198,7 +227,7 @@ fn prepared_output_keeps_debt_until_cancel_or_refused_handoff() {
             owner.discard(1);
         }
         assert_eq!(owner.physical.receipts(), [3]);
-        assert_eq!(owner.copy_bytes.receipts(), [cost]);
+        assert_eq!(owner.separate_copies().receipts(), [cost]);
         assert_eq!(owner.pins.receipts(), [1]);
         assert!(owner.finish(second).is_none());
         drained(&owner);
@@ -215,7 +244,7 @@ fn simultaneous_deliveries_use_equal_capacity_with_or_without_links() {
             fill(&mut owner, scope, 0, b"abcd").unwrap();
         }
         let cost = size_of::<Part>() as u64 + 4;
-        owner.copy_bytes.resize(2 * cost, 0);
+        owner.separate_copies().resize(2 * cost, 0);
         let [a, b] = thread::scope(|threads| {
             let workers = [1, 2].map(|scope| {
                 let owner = &owner;
@@ -223,7 +252,7 @@ fn simultaneous_deliveries_use_equal_capacity_with_or_without_links() {
             });
             workers.map(|worker| worker.join().unwrap())
         });
-        assert_eq!(owner.copy_bytes.receipts(), [cost, cost]);
+        assert_eq!(owner.separate_copies().receipts(), [cost, cost]);
         assert!(owner.hold(2, 0, 1).is_none());
         owner.discard(1);
         owner.discard(2);
@@ -241,4 +270,79 @@ fn simultaneous_deliveries_use_equal_capacity_with_or_without_links() {
         });
         drained(&owner);
     }
+}
+
+// Select the budget before staging work. A live switch could leave old
+// copies outside the new total.
+fn pooled(total: u64, slots: usize, reserve_percent: u8) -> Owner {
+    assert!(reserve_percent <= 100);
+    let mut owner = Owner::new(total, slots);
+    owner.copies = CopyBudget::Combined { reserve_percent };
+    owner.resize(total);
+    owner
+}
+
+#[test]
+fn equal_retention_savings_cannot_purchase_a_private_copy() {
+    for limit in [0, 2] {
+        let cost = size_of::<Part>() as u64 + 4;
+        let mut owner = pooled(4104 + cost - 1, 16, 0);
+        owner.set_limit(limit);
+        for scope in [1, 2] {
+            fill(&mut owner, scope, 0, b"abcd").unwrap();
+        }
+        assert!(owner.hold(1, 0, 4).is_none());
+        owner.resize(4104 + cost);
+        let pin = owner.hold(1, 0, 4).unwrap();
+        assert!(owner.hold(2, 0, 1).is_none());
+        owner.resize(4104);
+        assert_eq!(owner.deliver(pin).unwrap(), b"abcd");
+        assert!(owner.hold(2, 0, 1).is_none());
+        owner.discard(1);
+        assert!(owner.hold(2, 0, 4).is_some());
+    }
+}
+
+#[test]
+fn resize_scales_execution_reserve_and_blocks_growth_into_retention_debt() {
+    let mut owner = pooled(5472, 16, 25);
+    fill(&mut owner, 1, 0, b"abcd").unwrap();
+    fill(&mut owner, 2, 0, b"abcd").unwrap();
+    let copy = owner.hold(2, 0, 4).unwrap();
+    owner.resize(5468); // retention ceiling falls from 4,104 to 4,101
+    assert!(owner.hold(2, 0, 4).is_none());
+    assert_eq!(owner.deliver(copy).unwrap(), b"abcd");
+    assert!(owner.hold(2, 0, 4).is_none());
+    owner.resize(5472);
+    assert!(owner.hold(2, 0, 4).is_some());
+    assert_eq!(fill(&mut owner, 2, 4, b"e"), Err(Error::Full));
+}
+
+#[test]
+fn stalled_physical_copy_release_still_blocks_the_next_transfer() {
+    let cost = size_of::<Part>() as u64 + 4;
+    let mut owner = pooled(2052 + cost, 8, 0);
+    fill(&mut owner, 1, 0, b"abcd").unwrap();
+    owner.physical.delay_releases(true);
+    drop(owner.hold(1, 0, 4).unwrap());
+    assert_eq!(owner.physical.pending(), [cost]);
+    assert!(owner.hold(1, 0, 4).is_none());
+    assert_eq!(owner.logical.receipts(), [4, 1024, 1024]);
+    owner.physical.delay_releases(false);
+    assert_eq!(owner.physical.retry_releases(), 1);
+    assert!(owner.hold(1, 0, 4).is_some());
+}
+
+#[test]
+fn the_final_record_is_available_to_execution_after_reserve_rounding() {
+    // Floor 25% of 2,735 to 683. Exactly 2,052 retention bytes and
+    // three records remain for one scope. A fourth record can fund a copy.
+    let mut owner = pooled(2734, 4, 25);
+    assert_eq!(fill(&mut owner, 1, 0, b"abcd"), Err(Error::Full));
+    owner.resize(2735);
+    fill(&mut owner, 1, 0, b"abcd").unwrap();
+    let copy = owner.hold(1, 0, 4).unwrap();
+    assert!(owner.hold(1, 0, 4).is_none());
+    assert_eq!(owner.deliver(copy).unwrap(), b"abcd");
+    assert!(owner.hold(1, 0, 4).is_some());
 }

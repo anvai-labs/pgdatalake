@@ -51,12 +51,12 @@ fn shrinking_the_fixture_stops_new_copy_buffers_but_keeps_old_credit() {
     let mut owner = Owner::new(8192, 16);
     fill(&mut owner, 1, 0, b"abcd").unwrap();
     let prior = owner.hold(1, 0, 4).unwrap();
-    let charged = owner.copy_bytes.receipts();
+    let charged = owner.separate_copies().receipts();
     owner.resize(0);
     assert!(owner.hold(1, 0, 4).is_none());
-    assert_eq!(owner.copy_bytes.receipts(), charged);
+    assert_eq!(owner.separate_copies().receipts(), charged);
     assert_eq!(owner.deliver(prior).unwrap(), b"abcd");
-    assert_eq!(owner.copy_bytes.receipts(), Vec::<u64>::new());
+    assert_eq!(owner.separate_copies().receipts(), Vec::<u64>::new());
     assert!(owner.hold(1, 0, 4).is_none());
     owner.resize(8192);
     assert!(owner.hold(1, 0, 4).is_some());
