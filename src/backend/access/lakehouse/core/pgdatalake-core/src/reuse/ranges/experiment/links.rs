@@ -412,12 +412,57 @@ fn unapproved_scope_cannot_fence_a_peer() {
 }
 
 #[test]
-fn enabling_links_cannot_resurrect_a_fenced_control_file() {
-    let mut owner = experiment(0);
+fn enrolling_cannot_resurrect_a_fenced_partitioned_file() {
+    let mut owner = Owner::new(65_536, 64);
     fill(&mut owner, 1, 0, b"abc").unwrap();
     assert_eq!(fill(&mut owner, 1, 0, b"x"), Err(Error::Conflict));
     owner.set_limit(2);
     fill(&mut owner, 2, 0, b"abc").unwrap();
     assert_eq!(owner.logical.receipts(), owner.physical.receipts());
     assert!(owner.hold(1, 0, 3).is_none());
+}
+
+#[test]
+fn zero_fanout_cannot_downgrade_a_known_object_conflict() {
+    for limit in [0, 1, 2] {
+        let mut owner = experiment(3);
+        fill(&mut owner, 1, 0, b"abcd").unwrap();
+        fill(&mut owner, 2, 0, b"abcd").unwrap();
+        assert_eq!(owner.physical.receipts(), [4, 1024, 1024, 1024, 1024]);
+        let copy = owner.hold(2, 0, 4).unwrap();
+        owner.set_limit(limit);
+        let staged = owner.stage(3, &Binding::approved(), 0, b"abcd").unwrap();
+        assert_eq!(fill(&mut owner, 1, 0, b"abcX"), Err(Error::Conflict));
+        assert_eq!(owner.commit(staged.compare()), Err(Error::Conflict));
+        owner.discard(1);
+        owner.set_limit(3);
+        assert!(owner.deliver(copy).is_none());
+        assert!(owner.hold(2, 0, 4).is_none());
+        assert_eq!(fill(&mut owner, 3, 0, b"abcd"), Err(Error::Conflict));
+        owner.restart();
+        assert_eq!(fill(&mut owner, 1, 0, b"abcd"), Err(Error::Conflict));
+        assert_eq!(owner.physical.receipts(), Vec::<u64>::new());
+    }
+}
+
+#[test]
+fn zero_limit_on_an_enrolled_binding_keeps_its_object_fence() {
+    let mut owner = experiment(0);
+    fill(&mut owner, 1, 0, b"abc").unwrap();
+    assert_eq!(fill(&mut owner, 1, 0, b"x"), Err(Error::Conflict));
+    owner.set_limit(2);
+    assert_eq!(fill(&mut owner, 2, 0, b"abc"), Err(Error::Conflict));
+    assert_eq!(owner.physical.receipts(), [3, 1024, 1024]);
+}
+
+#[test]
+fn enrollment_does_not_index_previous_partitioned_fills() {
+    let mut owner = Owner::new(65_536, 64);
+    fill(&mut owner, 1, 0, b"abc").unwrap();
+    let copy = owner.hold(1, 0, 3).unwrap();
+    owner.set_limit(2);
+    assert!(owner.deliver(copy).is_none());
+    assert!(owner.hold(1, 0, 3).is_none());
+    fill(&mut owner, 2, 0, b"abc").unwrap();
+    assert_eq!(owner.logical.receipts(), owner.physical.receipts());
 }

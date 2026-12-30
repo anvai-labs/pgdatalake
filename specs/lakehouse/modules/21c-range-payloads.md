@@ -608,6 +608,11 @@ from `ReaderCache`, PostgreSQL, Python, Rust applications or ProximaDB.
    scoped copy. The backing owns the physical receipt. The matched
    control and the linking arm both reserve one extra logical body
    during a possible comparison, even when no candidate exists.
+   The ordinary partitioned trace has no enrollment. Enter the synthetic
+   profile with a new RAM epoch and discard earlier entries. Inside the
+   profile, zero fanout prevents new links. It leaves existing references,
+   their charges and approved object fences intact. Lowering or raising
+   the limit cannot grant a new domain or clear evidence of a conflict.
 3. **Matching.** Search at most 256 live scoped files for one complete
    response with matching coordinates. Reject clipped and partial
    entries. Compare bytes outside the owner borrow. At full fanout

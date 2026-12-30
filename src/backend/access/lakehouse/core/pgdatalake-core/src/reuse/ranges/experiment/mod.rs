@@ -184,8 +184,13 @@ impl Owner {
     }
 
     fn set_limit(&mut self, maximum: usize) {
+        if self.limit.is_none() {
+            // Enter the enrolled experiment only with a fresh RAM epoch.
+            self.restart();
+        } else {
+            self.changed();
+        }
         self.limit = Some(maximum);
-        self.changed();
     }
 
     fn authorized(&self, scope: u8, binding: &Binding) -> Result<(), Error> {
@@ -275,9 +280,9 @@ impl Owner {
         // pin these intersections, then recheck the revision at publication.
         if file.is_some_and(|f| !f.agrees(start, end, data)) {
             let mut fences = self.conflict.lock().unwrap();
-            if self.limit.is_some_and(|limit| limit > 0)
-                && binding.candidate(start, end - start).is_some()
-            {
+            // The enrolled profile and attested binding determine the fence.
+            // A zero fanout stops new links without retiring existing ones.
+            if self.limit.is_some() && binding.candidate(start, end - start).is_some() {
                 fences.record(*binding);
             } else {
                 fences.isolated[usize::from(scope)] = true;
