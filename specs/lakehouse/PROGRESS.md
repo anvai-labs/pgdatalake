@@ -191,6 +191,10 @@ entries. A check with no drift needs no commit.
 field lookup entries by both projection and schema width. Charging
 metadata beyond buffer release remains open.
 
+2026-12-30 UTC · The [F2 contract][sequence06p] checks a full set
+of assignments against planner tile ends. This is a Rust record
+check. No host dispatches or executes ScanUnits.
+
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
 tile prefixes before reading more boundaries. Local helpers share a
 selected schema within one admission and reserve [scoped ID scratch](modules/06m-scan-helpers.md#fund-scoped-field-id-lookups)

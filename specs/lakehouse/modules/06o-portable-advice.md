@@ -761,6 +761,11 @@ The 06l facts, preferences wire and 08d gates are unchanged.
 limits temporary field lookups by both input widths. Retain the
 same error order, 06l facts, preferences and 08d gates.
 
+**2026-12-30 · Dispatch cuts.** The [F2 checks][grant06o] compare
+one complete assignment to planner boundaries in one pass. The
+host still plans and schedules. No new 06l evidence, preferences
+or 08d qualification.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

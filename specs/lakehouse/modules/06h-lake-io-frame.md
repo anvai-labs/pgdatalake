@@ -1102,6 +1102,21 @@ from the fourteen-file fixture. The first merged tile exceeds the
 file limit even though the digest and final end match. This exercises
 the record checks only. ScanUnit execution remains open.
 
+**2026-12-30 · F2 dispatch cuts.** A minting host can use
+`check_tiled_coverage` for one scan. Reuse one vector of references
+to check partition uniqueness and exact coverage in task order.
+Check the common binding against the trusted inventory before
+reading any tile ends. Consume the complete planner output once.
+Each unit must finish on a boundary and the last boundary must
+exhaust that output. For zero tasks require no units and no ends.
+The caller retains its dispatch order.
+
+Exercise reversed pairs at all thirteen cuts of the fourteen-file
+fixture in both Rust profiles. Even with exact task coverage the
+three interior tile cuts must fail. The host supplies the planner
+output for these limits and enforces statement-wide uniqueness.
+This adds no dispatch, authority check or executor.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the
