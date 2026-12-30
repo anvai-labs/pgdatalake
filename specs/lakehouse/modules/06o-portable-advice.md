@@ -140,6 +140,9 @@ to portable planning, gates or preferences.
 [Repeated reads](03c-managed-rls.md#same-connection-comparison)
 compare paired deltas within a backend. Keep these request and latency
 observations local to the fixture. They cannot predict cache hits.
+The [paired observations](fixtures/memory-budget/protected-reuse-20261230.md)
+show lower managed CPU on repeat with identical request and byte totals.
+Keep portable cost assumptions unchanged.
 
 ## Protected data file loss
 

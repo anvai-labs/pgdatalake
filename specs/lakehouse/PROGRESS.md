@@ -100,7 +100,7 @@ The [catalog entry drill](modules/03c-managed-rls.md#loss-of-a-catalog-entry)
 A missing pointer raised `0A000`, a wrong root raised `42501` and
 restoring the trusted entry recovered both authorized rows.
 The [same-connection comparison](modules/03c-managed-rls.md#same-connection-comparison)
-adds an untimed authorization check. Reserved timing remains pending.
+includes an untimed revocation and policy change check.
 Keep P3 open for full catalog rebuild, remote
 recovery, declared budgets and deployment review. Use the
 [sampler](modules/03c-managed-rls.md#resource-observations) for the
@@ -113,9 +113,14 @@ at `33abef39c97e255b1d42a2b439d11884ab7d96cb`. All 24 timed queries
 matched the synthetic oracle. Fresh-session managed medians ranged from
 104 to 117 ms across the four cases, versus 3 to 17 ms on heap.
 Background work remained active. This establishes a baseline only.
-Next separate first-use overhead from repeated reads in the same
-session while rechecking authorization and the cut. Keep the heap as
-the reference and retain the scale and recovery gates.
+
+The [repeat comparison](modules/fixtures/memory-budget/protected-reuse-20261230.md)
+at `ce8a3d108d9ca71480f5964dbe18dd1c54253836` matched all 48 timed
+results and passed the separate authorization control. Median paired
+savings for managed reads ranged from 43 to 46 ms. Origin traffic
+was unchanged. Keep heap as the reference. Next isolate unused column
+traffic on protected counts and profile repeat CPU separately. Retain
+the scale and recovery gates.
 
 ## Stock package provenance
 

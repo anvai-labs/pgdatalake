@@ -161,3 +161,5 @@ disjoint hot sets and owner service timings before considering defaults.
 ## Protected reads
 
 The [paired canary](protected-reads-20261230.md) reports fresh-session heap and managed reads under narrow and broad policies.
+The [repeat comparison](protected-reuse-20261230.md) pairs each first
+read with a second statement on the same backend.
