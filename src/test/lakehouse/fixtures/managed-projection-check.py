@@ -151,7 +151,7 @@ def mask_evidence():
             table = "managed" if face == "mixed" else face
             for mode in ("off", "on"):
                 run("SET lakehouse.rowgroup_pruning=" + mode)
-                masks = mode == "on" and face in ("published", "base")
+                masks = mode == "on" and face != "mixed"
                 query = f"SELECT extra FROM {table} WHERE id=20"
                 assert run(query) == (["20", "20"] if face == "mixed" else ["20"])
                 explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
@@ -167,7 +167,69 @@ def mask_evidence():
                 else:
                     assert examined not in plan and rejected not in plan, plan
                     assert plan["Rows Removed by Filter"] == 999 + (face == "mixed"), plan
+            if face == "managed":
+                for where, expected, cleared in (
+                    ("pad >= 998 AND id < 999", ["998"], 999),
+                    ("pad = 3 OR id = 997", ["3", "997"], 998),
+                    ("id IN (3, 997) OR pad = 998", ["3", "997", "998"], None),
+                ):
+                    stmt = "SELECT extra FROM managed WHERE " + where
+                    assert run(stmt + " ORDER BY extra") == expected
+                    scan, = scans(run, stmt)
+                    if cleared is None:
+                        assert examined not in scan and rejected not in scan, scan
+                    else:
+                        assert (scan[examined], scan[rejected]) == (1000, cleared), scan
+                run("PREPARE cut_mask AS SELECT extra FROM managed WHERE id=20")
+                assert run("EXECUTE cut_mask") == ["20"]
+                run("SET lakehouse.rowgroup_pruning=off")
+                scan, = scans(run, "EXECUTE cut_mask")
+                assert examined not in scan and rejected not in scan, scan
+                assert scan["Rows Removed by Filter"] == 999, scan
+                run("SET lakehouse.rowgroup_pruning=on")
+                scan, = scans(run, "EXECUTE cut_mask")
+                assert (scan[examined], scan[rejected]) == (1000, 999), scan
+            elif face == "mixed":
+                assert run("EXECUTE cut_mask") == ["20", "20"]
+                scan, = scans(run, "EXECUTE cut_mask")
+                assert examined not in scan and rejected not in scan, scan
+                assert scan["Rows Removed by Filter"] == 1000, scan
         print("passed Arrow mask accounting, open handle and cut controls", flush=True)
+
+
+def cut_mask_rescan():
+    """A correlated LIMIT rescans the same cut while an append commits."""
+    with enrolled() as (db, _, run, calls):
+        run("SET enable_material=off")
+        run("SET max_parallel_workers_per_gather=0")
+        query = ("SELECT k,s.extra FROM (VALUES (5),(6)) v(k) CROSS JOIN LATERAL "
+                 "(SELECT extra FROM managed WHERE id=1 LIMIT v.k) s")
+        for mixed in (False, True):
+            scan, = scans(run, query)
+            assert scan["Node Type"] == "Custom Scan" and scan["Actual Loops"] == 2, scan
+            assert scan["Iceberg rescan calls"] > 0, scan
+            if mixed:
+                assert "Iceberg Arrow mask rows examined" not in scan, scan
+                assert "Iceberg Arrow mask rows rejected" not in scan, scan
+            else:
+                assert scan["Iceberg Arrow mask rows examined"] == 6, scan
+                assert scan["Iceberg Arrow mask rows rejected"] == 2, scan
+
+            run("BEGIN")
+            run("DECLARE held NO SCROLL CURSOR FOR " + query)
+            first = run("FETCH 1 FROM held")
+            assert len(first) == 1
+            sql(db, "INSERT INTO managed VALUES (1,7,14)")
+            calls.clear()
+            held = first + run("FETCH ALL FROM held")
+            assert not any(path.endswith("/tables/events") for _, path in calls), calls
+            run("COMMIT")
+            expected = ["5|11", "5|12", "6|11", "6|12"]
+            if mixed:
+                expected += ["5|14", "6|14"]
+            assert sorted(held) == sorted(expected), held
+            assert sorted(run(query)) == sorted(expected + ["5|14", "6|14"])
+        print("passed published and mixed cursor rescans across concurrent appends", flush=True)
 
 
 def projection_only():
@@ -195,6 +257,16 @@ def projection_only():
             assert [p["Lakehouse Cut Projected Columns Applied"] for p in plan] == widths, plan
             assert all(p["Lakehouse Cut Pruning Applied"] == ("pad IS NULL" in query)
                        for p in plan), plan
+        # SQL UNKNOWN is retained for exact recheck, IS NULL uses the validity bitmap.
+        for condition, expected, rejected, residual in (
+            ("pad = 7", ["11"], 1, 1),
+            ("pad IS NULL", ["12"], 2, 0),
+        ):
+            stmt = "SELECT extra FROM managed WHERE " + condition
+            assert run(stmt) == expected
+            node, = scans(run, stmt)
+            assert (node["Iceberg Arrow mask rows examined"], node["Iceberg Arrow mask rows rejected"],
+                    node["Rows Removed by Filter"]) == (3, rejected, residual), node
         run("SET plan_cache_mode=force_generic_plan")
         run("PREPARE by_id(bigint) AS SELECT id FROM managed WHERE id=$1")
         run("PREPARE allowed(boolean) AS SELECT id FROM managed WHERE $1")
@@ -406,6 +478,9 @@ def domain(pg_type, ice_type, arrow_type, value, failure=None, applied=None, *, 
             assert sql(db, prefix + query + " ORDER BY id").splitlines() == ["1", "1", "2"]
             plan = json.loads(sql(db, prefix + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
             assert plan["Lakehouse Cut Projected Columns Applied"] == applied, plan
+            # A wider descriptor never enables a v2 integer mask, even when projecting only id.
+            assert "Iceberg Arrow mask rows examined" not in plan, plan
+            assert "Iceberg Arrow mask rows rejected" not in plan, plan
             # A column whose conversion must not be omitted widens the candidate.
             assert "Lakehouse Projection" not in plan, plan
         assert any(path.endswith("rows.parquet") for _, path in calls)
@@ -443,6 +518,9 @@ def v3_conversion():
                             stmt = prefix + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + query
                             plan = json.loads(sql(db, stmt))[0]["Plan"]
                             assert plan["Lakehouse Cut Projected Columns Applied"] == 1, plan
+                            filtered = json.loads(sql(db, stmt + " WHERE score = 10"))[0]["Plan"]
+                            assert "Iceberg Arrow mask rows examined" not in filtered, filtered
+                            assert filtered["Rows Removed by Filter"] == 3, filtered
     print("passed v3 conversion checks and safe omission", flush=True)
 
 
@@ -507,6 +585,7 @@ if __name__ == "__main__":
     parser.add_argument("--cohort", action="store_true", help="also run the psycopg2 cohort smoke test")
     args = parser.parse_args()
     mask_evidence()
+    cut_mask_rescan()
     v3_conversion()
     projection_only()
     inner_join_projection()

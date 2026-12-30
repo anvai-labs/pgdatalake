@@ -221,7 +221,9 @@ decodes: the key columns of an equality delete, for example, are read as well.
 **Final Arrow mask evidence (2026-12-30).** The fixed FDW projection-only
 label is superseded. `Lakehouse Pushdown` indicates whether a static
 predicate candidate was supplied. This line alone establishes no pruning.
-For ordinary FDW and managed CustomScan, `EXPLAIN ANALYZE` prints
+For ordinary FDW and managed CustomScan, including an eligible
+[published v2 cut](modules/06r-scan-predicates.md#published-v2-masks),
+`EXPLAIN ANALYZE` prints
 `Iceberg Arrow mask rows examined` and `Iceberg Arrow mask rows rejected`
 when this participant evaluated at least one nonempty final mask. A zero
 rejection count is meaningful. Missing lines mean no observed final mask
