@@ -178,8 +178,10 @@ but the default instance ceiling still stops at 512 MiB.
 - The [host table](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
   costs 128 + 1,024 × 64 = 65,664 bytes before runtime indexes.
   At 991 **total** occupied slots no further retention fits. Ordinary
-  execution stops at 1,023. The drain slot still needs byte credit.
-  Increasing T adds no slots. A batch of tiny objects can exhaust these
+  execution stops at 1,023. It leaves one position for drain. Different
+  holder generations can have concurrent drain grants when bytes and
+  slots permit. A retry for the same holder generation and size replays
+  its live drain grant. Increasing T adds no slots. A batch of tiny objects can exhaust these
   first. Count actual simultaneous receipts, including execution, by
   holder generation. A file or a hit is a poor proxy.
 - The [instance service](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)

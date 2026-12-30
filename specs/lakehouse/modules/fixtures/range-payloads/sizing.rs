@@ -80,8 +80,8 @@ fn record_limit_binds_with_gibibytes_free() {
 }
 
 // Free positions for retention, ordinary execution, and the whole table.
-// The last figure includes all reserved positions. Only one drain can
-// be live, regardless of the table's unused capacity.
+// The last figure includes reserved positions. Ordinary execution leaves
+// one position for drain. Drain replay is scoped to each holder generation.
 fn slots_left(occupied: u64) -> (u64, u64, u64) {
     let free = 1024_u64.checked_sub(occupied).unwrap();
     let execution = free.saturating_sub(1);
