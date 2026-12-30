@@ -118,6 +118,13 @@ validation probes, actual bytes and CPU separate from cache events.
 An incomplete pass cannot supply whole-scan evidence. Missing means
 unknown. Never infer fewer GETs from fewer parses.
 
+With `lakehouse.read_profile` enabled, the privileged memory diagnostic
+reports thread-local `parquet_metadata` counters. `opens` counts consumed
+declared-length footers after acquisition, `footer_bytes` their exact input
+including trailers, `parses` physical decode attempts and `parsed` successful
+decodes. The generic Arrow builder and discarded speculation are outside
+this scope. Reset with the read profile where available.
+
 Require these controls before enabling each path.
 
 - Test shared code without PostgreSQL. Compare fork and stock FDW and

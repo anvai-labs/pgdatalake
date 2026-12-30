@@ -3685,6 +3685,11 @@ impl ParquetRows {
         footer: &crate::read_parallel::ParquetFooter,
         binding: Option<ScopedFields<'_>>,
     ) -> Result<ArrowReaderMetadata, StorageError> {
+        crate::read_profile::observe_metadata(|work| {
+            work.opens += 1;
+            work.footer_bytes += footer.bytes.len() as u64;
+            work.parses += 1;
+        });
         let mut reader = ParquetMetaDataReader::new();
         reader
             .try_parse_sized(&footer.bytes, footer.file_len)
@@ -3692,6 +3697,7 @@ impl ParquetRows {
         let metadata = reader
             .finish()
             .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+        crate::read_profile::observe_metadata(|work| work.parsed += 1);
         // An embedded Arrow schema is a hint, so read scoped types from the
         // physical Parquet schema instead of accepting reinterpretations.
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(binding.is_some());
@@ -14131,6 +14137,34 @@ mod pos_delete_applicability_tests {
             .lock()
             .unwrap();
         assert_eq!(retained.len(), pairs[0].len());
+    }
+
+    #[test]
+    fn footer_profile_counts_logical_work_even_when_bytes_hit() {
+        let file = advance_failure_fixture(32);
+        let len = file.len();
+        let fixture = RangeFixture::new(file);
+        let io = fixture.io.clone().with_declared_len(len as u64);
+        let cache = Box::leak(Box::new(BlockCache::new(256 * 1024)));
+        let snapshot = || {
+            let doc: serde_json::Value =
+                serde_json::from_str(&crate::memory::global_json(None)).unwrap();
+            doc["parquet_metadata"].clone()
+        };
+        crate::read_profile::set_enabled(true);
+        let first = open_advance_fixture(&io, &["id"], cache).unwrap();
+        let ranges = fixture.ranges();
+        let second = open_advance_fixture(&io, &["score"], cache).unwrap();
+        assert_eq!(first.row_groups_total, second.row_groups_total);
+        assert_eq!(fixture.ranges(), ranges);
+        let observed = snapshot();
+        assert_eq!(observed["opens"], 2);
+        assert_eq!(observed["parses"], 2);
+        assert_eq!(observed["parsed"], 2);
+        assert!(observed["footer_bytes"].as_u64().unwrap() > 16);
+        crate::read_profile::set_enabled(false);
+        open_advance_fixture(&io, &["id"], cache).unwrap();
+        assert_eq!(snapshot(), observed);
     }
 
     #[test]

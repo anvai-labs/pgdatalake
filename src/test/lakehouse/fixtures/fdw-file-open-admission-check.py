@@ -71,10 +71,11 @@ def wait_for_backend(sql, app):
     raise AssertionError(f"{app} did not wait for file admission")
 
 
-def check_validation_age(sql, catalog, objects, data_paths, pin, expected):
+def check_validation_age(sql, catalog, objects, data_paths, pin, expected, module):
     # The enrolled server uses a scoped grant. Only the separate, static
     # attachment qualifies for retained Parquet ranges in this fixture.
     conditional = []
+    requests = []
 
     def static_catalog(method, path, headers):
         if method == "GET" and path.split("?")[0] == "/v1/config":
@@ -84,6 +85,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected):
         return 404, [], b""
 
     def static_objects(method, path, headers):
+        requests.append((path, method, headers.get("Range", ""), headers.get("If-Match", "")))
         status, response, body = objects(method, path, headers)
         if status in (200, 206):
             tag = '"123456789abcdef0123456789abcdef0"'
@@ -120,6 +122,38 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected):
         assert repeat["probes"] == 2 * first["probes"] == len(conditional), (repeat, conditional)
         assert set(conditional) == data_paths and repeat["failures"] == 0, repeat
         assert reset == cold and disabled == {}, (reset, disabled)
+
+        # Compare the same two scans in fresh backends. Bind the privileged
+        # diagnostic locally for stock, which has no public SQL wrapper.
+        def observe(profile):
+            requests.clear()
+            conditional.clear()
+            query = "SELECT json_agg(score ORDER BY score) FROM age_events;"
+            output = sql(f"""
+                CREATE FUNCTION pg_temp.reader_memory() RETURNS jsonb
+                    AS '{module}', 'pg_lakehouse_cache_memory_stats' LANGUAGE C;
+                SET max_parallel_workers_per_gather=0;
+                SET lakehouse.instance_cache=off;
+                SET lakehouse.skip_file_head=on;
+                SET lakehouse.cross_execution_cache=256000;
+                SET lakehouse.file_open_concurrency=1;
+                SET lakehouse.stats_source=dynamic;
+                SET lakehouse.read_profile={profile};
+                SET ROLE batch;
+                EXPLAIN (COSTS OFF) {query}
+                {query}
+                {query}
+                RESET ROLE;
+                SELECT pg_temp.reader_memory()->'parquet_metadata';
+            """).splitlines()
+            work = json.loads(output[-1])
+            assert all(json.loads(row) == expected for row in output[-3:-1]), output
+            assert len(conditional) == len(data_paths) and set(conditional) == data_paths, conditional
+            n = 2 * len(data_paths) if profile == "on" else 0
+            assert work["opens"] == work["parses"] == work["parsed"] == n, work
+            return output[:-1], sorted(requests)
+
+        assert observe("off") == observe("on")
 
 
 # What a foreign scan's EXPLAIN ANALYZE prints from the executor's own state,
@@ -233,7 +267,7 @@ def check(args, directory):
             GRANT USAGE ON FOREIGN SERVER enrolled TO batch;
             GRANT USAGE ON SCHEMA lakehouse TO batch;
         """)
-        check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected)
+        check_validation_age(sql, catalog, objects, data_paths, vector["table"]["snapshot_id"], expected, args.module)
         age_setting = "SELECT setting FROM pg_settings WHERE name='lakehouse.metadata_validation_ttl_sec';"
         assert sql(age_setting + "SET lakehouse.metadata_validation_ttl_sec='10min';" + age_setting +
                    "BEGIN; SET LOCAL lakehouse.metadata_validation_ttl_sec=0;" + age_setting +

@@ -23,7 +23,7 @@ on the named path. Serving and deployment decisions remain distinct.
 | ID | Depends on | Work and exit check | State |
 |---|---|---|---|
 | PM0 | 05e, 06r, 21, 23 | Map physical hierarchy, caller boundaries and loss behavior | Design recorded, 2026-12-30 |
-| PM1 | PM0, 06l, 08d | Observe authorized repeated footer work on PostgreSQL. Compare exact plans, requests and answers with observation off | Open |
+| PM1 | PM0, 06l, 08d | Observe authorized repeated footer work on PostgreSQL. Compare exact plans, requests and answers with observation off | Local on fork and stock 19. `fdw-file-open-admission-check.py` compares plans, request multisets and exact rows over 14 files. Both passes parse all 28 acquired footers with the observer enabled |
 | PM2 | PM1, 21a | Bound parsed footer retention, pin lifetime, admission, reset and concurrent publication. Test the shared code without PostgreSQL | Open |
 | PM3 | PM2, 06m | Reuse parsed footers after ordinary acquisition. Verify FDW and managed parity, bypass and pressure under data eviction | Open |
 | PM4 | PM3, 05e | Reuse eligible page and Bloom evidence lazily. Test missing, malformed, unsupported, positive and negative cases | Open |
