@@ -325,8 +325,8 @@ fn compare_requests(mode: usize) {
             let state = format!("{mode} {predicate:?} {now:?} {before:?}");
             // Behind skipped rows a column takes a request for the header of
             // its next page and one for its dictionary.
-            let more = if mode == 3 { 6 } else { 1 };
-            assert!(now.0 <= before.0 + more, "{state}");
+            let allowance = if mode == 3 { 6 } else { 1 };
+            assert!(now.0 <= before.0 + allowance, "{state}");
             assert!(now.1 <= before.1 + 100_000, "{state}");
         }
     }

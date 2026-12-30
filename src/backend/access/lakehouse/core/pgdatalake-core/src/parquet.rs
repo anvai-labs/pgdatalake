@@ -7601,17 +7601,17 @@ mod tests {
             // original list during build, but no page iterator retains it.
             let mask = (2 * size_of::<bool>()) as u64;
             let spare = copies + runs + map + read_set - mask - logical;
-            let hold = front::ExecutionPermit::take(spare + 1).unwrap();
+            let withheld = front::ExecutionPermit::take(spare + 1).unwrap();
             assert!(matches!(
                 ParquetRows::open(&io, "groups.parquet", &[]),
                 Err(StorageError::MemoryBudgetExhausted(_))
             ));
-            drop(hold);
-            let hold = front::ExecutionPermit::take(spare).unwrap();
+            drop(withheld);
+            let withheld = front::ExecutionPermit::take(spare).unwrap();
             let empty = ParquetRows::open(&io, "groups.parquet", &[]).unwrap();
             assert_eq!(credit.free(), original + mask + logical);
             drop(empty);
-            drop(hold);
+            drop(withheld);
             assert_eq!(credit.free(), total);
         })
         .join()
@@ -9341,39 +9341,40 @@ mod tests {
                 absent: Some(Absence::Null(DataType::Utf8)),
             },
         )]);
-        let deleted = |value: CellValue, optional: Option<&BTreeMap<String, SchemaColumn>>| {
-            let mut deletes = RowDeletes::default();
-            deletes.equality.push(EqDeleteMatch {
-                columns: vec!["extra".into()],
-                values: vec![value],
-                sequence_number: 0,
-            });
-            let mut rows = ParquetRows::open_with_field_ids(
-                &io,
-                "old.parquet",
-                &["id"],
-                deletes,
-                None,
-                None,
-                optional,
-            )
-            .unwrap();
-            let mut seen = Vec::new();
-            while rows.next().unwrap() {
-                let CellValue::Int64(id) = rows.value(0) else {
-                    panic!("id");
-                };
-                seen.push(id);
-            }
-            seen
-        };
+        let surviving_ids =
+            |value: CellValue, optional: Option<&BTreeMap<String, SchemaColumn>>| {
+                let mut deletes = RowDeletes::default();
+                deletes.equality.push(EqDeleteMatch {
+                    columns: vec!["extra".into()],
+                    values: vec![value],
+                    sequence_number: 0,
+                });
+                let mut rows = ParquetRows::open_with_field_ids(
+                    &io,
+                    "old.parquet",
+                    &["id"],
+                    deletes,
+                    None,
+                    None,
+                    optional,
+                )
+                .unwrap();
+                let mut seen = Vec::new();
+                while rows.next().unwrap() {
+                    let CellValue::Int64(id) = rows.value(0) else {
+                        panic!("id");
+                    };
+                    seen.push(id);
+                }
+                seen
+            };
         assert_eq!(
-            deleted(CellValue::Str("x".into()), Some(&optional)),
+            surviving_ids(CellValue::Str("x".into()), Some(&optional)),
             vec![1, 2, 3],
             "a value matches no NULL"
         );
         assert!(
-            deleted(CellValue::Null, Some(&optional)).is_empty(),
+            surviving_ids(CellValue::Null, Some(&optional)).is_empty(),
             "a NULL key deletes every row of the file"
         );
         let mut deletes = RowDeletes::default();
@@ -10566,15 +10567,15 @@ mod tests {
             None,
         )
         .unwrap();
-        let ge60 = ScanPredicate::Ge {
+        let at_least_60 = ScanPredicate::Ge {
             field: "id".into(),
             value: serde_json::json!(60),
         };
-        let gt50 = ScanPredicate::Gt {
+        let above_50 = ScanPredicate::Gt {
             field: "id".into(),
             value: serde_json::json!(50),
         };
-        for pred in [ge60, gt50] {
+        for pred in [at_least_60, above_50] {
             let mut rows = ParquetRows::open_with_deletes(
                 &io,
                 "rg.parquet",
@@ -11094,7 +11095,7 @@ mod pos_delete_applicability_tests {
             let requests = ranges.clone();
             let fail = fail_next.clone();
             let deny_head = deny_next_head.clone();
-            let held = held_ranges.clone();
+            let held_queue = held_ranges.clone();
             let worker = std::thread::spawn(move || {
                 let mut held_responses = Vec::new();
                 let etag = tiny_http::Header::from_bytes("ETag", "\"fixture\"").unwrap();
@@ -11130,7 +11131,7 @@ mod pos_delete_applicability_tests {
                         let end = end.parse::<usize>().unwrap() + 1;
                         requests.lock().unwrap().push(start..end);
                         assert!(start < end && end <= payload.len());
-                        let hold = held.lock().unwrap().pop_front();
+                        let hold = held_queue.lock().unwrap().pop_front();
                         if let Some(hold) = hold {
                             assert!(end - start > 1);
                             let mut connection = req.into_writer();
