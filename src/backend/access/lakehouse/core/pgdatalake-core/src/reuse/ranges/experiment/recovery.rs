@@ -126,6 +126,9 @@ fn restored_table_charges_copies_and_lost_releases_until_settlement() {
             );
         }
         assert_eq!(attach(restored.into_table(), 3, limits).records(), 0);
+        owner.physical.delay_releases(false);
+        assert_eq!(owner.physical.retry_releases(), 0);
+        assert_eq!(owner.logical.receipts(), Vec::<u64>::new());
         assert!(owner.physical.replace_epoch());
         assert!(owner.separate_copies().replace_epoch());
         assert_eq!(released[0].acknowledge(), Err(AdmissionError::StaleEpoch));

@@ -327,7 +327,7 @@ fn stalled_physical_copy_release_still_blocks_the_next_transfer() {
     drop(owner.hold(1, 0, 4).unwrap());
     assert_eq!(owner.physical.pending(), [cost]);
     assert!(owner.hold(1, 0, 4).is_none());
-    assert_eq!(owner.logical.receipts(), [4, 1024, 1024]);
+    assert_eq!(owner.logical.receipts(), [4, cost, 1024, 1024]);
     owner.physical.delay_releases(false);
     assert_eq!(owner.physical.retry_releases(), 1);
     assert!(owner.hold(1, 0, 4).is_some());
@@ -345,4 +345,75 @@ fn the_final_record_is_available_to_execution_after_reserve_rounding() {
     assert!(owner.hold(1, 0, 4).is_none());
     assert_eq!(owner.deliver(copy).unwrap(), b"abcd");
     assert!(owner.hold(1, 0, 4).is_some());
+}
+
+#[test]
+fn delayed_unlink_cannot_buy_an_extra_copy_with_shared_bytes() {
+    let cost = size_of::<Part>() as u64 + 4;
+    for limit in [0, 2] {
+        let mut owner = pooled(4100 + cost, 16, 0);
+        owner.set_limit(limit);
+        for scope in [1, 2] {
+            fill(&mut owner, scope, 0, b"abcd").unwrap();
+        }
+        owner.physical.delay_releases(true);
+        owner.discard(1);
+        assert!(owner.hold(2, 0, 4).is_none());
+        owner.physical.delay_releases(false);
+        owner.physical.retry_releases();
+        assert!(owner.hold(2, 0, 4).is_some());
+    }
+}
+
+#[test]
+fn delayed_comparison_release_cannot_identify_a_link() {
+    let cost = size_of::<Part>() as u64 + 4;
+    for limit in [0, 2] {
+        let mut owner = pooled(8192, 16, 0);
+        owner.set_limit(limit);
+        fill(&mut owner, 1, 0, b"abcd").unwrap();
+        owner.physical.delay_releases(true);
+        fill(&mut owner, 2, 0, b"abcd").unwrap();
+        owner.physical.delay_releases(false);
+        owner.discard(1);
+        owner.resize(2052 + cost);
+        assert!(owner.hold(2, 0, 4).is_none());
+        owner.physical.retry_releases();
+        assert!(owner.hold(2, 0, 4).is_some());
+    }
+}
+
+#[test]
+fn delayed_releases_preserve_copy_and_retention_decisions_across_phase_changes() {
+    // Delay at any combination of compare, publish, unlink and last pin.
+    // A delayed physical batch can have a different length in each arm.
+    for mask in 0..16 {
+        for slots in [8, 16] {
+            for total in [2080, 2084, 4112, 4128, 4132, 8192] {
+                let [control, linked] = [0, 2].map(|limit| {
+                    let mut owner = pooled(8192, slots, 0);
+                    owner.set_limit(limit);
+                    fill(&mut owner, 1, 0, b"abcd").unwrap();
+                    let held = owner.hold(1, 0, 4).unwrap();
+                    let staged = owner.stage(2, &Binding::approved(), 0, b"abcd").unwrap();
+                    owner.physical.delay_releases(mask & 1 != 0);
+                    let compared = staged.compare();
+                    owner.physical.delay_releases(mask & 2 != 0);
+                    owner.commit(compared).unwrap();
+                    owner.physical.delay_releases(mask & 4 != 0);
+                    owner.discard(1);
+                    owner.physical.delay_releases(mask & 8 != 0);
+                    drop(held);
+                    owner.physical.delay_releases(false);
+                    owner.resize(total);
+                    let copy = owner.hold(2, 0, 4).is_some();
+                    let fill = fill(&mut owner, 3, 0, b"abcd");
+                    let before = owner.logical.receipts();
+                    owner.physical.retry_releases();
+                    (copy, fill, before, owner.logical.receipts())
+                });
+                assert_eq!(control, linked, "mask={mask}, slots={slots}, total={total}");
+            }
+        }
+    }
 }

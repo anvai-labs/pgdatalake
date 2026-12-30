@@ -72,7 +72,7 @@ reservation on retry. There is no disk write, backend or IPC here.
 ### Delayed release controls
 
 The [receipt book](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding.rs)
-keeps a pending flag in each live reservation. Delay the acknowledgement
+keeps settlement state in each funded slot. Delay the acknowledgement
 after freeing its allocation. The same bytes and slot must stay charged
 through shrink, a refused admission and a failed retry. Settle one pending
 message at a time out of order, then retry the rest. Repeat a reply lost
@@ -139,6 +139,27 @@ retention ceiling below the scoped balance blocks new execution.
 Check the rounding boundary with four slots and the final record
 reserved for execution. Delay just the physical copy acknowledgement.
 A failed physical grant must roll back its logical counterpart.
+
+### Delayed physical batches
+
+Two paired cases originally gave opposite answers for a four-byte
+copy under the same permissions. In both, supply identical bytes
+independently under two scopes. Let C be the dynamic cost of one
+copy. Set the fanout to zero in the control and two in the linked arm.
+
+| Physical release delay | Before the fix | Required in both arms |
+|---|---|---|
+| After both fills, unlink the first scope at a target of 4,100 + C | Only the linked arm had room | Keep 4,104 scoped bytes charged. Refuse the copy until settlement |
+| During the second fill, then stop delaying without retry. Unlink the first scope and shrink to 2,052 + C | Only the independent arm had room | Keep the four-byte comparison allowance until settlement even if no physical message was sent. Retry then admits the copy |
+
+The [paired tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/copies.rs)
+also compare 16 combinations of delayed comparison, publication, unlink
+and last-pin release across two slot limits and six byte targets.
+Check admission of a copy and a competing fill, plus logical receipts
+before and after retry. Exercise individual acknowledgements and
+overlapping logical delay in the [book tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding.rs).
+The fixture switches faults between operations. Concurrent channel
+failure inside one release still needs host qualification.
 
 ### Host table replay
 

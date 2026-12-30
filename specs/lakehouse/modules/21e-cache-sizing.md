@@ -445,7 +445,9 @@ The logical ledger preserves the per-scope cost of independent retention.
 The physical ledger tracks actual backing lifetimes with modeled metadata.
 A copy must fit as execution in **both** views before allocating either
 vector. These are parallel checks on one demand. Never sum their totals.
-The separate copy book is absent in this trace. The independent slot
+During [delayed physical batches](21d-payload-tests.md#delayed-physical-batches)
+include held scoped debits in the logical totals through explicit
+reconciliation. The separate copy book is absent in this trace. The independent slot
 limit and fixed control allowance still apply.
 
 ```text

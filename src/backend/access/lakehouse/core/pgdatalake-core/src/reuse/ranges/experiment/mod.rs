@@ -132,13 +132,15 @@ impl Pending {
     // No owner borrow, ledger lock or directory walk during comparison.
     // The host fence survives cancellation, unrelated mutations and restart.
     fn compare(mut self) -> Compared {
-        if let Some(candidate) = self.candidate.take() {
+        if let Some(candidate) = self.candidate.as_mut() {
             let extent = self.extents.values_mut().next().unwrap();
             let incoming = Arc::get_mut(&mut extent.payload).unwrap();
             if incoming.body.bytes != candidate.body.bytes {
                 self.conflict.lock().unwrap().record(self.binding);
             } else if candidate.link {
-                incoming.body = candidate.body;
+                // Hold the displaced body until the matching comparison
+                // allowance retires, including on cancellation.
+                std::mem::swap(&mut incoming.body, &mut candidate.body);
             }
         }
         Compared(self)
@@ -189,6 +191,7 @@ impl Owner {
         if objects.capacity() > slots || order.capacity() > slots.min(256) {
             return None;
         }
+        let (logical, physical) = Book::pair(total, slots);
         Some(Self {
             limit: None,
             epoch: Arc::new(()),
@@ -203,8 +206,8 @@ impl Owner {
             pins: Book::new(slots as u64, 0, slots),
             copies: CopyBudget::Separate(Book::new(total, 0, slots)),
             order,
-            logical: Book::new(total, 0, slots),
-            physical: Book::new(total, 0, slots),
+            logical,
+            physical,
             files: BTreeMap::new(),
             revision: Arc::new(()),
         })

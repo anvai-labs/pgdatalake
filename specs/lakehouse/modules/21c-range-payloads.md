@@ -681,6 +681,18 @@ work that exceeds the changed budget, preserve outstanding receipts
 and recheck authority even if output is complete. A pending release
 still occupies its original record. See [delayed release controls](21d-payload-tests.md#delayed-release-controls).
 
+During a delayed physical batch, hold every retiring logical debit,
+including comparison headroom, in its original slot. Retain both
+comparison inputs until the plan retires or publishes. This aligns
+their release with the comparison allowance. An individual physical
+reply may settle the actual allocation. Only an explicit batch retry
+after the delay ends releases the held logical debits, even when
+the batch had no physical messages. A separately delayed logical
+acknowledgement still has to arrive. No timer restores credit.
+This deliberately loses usable headroom while the batch is uncertain.
+The [paired cases](21d-payload-tests.md#delayed-physical-batches)
+check the consequence of refunding one side early.
+
 Keep the live file guard, eviction and receipt grouping unchanged.
 This tests transition rules. It does not run the service under lock,
 prove discovery or fencing of a real grant, or satisfy the remaining

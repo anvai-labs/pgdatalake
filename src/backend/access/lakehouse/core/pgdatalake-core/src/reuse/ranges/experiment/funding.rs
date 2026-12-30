@@ -8,10 +8,18 @@ use crate::memory::admission::{
     AdmissionError, AdmissionLedger, Class, Holder, Limits, ReservationId,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum Settlement {
+    Live,
+    Pending,
+    // The physical release batch has not been reconciled. Preserve an
+    // independent logical delay if the two faults overlap.
+    Held { delayed: bool },
+}
+
 struct Grant {
     bytes: u64,
-    // One flag in the funded slot, including when all releases stall.
-    pending: bool,
+    settlement: Settlement,
 }
 
 struct State {
@@ -20,6 +28,7 @@ struct State {
     limits: Limits,
     slots: NonZeroUsize,
     delay: bool,
+    hold: bool,
     // The ledger exposes aggregate usage only. Keep the individual
     // grants for comparison with the independent event trace.
     grants: BTreeMap<ReservationId, Grant>,
@@ -29,19 +38,24 @@ impl State {
     fn pending_ids(&self) -> impl Iterator<Item = ReservationId> + '_ {
         self.grants
             .iter()
-            .filter_map(|(&id, grant)| grant.pending.then_some(id))
+            .filter_map(|(&id, grant)| (grant.settlement == Settlement::Pending).then_some(id))
     }
 
     fn acknowledge(&mut self, epoch: u64, id: ReservationId) -> Result<bool, AdmissionError> {
         let settled = self.ledger.acknowledge_release(epoch, Holder::Owner, id)?;
         if settled {
-            assert!(self.grants.remove(&id).unwrap().pending);
+            assert!(self.grants.remove(&id).unwrap().settlement == Settlement::Pending);
         }
         Ok(settled)
     }
 }
 
-pub struct Book(Arc<Mutex<State>>);
+// Only a physical book has a logical partner. Always lock physical
+// before logical. A receipt never needs to take a second lock.
+pub struct Book {
+    state: Arc<Mutex<State>>,
+    logical: Option<Arc<Mutex<State>>>,
+}
 
 pub struct Receipt {
     state: Arc<Mutex<State>>,
@@ -51,8 +65,15 @@ pub struct Receipt {
 impl Drop for Receipt {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap();
-        state.grants.get_mut(&self.id).unwrap().pending = true;
-        if !state.delay {
+        let settlement = if state.hold {
+            Settlement::Held {
+                delayed: state.delay,
+            }
+        } else {
+            Settlement::Pending
+        };
+        state.grants.get_mut(&self.id).unwrap().settlement = settlement;
+        if !state.delay && !state.hold {
             let epoch = state.epoch;
             assert!(state.acknowledge(epoch, self.id).unwrap());
         }
@@ -79,14 +100,25 @@ impl Book {
         let epoch = 1;
         let slots = NonZeroUsize::new(slots).unwrap();
         let ledger = AdmissionLedger::new(epoch, limits, slots);
-        Self(Arc::new(Mutex::new(State {
-            ledger,
-            epoch,
-            limits,
-            slots,
-            delay: false,
-            grants: BTreeMap::new(),
-        })))
+        Self {
+            state: Arc::new(Mutex::new(State {
+                ledger,
+                epoch,
+                limits,
+                slots,
+                delay: false,
+                hold: false,
+                grants: BTreeMap::new(),
+            })),
+            logical: None,
+        }
+    }
+
+    pub(super) fn pair(total: u64, slots: usize) -> (Self, Self) {
+        let logical = Self::new(total, 0, slots);
+        let mut physical = Self::new(total, 0, slots);
+        physical.logical = Some(Arc::clone(&logical.state));
+        (logical, physical)
     }
 
     pub fn reserve(&self, bytes: u64) -> Option<Receipt> {
@@ -103,7 +135,7 @@ impl Book {
     }
 
     fn grant(&self, class: Class, bytes: u64) -> Option<Receipt> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let epoch = state.epoch;
         let id = state
             .ledger
@@ -111,18 +143,18 @@ impl Book {
             .ok()?;
         let grant = Grant {
             bytes,
-            pending: false,
+            settlement: Settlement::Live,
         };
         assert!(state.grants.insert(id, grant).is_none());
         Some(Receipt {
-            state: Arc::clone(&self.0),
+            state: Arc::clone(&self.state),
             id,
         })
     }
 
     pub fn resize(&self, total: u64, execution_reserve: u64) {
         let limits = Limits::new(total, execution_reserve).unwrap();
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let epoch = state.epoch;
         state.ledger.set_limits(epoch, limits).unwrap();
         state.limits = limits;
@@ -131,15 +163,19 @@ impl Book {
     // Hold automatic acknowledgements and bulk retries. Tests can still
     // deliver individual messages out of order or replay a lost reply.
     pub(super) fn delay_releases(&self, delay: bool) {
-        self.0.lock().unwrap().delay = delay;
+        let mut state = self.state.lock().unwrap();
+        state.delay = delay;
+        if let Some(logical) = &self.logical {
+            logical.lock().unwrap().hold = delay;
+        }
     }
 
     pub(super) fn pending_releases(&self) -> Vec<Release> {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         state
             .pending_ids()
             .map(|id| Release {
-                state: Arc::clone(&self.0),
+                state: Arc::clone(&self.state),
                 epoch: state.epoch,
                 id,
             })
@@ -147,7 +183,7 @@ impl Book {
     }
 
     pub(super) fn retry_releases(&self) -> usize {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.delay {
             return 0;
         }
@@ -156,14 +192,41 @@ impl Book {
         for &id in &pending {
             assert!(state.acknowledge(epoch, id).unwrap());
         }
+        // A batch can contain zero physical releases in one arm. Only
+        // this explicit barrier can return held quota in either arm.
+        if let Some(logical) = &self.logical {
+            let mut logical = logical.lock().unwrap();
+            let epoch = logical.epoch;
+            let mut ready = Vec::new();
+            for (&id, grant) in &mut logical.grants {
+                if let Settlement::Held { delayed } = grant.settlement {
+                    grant.settlement = Settlement::Pending;
+                    if !delayed {
+                        ready.push(id);
+                    }
+                }
+            }
+            for id in ready {
+                assert!(logical.acknowledge(epoch, id).unwrap());
+            }
+        }
         pending.len()
     }
 
     // A fresh ledger restarts its IDs. This is a drained replacement,
     // distinct from recovery of a book with outstanding reservations.
     pub(super) fn replace_epoch(&self) -> bool {
-        let mut state = self.0.lock().unwrap();
-        if state.ledger.records() != 0 {
+        let mut state = self.state.lock().unwrap();
+        if state.ledger.records() != 0
+            || self.logical.as_ref().is_some_and(|partner| {
+                partner
+                    .lock()
+                    .unwrap()
+                    .grants
+                    .values()
+                    .any(|g| matches!(g.settlement, Settlement::Held { .. }))
+            })
+        {
             return false;
         }
         let Some(epoch) = state.epoch.checked_add(1) else {
@@ -175,7 +238,7 @@ impl Book {
     }
 
     pub(super) fn snapshot(&self) -> Vec<(ReservationId, u64)> {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         assert_eq!(state.grants.len(), state.ledger.records());
         assert_eq!(
             state.grants.values().map(|g| g.bytes).sum::<u64>(),
@@ -185,11 +248,11 @@ impl Book {
     }
 
     pub(super) fn pending(&self) -> Vec<u64> {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let mut bytes: Vec<_> = state
             .grants
             .values()
-            .filter(|g| g.pending)
+            .filter(|g| g.settlement != Settlement::Live)
             .map(|g| g.bytes)
             .collect();
         bytes.sort_unstable();
@@ -247,7 +310,7 @@ fn reserve_change_blocks_both_classes_until_debt_clears() {
     drop(extra);
     book.resize(8 * GIB, 4 * GIB);
     assert_eq!(book.receipts(), [GIB, GIB, 4 * GIB]);
-    assert_eq!(book.0.lock().unwrap().ledger.debt().retention, GIB);
+    assert_eq!(book.state.lock().unwrap().ledger.debt().retention, GIB);
     assert!(book.reserve(1).is_none());
     assert!(book.grant(Class::Execution, 1).is_none());
     drop(other);
@@ -335,4 +398,30 @@ fn selective_retry_preserves_debt_and_identical_peer_grants() {
     drop(book.copy_slot().unwrap());
     drop(other);
     assert_eq!(peer.receipts(), Vec::<u64>::new());
+}
+
+#[test]
+fn individual_replies_cannot_bypass_a_delayed_batch_or_lose_a_second_delay() {
+    for delayed in [false, true] {
+        let (logical, physical) = Book::pair(8, 3);
+        let scoped = logical.reserve(8).unwrap();
+        let backing = physical.reserve(8).unwrap();
+        physical.delay_releases(true);
+        logical.delay_releases(delayed);
+        drop((scoped, backing));
+        let reply = physical.pending_releases().pop().unwrap();
+        assert_eq!(reply.acknowledge(), Ok(true));
+        assert_eq!(reply.acknowledge(), Ok(false));
+        assert!(!physical.replace_epoch());
+        assert_eq!(logical.retry_releases(), 0);
+        assert_eq!(logical.pending_releases().len(), 0);
+        assert!(logical.execution(1).is_none());
+        physical.delay_releases(false);
+        assert_eq!(physical.retry_releases(), 0);
+        assert!(physical.replace_epoch());
+        assert_eq!(logical.pending().len(), usize::from(delayed));
+        logical.delay_releases(false);
+        assert_eq!(logical.retry_releases(), usize::from(delayed));
+        assert!(logical.reserve(8).is_some());
+    }
 }
