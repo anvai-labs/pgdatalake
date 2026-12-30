@@ -84,7 +84,8 @@ build and sentinel checks on both tiers. Skipping an unaffected job is
 expected. A failed classifier blocks the PR. When only the target moves,
 reuse the green checks and CLEAN review under
 [RULES §5](RULES.md#reusing-green-ci-and-a-clean-review) if the unchanged
-head merges cleanly with an identical delta. A new head needs fresh CI.
+head merges cleanly and passes the delta check, including the narrow
+ledger exception. A new head needs fresh CI.
 Use manual dispatch for the full suite before opening a PR when necessary.
 The scheduled drift report never advances the baseline.
 

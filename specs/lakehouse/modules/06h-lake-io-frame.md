@@ -1087,6 +1087,17 @@ Test three slots on 1,008 fields and 1,024 IDs on two fields. Both
 lookups hold two entries. This bounds the entry count only. The map
 and surviving Arrow metadata still need funding.
 
+**2026-12-30 · Recorded projections.** During recorded Rust
+admission, borrow the signed 32-bit field IDs from the run input.
+Widen on lookup and when checking whether the projection covers
+a pruning term. Direct reads keep their 64-bit IDs until validation.
+Both use the same transport schema and membership checks.
+
+Compare empty, narrow and repeated projections and the largest
+positive signed 32-bit ID. A wider direct ID cannot name a valid
+field by its low bits. Nor may such a hint match a recorded ID.
+The lookup and surviving Arrow metadata still need funding.
+
 **2026-12-30 · F2 tile progress.** After checking the trusted
 inventory, consume planner boundaries from task zero through the
 unit's end. Refuse a zero-width, reversed or over-limit tile with
@@ -1116,6 +1127,40 @@ fixture in both Rust profiles. Even with exact task coverage the
 three interior tile cuts must fail. The host supplies the planner
 output for these limits and enforces statement-wide uniqueness.
 This adds no dispatch, authority check or executor.
+
+**2026-12-30 · Manifest byte targets.** Stop consulting file sizes
+as soon as the tile reaches the target or an oversized first file
+fills it. A file that would exceed a partially filled tile can
+still be inspected again when planning the next one. Preserve
+unknown lengths, file limits, overflow handling and boundaries.
+
+Use the same lazy iterator for published Rust tiles and the F2
+manifest test. Keep both data files and the equality delete fixed.
+At the combined size the two files belong together. A cut between
+them must fail. Reduce only the target by one byte and accept the
+cut. The recorder still sees no delete or data request before the
+ordinary Reader control. No executor or scheduling change.
+
+**2026-12-30 · Visible compaction.** For a Rust visible read,
+count distinct requested fields, including absent ones, before
+adding private keys. Empty and unique projections need no repeat
+lookup. On the first visible pull with repeated fields, record
+the first output slot for each projected column in a table sized
+by decoded width. Reuse the positions across batches. Check the
+logical type before sharing a compact array within one batch.
+
+The cursor keeps an optional boxed slice header. Its lookup holds
+no arrays and remains outside retained payload credit. Test empty,
+reordered and repeated projections and consecutive batches.
+
+**2026-12-30 · F2 inventory counts.** For data tasks and delete
+files, check that the reported count fits a signed 64-bit integer
+before writing that count. Require exactly that many entries.
+Refuse a short list or the first excess item as `InvalidInventory`.
+Never emit that excess item. Finish checking the data list before
+even constructing the delete iterator. Conversion can read entries.
+Discard the streamed prefix on any refusal. Exercise both errors
+on each list and keep the v1 byte vectors unchanged.
 
 ### Where the work stopped (2026-12-22)
 
@@ -1279,6 +1324,14 @@ observation. Before the origin replies, check that the stream and
 range credits have returned. The slice must still read as 12 and
 keep the whole batch charged until its release on the other thread.
 A fresh attempt checks both generations and returns all five keys.
+
+**2026-12-30 · Finite stage cancellation.** Stop a two-worker stage
+while the second tile waits for a range reply. Cancel the stage or
+drop it, both with and without a one-value text slice from the first
+tile. Before the reply require both workers and all range permits
+back. The surviving label `0:3` must retain the original batch's
+whole charge. Require full refund on release, then retry the plan
+and check its rows. This exercises the Rust test host only.
 
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.

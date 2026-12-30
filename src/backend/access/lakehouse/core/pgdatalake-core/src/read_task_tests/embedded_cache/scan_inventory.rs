@@ -4,8 +4,8 @@ use super::*;
 use anvai_io_contracts::run_input::MetadataIdentity;
 use anvai_io_contracts::scan_evidence::ScanFacts;
 use anvai_io_contracts::scan_unit::{
-    write_inventory, InventoryDelete, InventoryFile, ScanUnit, ScanUnitClaims, ScanUnitRefusal,
-    TrustedInventory,
+    check_tiled_coverage, write_inventory, InventoryDelete, InventoryFile, ScanUnit,
+    ScanUnitClaims, ScanUnitRefusal, TrustedInventory,
 };
 
 // Derive the expected record from the writer's inputs, independently of
@@ -129,7 +129,9 @@ fn plan_matches_the_record_before_loading_deletes() {
         };
         let tile = crate::read_tile::tile_from(&plan.tasks, 0, limits).unwrap();
         assert_eq!(tile.tasks, 0..2);
-        unit.check_inventory(&trusted, [tile.tasks.end as u64])
+        unit.check_inventory(&trusted, [tile.tasks.end as u64])?;
+        check_dispatch_cuts(plan, &trusted, &unit);
+        Ok(())
     };
 
     // These changes preserve the file and row counts and the metadata pin.
@@ -152,6 +154,53 @@ fn plan_matches_the_record_before_loading_deletes() {
     check(bound.inventory()).unwrap();
 
     check_ordinary_read(&fixture, bound, &fields);
+}
+
+fn check_dispatch_cuts(
+    plan: &crate::scan::ScanPlan,
+    trusted: &TrustedInventory<'_>,
+    unit: &ScanUnit,
+) {
+    let bytes: u64 = plan
+        .tasks
+        .iter()
+        .map(|task| {
+            let n = u64::try_from(task.entry.data_file.file_size_in_bytes).unwrap();
+            assert!(n > 0);
+            n
+        })
+        .sum();
+    // The same two files form one tile at the exact target. Reducing
+    // the target by one byte admits a cut between them.
+    for target in [bytes, bytes - 1] {
+        let pair = [1, 0].map(|start| {
+            ScanUnit::new(ScanUnitClaims {
+                start,
+                end: start + 1,
+                partition: start,
+                target_file_bytes: target,
+                ..unit.claims().clone()
+            })
+            .unwrap()
+        });
+        let claims = pair[0].claims();
+        let limits = ReadTileLimits {
+            max_files: usize::try_from(claims.max_files)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            target_file_bytes: claims.target_file_bytes,
+        };
+        let ends = crate::read_tile::tiles(&plan.tasks, limits).map(|tile| tile.tasks.end as u64);
+        assert_eq!(
+            check_tiled_coverage(trusted, &pair, ends),
+            if target == bytes {
+                Err(ScanUnitRefusal::MisalignedInterval)
+            } else {
+                Ok(())
+            }
+        );
+    }
 }
 
 #[test]

@@ -23,9 +23,9 @@ impl BoundReadObservation {
 }
 
 impl BoundSnapshotPlan {
-    pub(crate) fn prepare_visible(
+    pub(crate) fn prepare_visible<I: Copy + Into<i64>>(
         self,
-        (field_ids, expected): (&[i64], Option<&super::SchemaRef>),
+        (field_ids, expected): (&[I], Option<&super::SchemaRef>),
         max_batches: usize,
         max_bytes: usize,
         cancellation: &ReadCancellation,
@@ -55,7 +55,10 @@ impl BoundSnapshotPlan {
             Some(Coverage::Filter([])) | None => CoverageStats::None,
             Some(Coverage::Filter(terms)) => {
                 let files_considered = plan.plan().tasks.len();
-                let hint = if terms.iter().all(|term| field_ids.contains(&term.field_id)) {
+                let hint = if terms
+                    .iter()
+                    .all(|term| field_ids.iter().any(|&id| id.into() == term.field_id))
+                {
                     bind(plan.schema(), terms)
                 } else {
                     None
@@ -258,5 +261,24 @@ mod tests {
         assert_eq!(prepare(Some(&[]), &[1]).filter_pruning_stats(), None);
         assert_eq!(prepare(None, &[1]).filter_pruning_stats(), None);
         assert_eq!(prepare(None, &[1]).join_pruning_stats(), None);
+
+        let recorded = [1_i32];
+        for (id, expected) in [(1, true), ((1_i64 << 32) + 1, false)] {
+            let (_dir, observation) = observed();
+            let token = ReadCancellation::default();
+            let plan = observation
+                .plan_for_host(PIN, &token)
+                .unwrap()
+                .prepare_visible(
+                    (&recorded, None),
+                    1,
+                    1,
+                    &token,
+                    ReadPreferences::default(),
+                    Some(Coverage::Filter(&[term(id)])),
+                )
+                .unwrap();
+            assert_eq!(plan.filter_pruning_stats().unwrap().bound, expected);
+        }
     }
 }

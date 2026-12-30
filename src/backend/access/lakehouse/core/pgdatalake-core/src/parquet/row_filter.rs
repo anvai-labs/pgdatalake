@@ -169,14 +169,7 @@ impl Rule {
                     rules.pop()
                 };
             }
-            P::Or(parts) => {
-                // One part that cannot be decided keeps every row.
-                let rules: Vec<_> = parts
-                    .iter()
-                    .map(|part| Self::compile(part, projection))
-                    .collect::<Option<_>>()?;
-                return (!rules.is_empty()).then(|| Self::any(rules));
-            }
+            P::Or(parts) => return Self::any(parts, projection),
             P::IsNull { field } | P::NotNull { field } => {
                 return Some(Self::Null {
                     column: place(field)?,
@@ -205,15 +198,16 @@ impl Rule {
         }))
     }
 
-    /// An OR of `rules`, with the texts one column may equal in one lookup,
-    /// and its integers too where they are many.
-    fn any(rules: Vec<Self>) -> Self {
+    /// Group alternatives as they compile. A long list of equalities can
+    /// become one lookup, so grow the rule vector only as groups are emitted.
+    fn any(predicates: &[ScanPredicate], projection: &[&str]) -> Option<Self> {
         // A few vector comparisons take less time than a search per row.
         const FEW: usize = 8;
-        let mut parts: Vec<Self> = Vec::with_capacity(rules.len());
+        let mut parts: Vec<Self> = Vec::new();
         let mut integers: Vec<(usize, Vec<i64>)> = Vec::new();
-        for rule in rules {
-            match rule {
+        for predicate in predicates {
+            // One undecidable alternative keeps every row.
+            match Self::compile(predicate, projection)? {
                 Self::Compare(Condition {
                     column,
                     op: Op::Eq,
@@ -257,7 +251,8 @@ impl Rule {
                 }));
             }
         }
-        Self::Any(parts)
+        parts.shrink_to_fit();
+        (!parts.is_empty()).then_some(Self::Any(parts))
     }
 
     fn keeps(&self, batch: &RecordBatch, columns: &[usize]) -> Option<BooleanBuffer> {
@@ -751,6 +746,48 @@ mod tests {
             &literals,
             |s| json!(s),
         );
+    }
+
+    #[test]
+    fn grouped_or_keeps_slots_for_groups_instead_of_input_width() {
+        let mut terms = Vec::new();
+        for n in 0..128 {
+            terms.push(leaf(Op::Eq, "a", json!(n)));
+            terms.push(leaf(Op::Eq, "b", json!(format!("text-{n}"))));
+        }
+        let mut predicate = ScanPredicate::Or(terms);
+        let projection = ["a", "b"];
+        let filter = RowFilter::compile(&predicate, &projection);
+        let [Rule::Any(parts)] = filter.rules.as_slice() else {
+            panic!("expected grouped alternatives");
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts.capacity(),
+            parts.len(),
+            "retained {} rule slots",
+            parts.capacity()
+        );
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(Int32Array::from(vec![Some(0), Some(-1), Some(-1), None])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(StringArray::from(vec!["z", "text-127", "z", "z"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mask = filter.keeps(&batch, &[0, 1]).unwrap();
+        assert_eq!(mask.iter().collect::<Vec<_>>(), [true, true, false, true]);
+
+        // A late undecidable alternative must discard both groups.
+        let ScanPredicate::Or(terms) = &mut predicate else {
+            unreachable!();
+        };
+        terms.push(leaf(Op::Eq, "outside", json!(3)));
+        assert!(RowFilter::compile(&predicate, &projection).is_empty());
     }
 
     #[test]

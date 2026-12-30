@@ -60,3 +60,26 @@ fn inspect_only_the_bounded_suffix_and_treat_zero_as_unknown() {
         assert_eq!(tile_from(&sizes, start, limits, |_| unreachable!()), None);
     }
 }
+
+#[test]
+fn a_full_tile_never_inspects_the_next_file() {
+    let sizes = [1, 3, 5, u64::MAX, 9];
+    for (start, target, end) in [(0, 4, 2), (1, 3, 2), (2, 4, 3), (2, 0, 3), (3, u64::MAX, 4)] {
+        let seen = std::cell::Cell::new(0);
+        let tile = tile_from(
+            &sizes,
+            start,
+            ReadTileLimits {
+                target_file_bytes: target,
+                ..Default::default()
+            },
+            |&bytes| {
+                seen.set(seen.get() + 1);
+                Some(bytes)
+            },
+        )
+        .unwrap();
+        assert_eq!(tile.tasks, start..end);
+        assert_eq!(seen.get(), end - start, "start {start}, target {target}");
+    }
+}

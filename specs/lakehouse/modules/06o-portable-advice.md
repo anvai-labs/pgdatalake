@@ -784,6 +784,36 @@ share immutable field maps within one admission. Worker imports
 rebuild their own. No change to 06l evidence, preferences or 08d
 gates.
 
+**2026-12-30 · Projection widths.** [Recorded reads][grant06o]
+borrow field IDs. Direct reads keep full-width validation. No
+change to 06l facts, preferences or 08d gates.
+
+**2026-12-30 · Manifest byte targets.** [F2 checks][grant06o]
+exercise both sides of a one-byte change with the Rust Reader's
+tile iterator. Keep the same 06l evidence, preferences and 08d
+gates.
+
+**2026-12-30 · OR alternatives.** [Row filters][pred06o] group
+alternatives during compilation. Preserve host rechecks, 06l facts,
+preferences and 08d gates.
+
+**2026-12-30 · Repeated columns.** [Visible compaction][grant06o]
+remembers positions across batches. No change to 06l facts,
+preferences or 08d gates.
+
+**2026-12-30 · Inventory counts.** [F2 tests][grant06o] check
+declared counts against streamed entries. Invalid data stops
+before delete iterator construction. No extra 06l fact, preference
+change or 08d qualification.
+
+**2026-12-30 · Buffer ownership.** [Arrow tests][slots06o]
+check slot reuse and independent validity offsets. No change
+to host admission, 06l facts, preferences or 08d gates.
+
+**2026-12-30 · Cancellation.** [Finite work][hold06o] checks
+worker and range release while a text slice survives. Host
+scheduling, 06l evidence, preferences and 08d gates are unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

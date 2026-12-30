@@ -526,7 +526,6 @@ pub(super) fn open_recorded<'a>(
     let witness = catalog.as_ref().map(|replay| replay.witness);
     let plan = observed.plan_recorded(pin, schema_id, witness, attempt.as_ref());
     check()?;
-    let fields: Vec<i64> = input.field_ids.iter().copied().map(i64::from).collect();
     let plan = plan?;
     let recorded = match data_validators {
         Some(validators) => {
@@ -552,7 +551,7 @@ pub(super) fn open_recorded<'a>(
             }),
     };
     let prepared = plan.prepare_visible(
-        (&fields, expected_schema.as_ref()),
+        (&input.field_ids, expected_schema.as_ref()),
         limits.max_outstanding_batches,
         limits.max_retained_bytes,
         &io_token,
