@@ -108,6 +108,13 @@ pub enum AppendOutcome {
 }
 
 impl CatalogClient {
+    /// A session on the catalog at `endpoint` for `warehouse`, authorized by
+    /// `token`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when `token` is a malformed signing
+    /// credential or the catalog's HTTP client cannot be created.
     pub fn new(
         endpoint: &str,
         warehouse: &str,
@@ -117,6 +124,13 @@ impl CatalogClient {
         TableReader::new(endpoint, warehouse, token, s3_client).map(|tables| Self { tables })
     }
 
+    /// A session on the catalog at `endpoint` for `warehouse`, with bearer
+    /// tokens from `tokens`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when the catalog's HTTP client cannot be
+    /// created.
     pub fn with_provider(
         endpoint: &str,
         warehouse: &str,
@@ -130,6 +144,13 @@ impl CatalogClient {
     /// Plan a scan of the table's snapshot that `selector` names. Returns the
     /// plan, the effective storage options (needed later to open task files)
     /// and the schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `StorageError` of the first step that fails: the catalog's
+    /// configuration or table load, the selection of a snapshot by `selector`,
+    /// the read or decoding of the metadata, the manifest list or a manifest,
+    /// or the resolution of the table's current schema.
     pub fn scan_table(
         &self,
         namespace: &[&str],
@@ -147,6 +168,15 @@ impl CatalogClient {
     /// base snapshot, location, partition spec) and the current schema's
     /// field-ids by column name (the manifest metric maps are keyed by
     /// field id, so the write schema must map onto the table's schema).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when the catalog's configuration or the
+    /// table cannot be loaded, when the table has no current schema, or when a
+    /// column of `columns` is absent from that schema or has another type in
+    /// it. Returns `StorageError::UnsupportedTable` when the table is format
+    /// version 3 or partitioned. Returns the storage error unchanged when the
+    /// metadata file cannot be opened, read or decoded.
     pub fn write_table_open(
         &self,
         namespace: &[&str],
@@ -248,6 +278,19 @@ impl CatalogClient {
 
     /// Build one staged append from a verified writer pin and create-only
     /// data files. The worker authorizes the returned bytes separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when `new_files` is empty, when the
+    /// manifest budget is zero or unbounded, when a data file is outside the
+    /// table's data directory, repeated or without rows or bytes, or when the
+    /// catalog cannot load the table with its metadata. Returns
+    /// `StorageError::Conflict` when the table is no longer the one `st` and
+    /// `identity` pin, when the base has no verified `main` head, or when the
+    /// catalog's route changed during preparation. Returns
+    /// `StorageError::Decode` when the base manifest list or a carried manifest
+    /// is outside the bound table. Returns the storage error unchanged when a
+    /// manifest cannot be read within the budget or written.
     pub fn prepare_staged_append(
         &self,
         st: &TableWriteState,
@@ -388,6 +431,12 @@ impl CatalogClient {
     /// as DELETED manifest entries. An overwrite requires the original
     /// delete-free base and checks target file liveness. A ref conflict
     /// returns to PostgreSQL so the caller can restart the transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::commit_append_marked`] does. Without a marker the
+    /// outcomes that name an operation cannot occur; one of them would be a
+    /// `StorageError::Config`.
     pub fn commit_append(
         &self,
         st: &TableWriteState,
@@ -422,6 +471,14 @@ impl CatalogClient {
     /// ancestry that list any requested segment, oldest first, with their
     /// digests and full segment lists, from one table load. The caller
     /// decides by content which of them are ours.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Conflict` when the fresh metadata is not the
+    /// table `st` was opened on, has no resolvable write head, or differs
+    /// between the catalog's copy and the stored copy, and
+    /// `StorageError::Config` when the table cannot be loaded. Returns the
+    /// storage error unchanged when the stored metadata cannot be read.
     pub fn ledger_carriers(
         &self,
         st: &TableWriteState,
@@ -438,6 +495,13 @@ impl CatalogClient {
 
     /// Spec 15 §4.3.1 rule 4: exactly one carrier of the marker in `main`'s
     /// ancestry; returns its snapshot id.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when no snapshot in `main`'s ancestry
+    /// carries the marker's operation, when more than one does, or when the
+    /// carrier's input digest differs. Fails on the table load as
+    /// [`Self::ledger_carriers`] does.
     pub fn verify_marker(
         &self,
         st: &TableWriteState,
@@ -453,6 +517,10 @@ impl CatalogClient {
     /// Module 03, "the published base": the newest of `landed` and `base` by
     /// `main`'s ancestry, from one table load; 0 when one of `landed` is not
     /// in it.
+    ///
+    /// # Errors
+    ///
+    /// Fails on the table load as [`Self::ledger_carriers`] does.
     pub fn newest_snapshot(
         &self,
         st: &TableWriteState,
@@ -468,6 +536,11 @@ impl CatalogClient {
     }
 
     /// An id for the next snapshot if `parent` is the head of `main` now.
+    ///
+    /// # Errors
+    ///
+    /// Fails on the table load as [`Self::ledger_carriers`] does. A head other
+    /// than `parent` is `Ok(None)`.
     pub fn reserve_snapshot(
         &self,
         st: &TableWriteState,
@@ -484,6 +557,10 @@ impl CatalogClient {
 
     /// Spec 15 §4.3.2 (#201): is this table a certified publication target
     /// (a snapshot on `main`'s ancestry stamped by the bound transport)?
+    ///
+    /// # Errors
+    ///
+    /// Fails on the table load as [`Self::ledger_carriers`] does.
     pub fn certified_transport_target(
         &self,
         st: &TableWriteState,
@@ -570,6 +647,18 @@ impl CatalogClient {
     /// included — so an earlier attempt of the same set that landed between
     /// this publisher's rule-1 lookup and this load is found before a second
     /// copy can commit on top of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Conflict` when the table was replaced or moved in
+    /// a way the commit cannot follow, or when the catalog still refuses the
+    /// commit after the retries of `commit`. Returns
+    /// `StorageError::CommitStateUnknown` when the catalog's answer does not
+    /// show whether the commit landed, and `StorageError::CertifiedTarget` when
+    /// a snapshot stamped by the bound transport is on `main`. Returns
+    /// `StorageError::Config` for every other catalog error and for a manifest
+    /// that cannot be read, built or written. Returns the storage error
+    /// unchanged when the table's location cannot be opened.
     pub fn commit_append_marked(
         &self,
         st: &TableWriteState,
@@ -812,6 +901,14 @@ impl CatalogClient {
     /// from the column list (field ids 1..n, all optional columns —
     /// Postgres-side constraints are enforced locally). Returns the
     /// metadata-location the server generated.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Conflict` when the table already exists. Returns
+    /// `StorageError::Config` when the catalog's configuration cannot be
+    /// loaded, when the namespace cannot be created for a reason other than
+    /// existing, or when the catalog refuses the table or answers without a
+    /// decodable result.
     pub fn create_table(
         &self,
         namespace: &[&str],

@@ -52,6 +52,19 @@ fn conflict(message: &str) -> VisibleReadError {
 /// Build one replacement vector for an unpartitioned file. This first profile requires
 /// delete manifests containing only deletion vectors. Other delete encodings need their
 /// own proof of row visibility and file retirement before a mutation can proceed.
+///
+/// # Errors
+///
+/// Returns `VisibleReadError::Unsupported` when `captured` holds no position or
+/// more than 65536, when the table is not Iceberg v3, when the target file is
+/// partitioned, or when the parent snapshot has delete files that are not
+/// deletion vectors. Returns a `StorageError::Conflict` when the table, its
+/// `main` head, its schema or its default partition spec is no longer what
+/// `captured` recorded, when the captured file is absent at the parent, or when
+/// a captured position is out of bounds, repeated or already deleted. Returns
+/// the error of the cancellation check, of the catalog observation and of each
+/// storage read unchanged, and a `StorageError::Decode` for a record count or a
+/// prior deletion vector that does not fit the data file.
 pub fn prepare_file_deletion(
     enrollment: &PublishedTable,
     namespace: &[&str],

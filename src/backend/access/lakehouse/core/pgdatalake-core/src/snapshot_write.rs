@@ -46,6 +46,12 @@ fn checked_manifest_body<'a>(
 /// survivors to EXISTING. Returns the new manifest bytes plus
 /// (`live_entries`, `deleted_entries`) counts. Entries whose content is not
 /// DATA are never rewritten (delete files have no COW semantics).
+///
+/// # Errors
+///
+/// Returns the decoding error when `bytes` is not a manifest this reader
+/// accepts, and `StorageError::Config` when the rewritten entries cannot be
+/// encoded.
 pub fn rewrite_manifest_with_deletes(
     bytes: &[u8],
     deleted_paths: &[String],
@@ -224,6 +230,12 @@ pub struct WrittenSnapshot {
 /// struct for the `AddSnapshot` update. `parent_snapshot_id` is the base we
 /// planned against (doc 07 §2); `sequence` = `base.last_sequence` + 1.
 ///
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `new_files` is empty, when the sequence
+/// number overflows, or when a manifest or the manifest list cannot be encoded.
+/// Returns the storage error unchanged when one of them cannot be written.
 pub fn write_snapshot(
     io: &StorageIo,
     location: &str,

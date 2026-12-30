@@ -387,6 +387,13 @@ pub struct StagedScan {
 }
 
 impl StagedScan {
+    /// A scan of staged rows of `columns` that keeps the `selected` ones and
+    /// retains at most `limit` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `selected` and `columns` differ in length or a
+    /// selected column has a type that staged rows do not carry.
     pub fn new(columns: Vec<Column>, selected: &[bool], limit: usize) -> Result<Self, String> {
         if selected.len() != columns.len() {
             return Err("unexpected staged row width".into());
@@ -413,6 +420,10 @@ impl StagedScan {
     /// Start with no retention credit. Supply a funding callback to
     /// `append_with_credit` for this scan's lifetime. A plain `append`
     /// uses only existing credit.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::new`] does.
     pub fn metered(columns: Vec<Column>, selected: &[bool], limit: usize) -> Result<Self, String> {
         let mut scan = Self::new(columns, selected, limit)?;
         scan.funded = 0;
@@ -445,6 +456,10 @@ impl StagedScan {
     /// Validate the complete segment including skipped fields. Never expose
     /// any results until all appends succeed. On error discard the scan and
     /// any overflow, including batches emitted before a trailing JSON error.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::append_with_credit`] does.
     pub fn append(
         &mut self,
         payload: &[u8],
@@ -458,6 +473,19 @@ impl StagedScan {
     /// boundaries. The callback receives minimum and desired additional
     /// bytes and returns the amount secured until the scan and all its
     /// borrowed buffers are released. Return zero to decline growth.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `payload` is not the JSON of staged rows, when a
+    /// row has more cells than there are columns, when a cell does not parse as
+    /// its column's type or a string holds a NUL, when the row count overflows,
+    /// or when the batch cannot be built. Returns the error of `check` or
+    /// `spill` unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic: the `expect` holds because there is one builder for each
+    /// selected column.
     pub fn append_with_credit(
         &mut self,
         payload: &[u8],

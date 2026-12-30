@@ -196,6 +196,13 @@ fn hex_uuid_bytes(s: &str) -> Option<Vec<u8>> {
 }
 
 impl BatchWriter {
+    /// One builder per column of `columns`, with no rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when a column has a type this writer does
+    /// not emit (a nested type) or a decimal precision and scale that Arrow
+    /// refuses.
     pub fn new(columns: Vec<WriteColumn>) -> Result<Self, StorageError> {
         let builders = columns
             .iter()
@@ -261,6 +268,14 @@ impl BatchWriter {
 
     /// Push one row; column count must match the schema, `CellValue::Null`
     /// for NULLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when `row` does not have one value per
+    /// column, when a value is not of its column's type, when an integer
+    /// overflows `int32`, when a date, time, decimal or UUID text does not
+    /// parse, or when a decimal has more fractional digits than the column's
+    /// scale or exceeds its precision. No builder has changed when this fails.
     pub fn push(&mut self, row: &[CellValue]) -> Result<(), StorageError> {
         if row.len() != self.builders.len() {
             return Err(StorageError::Config(format!(
@@ -480,6 +495,12 @@ impl BatchWriter {
     /// counts and spec-serialized bounds from the finished arrays;
     /// `column_sizes` from the parquet footer (compressed bytes per
     /// column chunk, summed over row groups).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when the batch cannot be built, when a
+    /// column's field ID is not positive or is shared with another column, or
+    /// when the Parquet writer fails.
     pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
         let batch = self.take_batch(&std::collections::BTreeSet::new())?;
         let mut stats = ColumnStats::from_batch(&batch).map_err(StorageError::Config)?;
@@ -516,6 +537,12 @@ impl BatchWriter {
     /// PUT silently overwrites bytes the first snapshot still references
     /// (13-implementation-review blocker #1). The uuid is also the orphan
     /// GC identity (M4).
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::flush_bytes_with_stats`] does, and returns the storage
+    /// error unchanged when the object cannot be created, an object already at
+    /// that key included.
     pub fn write_file(
         &mut self,
         io: &StorageIo,
@@ -567,6 +594,12 @@ impl BatchWriter {
 /// dropped — is still an error: positions past a dropped middle column would
 /// shift silently. Rows arriving from the executor keep the strict
 /// [`parse_row_json`].
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `row` is not a JSON array, when it has
+/// more cells than `columns`, or when a cell does not parse as its column's
+/// type.
 pub fn parse_row_json_padded(
     columns: &[WriteColumn],
     row: &serde_json::Value,
@@ -574,6 +607,13 @@ pub fn parse_row_json_padded(
     parse_cells(columns, crate::staged::stored_cells(row, columns.len())?)
 }
 
+/// Parse one row arriving from the executor against `columns`.
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `row` is not a JSON array, when its
+/// length is not that of `columns`, or when a cell does not parse as its
+/// column's type.
 pub fn parse_row_json(
     columns: &[WriteColumn],
     row: &serde_json::Value,
