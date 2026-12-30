@@ -541,6 +541,16 @@ for index nodes. Measure actual allocator, reference-count, map,
 recovery scratch and concurrent receiver costs before choosing a
 production floor. The totals above exclude the fixed allowance.
 
+The [Linux owner test](21d-payload-tests.md#linux-owner-and-peer-exit)
+uses a different budget. A four-byte hit sends a fifth byte for the
+tier. Removing the tag leaves the reply vector at five bytes of
+capacity. The fixture explicitly reserves those five before lookup.
+At refill, 2,052 bytes for the entry plus five for the client and
+four for the owner's copy fit exactly in 2,061 bytes. This is an
+isolated overlap check. Price framing and spare capacity for each
+transport during sizing. An existing read window can already cover
+that cost, so check available credit before adding another charge.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)

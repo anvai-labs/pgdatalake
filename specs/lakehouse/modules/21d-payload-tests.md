@@ -248,6 +248,50 @@ restart. Repeat with an equal response and a final-byte contradiction.
    the replacement and require all three books to settle. This checks
    selected R2 and R3 schedules with synthetic authority.
 
+### Linux owner and peer exit
+
+Run the host profile on Linux with
+`cargo test --locked -p pgdatalake-core --lib reuse::ranges::instance::instance_tests`.
+The tests launch the same unit-test executable as a child and use
+local Unix sockets. Each parent waits for an observed checkpoint,
+terminates its child and waits for exit before reattachment.
+
+```text
+  owner exits                                  backend exits
+  ---------------------------                  ------------------------
+  epoch 1   owner 2052 + peer 5                parent 4 + child 4
+            save live table image              same request key
+            refuse takeover while alive        replace owner thread
+            kill and reap owner                       |
+                     |                                v
+  epoch 2   peer 5 survives                    8 booked, limit 5, debt 3
+            no RAM or positive checks          reject wrong holder
+            replay -> same ID                  kill and reap child
+            drop copy -> release                      |
+            refill and recheck                        v
+  epoch 3                                      parent 4, debt 0
+                                               1 fits, 2 refused
+```
+
+- [Owner loss](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/owner_loss.rs)
+  exercises parts of R5 and R6. With disk disabled, publish four bytes
+  and record a positive check. Save only the committed table while
+  the child is parked. A stale socket yields no hit. Reuse the exact
+  object identity after recovery and require zero check time and
+  write epoch even after refill. Replay the old release against a
+  different live receipt and verify its charge remains.
+- [Backend exit](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/peer_exit.rs)
+  uses the same execution size and key in two processes. Verify
+  PID and start ticks in the holder list, preserve both across shrink
+  and reconcile at the next attachment. The fixture has no timer.
+  Require the surviving grant's original ID and a final empty ledger.
+
+These checks use the existing socket peer credentials and local
+process observation. Test inputs supply the grants, keys and proof
+timestamps. They cover neither torn shared-memory stores nor a
+PostgreSQL process crash inside a request. Keep interrupted marker
+tests and synthetic PID reuse as separate controls.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
