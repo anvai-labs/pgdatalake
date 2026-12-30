@@ -335,6 +335,16 @@ pub extern "C" fn pg_datalake_core_skip_file_head_set_enabled(enabled: bool) {
     crate::read_parallel::set_skip_file_head(enabled);
 }
 
+/// `lakehouse.metadata_aggregates`: whether a scan that opens keeps what
+/// [`pg_datalake_scan_exact_column`] needs. A scan opened while it is off
+/// proves nothing and holds nothing for it.
+static PROVE_AGGREGATES: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_metadata_aggregates_set_enabled(enabled: bool) {
+    PROVE_AGGREGATES.store(enabled, Ordering::Relaxed);
+}
+
 /// Accept a raw integer at the ABI. Unknown codes select Off when sampled.
 #[no_mangle]
 pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
@@ -382,6 +392,10 @@ pub struct ScanSession {
     /// when the scan opened. `None` for a scan that is not given one: a bound
     /// or managed read, a parallel worker's import.
     table_answer: Option<(crate::reuse::scope::PointerSource, std::time::Duration)>,
+    /// Every schema the table's metadata keeps: a proof looks there for
+    /// renamed columns. `None`, so nothing is proved, for the reads above
+    /// without a table answer and while [`PROVE_AGGREGATES`] is off.
+    retained_schemas: Option<Vec<crate::catalog::metadata::Schema>>,
 }
 
 impl ScanSession {
@@ -469,6 +483,7 @@ impl ScanSession {
             column_stats,
             read,
             table_answer: None,
+            retained_schemas: None,
         }
     }
 
@@ -868,6 +883,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                     .map_err(|e| ReadError::unsupported(format!("snapshot selector: {e}")))?,
             )
         };
+        let mut retained_schemas = None;
         let (read, fallback_used, source) = if let Some(binding) = unsafe { binding.as_ref() } {
             // The planning stats never prove a bound scan.
             let predicate = if guard.is_some() {
@@ -953,6 +969,11 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             )?
             .with_static_data_grant(explicit)
             .with_guarded_row_groups(shared)?;
+            // A copy of the schemas alone: the snapshots of a long history
+            // are freed with the observation.
+            if PROVE_AGGREGATES.load(Ordering::Relaxed) {
+                retained_schemas = Some(observation.metadata().schemas.clone());
+            }
             (read, fallback_used, Some(observation.source()))
         };
         if let Some(guard) = guard {
@@ -960,7 +981,9 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                 unsafe { guard.fallback_used.write(fallback_used) };
             }
         }
-        Ok(ScanSession::from_read_plan(read).answered_by(source))
+        let mut session = ScanSession::from_read_plan(read).answered_by(source);
+        session.retained_schemas = retained_schemas;
+        Ok(session)
     });
     let session = result.unwrap_or_else(|panic| {
         let msg = if let Some(s) = panic.downcast_ref::<&str>() {
@@ -1626,6 +1649,89 @@ pub unsafe extern "C" fn pg_datalake_scan_column_stats_v2(
             }
             _ => false,
         }
+    })
+}
+
+/// What the manifests of a scan prove about one column, without reading a
+/// data file. `lower` and `upper` are its smallest and largest value when
+/// `range_proved` holds and `nonnull` is above zero; with `nonnull` zero a
+/// proved range is empty.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PgDatalakeExactColumn {
+    pub type_code: i32,
+    pub precision: u32,
+    pub scale: u32,
+    pub rows: i64,
+    pub nonnull: i64,
+    pub range_proved: bool,
+    pub lower: i64,
+    pub upper: i64,
+}
+
+impl ScanSession {
+    /// The plan holds every file of the snapshot only when the host sent no
+    /// predicate with the scan; that is the caller's to know.
+    fn exact_column(&self, name: &str) -> Option<PgDatalakeExactColumn> {
+        use crate::stat_bounds::ExactRange;
+        if !self.read.manifest_count_safe() {
+            return None;
+        }
+        let field = self.read.schema().fields.iter().find(|f| f.name == name)?;
+        if !crate::stat_bounds::never_renamed(field, self.retained_schemas.as_ref()?) {
+            return None;
+        }
+        let files = self.read.plan().tasks.iter().map(|t| &t.entry.data_file);
+        let exact = crate::stat_bounds::exact_column(files, field.id, &field.r#type)?;
+        let (type_code, precision, scale) = crate::stat_bounds::stat_type(&field.r#type);
+        let (range_proved, lower, upper) = match exact.range {
+            ExactRange::Unknown => (false, 0, 0),
+            ExactRange::Empty => (true, 0, 0),
+            ExactRange::Between(lower, upper) => (true, lower, upper),
+        };
+        Some(PgDatalakeExactColumn {
+            type_code: type_code as i32,
+            precision,
+            scale,
+            rows: exact.rows,
+            nonnull: exact.nonnull,
+            range_proved,
+            lower,
+            upper,
+        })
+    }
+}
+
+/// Prove the counts and the integer range of column `name` from the manifests
+/// of an unfiltered scan. Returns false and writes nothing when the snapshot
+/// carries deletes, the scan opened while `lakehouse.metadata_aggregates` was
+/// off, a file does not report its counts, the column or its name
+/// belonged together differently in an earlier schema, or there is no such
+/// column.
+///
+/// # Safety
+/// `session` must be NULL or a live handle from `pg_datalake_scan_new`;
+/// `name` must be NULL or a valid C string; `out` must be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_exact_column(
+    session: *mut ScanSession,
+    name: *const c_char,
+    out: *mut PgDatalakeExactColumn,
+) -> bool {
+    contained("scan exact column", false, || {
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return false;
+        };
+        if name.is_null() || out.is_null() {
+            return false;
+        }
+        let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
+            return false;
+        };
+        s.exact_column(name).is_some_and(|exact| {
+            unsafe { *out = exact };
+            true
+        })
     })
 }
 

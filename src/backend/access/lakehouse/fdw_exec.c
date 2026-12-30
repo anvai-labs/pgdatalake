@@ -213,6 +213,14 @@ lakehouse_BeginForeignScan(ForeignScanState *node, int eflags)
 		}
 	}
 
+	/* An aggregate over the plan below, which opens the only session. */
+	if (fscan->scan.scanrelid == 0)
+	{
+		state = lakehouse_create_foreign_scan_state(node);
+		lakehouse_begin_metadata_aggregate(state, fscan->fdw_private);
+		return;
+	}
+
 	/* Explain-only initialization must not resolve a scan or mapping. */
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
@@ -536,6 +544,9 @@ lakehouse_IterateForeignScan(ForeignScanState *node)
 		return slot;
 	}
 
+	if (state->aggregate)
+		return lakehouse_iterate_metadata_aggregate(node);
+
 	tupdesc = node->ss.ss_currentRelation->rd_att;
 	lakehouse_join_filter_pull(&state->join, tupdesc);
 	state->join.probe_started = true;
@@ -610,6 +621,11 @@ lakehouse_ExplainForeignScan(ForeignScanState *node, ExplainState *es)
 
 	if (state == NULL)
 		return;
+	if (state->aggregate)
+	{
+		lakehouse_explain_metadata_aggregate(state, es);
+		return;
+	}
 #ifndef LAKEHOUSE_STOCK_FDW
 	if (es->analyze && state->helpers != NULL)
 		lakehouse_helper_source_explain(state->helpers, es);
@@ -736,6 +752,11 @@ lakehouse_ReScanForeignScan(ForeignScanState *node)
 	if (state->count_exec)
 	{
 		state->count_done = false;
+		return;
+	}
+	if (state->aggregate)
+	{
+		lakehouse_rescan_metadata_aggregate(state);
 		return;
 	}
 

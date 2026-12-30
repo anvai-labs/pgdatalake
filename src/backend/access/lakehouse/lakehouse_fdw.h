@@ -75,6 +75,8 @@ typedef struct LakehouseJoinBuild LakehouseJoinBuild;
 
 typedef struct LakehouseJoinCounts LakehouseJoinCounts;
 
+typedef struct LakehouseMetadataAggregate LakehouseMetadataAggregate;
+
 typedef struct LakehouseExecState
 {
 	MemoryContextCallback cleanup;
@@ -142,6 +144,9 @@ typedef struct LakehouseExecState
 	char	   *count_selector; /* descriptor from the plan (no count) */
 	Oid			count_ftid;
 	Oid			count_user;		/* whose mapping it reads by, from Begin */
+
+	/* min, max and count(column) over the plan below (fdw_aggregate.c) */
+	LakehouseMetadataAggregate *aggregate;
 } LakehouseExecState;
 
 /* False when the scan has nothing to report: a count, or no open session. */
@@ -219,6 +224,15 @@ extern ForeignScan *lakehouse_GetForeignPlan(PlannerInfo *root,
 											 List *tlist,
 											 List *scan_clauses,
 											 Plan *outer_plan);
+
+/* fdw_aggregate.c */
+extern bool lakehouse_metadata_aggregates;
+extern void lakehouse_add_metadata_aggregate_path(PlannerInfo *root, RelOptInfo *input_rel,
+												  RelOptInfo *output_rel);
+extern void lakehouse_begin_metadata_aggregate(LakehouseExecState *state, List *private);
+extern TupleTableSlot *lakehouse_iterate_metadata_aggregate(ForeignScanState *node);
+extern void lakehouse_rescan_metadata_aggregate(LakehouseExecState *state);
+extern void lakehouse_explain_metadata_aggregate(LakehouseExecState *state, ExplainState *es);
 
 /* fdw_analyze.c */
 extern bool lakehouse_AnalyzeForeignTable(Relation rel,

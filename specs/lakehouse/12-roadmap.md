@@ -239,7 +239,7 @@ flowchart LR
 | M5 · Deletion-vector reads | R1, landed. Bloom-filtered reads come after R2. |
 | M5 · `count` from metadata | R1, landed. |
 | M5 · Metadata cache tuning | After R2. Pull requests open on 2026-12-22 land under their own gates. |
-| M5 · `min` and `max` from statistics | After R2 |
+| M5 · `min` and `max` from statistics | R1, off by default. *(2026-12-30: the owner moved the opt-in path from "After R2" that day. It gates no train. The default stays off until [a receipt against other writers](modules/06r-scan-predicates.md#aggregates-from-file-statistics).)* |
 | M5 · Variant, `map` and `struct` types | Frozen |
 | M5 · Logical decoding from the commit journal | Frozen |
 | M5 · `lakehouse.migrate_table` | R3 |
@@ -714,7 +714,7 @@ target remains unconfirmed.
 | Item | State | Record |
 |---|---|---|
 | Deletion vectors as a managed write mode, bloom-filtered deletion-vector reads | Partial | Deletion-vector reads are qualified across evolved specs (#251), and v3 cut pruning at SF1 and SF10 (#259). One managed v3 `DELETE` is captured locally behind a superuser setting (#140); see M2. No record of deletion vectors as the managed write mode was found. |
-| `metadata_only` plans (`count`, `min`, `max` from Parquet statistics), metadata cache tuning | Partial | A managed `count(*)` agrees with a scan of the table (#179) and costs nothing on the extension's schema (#197); the FDW's trivial `count(*)` keeps its path (#182). Table-wide manifest bounds (#234) feed the dynamic statistics (#238). Reader request reuse is [spec 23](23-reader-reuse.md) (#173 onward). `min` and `max` plans from statistics: no record found. |
+| `metadata_only` plans (`count`, `min`, `max` from Parquet statistics), metadata cache tuning | Partial | A managed `count(*)` agrees with a scan of the table (#179) and costs nothing on the extension's schema (#197); the FDW's trivial `count(*)` keeps its path (#182). Table-wide manifest bounds (#234) feed the dynamic statistics (#238). Reader request reuse is [spec 23](23-reader-reuse.md) (#173 onward). `min` and `max` plans from statistics: *(2026-12-30)* an opt-in foreign path for integers, with `count(column)`, off by default ([06r](modules/06r-scan-predicates.md#aggregates-from-file-statistics)). |
 | Variant type, `lakehouse.map` and `struct` domain types | Open | No record found. |
 | Logical decoding from the commit journal; `lakehouse.migrate_table` GA | Open | No record found. `lakehouse.migrate_table` is not defined by the extension script. |
 | Upstream extraction of the core-allowlist patches | Open | [RULES §3](RULES.md#3-core-allowlist-files-outside-the-lakehouse-directories) lists the changed PostgreSQL files, and `scripts/check_core_allowlist.py` keeps that list equal to the tree. |

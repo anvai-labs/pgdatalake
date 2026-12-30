@@ -126,6 +126,7 @@ A busy pool or a serial plan can still launch none.
 | `read_coalescing`, `parallel_small_ranges`, `range_prefetch_concurrency` | Merge adjacent reads, overlap bounded small reads, or limit in-flight range windows per continued file. These operate at different stages. Width one serializes prefetch. Missing interrupt support suppresses speculative work. |
 | `parquet_range_gap_bytes`, `parquet_whole_group_threshold_bps` | For eligible continued groups, bridge small gaps or fetch a whole compressed span when required coverage strictly exceeds the threshold. 8,000 means over 80%. 10,000 disables whole-group expansion. Zero gap still permits adjacency. |
 | `decode_batch_rows` | Target Arrow decode rows in a new scan. Wider projections and more open files increase memory per batch. Compare peak grants and time to first row. |
+| `metadata_aggregates` | Default off. On, `min` and `max` of integers and `count(column)` of a whole foreign table read no data file where [every file proves the answer](06r-scan-predicates.md#aggregates-from-file-statistics). Turn it on only if every writer of the table records its smallest and largest integers as the bounds. A wider bound gives a wrong answer without a sign. Turning it off applies to cached plans at once. |
 | `rowgroup_pruning`, `join_key_pruning` | Keep both on for eligible hash-probe pruning from completed build keys. The first also gates static pruning and some managed projections. Disable the second alone to isolate runtime pruning. SQL quals still apply. |
 
 ## Memory
@@ -388,6 +389,7 @@ when admission is on.
 | `skip_file_head`, `range_validation_prefix`, `transport_pool` | These choose where to get lengths, how many bytes a probe requests and whether to reuse connections. A zero validation TTL requests fresh probes. It selects none of these policies. |
 | `validation_age_shadow`, `reader_shadow`, `read_profile` | A study, a plan or batch diagnostic, and timing each add separate work. Zero sampling or a zero TTL cannot select these observers. |
 | `join_count_capture`, `join_count_session` | Collecting during reads and retaining after commit are independent decisions. The mode chooses how to use evidence. Capture without retention and explicit refresh with retention are both valid. |
+| `metadata_aggregates` | The proof is complete or absent. No amount stands for a bound that may be wider than its values. |
 | `rowgroup_pruning`, `join_key_pruning` | Static and hash-build pruning use different evidence. A zero byte gap or zero worker request changes neither proof. |
 | `agg_pullup`, `cte_pivot`, `cte_predicate_pushdown`, `cte_stats_hook`, `group_estimates`, `nestloop_guard` | Distinct plan transformations and estimates. Zero memo capacity or zero sampling changes available statistics work, without disabling those planner decisions. |
 | `managed_rls_read_hints` | This opt-in accepts observable access patterns. A byte threshold cannot authorize that disclosure. |

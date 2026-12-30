@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-30 UTC)* The 76 settings visible on a Linux fork that preloads the library
+*(2026-12-30 UTC)* The 77 settings visible on a Linux fork that preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -97,6 +97,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `memory_budget` | off | on, off | postmaster | Enable the tracked lakehouse memory budget. |
 | `memory_execution_reserve` | 0.25 | 0 to 0.9 | sighup | Share of lakehouse.memory_total_kb that retention may never take. |
 | `memory_total_kb` | 0 kB | 0 to 2147483647 kB | sighup | Cap for tracked memory. With admission enabled zero refuses new positive grants. |
+| `metadata_aggregates` | off | on, off | user | Answer min and max of integers and count(column) over a whole foreign table from its file statistics, where every file proves them. |
 | `metadata_validation_ttl_sec` | 300 s | 0 to 600 s | user | Maximum age of an eligible stored metadata check. |
 | `nestloop_guard` | on | on, off | user | Avoid unmaterialized Nested Loop rescans over remote lakehouse inner inputs when safer join strategies exist. |
 | `parallel_small_ranges` | off | on, off | user | Overlap bounded small Parquet ranges requested for one batch. |
