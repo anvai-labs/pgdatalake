@@ -117,6 +117,7 @@ jobs:
               - 'scripts/lakehouse_fixture_images.py'
               - 'scripts/test_lakehouse_fixture_images.py'
               - 'scripts/test_lakehouse_ci.py'
+              - 'scripts/ci_rust_examples.py'
               - '.github/workflows/postgres-drift.yml'
               - '.github/workflows/docs-sentinel.yml'
               - '.github/postgres-base'
@@ -213,6 +214,39 @@ jobs:
         # "unmaintained" transitive notices (chrono, humantime) stay
         # warnings until upstream offers fixed deps
         run: cargo audit
+
+  # Optional head start. Consumers build PostgreSQL and the core in parallel
+  # and try one same-run download only when ready to use the examples.
+  fixture-examples:
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUST_PIN" --profile default -c clippy,rustfmt
+      - name: Build fixture examples from the verified workspace
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tool=scripts/reader_conformance.py
+          pin=$(python3 "$tool" build "$RUNNER_TEMP/candidate")
+          python3 "$tool" unpack "$RUNNER_TEMP/candidate" workspace "$RUNNER_TEMP/io" --sha256 "$pin"
+          python3 scripts/ci_rust_examples.py produce
+      - name: Share fixture examples for this attempt
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixture-examples-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/example-bundle
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+      - name: Report unavailable examples
+        if: failure()
+        run: echo "::warning::Fixture example producer failed. Integration jobs build examples locally on a miss."
 
   aws-storage-contract:
     needs: changes
@@ -345,6 +379,20 @@ jobs:
           python3 src/test/lakehouse/fixtures/fdw-discard-retry-check.py \
             --bindir "$pg_bin" --build build/src/backend/access/lakehouse
 
+      - name: Download fixture examples if ready
+        id: examples
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: fixture-examples-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/example-bundle
+
+      - name: Validate or build fork fixture examples
+        env:
+          DOWNLOAD: ${{ steps.examples.outcome }}
+        run: python3 scripts/ci_rust_examples.py fork
+
       - name: Fork fixtures with Trino
         id: fixtures
         env:
@@ -366,12 +414,7 @@ jobs:
           # publication fixtures keep controlling its lifecycle.
           pg_ctl -D "$PGHOST/data" -l "$PGHOST/server.log" -o "-k $PGHOST -p $PGPORT -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off -c lakehouse.scan_helper_server_limit=2" -w start
           trap 'pg_ctl -D "$PGHOST/data" -m fast -w stop' EXIT
-          rust_target="$PWD/build/src/backend/access/lakehouse/rust-target"
-          (
-            cd src/backend/access/lakehouse/core
-            cargo build --locked --release --target-dir "$rust_target" \
-              --example bound_publication_fixture --example published_reader_fixture --example managed_deletion_vector_fixture
-          )
+          examples="$RUNNER_TEMP/examples"
           source src/test/lakehouse/fixtures/ci-suites.sh
           case "$FORK_LANE" in
             publication)
@@ -462,14 +505,14 @@ jobs:
                 pg_ctl -D "$SCOPED_PGHOST/data" -m fast -w stop
                 export PGHOST="$RUNNER_TEMP/cow-smoke" PGPORT=52592
                 python3 src/test/lakehouse/fixtures/bound-publication-restart.py \
-                  --restart-fixture "$PGHOST/data" --worker "$rust_target/release/examples/bound_publication_fixture" \
+                  --restart-fixture "$PGHOST/data" --worker "$examples/bound_publication_fixture" \
                   --capture-adapter "$PWD/src/test/lakehouse/fixtures/managed-capture-binding-adapter.sql" \
                   --admitted-transport --native-lookup
                 python3 src/test/lakehouse/fixtures/publication-discovery-check.py
                 python3 src/test/lakehouse/fixtures/managed-cut-sql-check.py \
-                  --worker "$rust_target/release/examples/bound_publication_fixture"
+                  --worker "$examples/bound_publication_fixture"
                 python3 src/test/lakehouse/fixtures/managed-cut-sql-check.py --protected \
-                  --worker "$rust_target/release/examples/bound_publication_fixture"
+                  --worker "$examples/bound_publication_fixture"
                 python3 src/test/lakehouse/fixtures/publish-table-check.py
                 python3 src/test/lakehouse/fixtures/cte-barrier-check.py
                 AGG_PULLUP_OTHER_FDW=required AGG_PULLUP_MANAGED=required python3 src/test/lakehouse/fixtures/agg-pullup-check.py
@@ -499,8 +542,8 @@ jobs:
             reader)
               reader_checks() {
                 python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py --trino --managed-anchor \
-                  --rust-reader "$rust_target/release/examples/published_reader_fixture" \
-                  --dv-writer "$rust_target/release/examples/managed_deletion_vector_fixture"
+                  --rust-reader "$examples/published_reader_fixture" \
+                  --dv-writer "$examples/managed_deletion_vector_fixture"
                 python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py
                 python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py \
                   --local-delete --restart-fixture "$PGHOST/data"
@@ -611,7 +654,7 @@ jobs:
                 python3 src/test/lakehouse/fixtures/native-managed-prepare-check.py
                 python3 src/test/lakehouse/fixtures/native-managed-dispatch-check.py --restart-fixture "$PGHOST/data"
                 python3 src/test/lakehouse/fixtures/managed-cut-check.py \
-                  --worker "$rust_target/release/examples/bound_publication_fixture" --expect-runtime-red --native-lookup
+                  --worker "$examples/bound_publication_fixture" --expect-runtime-red --native-lookup
                 # every table the extension's scripts create is heap, whatever the
                 # session's default access method: the install at the base version
                 # as installed, every later upgrade script run under
@@ -687,15 +730,22 @@ jobs:
           make -j4 -C "$stock" PG_CONFIG="$prefix/bin/pg_config" CARGO_TARGET_DIR="$PWD/build/src/backend/access/lakehouse/rust-target"
           make -C "$stock" PG_CONFIG="$prefix/bin/pg_config" check-shared-sources install
 
-      - name: Build stock test helpers and start Trino
+      - name: Download fixture examples if ready
+        id: examples
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: fixture-examples-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/example-bundle
+
+      - name: Validate or build stock fixture examples
+        env:
+          DOWNLOAD: ${{ steps.examples.outcome }}
+        run: python3 scripts/ci_rust_examples.py stock
+
+      - name: Start Trino
         run: |
-          rust_target="$PWD/build/src/backend/access/lakehouse/rust-target"
-          (
-            cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core"
-            cargo build --locked --release --target-dir "$rust_target" \
-              --example published_reader_fixture --example managed_deletion_vector_fixture \
-              --example catalog_run_fixture --example local_run_arrow_fixture
-          )
           docker compose -f src/test/lakehouse/docker-compose.yml -p pgdatalake \
             up --no-deps --wait --wait-timeout 240 trino
 
@@ -756,7 +806,7 @@ jobs:
               --module "$(pg_config --pkglibdir)/anvai_lake_fdw.so"
             python3 src/test/lakehouse/fixtures/grouped-membership-check.py --bindir "$RUNNER_TEMP/stock-pg19/bin" \
               --module "$(pg_config --pkglibdir)/anvai_lake_fdw.so"
-            examples="$PWD/build/src/backend/access/lakehouse/rust-target/release/examples"
+            examples="$RUNNER_TEMP/examples"
             python3 "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/local-run-arrow-check.py" "$examples/liblocal_run_arrow_fixture.so"
             python3 src/test/lakehouse/fixtures/catalog-run-replay-check.py "$examples/catalog_run_fixture"
             python3 src/test/lakehouse/fixtures/embedded-reader-fdw-check.py --trino \

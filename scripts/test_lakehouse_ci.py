@@ -26,7 +26,152 @@ def run(step, **env):
     )
 
 
+class FixtureExamples(unittest.TestCase):
+    """Run the producer, transfer and fallback with a recording compiler."""
+
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.temp = Path(work.name)
+        self.core = self.temp / "io/src/backend/access/lakehouse/core"
+        self.core.mkdir(parents=True)
+        (self.core / "Cargo.lock").write_text("locked")
+        (self.core / ".cargo").mkdir()
+        (self.core / ".cargo/config.toml").write_text("flags")
+        (self.temp / "candidate").mkdir()
+        (self.temp / "candidate/manifest.json").write_text("verified candidate")
+        for name in ("rustc", "gcc", "cargo"):
+            tool = self.temp / name
+            tool.write_text(r"""#!/bin/bash
+set -eu
+if [[ "$1" != build ]]; then echo "${VERSION:-1}"; exit; fi
+echo "$@" >> "$RUNNER_TEMP/builds"
+if [[ -n "${FAIL:-}" ]]; then exit 23; fi
+out="$5/release/examples"
+mkdir -p "$out"
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == --example ]]; then
+        name="$2"
+        if [[ "$name" == local_run_arrow_fixture ]]; then name=lib$name.so; fi
+        echo "$name" > "$out/$name"
+    fi
+    shift
+done
+""")
+            tool.chmod(0o700)
+        self.upload = self.temp / "example-bundle"
+        self.used = self.temp / "examples"
+        self.produce = self.invoke("produce")
+        self.assertEqual(self.produce.returncode, 0, self.produce.stderr)
+        self.builds = self.temp / "builds"
+        self.assertIn("build --locked --release", self.builds.read_text())
+        self.assertEqual(self.builds.read_text().count("--example "), 5)
+
+    def invoke(self, mode, **overrides):
+        env = dict(RUNNER_TEMP=str(self.temp), GITHUB_SHA="a" * 40, GITHUB_RUN_ID="42",
+                   GITHUB_RUN_ATTEMPT="2", GITHUB_REPOSITORY="example/repo",
+                   CC=str(self.temp / "gcc"), PATH=f"{self.temp}:{os.environ['PATH']}",
+                   DOWNLOAD="success", HOME=str(self.temp))
+        return subprocess.run(["python3", "-B", ROOT / "scripts/ci_rust_examples.py", mode],
+                              cwd=self.temp / "io", capture_output=True, text=True,
+                              env={**env, **overrides})
+
+    def test_reuse(self):
+        names = {"bound_publication_fixture", "published_reader_fixture", "managed_deletion_vector_fixture",
+                 "catalog_run_fixture", "liblocal_run_arrow_fixture.so"}
+        for name in names:
+            (self.upload / name).chmod(0o644)  # Actions downloads drop executable bits.
+        for mode in ("stock", "fork"):
+            result = self.invoke(mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("reused", result.stdout)
+            self.assertEqual(len(self.builds.read_text().splitlines()), 1)
+            selected = names - ({"bound_publication_fixture"} if mode == "stock" else
+                                {"catalog_run_fixture", "liblocal_run_arrow_fixture.so"})
+            self.assertEqual({file.name for file in self.used.iterdir()}, selected)
+            for name in selected:
+                self.assertTrue(os.access(self.used / name, os.X_OK))
+                self.assertEqual((self.used / name).read_text().strip(), name)
+            self.used.rename(self.temp / mode)
+
+    def test_fork_fallback(self):
+        result = self.invoke("fork", DOWNLOAD="failure")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("building locally", result.stdout)
+        self.assertEqual({file.name for file in self.used.iterdir()}, {
+            "published_reader_fixture", "managed_deletion_vector_fixture", "bound_publication_fixture"})
+        self.assertEqual(self.builds.read_text().splitlines()[-1].count("--example "), 3)
+        self.assertNotEqual(self.invoke("fork").returncode, 0)  # Never overlay an existing directory.
+
+    def test_miss(self):
+        for variable in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_REPOSITORY",
+                         "VERSION", "RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_PROFILE_RELEASE_LTO",
+                         "DOWNLOAD"):
+            with self.subTest(variable=variable):
+                self.check_fallback(**{variable: "different"})
+        for path in (self.core / "Cargo.lock", self.core / ".cargo/config.toml",
+                     self.temp / "candidate/manifest.json", self.upload / "published_reader_fixture",
+                     self.upload / "manifest.json"):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(b"modified")
+                self.check_fallback()
+                path.write_bytes(original)
+        extra = self.upload / "extra"
+        extra.touch()
+        self.check_fallback()
+        extra.unlink()
+        file = self.upload / "published_reader_fixture"
+        file.rename(self.temp / "saved")
+        self.check_fallback()
+        file.symlink_to(self.temp / "saved")
+        self.check_fallback()
+        self.assertNotEqual(self.invoke("stock", FAIL="1").returncode, 0)
+        self.assertFalse(self.used.exists())
+
+    def check_fallback(self, **env):
+        self.builds.write_text("")
+        result = self.invoke("stock", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("building locally", result.stdout)
+        self.assertEqual(self.builds.read_text().count("--example "), 4)
+        self.assertNotIn("bound_publication_fixture", self.builds.read_text())
+        for path in self.used.iterdir():
+            self.assertEqual(path.read_text().strip(), path.name)
+            path.unlink()
+        self.used.rmdir()
+
+
 class Qualification(unittest.TestCase):
+    def test_parallel_fixture_examples(self):
+        producer = JOBS["fixture-examples"]
+        self.assertEqual(producer["needs"], "changes")
+        self.assertEqual(producer["if"], JOBS["fork-tests"]["if"])
+        self.assertEqual(producer["permissions"], {"contents": "read"})
+        self.assertTrue(producer["continue-on-error"])
+        build, = (s for s in producer["steps"] if "ci_rust_examples.py produce" in s.get("run", ""))
+        self.assertIn('workspace "$RUNNER_TEMP/io" --sha256 "$pin"', build["run"])
+        self.assertTrue(any(s.get("if") == "failure()" for s in producer["steps"]))
+        upload, = (s for s in producer["steps"] if s.get("uses") == "actions/upload-artifact@v4")
+        self.assertIn("${{ github.run_attempt }}", upload["with"]["name"])
+        self.assertEqual(upload["with"]["retention-days"], 1)
+        for job, built, command in (("fork-tests", "ninja -C build", "fork"),
+                                    ("stock-tests", "check-shared-sources install", "stock")):
+            steps = JOBS[job]["steps"]
+            download, = (s for s in steps if s.get("uses") == "actions/download-artifact@v4")
+            self.assertEqual(set(download["with"]), {"name", "path"})
+            self.assertEqual(download["with"], {"name": upload["with"]["name"],
+                                                "path": upload["with"]["path"]})
+            self.assertTrue(download["continue-on-error"])
+            self.assertEqual(download["timeout-minutes"], 1)
+            restore, = (s for s in steps if "ci_rust_examples.py " + command in s.get("run", ""))
+            self.assertFalse(restore.get("continue-on-error"))
+            self.assertEqual(restore["env"]["DOWNLOAD"], "${{ steps.examples.outcome }}")
+            self.assertEqual(download["id"], "examples")
+            build, = (s for s in steps if built in s.get("run", ""))
+            self.assertLess(steps.index(build), steps.index(download))
+            self.assertLess(steps.index(download), steps.index(restore))
+
     def test_macos_core(self):
         job = JOBS["macos-core"]
         self.assertEqual(job["needs"], "changes")
@@ -78,6 +223,7 @@ class Qualification(unittest.TestCase):
         self.assertIn(".github/actions/aws-emulator-setup/**", filters["workflow"])
         self.assertIn("scripts/lakehouse_fixture_images.py", filters["workflow"])
         self.assertIn("scripts/test_lakehouse_ci.py", filters["workflow"])
+        self.assertIn("scripts/ci_rust_examples.py", filters["workflow"])
         self.assertIn("scripts/check_core_symbol_bindings.py", filters["native"])
         self.assertIn("scripts/qualification/stock_reference.py", filters["native"])
         self.assertIn("scripts/qualification/test_stock_reference.py", filters["native"])
@@ -108,7 +254,8 @@ class Qualification(unittest.TestCase):
             commands = "\n".join(s.get("run", "") for s in steps)
             self.assertIn("up --no-deps --wait --wait-timeout 240 trino", commands)
             for helper in ("published_reader_fixture", "managed_deletion_vector_fixture"):
-                self.assertIn("--example " + helper, commands)
+                self.assertIn("$examples/" + helper, commands)
+            self.assertIn('examples="$RUNNER_TEMP/examples"', commands)
 
     def test_fixture_pulls_use_read_only_ghcr_access_before_build_setup(self):
         for name in ("fork-tests", "stock-tests", "stock-pg18-tests", "stock-pg17-tests"):
