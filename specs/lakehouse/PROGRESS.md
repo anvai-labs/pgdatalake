@@ -11,7 +11,10 @@ independent and linked retention. Owner and adapter gates remain open.
 The [capacity audit](modules/21e-cache-sizing.md) traces duplicate
 metadata and resize constraints. Five offline cases check headroom
 and proposed demand shares. The [file opener design](modules/21c-range-payloads.md#decide-access-at-open-reuse-the-pin-on-reads)
-separates SQL and object checks from range lookup. Existing per-mapping cold starts, owner
+separates SQL and object checks from range lookup. The
+[consumer matrix](modules/21c-range-payloads.md#one-implementation-in-anvai-lake-io)
+distinguishes shared Reader changes from adoption by each host.
+Existing per-mapping cold starts, owner
 routing, accounting and release criteria continue to apply.
 
 ## PostgreSQL membership observation

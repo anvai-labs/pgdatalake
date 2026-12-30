@@ -19,7 +19,9 @@
 **2026-12-30 · Design restart.** [Decision](21c-range-payloads.md) ·
 [Acceptance cases](21d-payload-tests.md) ·
 [Ownership and sizing audit](21e-cache-sizing.md) ·
-[Opener controls](21d-payload-tests.md#opener-and-request-counts). Update the evidence and open
+[Opener controls](21d-payload-tests.md#opener-and-request-counts) ·
+[Shared implementation and adoption](21c-range-payloads.md#one-implementation-in-anvai-lake-io).
+Update the evidence and open
 gates in each slice. A cache match supplies no additional scan fact.
 Keep the existing 06l input and preferences wire, uncertainty, 08d gates
 and host ownership of policy, joins, visibility, costing and scheduling.
@@ -34,6 +36,8 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | Disk | C4, R7–R8 | Qualify scoped spill first, then any new durable format and crash recovery separately | Deferred |
 | Transfer | C0, A1–A9, H5 | Separate serving design, authenticated witness, provider and policy review. Repeat applicable resource, recovery and adapter gates | Deferred |
 
+C2 owns the common Reader implementation. C3 qualifies FDW, managed
+reads, both cursor lifetimes and protected-path exclusions separately.
 No helper admission, distribution or consumer change. Keep Python and
 ProximaDB behind separate restarts and pins.
 

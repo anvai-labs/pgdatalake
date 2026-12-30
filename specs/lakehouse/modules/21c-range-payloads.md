@@ -295,6 +295,81 @@ generations, with expiry, revocation and enforcement evidence. No such
 grant is assumed here.
 
 
+## One implementation in Anvai Lake I/O
+
+**2026-12-30 · Proposed placement and adoption gates.** Keep the
+[shared Reader boundary](06e-lake-io-transition.md) in the current
+Rust tree. Share the implementation across hosts. Each deployment
+provisions its own owner and isolation domains. Installing the same
+library confers no right to share resident memory across deployments.
+
+```text
+  PostgreSQL                  embedded Rust / Python        ProximaDB
+  FDW / managed               recorded read or direct        operator
+  cursor / RLS                host grant and lifetime        host grant
+        |                              |                         |
+        +---------- admitted tasks, limits, cancellation --------+
+                                       |
+                          Anvai Lake I/O Reader
+                 file binding -> version and access checks
+                             /                    \
+                 direct / bypass           eligible ranges
+                           |               /              \
+                           |       process handle       PG transport
+                           |               \              /
+                           |               ReaderCache per owner
+                           |                      |
+                           +--- verified bytes ---+
+                                       |
+                                 Parquet decode
+                                       |
+                             typed Arrow batches
+                                       |
+                       host visibility and execution
+```
+
+**Implementation order.** First test in Rust without PostgreSQL. Put
+generation checks and interval planning in [ranges](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges.rs).
+Put candidate matching, quota checks, atomic install, pins, victim
+selection and final release in the common [owner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs)
+used by both process handles and the instance service. Use the common
+[metadata validator](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/validate.rs)
+and [block cache](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/cache.rs)
+for the separate local-body proposal. Test the [21e](21e-cache-sizing.md)
+charge and target calculations as pure Rust with host-supplied bounds
+and demand. Share the byte and slot accounting contract. The host
+implements grant, release, scheduling, pressure and recovery with its
+own authority. Require an equivalent capacity bound before an embedded
+owner can participate. The offline fixture stays an independent test
+model, outside the runtime dependency graph.
+
+Keep [PostgreSQL IPC](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs),
+DSM, peer generation and configuration in the PostgreSQL integration.
+Keep the Rust owner handle in process for embedded deployments. Pass a
+trusted binding at open and a cancellation and lifetime guard through
+delivery. Avoid wrapper-specific caches, repeated policy calls from
+decoders and per-row adapter callbacks. No automatic switch to a new
+sharing policy when upgrading a library.
+
+| Path and existing seam | What can inherit common work | Separate proof before adoption |
+|---|---|---|
+| [FDW](../../../src/backend/access/lakehouse/fdw_exec.c) | Eligible static published reads through the task opener | Compare fork and stock builds with identical rows, errors and requests. Exercise check-as roles, workers, prepared plans and a changed mapping |
+| [Managed](../../../src/backend/access/lakehouse/tableam.c) | Same eligible published extents as FDW at a matching identity and cut | Keep host snapshot, staged rows, tombstones and private state out of shared storage. Compare staged-only, mixed and published scans with an independent row oracle |
+| [Cursors](../23-reader-reuse.md) on both paths | Reuse the bound reader for the admitted scan | Preserve FDW declaration and managed first-fetch snapshot boundaries. Pause across an external commit, reload, eviction and owner loss. Test close, cancellation, rescan and complete credit release |
+| [Protected managed reads](03c-managed-rls.md) | Common I/O and decoding only where already permitted | Keep cross-grant links off. Keep mandatory opens and PostgreSQL policy evaluation. Compare a protected heap including hidden columns, zero visible rows and policy change. Preserve unsupported-path refusals |
+| [Recorded Rust reads](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs) | `RunReadOptions::with_reader_cache` supplies a process handle for an eligible domain. Retain required validator checks even without retention | Reauthorize each open and batch as required. Test thread clones, absent identity, revoked grants, cancellation, EOF and held batches. Direct whole files retain the independent contract above |
+| [Python](../../../src/backend/access/lakehouse/core/pgdatalake-python/src/lib.rs) | The Glue binding can pass that Rust cache through its options | Require a separate consumer restart and pinned installed wheel. Verify callback failures, Arrow ownership, revocation and release after the last retained batch. No PostgreSQL socket |
+| [ProximaDB](21a-instance-ranges.md) | An independently pinned operator can pass a Rust handle to its admitted scan threads | Require a separate consumer restart and pin. Verify native catalog identity, worker grants, cancellation, EOF and retained buffers against the same vectors. No deployment inferred from an API |
+
+For each eligible route replay the same [21d](21d-payload-tests.md)
+traces with disabled, partitioned and candidate retention. Compare
+independent visible row bags, request intervals, grants, final bytes
+and slots, and error order. For excluded routes require unchanged
+results and **zero** new links. Record the actual source, binary, host
+and profile per [06a](06a-release-contract.md) and [06o](06o-portable-advice.md#shared-range-payloads).
+No consumer uses the proposed linking or automatic sizing today.
+
+
 ## Open and delivery
 
 ```text
