@@ -1,0 +1,89 @@
+# 21d · Acceptance tests for shared immutable ranges
+
+**2026-12-30 · Proposed tests.** All [21c](21c-range-payloads.md) qualification gates remain open. Existing
+[instance controls](fixtures/instance-cache/README.md) and
+[admission controls](fixtures/memory-budget/README.md) exercise the baseline.
+They do not qualify a new sharing domain.
+
+## How to compare
+
+Start with a deterministic model outside the serving path. Use synthetic
+objects, independently scripted provider replies, a manual clock and
+barriers around reserve, compare, install, delivery and release. Drive a
+separate oracle with the same events. It keeps a byte array per approved
+object version, an interval set per scope, a list of live holders and a
+book of individual receipts. Recompute coverage, distinct retained bodies
+and outstanding credit from this list after **each** event. Never use
+the implementation's equality key or refcount as the oracle.
+
+Run with reuse disabled, ordinary partitioned reuse and proposed RAM
+retention. Hold the pin, grants, resources, file layout, demand and cold
+state fixed. Check identical authorized results including duplicates,
+deletes, nulls, error order, cancellation and cleanup. Compare service
+decisions under the same freshness rules. Test deliberate differences
+such as positive validation age separately. Check the requested provider
+intervals as well as the delivered bytes. Keep traces test-only.
+
+## Authority and equality
+
+| ID | Change one input at a time | Required observation |
+|---|---|---|
+| A1 | Cold fill, fresh workers with leader participation off, second connection, eligible managed and FDW aliases, session bypass and return | Verify workers actually ran. With enough room the same scoped warm reads deliver the covered bytes from the owner after their own checks. Bypass leaves the owner usable. |
+| A2 | Two concurrent mappings, then drop and recreate one with the same spelling. Repeat with pooled role change, matching credentials under separate grants and an invented agent label | Each new scope pays its full first transfer under RAM retention. No shared request, positive check or lease across grants. Repeat opens use only their own history. A label grants nothing. |
+| A3 | Change database, effective role, view check-as role, server, mapping, grant generation, credential, catalog component boundary, root, table UUID, snapshot or schema | Rebuild authority, cut and scope. Reject a stale grant, never borrow the earlier record. Keep bound, vended, local, foreign-bucket and delete reads out of the new path. |
+| A4 | Change tenant, approved domain, storage namespace, full path, key authority, transform, representation, generation, object length, offset or slice length. Force identical tags and candidate hashes with unequal bodies | No link across a forbidden or unknown boundary or with mismatched evidence. Verify every byte, including a last-byte difference. Reject empty, overflowing, short or malformed ranges. Partial overlap never qualifies as equality. |
+| A5 | Expire or omit proof. Try HEAD alone, weak tags, wrong conditional response, 403, 404, 412, timeout and same-size replacement before cold open, between ranges, after eviction and after restart | Apply [06e generation evidence](06e-lake-io-transition.md#generation-evidence) even without caching. Refuse unprovable exact reads. A valid ordinary read may decline retention. No splicing, partial publication or recovery from denial via another grant. |
+| A6 | Revoke or rotate while queued, comparing, delivering or paused in a cursor. Resume an admitted cut and open a new statement | Check authority and cancellation at publication and delivery. Never revive a revoked grant. Keep an admitted cut under its host rules, including reload semantics. The next statement resolves anew. Distinguish provider revocation discovered on a later miss from an explicit host revocation. |
+| A7 | Exercise [reader ages](../../../src/backend/access/lakehouse/READER-AGES.md) independently. Test immediately before, at and after dispatch plus TTL, a late success, failed query, write epoch change, unsettled epoch, study and owner restart | No sliding deadline or borrowed proof. Zero always asks on a new eligible file open. A reported positive-age refusal ends all owner checks and fences earlier replies. Zero-age refusals and cancellation send no such notice. Unrelated physical bytes survive. Preserve strict checks on stock 17 and 18 and separate embedded grant expiry. |
+| A8 | Change column privilege, view barrier, masking, policy and capture binding after plan preparation. Exercise staged, mixed and published cuts, projections omitting policy columns, duplicate rows, count and zero visible rows | Compare supported [protected reads](03c-managed-rls.md) to a heap with the same policies. Preserve refusal before data reads for unsupported paths. Never share policy answers or use physical counts for protected results. |
+| A9 | Repeat a denied request with another scope absent, resident, spilled or evicted. Repeat as a permitted small reader beside a churning peer | No foreign body lookup on denial, leaked allocation ID, key, secret, count or hit diagnostic. Compare status privileges, request traces, refusals, eviction, free space and timing exposure. Any unapproved observable difference blocks sharing. |
+
+## Retention, pressure and recovery
+
+Use N independent permitted grants within the fanout limit, each reading
+one complete B-byte interval once. Give them room for independent copies
+and simultaneous transfers. For three receipts per independent file,
+require the same 3N logical slots even when 2N + 1 suffice physically. Repeat with one grant, two, the limit and
+one beyond it. Track requests and bytes independently.
+
+| ID | Injection | Required observation |
+|---|---|---|
+| R1 | Identical approved bodies, then unique objects | For admitted identical fills expect N logical records, N × B logical and first payload bytes, B backing bytes and all reference costs. Unique fills retain N × B backing bytes or explicitly decline under pressure. Count validation separately. |
+| R2 | Remove N−1 references, read through the survivor, remove the last during transfer and drop the final pin | Never refund a still-held allocation. Release it exactly once after the last holder, including pending I/O. Reuse a slot and present an old receipt. It must leave the new occupant untouched. |
+| R3 | One publish spanning several holes, then retire one extent. Change coverage mid-plan, evict the source or candidate during comparison, race two publishers | Recheck under synchronization. Publish only complete funded coverage. Charge each surviving allocation or bounded slack until freed. No double credit, dangling reference or waiting for I/O under the index lock. |
+| R4 | Flood one-byte entries and aliases. Exhaust slots before bytes. Shrink below outstanding use, deny a grant by one byte, fail allocation and pin all victims | Respect logical limits, execution reserve, record and drain headroom. No growth into debt. Eviction must terminate even if unlinking frees no body. Decline optional storage without losing a valid read. Refuse unfunded mandatory work. |
+| R5 | Cancel before and after commit, lose reserve and release replies, retry with the same key and then a changed shape. Crash at each ledger commit boundary | One matching grant, no changed-shape replay. Count committed debt across epochs. Settle on acknowledgement or confirmed holder exit. Test reused PID, unknown start time, stale epoch, fenced book, idle backend and missing worker slot. No fallback to unbudgeted allocation. |
+| R6 | Remove the owner mid-scan, interrupt IPC, exceed request bounds and switch reuse off then RESET during a cursor | Keep the generation precondition on misses. No late private fallback for a shared bypass. New owner starts without positive checks. Recover no authority from disk. Reconcile paused cursor credit with the successor. |
+| R7 | Disable disk, then force per-scope spill and concurrent refill, private bank rotation, promotion failure, mount loss, reconfiguration and failed unlink | Count retired bytes through pending spill and occupied space through reclamation. Report duplicate disk copies separately. Verify each scope's disk identity and integrity before promotion. Preserve private quarantine and unrelated owner entries. |
+| R8 | Corrupt or truncate a segment, interrupt publication, reopen an old index and roll back. For any future shared disk format crash between each data, index and reference update | Ignore incomplete, stale or incompatible records. No unchecked alias to a scoped slot. Reconcile or conservatively fence orphan charges. Require independent format and recovery qualification before disk sharing. |
+
+## Adapter and release gates
+
+| ID | Control | Pass condition |
+|---|---|---|
+| H1 | Block gate off, private RAM zero, private disk zero, instance off, shared RAM zero, no shared mounts, manifest length untrusted | Match [attachment](../../../src/backend/access/lakehouse/instance_cache.c) and the [21c route map](21c-range-payloads.md#routing-and-migration). Distinguish private selection from shared bypass. Zero private disk can leave private RAM. No shared mounts can leave shared RAM. One owner per lease. |
+| H2 | Admission off, on with zero total, exact 256 KiB projected window and one byte short in the ledger. Hold a second cursor and vary reserve | Distinguish disabled admission from refusal. Count transfer, verification, retained and execution bytes while live. Preserve mandatory limit error and cleanup. No helper activation from spare capacity. |
+| H3 | Release the last handle, clear private state, evict blocks while descriptors remain pinned, reset metadata validation and change predicates | Match [21b](21b-parquet-metadata.md) pin charges, 13% ceiling and mandatory acquisitions. Keep Iceberg, manifest and descriptor validation independent. Preserve v1 counter meanings and bounded status. |
+| H4 | Fresh install, upgrade, late load, invalid legacy values, reload, restart, SET LOCAL rollback, RESET, pool reuse and downgrade | Compare effective registered values, units, source and context against the pinned [settings inventory](02i-settings-reference.md). Verify parameter ACLs, grant options and effective SET and ALTER SYSTEM rights as each role. No accidental privilege expansion, placeholder mistaken for an active setting or changed legacy receipt interpretation. |
+| H5 | Separately approved trusted-equivalence experiment with and without a trustworthy witness, then expired, replayed, wrong-representation and denied proofs | Only a fresh independent authorization and matching immutable witness may avoid the second body. Otherwise require the ordinary authorized transfer or fail the exact request. Report proof requests and bytes. Never credit this saving to R1. |
+
+Start with locked standalone Rust cases in `ranges_tests.rs` and the
+embedded data-pin tests, then the host-integration cases in
+`data_age_tests.rs`, `instance_tests.rs`, `admission_tests.rs`,
+`host_tests.rs` and `segments.rs`. Compare the PostgreSQL fork and supported
+stock builds using the [SQL fixtures](../../../src/test/lakehouse/fixtures)
+for file admission, data age, catalog age, protected projection, FDW
+and counters. Start with `fdw-file-open-admission-check.py`,
+`data-age-check.py`, `catalog-config-age.py`, `managed-rls-projection.py`,
+`stock-fdw-check.py` and `cache-counters-check.py`. Use the [instance probe](../../../scripts/perf/instance_cache_probe.py)
+only in isolated functional mode for these controls.
+
+Record the candidate SHA, build, roles, settings, fixed inputs, oracle,
+observed event deltas and skipped cases by ID. Any safety failure blocks
+the affected path. Approval for a serving domain also requires explicit
+bounds on revocation delay and observable contention. Report unique and
+logical resident bytes, index and reference cost, funded slack, live and
+released credit, transient peak, physical spill, provider attempts by
+class, bytes by purpose and small-reader progress. End-of-statement
+status misses transient peaks. Timed comparisons, provider qualification
+and cost claims require separate evidence under [§10](../RULES.md#10-cloud-and-runtime-evidence).
