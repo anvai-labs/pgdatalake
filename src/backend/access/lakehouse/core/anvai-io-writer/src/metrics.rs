@@ -162,6 +162,11 @@ fn compare(ty: &DataType, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 impl ColumnStats {
     /// Compute metrics for annotated columns. Untagged columns in legacy
     /// non-Iceberg files have no manifest key.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when a column carries a `PARQUET:field_id` that is not
+    /// a positive integer or that another column also carries.
     pub fn from_batch(batch: &RecordBatch) -> Result<Self, String> {
         let mut ids = std::collections::BTreeSet::new();
         for field in batch.schema().fields() {

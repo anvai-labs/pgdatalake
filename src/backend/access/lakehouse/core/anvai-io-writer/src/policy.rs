@@ -58,6 +58,13 @@ fn target_from(opts: &Options, properties: &BTreeMap<String, String>) -> Result<
     )
 }
 
+/// The target file size that [`WritePolicy::resolve`] would choose.
+///
+/// # Errors
+///
+/// Returns a message when `json` is not a valid options object, or when the
+/// target file size does not parse, is outside 32 MiB to 4 GiB, or does not fit
+/// `usize`.
 pub fn inventory_target(
     json: &str,
     properties: &BTreeMap<String, String>,
@@ -111,6 +118,16 @@ impl WritePolicy {
         self.group_bytes = self.group_bytes.min(self.target_bytes);
     }
 
+    /// Resolve the policy of one write. A local option in `json` goes before
+    /// the table property, which goes before the default in `json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `json` is not a valid options object, when the
+    /// target file size or the row-group size does not parse or is out of its
+    /// range, when `parquet_row_group_rows` is outside 1 to 1048576, when the
+    /// compression codec is not `snappy`, `zstd` or `uncompressed`, or when
+    /// `parquet_bloom_fpp` is out of its range.
     pub fn resolve(json: &str, properties: &BTreeMap<String, String>) -> Result<Self, String> {
         let opts: Options =
             serde_json::from_str(json).map_err(|e| format!("invalid writer options: {e}"))?;

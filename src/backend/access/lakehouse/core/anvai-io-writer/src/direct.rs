@@ -20,6 +20,12 @@ impl Read for Upload {
 /// Store each provisional part in order. The host must create a fresh object,
 /// consume the complete reader, then acknowledge its canonical identity.
 /// Publish only after success. On any error abandon all objects of this attempt.
+///
+/// # Errors
+///
+/// Returns every error of [`emit_parquet_spools`], the error of `store`
+/// unchanged, and a message when `store` returns before it has read the whole
+/// part.
 pub fn emit_parquet_set(
     schema: SchemaRef,
     policy: WritePolicy,
@@ -46,6 +52,14 @@ pub fn emit_parquet_set(
 /// Native immutable storage sinks may take the spool and return the digest
 /// they already compute when signing the complete payload. An acknowledgment
 /// must bind the exact file supplied. Never derive this pin from a later GET.
+///
+/// # Errors
+///
+/// Returns every error of [`emit_parquet`] and the error of `store` unchanged.
+/// Returns a message when a file would be one more than `limits.max_files` or
+/// is longer than `limits.max_file_bytes`, when [`DirectInventory::new`]
+/// refuses the acknowledged parts (an empty or repeated object identity, an
+/// empty part), or when the parts do not total the rows that were encoded.
 pub fn emit_parquet_spools(
     schema: SchemaRef,
     policy: WritePolicy,

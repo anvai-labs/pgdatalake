@@ -153,6 +153,15 @@ pub struct GroupWriter {
 }
 
 impl GroupWriter {
+    /// Open a writer of Iceberg data files for one frozen schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the schema has no column or more than 32768, when
+    /// a column name is empty or repeated, when a column lacks a positive field
+    /// ID or shares one, when a column has an Arrow type that this writer does
+    /// not encode, or when a local `parquet_bloom_columns` option names a
+    /// column that is absent or of a type without Bloom filters.
     pub fn new(schema: SchemaRef, policy: WritePolicy) -> Result<Self, String> {
         Self::for_target(schema, policy, Target::Iceberg)
     }
@@ -232,6 +241,14 @@ impl GroupWriter {
 
     /// Accept one complete pre-sized group from a row adapter. An error
     /// poisons this writer. Discard all provisional outputs on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when an earlier call failed, when the batch's schema
+    /// is not the frozen one, when a decimal exceeds its precision or a
+    /// required column holds a null, when the batch is empty or longer than one
+    /// group of the policy, when a row is wider than 128 MiB, or when the spool
+    /// file or the Parquet encoder fails.
     pub fn push_group(&mut self, batch: &RecordBatch) -> Result<Option<Encoded>, String> {
         if self.failed {
             return Err("writer already failed".into());
@@ -343,6 +360,12 @@ impl GroupWriter {
 
     /// End a file at a successful ownership boundary. Keep this session's
     /// size estimate. Discard the writer entirely on rollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when an earlier call failed, or when the Parquet
+    /// footer cannot be written or the spool file cannot be reopened, rewound
+    /// or sized. Either case poisons this writer.
     pub fn flush_file(&mut self) -> Result<Option<Encoded>, String> {
         if self.failed {
             return Err("writer already failed".into());
@@ -357,6 +380,10 @@ impl GroupWriter {
     }
 
     /// Close the nonempty tail, if present.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`GroupWriter::flush_file`] does.
     pub fn finish(mut self) -> Result<Option<Encoded>, String> {
         self.flush_file()
     }
