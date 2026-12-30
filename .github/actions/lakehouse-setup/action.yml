@@ -1,6 +1,10 @@
 name: Lakehouse integration environment
 description: Install build tools, provision isolated stores and calibrate local scan capacity
 inputs:
+  postgres-build:
+    description: PostgreSQL build dependencies for the fork or upstream stock tags
+    default: fork
+    required: false
   fixture-images:
     description: Optional digest-pinned registry image manifest
     required: false
@@ -40,12 +44,18 @@ runs:
 
     - name: Install system dependencies
       shell: bash
+      env:
+        POSTGRES_BUILD: ${{ inputs.postgres-build }}
       run: |
+        case "$POSTGRES_BUILD" in
+          fork) extra=(libreadline-dev libxml2-dev libicu-dev libnuma-dev ccache) ;;
+          stock) extra=() ;;
+          *) echo "Unknown PostgreSQL build profile" >&2; exit 1 ;;
+        esac
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends \
-          bison flex libreadline-dev zlib1g-dev libxml2-dev \
-          libicu-dev libssl-dev libzstd-dev liblz4-dev libnuma-dev \
-          pkg-config python3-pip ccache
+          bison flex zlib1g-dev libssl-dev libzstd-dev liblz4-dev \
+          pkg-config python3-pip "${extra[@]}"
 
     - name: Install Meson, Ninja and the physical Iceberg fixture libraries
       shell: bash

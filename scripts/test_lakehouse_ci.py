@@ -269,6 +269,42 @@ class Qualification(unittest.TestCase):
                 self.assertIn("$examples/" + helper, commands)
             self.assertIn('examples="$RUNNER_TEMP/examples"', commands)
 
+    def test_system_packages_follow_the_postgres_build(self):
+        action = yaml.safe_load((ROOT / ".github/actions/lakehouse-setup/action.yml").read_text())
+        install = next(s for s in action["runs"]["steps"] if "apt-get install" in s.get("run", ""))
+        fork_tools = {"libicu-dev", "libxml2-dev", "libreadline-dev", "libnuma-dev", "ccache"}
+        with TemporaryDirectory() as directory:
+            sudo = Path(directory) / "sudo"
+            sudo.write_text('#!/bin/sh\necho "$@"\n')
+            sudo.chmod(0o755)
+            path = directory + os.pathsep + os.environ["PATH"]
+            default = action["inputs"].get("postgres-build", {}).get("default", "")
+            for name in ("fork-tests", "stock-tests", "stock-pg18-tests", "stock-pg17-tests"):
+                with self.subTest(job=name):
+                    steps = JOBS[name]["steps"]
+                    setup = next(s for s in steps if s.get("uses") == "./.github/actions/lakehouse-setup")
+                    profile = setup["with"].get("postgres-build", default)
+                    result = run(install, PATH=path, POSTGRES_BUILD=profile)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    packages = set(result.stdout.split())
+                    common = {"bison", "flex", "libssl-dev", "zlib1g-dev", "pkg-config", "python3-pip"}
+                    self.assertTrue(common <= packages)
+                    if name == "fork-tests":
+                        self.assertTrue(fork_tools <= packages)
+                    else:
+                        self.assertFalse(fork_tools & packages)
+                        configure = next(line for s in steps for line in s.get("run", "").splitlines()
+                                         if "./configure " in line)
+                        self.assertIn("--without-icu", configure)
+                        self.assertIn("--without-readline", configure)
+                        self.assertNotIn("--with-libxml", configure)
+            self.assertEqual(install.get("env", {}).get("POSTGRES_BUILD"), "${{ inputs.postgres-build }}")
+            self.assertNotEqual(run(install, PATH=path, POSTGRES_BUILD="typo").returncode, 0)
+
+    def test_rust_checks_skip_unused_header_generator(self):
+        commands = "\n".join(step.get("run", "") for step in JOBS["rust-checks"]["steps"])
+        self.assertNotIn("cargo install cbindgen", commands)
+
     def test_fixture_pulls_use_read_only_ghcr_access_before_build_setup(self):
         for name in ("fork-tests", "stock-tests", "stock-pg18-tests", "stock-pg17-tests"):
             job = JOBS[name]

@@ -215,6 +215,15 @@ requires the lane's normal locked local build to succeed. Keep the
 producer, upload, download and validation or fallback in separate steps
 to report their durations and log each hit or miss.
 
+**Build dependencies (2026-12-30).** The three source-built stock
+servers disable ICU and readline and omit XML. Skip their development
+packages, including libxml2-dev which pulls in ICU, and the fork's
+NUMA headers and ccache. Keep the full fork setup as the default.
+This does not change the packaged stock builds against ICU-enabled
+server headers. Install cbindgen for the integration jobs that
+generate headers. The Rust checks need only the pinned toolchain
+and their audit tool.
+
 Keep the four required check names. Only a successful classifier finding
 an unaffected PR may skip integration. On selected runs `build-and-test`
 requires success from the classifier, AWS storage contract, fork matrix

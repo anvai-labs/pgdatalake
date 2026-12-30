@@ -177,11 +177,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain + cbindgen
+      - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install "$RUST_PIN" --profile default \
             -c clippy,rustfmt
-          cargo install cbindgen
         env:
           RUSTUP_TOOLCHAIN: stable
 
@@ -698,6 +697,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/lakehouse-setup
         with:
+          postgres-build: stock
           fixture-images: ${{ vars.LAKEHOUSE_FIXTURE_IMAGES }}
           fixture-ghcr-token: ${{ github.token }}
 
@@ -895,6 +895,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/lakehouse-setup
         with:
+          postgres-build: stock
           fixture-images: ${{ vars.LAKEHOUSE_FIXTURE_IMAGES }}
           fixture-ghcr-token: ${{ github.token }}
 
@@ -992,6 +993,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/lakehouse-setup
         with:
+          postgres-build: stock
           fixture-images: ${{ vars.LAKEHOUSE_FIXTURE_IMAGES }}
           fixture-ghcr-token: ${{ github.token }}
 
