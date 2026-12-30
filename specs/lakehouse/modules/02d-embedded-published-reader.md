@@ -1131,7 +1131,20 @@ target before expanding eligibility. See the
 These bounds are [dynamic and conditional](03c-managed-rls.md#static-and-dynamic-bounds).
 The eligible serial FDW path counts non-NULL observations before deduplication.
 Observation 65 switches to range coverage even if keys repeat. The exact
-join still runs. This limit is independent of the static IN literal limit.
+join still runs. The observation rule differs from counting literal values in static IN.
+Both paths currently use the shared integer set ceiling. Changing that
+constant would also affect other consumers.
+
+The 64-observation boundary comes from the existing sparse integer
+collector (#397). It bounds work and storage. No measurement establishes
+it as optimal. The [serial adapter](../../../src/backend/access/lakehouse/join_filter.c)
+allocates 512 bytes of values per eligible key. Two keys use 1 KiB,
+with at most 4 KiB of values across eight slots per probe. The paired
+file check borrows the same arrays. With a 128-task window, a linear
+check can visit up to 8,192 pairs in one pass. Simply raising the cap
+to 1,000 would allow 128,000 visits before accounting for lookahead.
+Budget those visits independently of memory and retain cancellation
+points when testing a wider collector.
 
 Use an existing completed hash build. Do not execute a correlated inner
 query a second time or turn an arbitrary EXISTS into a literal IN list.
@@ -1173,7 +1186,7 @@ with any NULL under strict equality, and bound work as well as retained
 bytes. Cap distinct tuples at the lesser of 1,000 and the remaining
 byte budget divided by accounted bytes per tuple. Two 64-bit values
 alone need 16,000 bytes at 1,000 pairs before any bookkeeping. That
-exceeds the current 4 KiB total. On overflow or incomplete input discard
+exceeds the current 4 KiB maximum for key values. On overflow or incomplete input discard
 the exact set, retain only independently proved ranges or a full scan,
 and recheck every match. Do not widen the live cap without cost evidence.
 
