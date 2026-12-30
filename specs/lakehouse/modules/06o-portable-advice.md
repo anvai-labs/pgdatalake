@@ -209,6 +209,15 @@ Page-skipping checks reuse heap results for each predicate and deletion
 case. Query counts and elapsed times describe test execution only.
 The 06l evidence and 08d gates remain unchanged.
 
+### Pinned membership across PostgreSQL relations
+
+A focused restart covers [managed membership in shadow](06o-grouped-controls.md#pinned-membership-in-shadow).
+The host visits the producer and all consumers once. It delegates
+attachment checks to the existing adapters and compares producer costs
+using the current dynamic planning memo. No new scan fact, request,
+preference field or serving selector. The [08d observation gate](08d-join-cardinality.md#membership-observation)
+still applies.
+
 ## 2026-12-29 · Verify experiment settings
 
 The [sweep](../../../scripts/perf/README.md#re-baseline-sweep-with-both-ledgers)

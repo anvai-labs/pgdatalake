@@ -269,7 +269,13 @@ extern void lakehouse_pair_sample(LakehousePairStats *stats, int64 rows, const i
 extern bool lakehouse_pair_finish(LakehousePairStats *stats, double *comparisons, double *pairs);
 extern bool lakehouse_group_estimate(RangeTblEntry *rte, Var *key, Var *value, LakehouseGroupEstimate *out);
 extern void lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo *output);
-extern bool lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force);
+typedef struct LakehouseMembershipShadow LakehouseMembershipShadow;
+extern bool lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
+											   LakehouseMembershipShadow **shadow);
+#ifndef LAKEHOUSE_STOCK_FDW
+extern bool lakehouse_stats_shadow_pinned(Oid relid);
+extern void lakehouse_membership_observe(const LakehouseMembershipShadow *shadow);
+#endif
 extern Query *lakehouse_cte_target(Query *parse, Index *level);
 extern PlannedStmt *lakehouse_plan_with_pivot(planner_hook_type previous, Query *target,
 											  Query *parse, const char *query_string,

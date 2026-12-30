@@ -261,7 +261,8 @@ extern void install_lakehouse_managed_trigger(void);
 extern void lakehouse_check_row_triggers(Relation rel, int16 event);
 extern Oid	lakehouse_am_oid_if_exists(void);
 extern bool lakehouse_rel_is_managed(Oid relid);
-extern bool lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts);
+extern bool lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts,
+											bool *attachment_pin);
 extern void install_lakehouse_managed_ddl(void);
 
 /*

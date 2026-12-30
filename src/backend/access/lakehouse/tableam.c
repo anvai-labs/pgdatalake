@@ -8725,13 +8725,19 @@ ExtractManagedIdentity(Oid relid, LakehouseOptions *opts, bool inventory)
  * one without an identity, and one attached through a bound read server
  * (which its scan refuses). Such a table keeps its recorded statistics. The
  * caller declines a capture-bound table first.
+ *
+ * On success, attachment_pin tells the shadow whether the pin and identity
+ * came from the same attachment. Check for inline overrides before merging
+ * the options, while a write_mode option alone still leaves identity clear.
  */
 bool
-lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
+lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts,
+								bool *attachment_pin)
 {
 	Relation	rel;
 	bool		staged;
 	bool		declined = false;
+	bool		inline_identity = false;
 
 	/* The caller has declined a capture-bound table. */
 	rel = table_open(relid, AccessShareLock);
@@ -8742,6 +8748,8 @@ lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
 	table_close(rel, AccessShareLock);
 	if (staged)
 		return false;
+	if (attachment_pin != NULL)
+		inline_identity = opts->table || opts->endpoint || opts->warehouse || opts->s3_endpoint;
 
 	/*
 	 * WITH-options merge with the attach row; a table that names no Iceberg
@@ -8751,6 +8759,9 @@ lakehouse_managed_stats_options(Oid relid, LakehouseOptions *opts)
 								  GetCurrentCommandId(false)) &&
 		declined)
 		return false;
+	if (attachment_pin != NULL)
+		*attachment_pin = !inline_identity && OidIsValid(opts->mapping_oid) &&
+			opts->snapshot_id != NULL;
 	return opts->table != NULL && opts->endpoint != NULL;
 }
 
