@@ -1056,6 +1056,27 @@ output reservation of one batch and eleven bytes intact through its
 own release. This fixture opens no directory and exercises no host
 runtime dispatch.
 
+**2026-12-30 · F2 encoding limit.** The v1 encoder borrows the
+claims and checks the remaining byte count before appending each
+piece of JSON. Limit growth requests for that buffer to 1 MiB too.
+The host still owns its inputs and receives a separate message with
+the label and JSON for signing. No tag callback runs on overflow.
+
+Round-trip a statement with a multibyte character and an escaped
+quote at exactly 1 MiB. Reject one more byte inside the encoder.
+Keep the wide field list and independent v1 byte vectors as controls.
+This changes no record or execution version.
+
+**2026-12-30 · F5 repeated fields.** During visible plan preparation,
+the Rust Reader resolves each projected ID against the selected schema.
+The first occurrence builds an Arrow field. Later occurrences in the
+same projection refer to that field, including its name and metadata.
+A fresh projection resolves its own fields. Preserve output order,
+nullability and the first error. Exercise a repeated date and decimal
+in both Rust profiles. This avoids duplicate field bodies at the cost
+of larger temporary lookup entries. Charging fields that survive
+buffer release remains open.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the

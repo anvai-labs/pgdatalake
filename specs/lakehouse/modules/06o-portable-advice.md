@@ -672,6 +672,25 @@ costing, join decisions and host scheduling are unchanged.
 
 [batch06o]: 06m-scan-helpers.md#transfer-the-projected-batch
 
+**2026-12-30 · ScanUnit encoding.** The [F2 checks][grant06o]
+cover the exact escaped JSON limit and refusal within the encoder.
+The host still owns the claims and signing. No dispatch, change in
+06l evidence or preferences, or new 08d qualification.
+
+**2026-12-30 · Repeated projections.** [F5 tests][grant06o] check
+field sharing within one Rust transport schema and independence
+between schemas. No change to 06l facts, preferences or 08d gates.
+
+**2026-12-30 · Evolved batches.** [Helper checks][batch06o] cover
+column vector transfer through an augmented identity projection
+and separate ownership of schema slots. No new 06l evidence,
+preferences, scheduling decisions or 08d qualification.
+
+**2026-12-30 · Join hint replacement.** The [Reader checks][pred06o]
+keep four integer chunks together and preserve an earlier hint
+during narrowing. PostgreSQL decides when to offer a restriction.
+The 06l facts, preferences wire and 08d gates are unchanged.
+
 **2026-12-30 · Block cache setting.** PostgreSQL derives the existing
 Boolean scan report from a positive [block limit][cache06o]. Both
 managed and foreign adapters use the same policy. Keep capacity in

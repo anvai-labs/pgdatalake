@@ -1715,10 +1715,19 @@ Pruning-only evidence cannot remove an individual row from a
 surviving batch. Both early and final Arrow filters use the same
 rule compiler.
 
-This removes temporary predicate trees at open. Building a replacement
-hint can still copy the previous tree. Prepared plans, compiled rules,
-map nodes, escaping metadata and decoder storage still need bounds.
-Retain the pre-open refusal for real budgeted helpers.
+For replacement, the PostgreSQL range and completed-key entry points
+use one Reader operation. Validate the new restriction first. With
+one owner, move the old predicate into a conjunction or append to an
+existing conjunction. If a helper plan or open still holds a reference,
+copy the old tree before changing it. Keep a chunked set together as one
+alternative group. A rejected offer leaves the old snapshot intact.
+
+Both Rust profiles check the four key buffers and pruning at range
+edges. The PostgreSQL adapter test holds a previous snapshot across
+a successful restriction, invalid offers and an injected panic at
+entry. Shared replacements, prepared plans, compiled rules, map nodes,
+escaping metadata and decoder storage still need bounds. Retain the
+pre-open refusal for real budgeted helpers.
 
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 
@@ -1741,6 +1750,19 @@ Only the PostgreSQL helper consumes it today. Its queue, grants and
 funded buffer transfer retain their existing checks. The standalone
 visible stream still compacts live rows. Escaping metadata and decoder
 bounds remain open and real budgeted helpers stay disabled.
+
+The cursor now appends absent columns directly to the decoder's
+column vector. Grow it for missing slots and discard excess capacity
+before building the augmented batch. For a full ordered projection
+of that batch, transfer the vector too. Arrow still projects the
+schema separately so that the output owns its field slots. A repeated,
+partial or reordered projection still uses Arrow batch projection.
+
+Tests compare the result to Arrow across a nested list, an evolved
+file, spare and insufficient slots, and an oversized vector. They
+check field metadata after cursor release. The shared cursor performs
+augmentation. Only the PostgreSQL helper takes this projected vector.
+These tests add no supported transport types or admission credit.
 
 ### Decision evidence
 

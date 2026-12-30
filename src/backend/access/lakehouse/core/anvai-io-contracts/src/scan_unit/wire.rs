@@ -1,20 +1,24 @@
 //! The JSON of a unit. It stays private: claims are read only through the tag.
-use super::{ScanUnitClaims, ScanUnitRefusal, SCAN_UNIT_VERSION};
+use super::{ScanUnitClaims, ScanUnitRefusal, MAX_UNIT_BYTES, SCAN_UNIT_VERSION};
 use crate::run_input::{self, object, RunInput};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Write;
+use std::io;
 
 /// The members in the order they are written.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Unit {
+struct Unit<S = String, I = RunInput> {
     version: u32,
-    audience: String,
-    statement: String,
+    audience: S,
+    statement: S,
     epoch: Decimal,
     partition: Decimal,
-    #[serde(deserialize_with = "object")]
-    input: RunInput,
+    #[serde(
+        deserialize_with = "object",
+        bound(deserialize = "I: Deserialize<'de>")
+    )]
+    input: I,
     // A plain Option would also accept a missing member.
     #[serde(deserialize_with = "nullable")]
     predicate: Option<Digest>,
@@ -28,14 +32,13 @@ struct Unit {
 }
 
 pub(super) fn encode(claims: &ScanUnitClaims) -> Result<Vec<u8>, ScanUnitRefusal> {
-    let claims = claims.clone();
     let unit = Unit {
         version: SCAN_UNIT_VERSION,
-        audience: claims.audience,
-        statement: claims.statement,
+        audience: &claims.audience,
+        statement: &claims.statement,
         epoch: Decimal(claims.epoch),
         partition: Decimal(claims.partition),
-        input: claims.input,
+        input: &claims.input,
         predicate: claims.predicate.map(Digest),
         inventory: Digest(claims.inventory),
         tasks: Decimal(claims.tasks),
@@ -45,7 +48,34 @@ pub(super) fn encode(claims: &ScanUnitClaims) -> Result<Vec<u8>, ScanUnitRefusal
         end: Decimal(claims.end),
         expires_at_ms: Decimal(claims.expires_at_ms),
     };
-    serde_json::to_vec(&unit).map_err(|_| ScanUnitRefusal::InvalidUnit)
+    let mut json = UnitBytes(Vec::new());
+    serde_json::to_writer(&mut json, &unit).map_err(|_| ScanUnitRefusal::InvalidUnit)?;
+    Ok(json.0)
+}
+
+// Count the encoded bytes, including escapes, before extending the buffer.
+// An oversized projection can stop partway through its field IDs.
+struct UnitBytes(Vec<u8>);
+
+impl io::Write for UnitBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_UNIT_BYTES - self.0.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        // A large string followed by a small suffix could otherwise
+        // double the capacity past the limit on the final write.
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let capacity = needed.next_power_of_two().clamp(128, MAX_UNIT_BYTES);
+            self.0.reserve_exact(capacity - self.0.len());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Read the shape. `ScanUnit::new` checks the values.
@@ -130,5 +160,29 @@ impl<'de> Deserialize<'de> for Digest {
             });
         }
         Ok(Self(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoding_stops_at_the_escaped_json_limit() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/scan-unit-v1.json")).unwrap();
+        let json = fixture["unit"].as_str().unwrap();
+        let mut claims = decode(json.as_bytes()).unwrap();
+        // One UTF-8 character takes two bytes, one quote takes two after escaping.
+        claims.statement.push_str("é\"");
+        claims
+            .statement
+            .push_str(&"x".repeat(MAX_UNIT_BYTES - json.len() - 4));
+        let exact = encode(&claims).unwrap();
+        assert_eq!(exact.len(), MAX_UNIT_BYTES);
+        assert!(exact.capacity() <= MAX_UNIT_BYTES);
+        assert_eq!(decode(&exact).unwrap(), claims);
+        claims.statement.push('x');
+        assert_eq!(encode(&claims).err(), Some(ScanUnitRefusal::InvalidUnit));
     }
 }

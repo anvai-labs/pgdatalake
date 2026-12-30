@@ -624,23 +624,37 @@ pub(crate) fn transport_schema(
     schema: &IcebergSchema,
     ids: &[i64],
 ) -> Result<SchemaRef, VisibleReadError> {
-    let by_id: BTreeMap<_, _> = schema
+    enum Binding<'a> {
+        Pinned(&'a crate::catalog::metadata::Field),
+        Projected(usize),
+    }
+
+    let mut by_id: BTreeMap<_, _> = schema
         .fields
         .iter()
-        .map(|field| (field.id, field))
+        .map(|field| (field.id, Binding::Pinned(field)))
         .collect();
-    let mut fields = Vec::with_capacity(ids.len());
+    let mut fields: Vec<Arc<Field>> = Vec::with_capacity(ids.len());
     for id in ids {
         if *id <= 0 || i32::try_from(*id).is_err() {
             return Err(VisibleReadError::Unsupported(format!(
                 "invalid transport field ID {id}"
             )));
         }
-        let field = by_id.get(id).ok_or_else(|| {
+        let binding = by_id.get_mut(id).ok_or_else(|| {
             VisibleReadError::Unsupported(format!(
                 "transport field ID {id} is absent from the selected schema"
             ))
         })?;
+        // Reuse only within this projection. A new scan must resolve its
+        // own pinned name, type and requiredness for the same ID.
+        let field = match *binding {
+            Binding::Projected(i) => {
+                fields.push(fields[i].clone());
+                continue;
+            }
+            Binding::Pinned(field) => field,
+        };
         let ty = match field.r#type {
             IcebergType::Boolean => DataType::Boolean,
             IcebergType::Int => DataType::Int32,
@@ -659,12 +673,13 @@ pub(crate) fn transport_schema(
                 )))
             }
         };
-        fields.push(
+        *binding = Binding::Projected(fields.len());
+        fields.push(Arc::new(
             Field::new(&field.name, ty, !field.required).with_metadata(HashMap::from([(
                 "PARQUET:field_id".to_owned(),
                 id.to_string(),
             )])),
-        );
+        ));
     }
     Ok(Arc::new(Schema::new(fields)))
 }
@@ -696,6 +711,31 @@ mod transport_tests {
             let sch = transport_schema(&schema(text), &[7]).unwrap();
             assert_eq!(sch.field(0).data_type(), &DataType::Decimal128(p, s));
         }
+    }
+
+    #[test]
+    fn repeated_transport_ids_share_fields_within_one_projection() {
+        let pinned = schema("decimal(38, 9)");
+        let fields = transport_schema(&pinned, &[19, 7, 19, 7]).unwrap();
+        let projected = fields.fields();
+        assert_eq!(projected.len(), 4);
+        assert_eq!(projected[0].name(), "sold");
+        assert!(!projected[0].is_nullable());
+        assert_eq!(projected[1].name(), "amount");
+        assert!(projected[1].is_nullable());
+        assert_eq!(projected[0].metadata()["PARQUET:field_id"], "19");
+        assert_eq!(projected[1].metadata()["PARQUET:field_id"], "7");
+        assert!(Arc::ptr_eq(&projected[0], &projected[2]));
+        assert!(Arc::ptr_eq(&projected[1], &projected[3]));
+
+        let other = transport_schema(&pinned, &[7]).unwrap();
+        assert_eq!(projected[1], other.fields()[0]);
+        assert!(!Arc::ptr_eq(&projected[1], &other.fields()[0]));
+        assert!(transport_schema(&pinned, &[]).unwrap().fields().is_empty());
+        assert!(matches!(
+            transport_schema(&pinned, &[19, 19, 0, 8]),
+            Err(VisibleReadError::Unsupported(reason)) if reason == "invalid transport field ID 0"
+        ));
     }
 
     #[test]

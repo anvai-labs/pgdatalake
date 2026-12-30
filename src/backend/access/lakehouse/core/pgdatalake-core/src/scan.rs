@@ -741,32 +741,52 @@ fn bounds_keep(
 /// apply only to `int` and `long` columns; date ranges (`is_date = true`, Unix
 /// epoch days) apply only to `date` columns and require both endpoints to fit
 /// in `i32`. An unknown field, another type or an inverted range (`lo > hi`)
-/// returns `None`, and the caller keeps the hint it had. A second range ANDs
-/// with the first. The result prunes files and row groups by their statistics
-/// and compiles to no row filter: the host's join stays exact.
+/// leaves the current hint unchanged. A second range ANDs with the first.
+/// The result prunes files and row groups by their statistics and compiles
+/// to no row filter. The host's join stays exact.
 #[cfg(any(test, feature = "host-integration"))]
-pub(crate) fn join_range_narrowed(
-    schema: &crate::catalog::metadata::Schema,
-    hint: Option<ScanPredicate>,
+pub(crate) fn narrow_join_hint(
+    schema: &Schema,
+    hint: &mut Option<std::sync::Arc<ScanPredicate>>,
     field: &str,
-    lo: i64,
-    hi: i64,
+    domain: &anvai_io_contracts::predicate::IntegerBuildDomain,
     is_date: bool,
-) -> Option<ScanPredicate> {
-    let range = anvai_io_contracts::predicate::IntegerBuildDomain::range(lo, hi);
-    join_domain_narrowed(schema, hint, field, &range, is_date)
+) -> bool {
+    use std::sync::Arc;
+    use ScanPredicate::And;
+
+    // Validate the entire offer before requesting a writable snapshot.
+    let Some(next) = join_domain_hint(schema, field, domain, is_date) else {
+        return false;
+    };
+    let Some(current) = hint else {
+        *hint = Some(Arc::new(next));
+        return true;
+    };
+    // An outstanding file open or helper plan keeps its previous snapshot.
+    // Otherwise even the nested key buffers can move into the conjunction.
+    match Arc::make_mut(current) {
+        And(parts) => parts.push(next),
+        single => {
+            // Allocate before moving the old predicate out of the session.
+            let mut parts = Vec::with_capacity(2);
+            let previous = std::mem::replace(single, And(Vec::new()));
+            parts.push(previous);
+            parts.push(next);
+            *single = And(parts);
+        }
+    }
+    true
 }
 
 #[cfg(any(test, feature = "host-integration"))]
-pub(crate) fn join_domain_narrowed(
+fn join_domain_hint(
     schema: &Schema,
-    hint: Option<ScanPredicate>,
     field: &str,
     domain: &anvai_io_contracts::predicate::IntegerBuildDomain,
     is_date: bool,
 ) -> Option<ScanPredicate> {
     use crate::catalog::metadata::IcebergType as IT;
-    use ScanPredicate::And;
 
     let (lo, hi) = domain.bounds?;
     if lo > hi {
@@ -780,15 +800,7 @@ pub(crate) fn join_domain_narrowed(
     } else if !matches!(f.r#type, IT::Int | IT::Long) {
         return None;
     }
-    let next = domain.pruning_predicate(field)?;
-    Some(match hint {
-        None => next,
-        Some(And(mut parts)) => {
-            parts.push(next);
-            And(parts)
-        }
-        Some(other) => And(vec![other, next]),
-    })
+    domain.pruning_predicate(field)
 }
 
 /// The JSON contract for translated C-side quals (slice 15):
@@ -6034,6 +6046,55 @@ mod prune_i64_tests {
     }
 
     #[test]
+    fn join_narrowing_moves_a_chunked_set_as_one_alternative() {
+        use anvai_io_contracts::predicate::{IntegerBuildDomain, JOIN_BUILD_MAX};
+        use ScanPredicate::{And, IntegerIn, Or};
+
+        let metadata = md();
+        let schema = metadata.current_schema().unwrap();
+        let mut domain = IntegerBuildDomain::default();
+        for i in 0..JOIN_BUILD_MAX {
+            domain.include(i64::try_from(i).unwrap() * 2);
+        }
+        let chunks = |root: &ScanPredicate| {
+            let Or(parts) = root else {
+                panic!("lost the sparse alternatives")
+            };
+            parts
+                .iter()
+                .map(|part| {
+                    let IntegerIn { keys, .. } = part else {
+                        panic!("lost an integer chunk")
+                    };
+                    keys.values().as_ptr()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut hint = None;
+        assert!(narrow_join_hint(schema, &mut hint, "id", &domain, false));
+        let buffers = chunks(hint.as_deref().unwrap());
+        assert_eq!(buffers.len(), 4);
+        let range = IntegerBuildDomain::range(10, 400);
+        assert!(narrow_join_hint(schema, &mut hint, "id", &range, false));
+        let narrowed = hint.as_deref().unwrap();
+        let And(parts) = narrowed else {
+            panic!("missing conjunction")
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(chunks(&parts[0]), buffers);
+        assert!(narrowed.is_pruning_only());
+        for (key, keep) in [
+            (8, false),
+            (10, true),
+            (11, false),
+            (400, true),
+            (402, false),
+        ] {
+            assert_eq!(bounds_keep(&data_file(key, key), schema, narrowed), keep);
+        }
+    }
+
+    #[test]
     fn join_range_narrows_int_long_and_date_columns_and_composes() {
         use crate::catalog::metadata::IcebergType as IT;
 
@@ -6056,7 +6117,15 @@ mod prune_i64_tests {
         let schema = metadata.current_schema().unwrap();
         let files = [data_file(-500, 9), data_file(10, 19), data_file(20, 4_000)];
 
-        let hint = join_range_narrowed(schema, None, "id", 10, 24, false).unwrap();
+        let range = |mut hint, field: &str, lo, hi, is_date| {
+            let domain = anvai_io_contracts::predicate::IntegerBuildDomain::range(lo, hi);
+            if narrow_join_hint(schema, &mut hint, field, &domain, is_date) {
+                hint
+            } else {
+                None
+            }
+        };
+        let hint = range(None, "id", 10, 24, false).unwrap();
         assert!(hint.is_pruning_only());
         assert_eq!(
             files
@@ -6077,7 +6146,7 @@ mod prune_i64_tests {
         day_file
             .upper_bounds
             .insert(2, 14_i32.to_le_bytes().to_vec());
-        let both = join_range_narrowed(schema, Some(hint), "day", 12, 13, false).unwrap();
+        let both = range(Some(hint), "day", 12, 13, false).unwrap();
         assert!(both.is_pruning_only());
         assert!(bounds_keep(&day_file, schema, &both));
         day_file
@@ -6088,29 +6157,21 @@ mod prune_i64_tests {
             "an int column disjoint from its range is pruned"
         );
 
-        assert!(join_range_narrowed(schema, None, "missing", 1, 2, false).is_none());
-        assert!(join_range_narrowed(schema, None, "label", 1, 2, false).is_none());
-        assert!(join_range_narrowed(schema, None, "id", 5, 4, false).is_none());
-        assert!(join_range_narrowed(schema, None, "id", 1, 2, true).is_none());
-        assert!(join_range_narrowed(schema, None, "sale_date", 1, 2, false).is_none());
-        assert!(join_range_narrowed(
-            schema,
-            None,
-            "sale_date",
-            i64::from(i32::MAX) + 1,
-            i64::MAX,
-            true
-        )
-        .is_none());
+        assert!(range(None, "missing", 1, 2, false).is_none());
+        assert!(range(None, "label", 1, 2, false).is_none());
+        assert!(range(None, "id", 5, 4, false).is_none());
+        assert!(range(None, "id", 1, 2, true).is_none());
+        assert!(range(None, "sale_date", 1, 2, false).is_none());
+        assert!(range(None, "sale_date", i64::from(i32::MAX) + 1, i64::MAX, true).is_none());
 
-        let wide = join_range_narrowed(schema, None, "id", i64::MIN, i64::MAX, false).unwrap();
+        let wide = range(None, "id", i64::MIN, i64::MAX, false).unwrap();
         assert!(bounds_keep(&data_file(i64::MIN, i64::MAX), schema, &wide));
-        let negative = join_range_narrowed(schema, None, "id", -20, -10, false).unwrap();
+        let negative = range(None, "id", -20, -10, false).unwrap();
         assert!(bounds_keep(&data_file(-15, -11), schema, &negative));
         assert!(!bounds_keep(&data_file(10, 19), schema, &negative));
 
         // Iceberg Date bounds (4-byte LE i32 days since 1970-01-01, incl. pre-1970 negatives)
-        let date_hint = join_range_narrowed(schema, None, "sale_date", -30, -1, true).unwrap();
+        let date_hint = range(None, "sale_date", -30, -1, true).unwrap();
         assert!(date_hint.is_pruning_only());
         let mut d_hit = data_file(0, 100);
         d_hit

@@ -4839,7 +4839,7 @@ impl ParquetRows {
         let batch = if self.null_columns == 0 {
             batch
         } else {
-            match self.augment_batch(&batch) {
+            match self.augment_batch(batch) {
                 Ok(batch) => batch,
                 Err(error) => return Err(self.stop_after_error(error)),
             }
@@ -4857,7 +4857,7 @@ impl ParquetRows {
     /// evolution, spec 05 §4): the file's own columns first, then one
     /// column per absent name, in `missing` order -- NULL of the column's
     /// type, or the schema's initial default.
-    fn augment_batch(&self, batch: &RecordBatch) -> Result<RecordBatch, StorageError> {
+    fn augment_batch(&self, batch: RecordBatch) -> Result<RecordBatch, StorageError> {
         let schema = self
             .null_schema
             .as_ref()
@@ -4871,25 +4871,23 @@ impl ParquetRows {
                         .map_or(0, |schema| schema.fields().len() - self.null_columns)
                 ))
             })?;
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
-        columns.extend(batch.columns().iter().cloned());
-        let appended: Result<Vec<arrow::array::ArrayRef>, StorageError> = (batch.num_columns()
-            ..schema.fields().len())
-            .map(
-                |index| match self.absent_as.get(index - batch.num_columns()) {
-                    Some(absence) => absence.column(batch.num_rows()),
-                    None => Err(StorageError::Decode(format!(
-                        "parquet read: appended column {} carries neither NULL nor a default",
-                        schema.field(index).name()
-                    ))),
-                },
-            )
-            .collect();
-        columns.extend(appended?);
+        let (_, mut columns, rows) = batch.into_parts();
+        columns.reserve_exact(self.null_columns);
+        for offset in 0..self.null_columns {
+            let absence = self.absent_as.get(offset).ok_or_else(|| {
+                StorageError::Decode(format!(
+                    "parquet read: appended column {} carries neither NULL nor a default",
+                    schema.field(columns.len()).name()
+                ))
+            })?;
+            columns.push(absence.column(rows)?);
+        }
+        // A projected batch can outlive this cursor. Discard any excess
+        // capacity from the decoder before transferring the column slots.
         RecordBatch::try_new_with_options(
             schema.clone(),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            columns.into_boxed_slice().into_vec(),
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
         )
         .map_err(|error| StorageError::Decode(format!("parquet read: {error}")))
     }
@@ -5362,12 +5360,20 @@ impl ParquetRows {
     fn take_projected_batch(&mut self) -> Result<RecordBatch, StorageError> {
         let batch = self.current.take().expect("current batch");
         let indices = &self.column_indices[..self.projection_len];
-        if self.null_schema.is_none() && indices.iter().copied().eq(0..batch.num_columns()) {
-            return Ok(batch);
-        }
-        batch
-            .project(indices)
-            .map_err(|error| self.stop_after_error(StorageError::Decode(error.to_string())))
+        let projected = if indices.iter().copied().eq(0..batch.num_columns()) {
+            if self.null_schema.is_none() {
+                return Ok(batch);
+            }
+            // The cursor funds the augmented schema's field slots. Give
+            // the output its own slots but transfer the column vector.
+            batch
+                .schema_ref()
+                .project(indices)
+                .and_then(|schema| batch.with_schema(Arc::new(schema)))
+        } else {
+            batch.project(indices)
+        };
+        projected.map_err(|error| self.stop_after_error(StorageError::Decode(error.to_string())))
     }
 
     /// Keep the SQL cursor's deletion, predicate and conversion checks, but
@@ -5834,6 +5840,57 @@ mod tests {
         assert_eq!(windows.chunks.len(), 1);
         assert_eq!(windows.chunks[0].0, 40957);
         assert!(END_PROBES.get() <= 48, "{} probes", END_PROBES.get());
+    }
+
+    #[test]
+    fn augmented_identity_moves_only_the_required_column_slots() {
+        use arrow::array::ListArray;
+        use arrow::datatypes::Int64Type;
+
+        for capacity in [2, 1, 64] {
+            let nested: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([
+                Some(vec![Some(1), None]),
+                None,
+            ]));
+            let original = Arc::new(Field::new("items", nested.data_type().clone(), true));
+            let added = Arc::new(Field::new("extra", DataType::Int64, true));
+            let mut columns = Vec::<ArrayRef>::with_capacity(capacity);
+            columns.push(nested);
+            let physical = columns.as_ptr();
+            let batch =
+                RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![original.clone()])), columns)
+                    .unwrap();
+            let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+            let mut schema = ArrowSchema::new(vec![original, added]);
+            schema.metadata.insert("key", "value");
+            rows.null_schema = Some(Arc::new(schema));
+            rows.null_columns = 1;
+            rows.absent_as = vec![Absence::Null(DataType::Int64)];
+            rows.column_indices = vec![0, 1];
+            rows.projection_len = 2;
+
+            assert!(rows.advance_batch().unwrap());
+            let augmented = rows.current.as_ref().unwrap();
+            let slots = augmented.columns().as_ptr();
+            let expected = augmented.project(&[0, 1]).unwrap();
+            let data = rows.take_projected_batch().unwrap();
+            assert_eq!(data, expected);
+            let schema = rows.null_schema.as_ref().unwrap();
+            assert!(!Arc::ptr_eq(schema, &data.schema()));
+            assert_ne!(schema.fields().as_ptr(), data.schema().fields().as_ptr());
+            for (before, after) in schema.fields().iter().zip(data.schema().fields()) {
+                assert!(Arc::ptr_eq(before, after));
+            }
+            if capacity == 2 {
+                assert_eq!(physical, slots, "augmentation replaced a sufficient vector");
+            }
+            assert_eq!(
+                slots,
+                data.columns().as_ptr(),
+                "projection copied the vector"
+            );
+            assert_eq!(data.into_parts().1.capacity(), 2);
+        }
     }
 
     #[test]
@@ -7134,6 +7191,26 @@ mod tests {
             Arc::ptr_eq(&schema.fields()[0], &source.fields()[1]),
             "augmented schema copied a physical field"
         );
+
+        let mut identity = ParquetRows::open_with_field_ids(
+            &io,
+            key,
+            &["val", "extra"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&columns),
+        )
+        .unwrap();
+        assert!(identity.advance_batch().unwrap());
+        let current = identity.current.as_ref().unwrap();
+        let slots = current.columns().as_ptr();
+        let expected = current.project(&[0, 1]).unwrap();
+        let output = identity.take_projected_batch().unwrap();
+        drop(identity);
+        assert_eq!(output, expected);
+        assert_eq!(slots, output.columns().as_ptr());
+        assert_eq!(output.schema().field(0).metadata()["PARQUET:field_id"], "2");
     }
 
     #[cfg(feature = "host-integration")]

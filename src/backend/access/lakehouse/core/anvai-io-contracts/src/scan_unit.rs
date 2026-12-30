@@ -164,9 +164,6 @@ impl ScanUnit {
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, ScanUnitRefusal>,
     ) -> Result<SealedScanUnit, ScanUnitRefusal> {
         let json = wire::encode(&self.0)?;
-        if json.len() > MAX_UNIT_BYTES {
-            return Err(ScanUnitRefusal::InvalidUnit);
-        }
         let tag = sign(&message(&json))?;
         SealedScanUnit::new(json, tag)
     }

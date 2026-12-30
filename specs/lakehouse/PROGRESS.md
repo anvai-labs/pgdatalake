@@ -178,6 +178,13 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · [Reader checks][sequence06p] cover bounded
+ScanUnit encoding and repeated Arrow field IDs. The [cursor][batch06p]
+transfers augmented column vectors on full ordered projections.
+PostgreSQL can [extend a hint](modules/06m-scan-helpers.md#borrow-predicates-during-file-open)
+while an earlier open keeps its own view. Escaping metadata, plan
+and decoder bounds remain open. Real budgeted helpers stay disabled.
+
 2026-12-30 UTC · The [range and memory settings](modules/02j-settings-guide.md#range-and-memory-upgrade)
 now name their kB units. The [relative settings audit](modules/02j-settings-guide.md#relative-settings-and-absolute-limits)
 covers reserve, sampling, coverage and sizing. The existing limits
