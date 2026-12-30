@@ -314,7 +314,9 @@ collect)
         || { echo "FAIL: the build stage's installed files cannot be copied out" >&2; exit 1; }
     [ -n "$(find "$work/stage" -name anvai_lake_fdw.so)" ] && [ -n "$(find "$work/stage" -name lakehouse.control)" ] \
         || { echo "FAIL: the build stage did not install the module and its control file" >&2; exit 1; }
-    find "$work/stage" ! -type d > "$work/staged" || exit 1
+    # The stage's own paths, directories too: a path of the directory this
+    # script works in is no part of the package, and an empty directory is.
+    (cd "$work/stage" && find .) > "$work/staged" || exit 1
     check_managed_files "$work/staged" "$major" "the build stage"
     arch=$(docker inspect --format '{{.Architecture}}' anvai-lake:build) || exit 1
     os=$(docker run --rm --entrypoint sh anvai-lake:build -c '. /etc/os-release; echo "$ID$VERSION_ID"') || exit 1

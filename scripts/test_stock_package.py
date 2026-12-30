@@ -205,7 +205,8 @@ class PgImages(unittest.TestCase):
 # date the unpacked files carry, and the answers to psql as [database, text
 # the statement contains, output, status], of which the first that fits is
 # given. A statement without an answer fails. Every psql call is appended to
-# the log as "database<TAB>statement in one line".
+# the log as "database<TAB>statement in one line", and every copy out of the
+# build stage as "cp<TAB>the directory copied to".
 FAKE_DOCKER = r"""#!%s -B
 import json, os, shutil, sys
 with open(os.environ["FAKE_DOCKER"]) as f:
@@ -224,6 +225,8 @@ elif args[0] == "inspect":
     print("amd64")
 elif args[0] == "cp" and args[-2].startswith("fake:/out"):
     shutil.copytree(conf["stage"], args[-1], dirs_exist_ok=True)
+    with open(conf["log"], "a") as log:
+        log.write("cp\t" + args[-1] + "\n")
 elif args[0] == "exec":
     rest = args[2:]
     if rest[0] == "stat":
@@ -277,6 +280,7 @@ MANAGED_SQL = [
 # files of lakehouse_managed that are neither its control file nor a script
 OTHER_FILE = "lib/lakehouse_managed.so"
 IN_DIRECTORY = "extension/lakehouse_managed/notes.txt"
+EMPTY_DIRECTORY = "extension/lakehouse_managed/"
 
 
 def files_of(major):
@@ -300,12 +304,20 @@ class ManagedExtension(unittest.TestCase):
         os.chmod(docker, 0o755)
         self.count = 0
 
-    def script(self, shell, major, files, sql, *args, collect_major=None):
-        """Run the script with the stand-in; returns the result and the psql log."""
+    def script(self, shell, major, files, sql, *args, collect_major=None, tmpdir=None):
+        """Run the script with the stand-in; returns the result and the psql log.
+
+        A name in files that ends in "/" is an empty directory of the stage.
+        tmpdir, when given, is the directory the script makes its own
+        temporary directories in.
+        """
         self.count += 1
         stage = os.path.join(self.dir, "stage%d" % self.count)
         for name, text in files.items():
             path = os.path.join(stage, "usr", name)
+            if name.endswith("/"):
+                os.makedirs(path)
+                continue
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as f:
                 f.write(text)
@@ -321,6 +333,8 @@ class ManagedExtension(unittest.TestCase):
         env.pop("STOCK_PG_MAJOR", None)
         if collect_major:
             env["STOCK_PG_MAJOR"] = collect_major
+        if tmpdir:
+            env["TMPDIR"] = tmpdir
         r = subprocess.run([shell, "scripts/stock_package.sh", *args], cwd=ROOT, env=env,
                            capture_output=True, text=True)
         with open(log) as f:
@@ -452,10 +466,11 @@ class ManagedExtension(unittest.TestCase):
                         r, _ = self.verify(shell, major, files, sql)
                         self.refused(r, "lakehouse_managed", "PostgreSQL %s" % major)
 
-    def collect(self, shell, major, files):
+    def collect(self, shell, major, files, tmpdir=None):
         self.count += 1
         out = os.path.join(self.dir, "out%d" % self.count)
-        r, _ = self.script(shell, major, files, [], "collect", out, "t", collect_major=major)
+        r, _ = self.script(shell, major, files, [], "collect", out, "t", collect_major=major,
+                           tmpdir=tmpdir)
         return r
 
     def test_collect_checks_the_build_stage(self):
@@ -489,6 +504,38 @@ class ManagedExtension(unittest.TestCase):
                         r = self.collect(shell, major, dict(files_of(major), **{name: ""}))
                         self.refused(r, "build stage", "lakehouse_managed", "PostgreSQL %s" % major)
                         self.assertNotIn("notices", r.stderr)
+
+    def test_collect_judges_the_stage_by_its_own_paths(self):
+        # The directory the script keeps its temporary files in is no part
+        # of the stage: its name must not count as a file of the extension.
+        tmpdir = os.path.join(self.dir, "lakehouse_managed_tmp")
+        os.mkdir(tmpdir)
+        for major in MAJORS:
+            for shell in SHELLS:
+                with self.subTest(major=major, shell=shell):
+                    self.count += 1
+                    out = os.path.join(self.dir, "out%d" % self.count)
+                    r, log = self.script(shell, major, files_of(major), [], "collect", out, "t",
+                                         collect_major=major, tmpdir=tmpdir)
+                    self.refused(r, "notices")
+                    self.assertNotIn("lakehouse_managed", r.stderr)
+                    # the stage was copied to a directory under that name
+                    copies = [where for what, where in log if what == "cp"]
+                    self.assertEqual(len(copies), 1)
+                    self.assertTrue(copies[0].startswith(tmpdir + os.sep), copies[0])
+
+    def test_collect_sees_an_empty_directory(self):
+        for shell in SHELLS:
+            for major in ("17", "18"):
+                with self.subTest(shell=shell, major=major):
+                    r = self.collect(shell, major, dict(files_of(major), **{EMPTY_DIRECTORY: ""}))
+                    self.refused(r, "build stage", "lakehouse_managed", "PostgreSQL %s" % major)
+                    self.assertNotIn("notices", r.stderr)
+            # on 19 a directory is neither the control file nor a script
+            with self.subTest(shell=shell, major="19"):
+                r = self.collect(shell, "19", dict(files_of("19"), **{EMPTY_DIRECTORY: ""}))
+                self.refused(r, "notices")
+                self.assertNotIn("lakehouse_managed", r.stderr)
 
 
 if __name__ == "__main__":
