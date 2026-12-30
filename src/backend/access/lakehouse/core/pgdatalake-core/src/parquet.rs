@@ -16705,9 +16705,48 @@ mod pos_delete_applicability_tests {
 
 #[cfg(test)]
 mod bc_year_tests {
-    use super::{format_date32, format_pg_date_days, format_timestamp_micros};
+    use super::{civil_from_days, format_date32, format_pg_date_days, format_timestamp_micros};
 
     const DAY: i64 = 86_400 * 1_000_000;
+
+    /// Two whole 400-year cycles, a day at a time from 0000-03-01, against
+    /// the rule of the calendar itself, then single days far from them.
+    #[test]
+    fn civil_dates_follow_the_gregorian_calendar_day_by_day() {
+        let (mut year, mut month, mut day) = (0_i64, 3_u32, 1_u32);
+        for days in -719_468..-719_468 + 2 * 146_097 {
+            assert_eq!(civil_from_days(days), (year, month, day), "{days}");
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let length = match month {
+                2 if leap => 29,
+                2 => 28,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            if day < length {
+                day += 1;
+            } else if month < 12 {
+                (month, day) = (month + 1, 1);
+            } else {
+                (year, month, day) = (year + 1, 1, 1);
+            }
+        }
+        assert_eq!((year, month, day), (800, 3, 1));
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (-1, (1969, 12, 31)),
+            (11_016, (2000, 2, 29)),
+            (2_932_896, (9999, 12, 31)),
+            (-719_469, (0, 2, 29)),
+            (-2_440_550, (-4712, 1, 1)),
+            (-719_468 - 146_097, (-400, 3, 1)),
+            (-719_468 - 146_097 - 1, (-400, 2, 29)),
+            (i64::from(i32::MAX), (5_881_580, 7, 11)),
+            (i64::from(i32::MIN), (-5_877_641, 6, 23)),
+        ] {
+            assert_eq!(civil_from_days(days), date, "{days}");
+        }
+    }
 
     #[test]
     fn dates_before_1_ce_are_spelled_the_postgresql_way() {

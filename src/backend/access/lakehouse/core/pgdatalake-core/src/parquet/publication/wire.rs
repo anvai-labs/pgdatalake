@@ -217,3 +217,42 @@ pub(super) fn decode(
         DirectInventory::new(parts, limits).map_err(StorageError::Decode)?,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Column, DataType, Kind};
+
+    /// A decimal's scale lies between zero and its precision, which lies
+    /// between 1 and 38.
+    #[test]
+    fn a_decimal_column_needs_a_scale_within_its_precision() {
+        let field = |precision, scale| {
+            Column {
+                name: "amount".into(),
+                nullable: true,
+                field_id: None,
+                kind: Kind::Decimal128(precision, scale),
+            }
+            .field()
+        };
+        for (precision, scale) in [(1, 0), (1, 1), (5, 5), (9, 2), (38, 0), (38, 38)] {
+            assert_eq!(
+                field(precision, scale).unwrap().data_type(),
+                &DataType::Decimal128(precision, scale)
+            );
+        }
+        for (precision, scale) in [
+            (0, 0),
+            (39, 0),
+            (5, 6),
+            (5, -1),
+            (5, i8::MIN),
+            (38, 39),
+            (38, i8::MAX),
+            (200, -56),
+        ] {
+            let error = field(precision, scale).unwrap_err().to_string();
+            assert!(error.contains("invalid direct manifest"), "{error}");
+        }
+    }
+}
