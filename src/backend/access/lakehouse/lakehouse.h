@@ -229,6 +229,7 @@ extern int64 lakehouse_count_pinned_scan_excluding(ScanSession *session,
 
 extern bool lakehouse_rowgroup_pruning;
 extern List *lakehouse_clauses_of_rel(List *clauses, Index relid);
+extern const char *lakehouse_cut_scalar_type(Oid type);
 extern char *lakehouse_build_predicate_json(TupleDesc tupdesc,
 											List *scan_clauses, Index bound_relid);
 extern bool lakehouse_has_start_value(List *clauses);
@@ -243,7 +244,7 @@ extern List *lakehouse_projection_attrs(Bitmapset *used_attrs);
  */
 extern Oid	lakehouse_checked_role_for_rel(Oid relid);
 extern Oid	lakehouse_effective_role(Oid relid);
-extern bool lakehouse_direct_invoker_scan(Oid relid);
+extern bool lakehouse_direct_invoker_scan(Oid relid, Plan **scan_plan);
 extern void install_lakehouse_managed_identity(void);
 
 #endif							/* LAKEHOUSE_H */

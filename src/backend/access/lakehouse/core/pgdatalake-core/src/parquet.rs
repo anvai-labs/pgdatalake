@@ -3654,6 +3654,7 @@ impl ParquetRows {
         predicate: Option<&ScanPredicate>,
         binding: Option<ScopedFields<'_>>,
         columns: Option<SchemaColumns<'_>>,
+        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
         use crate::read_parallel::PreparedFooter;
 
@@ -3670,7 +3671,7 @@ impl ParquetRows {
         drop(footer);
         drop(slot);
         Self::open_with_metadata(
-            ranged, metadata, projection, deletes, predicate, binding, columns, None,
+            ranged, metadata, projection, deletes, predicate, binding, columns, guarded,
         )
     }
 

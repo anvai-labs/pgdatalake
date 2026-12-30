@@ -172,6 +172,7 @@ cannot fund PostgreSQL sort and hash allocations.
 | `target_file_size`, `parquet_compression` | Target file size and codec affect future files. A table option wins over the corresponding Iceberg property. Session fallbacks apply to direct writes. Staged publication uses fixed writer defaults as its fallback. |
 | `parquet_row_group_rows`, `parquet_row_group_size` | Row and uncompressed byte bounds apply together. A wide row may reach the byte budget first. Smaller groups can help pruning at the cost of more metadata. Row count is a local option. |
 | `managed_rls` | The fork also requires table opt-in, enforced row security and an eligible capture-bound read. A server reload alone cannot enroll a table. See [row security](03c-managed-rls.md). |
+| `managed_rls_read_hints` | Default off. After server reload, eligible protected v2 scans may narrow columns, groups and indexed pages when `rowgroup_pruning` is on. Keep off if timing or range access could disclose policy selectivity. Reload off to withdraw the hint on the next execution. All RLS checks remain mandatory. |
 | `managed_v3_tombstone` | Permits a narrowly certified local single-row v3 deletion on an enrolled anchor. It grants no general v3 rewrite or publication capability. |
 
 ## Publication
@@ -266,6 +267,7 @@ answers. No other visible Boolean has an equivalent zero in this build.
 | `join_count_capture`, `join_count_session` | Collecting during reads and retaining after commit are independent decisions. The mode chooses how to use evidence. Capture without retention and explicit refresh with retention are both valid. |
 | `rowgroup_pruning`, `join_key_pruning` | Static and hash-build pruning use different evidence. A zero byte gap or zero worker request changes neither proof. |
 | `agg_pullup`, `cte_pivot`, `cte_predicate_pushdown`, `cte_stats_hook`, `group_estimates`, `nestloop_guard` | Distinct plan transformations and estimates. Zero memo capacity or zero sampling changes available statistics work, without disabling those planner decisions. |
+| `managed_rls_read_hints` | This opt-in accepts observable access patterns. A byte threshold cannot authorize that disclosure. |
 | `managed_rls`, `managed_v3_tombstone` | These gate table eligibility and visibility or mutation. No byte, time or concurrency setting conveys that permission. |
 
 Other numeric controls already have a complete zero behavior. No separate

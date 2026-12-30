@@ -7,27 +7,18 @@
 //! the row, and the host checks its own condition again.
 use crate::scan::ScanPredicate;
 use anvai_io_contracts::predicate::{
-    date_literal, decimal_literal, timestamp_literal, DecimalLiteral,
+    date_literal, decimal_literal, timestamp_literal, ComparisonOperator as Op, DecimalLiteral,
 };
 use arrow::array::{
-    Array, BooleanArray, Date32Array, Datum, Decimal128Array, Int32Array, Int64Array,
-    LargeStringArray, Scalar, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray,
+    Array, ArrayAccessor, BooleanArray, Date32Array, Datum, Decimal128Array, Int32Array,
+    Int64Array, LargeStringArray, Scalar, StringArray, StringViewArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp;
 use arrow::datatypes::{DataType, Int64Type, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use std::collections::{BTreeSet, HashSet};
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Op {
-    Eq,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
 
 #[derive(Clone, Debug)]
 enum Literal {
@@ -270,16 +261,15 @@ impl Rule {
             }
             Self::Texts { column, texts } => {
                 let column = batch.column(columns[*column]).as_any();
-                // A row that is NULL stays, as for a comparison.
-                if let Some(a) = column.downcast_ref::<StringArray>() {
-                    Some(BooleanBuffer::collect_bool(a.len(), |row| {
-                        a.is_null(row) || texts.contains(a.value(row))
-                    }))
+                if let Some(array) = column.downcast_ref::<StringArray>() {
+                    Some(text_membership(array, texts))
+                } else if let Some(array) = column.downcast_ref::<LargeStringArray>() {
+                    Some(text_membership(array, texts))
                 } else {
-                    let a = column.downcast_ref::<LargeStringArray>()?;
-                    Some(BooleanBuffer::collect_bool(a.len(), |row| {
-                        a.is_null(row) || texts.contains(a.value(row))
-                    }))
+                    Some(text_membership(
+                        column.downcast_ref::<StringViewArray>()?,
+                        texts,
+                    ))
                 }
             }
             Self::Compare(condition) => condition.keeps(batch.column(columns[condition.column])),
@@ -307,6 +297,16 @@ impl Rule {
             }
         }
     }
+}
+
+// Borrow the bytes from the original Arrow array, including sliced views.
+fn text_membership<'a, A: Array>(array: &'a A, keys: &HashSet<String>) -> BooleanBuffer
+where
+    &'a A: ArrayAccessor<Item = &'a str>,
+{
+    BooleanBuffer::collect_bool(array.len(), |row| {
+        array.is_null(row) || keys.contains(array.value(row))
+    })
 }
 
 impl Condition {
@@ -371,6 +371,9 @@ impl Condition {
             }
             (DataType::Utf8, Literal::Text(s)) => {
                 self.compare(&column, &StringArray::new_scalar(s))
+            }
+            (DataType::Utf8View, Literal::Text(s)) => {
+                self.compare(&column, &StringViewArray::new_scalar(s))
             }
             (DataType::LargeUtf8, Literal::Text(s)) => {
                 self.compare(&column, &LargeStringArray::new_scalar(s))
@@ -725,6 +728,46 @@ mod tests {
             &literals,
             |s| json!(s),
         );
+        check(
+            &(Arc::new(StringViewArray::from(words.to_vec())) as ArrayRef),
+            &owned,
+            &literals,
+            |s| json!(s),
+        );
+    }
+
+    #[test]
+    fn text_membership_preserves_nulls_and_pruning_only_excludes_nothing() {
+        let words = vec![
+            Some("skip"),
+            None,
+            Some("a"),
+            Some("a "),
+            Some("a long non-inline key"),
+        ];
+        let predicate = ScanPredicate::Or(vec![
+            leaf(Op::Eq, "c", json!("a")),
+            leaf(Op::Eq, "c", json!("a long non-inline key")),
+        ]);
+        let mask = RowFilter::compile(&predicate, &["c"]);
+        let hint = RowFilter::compile(&ScanPredicate::PruningOnly(Box::new(predicate)), &["c"]);
+        assert!(hint.is_empty());
+        let arrays: [ArrayRef; 3] = [
+            Arc::new(StringArray::from(words.clone())),
+            Arc::new(LargeStringArray::from(words.clone())),
+            Arc::new(StringViewArray::from(words)),
+        ];
+        for array in arrays {
+            let batch = RecordBatch::try_from_iter([("c", array.slice(1, 4))]).unwrap();
+            let observed = mask.keeps(&batch, &[0]).expect("text membership");
+            assert_eq!(
+                observed.iter().collect::<Vec<_>>(),
+                [true, true, false, true]
+            );
+        }
+        let binary = Arc::new(arrow::array::BinaryArray::from(vec![b"a".as_slice()])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("c", binary)]).unwrap();
+        assert!(mask.keeps(&batch, &[0]).is_none());
     }
 
     #[test]

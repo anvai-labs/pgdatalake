@@ -721,7 +721,11 @@ def check_cut_pruning(db, role, template, requests, pin):
 
     partial = "SELECT id FROM managed WHERE 20::smallint = grp AND id % 2 = 1 ORDER BY id"
     assert sql(db, role + partial).splitlines() == ["3", "5"]
-    assert candidate(sql(db, role + explain + partial))["Lakehouse Cut Pruning Applied"]
+    # An arithmetic sibling is not a complete hint. Keep the full scan.
+    assert "Lakehouse Cut Pruning Candidate" not in sql(db, role + explain + partial)
+    complete = partial.replace("id % 2 = 1", "id > 0")
+    assert sql(db, role + complete).splitlines() == ["3", "5"]
+    assert candidate(sql(db, role + explain + complete))["Lakehouse Cut Pruning Applied"]
 
     with scoped.login(db, sql(db, "SELECT current_user")) as run:
         run(role)

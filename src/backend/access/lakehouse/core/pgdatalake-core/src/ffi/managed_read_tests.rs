@@ -239,6 +239,16 @@ fn request(endpoint: &CStr) -> PgDatalakeManagedReadRequest {
 
 #[test]
 fn v2_pruning_requires_the_selected_pin_and_matching_full_descriptor() {
+    check_v2_pruning(false);
+    check_v2_pruning(true);
+}
+
+fn check_v2_pruning(groups_only: bool) {
+    let plan = if groups_only {
+        pg_datalake_managed_read_plan_guarded
+    } else {
+        pg_datalake_managed_read_plan_cut
+    };
     let schema = c"[{\"name\":\"id\",\"type\":\"long\"}]";
     let wrong = c"[{\"name\":\"id\",\"type\":\"int\"}]";
     let hint = c"{\"and\":[{\"op\":\"eq\",\"field\":\"id\",\"type\":\"long\",\"value\":42}]}";
@@ -295,7 +305,7 @@ fn v2_pruning_requires_the_selected_pin_and_matching_full_descriptor() {
         }
         let mut applied = !expect;
         let session = unsafe {
-            pg_datalake_managed_read_plan_cut(
+            plan(
                 &raw mut owner,
                 ANCHOR,
                 hint.as_ptr(),

@@ -1,5 +1,7 @@
 use super::*;
+use crate::catalog::metadata::{IcebergType, Schema};
 use crate::scan::predicate_from_json;
+use anvai_io_contracts::predicate::ScanPredicate;
 
 const BASE: i64 = i64::MAX;
 const HEAD: i64 = 9_007_199_254_740_993;
@@ -26,6 +28,11 @@ fn cut_pruning_requires_integer_conjuncts_bound_to_the_selected_schema() {
             predicate_from_json(&equality).unwrap(),
         ])))
     );
+    let nested = json!({"and": [{"or": [range, {"and": [equality, range]}]}]});
+    assert_eq!(
+        bind(nested.clone()).unwrap(),
+        ScanPredicate::PruningOnly(Box::new(predicate_from_json(&nested).unwrap()))
+    );
     for (key, value) in [
         ("field", json!("absent")),
         ("type", json!("long")),
@@ -39,6 +46,7 @@ fn cut_pruning_requires_integer_conjuncts_bound_to_the_selected_schema() {
         let mut invalid = range.clone();
         invalid[key] = value;
         assert!(bind(json!({"and": [equality, invalid]})).is_none());
+        assert!(bind(json!({"and": [{"or": [equality, invalid]}]})).is_none());
     }
     let membership = |keys: serde_json::Value| {
         bind(json!({"and":[{"field":"grp","type":"int","op":"in","value":keys}]}))

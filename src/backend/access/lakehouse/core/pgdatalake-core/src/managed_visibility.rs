@@ -2,13 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anvai_io_contracts::predicate::{
-    bind, IntegerCondition, IntegerPredicate, IntegerSet, ScanPredicate,
-};
+pub(crate) use anvai_io_contracts::predicate::bind_integer_pruning;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::catalog::metadata::{FormatVersion, IcebergType, Schema, TableMetadata};
+use crate::catalog::metadata::{FormatVersion, TableMetadata};
 
 mod ancestry;
 pub(crate) mod pending;
@@ -65,43 +63,6 @@ impl ManagedV3PartitionLayout {
         }
         specs.contains(&enrolled).then_some(Self::IdentityHistory)
     }
-}
-
-/// Bind a host's integer range hint to the certified schema. A missing field,
-/// type mismatch or unknown encoding falls back to the full published scan.
-/// Only file and row-group coverage may change. The host evaluates the SQL qual.
-pub(crate) fn bind_integer_pruning(schema: &Schema, hint: &str) -> Option<ScanPredicate> {
-    let json: serde_json::Value = serde_json::from_str(hint).ok()?;
-    let clauses = json.get("and")?.as_array()?;
-    if clauses.is_empty() || clauses.len() > 64 {
-        return None;
-    }
-    let fields: BTreeMap<_, _> = schema.fields.iter().map(|f| (f.name.as_str(), f)).collect();
-    let mut predicates = Vec::with_capacity(clauses.len());
-    for clause in clauses {
-        let field = fields.get(clause.get("field")?.as_str()?)?;
-        if clause.get("and").is_some()
-            || !clause.get("op")?.is_string()
-            || !matches!(
-                (clause.get("type")?.as_str()?, &field.r#type),
-                ("int", IcebergType::Int) | ("long", IcebergType::Long)
-            )
-        {
-            return None;
-        }
-        let test = match clause.get("op")?.as_str()? {
-            "in" => IntegerCondition::In(IntegerSet::from_json(clause.get("value")?)?),
-            _ => IntegerCondition::Compare(
-                serde_json::from_value(clause.get("op")?.clone()).ok()?,
-                clause.get("value")?.as_i64()?,
-            ),
-        };
-        predicates.push(IntegerPredicate {
-            field_id: field.id,
-            test,
-        });
-    }
-    bind(schema, &predicates)
 }
 
 /// The enrolled remote ref and local capture lineage. A lineage spans

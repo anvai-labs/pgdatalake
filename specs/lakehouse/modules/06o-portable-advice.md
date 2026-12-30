@@ -14,6 +14,89 @@
     authorized batches  --------->  join, filter, spool and schedule
 ```
 
+## Predicate delivery
+
+[Specification and design](06r-scan-predicates.md) · Update this table in
+each implementation slice. Local means synthetic checks passed for the
+stated subset. Open means the acceptance proof is outstanding. Neither
+means rollout approval. Record a failing example before each fix and
+retain an enabled and disabled control.
+
+| ID | Depends on | Acceptance evidence | State |
+| --- | --- | --- | --- |
+| SP1 | 06l, 03 | Preserve visibility, read preferences and authority boundary in one design | Design recorded, review open |
+| SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests | Local, ordinary and pinned contracts |
+| SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
+| SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
+| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
+| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Serial FDW pair checks through 64 observations, larger collector open |
+| SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Open |
+
+### Adapter checks
+
+- SP2. The ordinary decoder previously returned the AND child when the
+  same object also contained OR. The rejection test failed with
+  `reject invalid predicate: And([Eq { field: "id", value: Number(7) }])`.
+  Both ordinary and strict readers now reject this ambiguous shape.
+  The shared constructor uses `ComparisonOperator` and retains the
+  integer name for existing callers. Only the pinned binder grants a
+  typed pruning hint. Neither entry point supplies an authority decision.
+- SP3. The [FDW fixture](../../../src/test/lakehouse/fixtures/fdw-join-pruning-check.py)
+  on stock PostgreSQL 19 and the fork made 52 versus 16 fact GETs
+  including repeat requests, skipping nine files in the parallel case.
+  The [managed join checks](../../../src/test/lakehouse/fixtures/managed-join-pruning-check.py)
+  use the same assertions on the fork and stock 19 (`--stock`). Stock
+  uses the extension pair and sets staged mode after attachment. Local
+  stock runs passed with and without preloading. Fork protected mixed
+  overlay controls passed separately.
+  Keep stock 17/18, protected stock support and evolved v3 integration separate.
+- SP4–SP5. The [physical evidence](03c-managed-rls.md#reading-predicate-evidence)
+  isolates indexed pages, groups, Bloom reads above and below the cost threshold, projection, exact SQL and conversion
+  failures. Keep regex, unsafe float comparisons and error-sensitive
+  conversions local. A passing fallback does not qualify acceleration.
+- SP4. [Arrow text comparisons](06r-scan-predicates.md#arrow-text-comparisons)
+  initially returned no mask for UTF-8 views in two tests (ordinary
+  comparison and text membership). All five row-filter tests now pass
+  locally, including non-byte-aligned slices and a binary refusal.
+  This qualifies the kernel only. Protected hints still bypass masks.
+- SP6. The [finite key contract](02d-embedded-published-reader.md#finite-semi-join-keys)
+  now covers a [two-key file check](06r-scan-predicates.md#composite-file-coverage).
+  The red FDW control fetched part 02 for the first 64 observations despite
+  disjoint pairs. The new check skips it, keeps the unbounded file and
+  returns both matching rows when the final key arrives at observation
+  65. Staggered NULLs, conversion-sensitive projections and parameterized
+  rescans exercise fallback. A mixed managed build initially skipped
+  part 02 too. Restrict both faces to FDW and require the mixed control
+  to read it. No additional key storage or execution of the build.
+  A scoped scan initially fetched the excluded next footer at width two.
+  Limit lookahead before the first disjoint pair. The stock and fork
+  FDW controls at widths 1, 2 and 4 now read the matching file and issue
+  no GET for the disjoint neighbor. Both on and off return two rows.
+  The 999/1,000/1,001 checks remain SQL equivalence only. Require measured
+  cost and a separately accounted memory budget before increasing the cap.
+- SP7. Keep the recovery, reserved performance comparison, release tests
+  and review gates open. Do not infer a deployment decision from local I/O.
+
+### Local qualification on 2026-12-30
+
+The following results cover implementation revision `51087e783cb6`.
+They do not cover a subsequent merge tree. Use synthetic databases and
+isolated object stores. Keep timed comparisons on a reserved host.
+
+| Scope | Result | Remaining limit |
+| --- | --- | --- |
+| Shared and PostgreSQL core | 356 targeted checks passed, 8 ignored. The macOS release run passed 1,513 tests and four doctests, 9 skipped | Nextest flagged an open handle on the origin-meter poison test. An isolated rerun passed without that flag. The portable release suite separately passed 525 tests and 10 doctests, 8 skipped. Strict local core lint retained the baseline's 24 distinct diagnostics |
+| Stock PostgreSQL 19 and fork | FDW and managed joins passed, including the mixed-face exclusion and four paired-key cases on the foreign probe | Stock 17/18 require independent builds. Protected opt-in is fork only |
+| Fork protected v2 | Projection, residuals, restart and restore controls passed. The untimed reuse check returned 48 samples | No fresh latency or production claim |
+| Embedded reader | 18 local fixture records on disposable SeaweedFS and Lakekeeper, including v2 delete cases and v3 parent, child, replacement and partitioned pins | No Trino comparison or evolved managed anchor in this run |
+
+The [embedded check](../../../src/test/lakehouse/fixtures/embedded-reader-fdw-check.py)
+used `--rust-reader` and `--dv-writer`. The fork runs the
+[projection fixture](../../../src/test/lakehouse/fixtures/managed-rls-projection.py)
+and [residual fixture](../../../src/test/lakehouse/fixtures/managed-rls-residuals.py)
+in private clusters. Keep the measured query results separate from the
+tests of the reader and from release approval.
+
 ## 2026-12-30 UTC · Reader setting audit
 
 The [operator guide](02j-settings-guide.md) records which controls combine,
@@ -143,6 +226,13 @@ observations local to the fixture. They cannot predict cache hits.
 The [paired observations](fixtures/memory-budget/protected-reuse-20261230.md)
 show lower managed CPU on repeat with identical request and byte totals.
 Keep portable cost assumptions unchanged.
+
+## Typed scan predicates
+
+[Shared binding](03c-managed-rls.md#typed-scan-hints) checks the schema
+and Boolean tree once. The PostgreSQL adapter owns conversion safety,
+permissions and SQL rechecks. Only the managed v2 adapter adopts the
+new typed binding here. No planner estimates or consumer pins change.
 
 ## Protected data file loss
 

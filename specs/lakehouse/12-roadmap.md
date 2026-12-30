@@ -1,11 +1,15 @@
 # 12 — Roadmap (M0 → M5)
 
+Follow the [predicate delivery ledger](modules/06o-portable-advice.md#predicate-delivery)
+for shared scan work. Qualify each adapter separately before enabling it.
+
 The [release trains](#release-trains) set the order of work. The milestones keep each item's scope, gate and status.
 
 The [capture-bound row security contract](modules/03c-managed-rls.md)
 depends on managed visibility and capture binding. Qualify the fork’s
-serial executor path against a heap before considering pruning, new
-packages or other wrappers. Follow the [phase ledger](PROGRESS.md#capture-bound-row-security).
+serial executor path against a heap. Run the [typed scan controls](modules/03c-managed-rls.md#typed-scan-hints)
+on synthetic data alongside P3. Require recovery and performance gates
+before rollout, new packages or other wrappers. Follow the [phase ledger](PROGRESS.md#capture-bound-row-security).
 
 The [embedded reader work packages](modules/02d-embedded-published-reader.md#work-packages-and-integration-order) extend the serial read path from the tagged source checkpoint. The implementation path is E1 → E2 → E3. Fixture and host contract work can proceed alongside it. Each supported host has its own qualification gate.
 

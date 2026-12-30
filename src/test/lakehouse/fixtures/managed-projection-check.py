@@ -78,13 +78,13 @@ EXTRA = ("extra", "long", pa.int64(), [11, 12, 13])
 
 
 @contextmanager
-def enrolled_database(*, foreign_peer=False, **options):
-    with fixture([ID, PAD, EXTRA], **options) as (db, role, origin, md, _, calls):
+def enrolled_database(*, foreign_peer=False, columns=None,
+                      descriptor="id bigint, pad integer, extra bigint", **options):
+    with fixture(columns or [ID, PAD, EXTRA], **options) as (db, role, origin, md, _, calls):
         sql(db, "CREATE EXTENSION lakehouse")
         binding = {"catalog_endpoint": origin, "object_endpoint": origin, "catalog_prefix": "enrolled",
                    "storage_root": md["location"], "table_uuid": md["table-uuid"]}
-        reader.enroll_managed_reader(db, role, binding, "id bigint, pad integer, extra bigint",
-                                    0, 0, analyze.HEAD)
+        reader.enroll_managed_reader(db, role, binding, descriptor, 0, 0, analyze.HEAD)
         if foreign_peer:
             sql(db, f"""
                 CREATE SERVER peer FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
@@ -149,7 +149,8 @@ def projection_only():
             plan = scans(run, query)
             assert not any("Lakehouse Projection" in p for p in plan), plan
             assert [p["Lakehouse Cut Projected Columns Applied"] for p in plan] == widths, plan
-            assert not any(p["Lakehouse Cut Pruning Applied"] for p in plan), plan
+            assert all(p["Lakehouse Cut Pruning Applied"] == ("pad IS NULL" in query)
+                       for p in plan), plan
         run("SET plan_cache_mode=force_generic_plan")
         run("PREPARE by_id(bigint) AS SELECT id FROM managed WHERE id=$1")
         run("PREPARE allowed(boolean) AS SELECT id FROM managed WHERE $1")
@@ -277,6 +278,8 @@ def v2_coverage():
             ("id=11", [10], ["11", "11"]),
             ("id BETWEEN 2 AND 11", [0, 10], ["2", "11", "11"]),
             ("id IN (1,22)", [0, 20], ["1", "1", "22"]),
+            ("id < 2 OR id > 21", [0, 20], ["1", "1", "22"]),
+            ("(id > 10 AND id < 13) OR id = 11", [10], ["11", "11", "12"]),
             ("id > 22", [], []),
             ("id <= 2 AND pad IS NULL", [0], ["1"]),
             ("id >= 1", list(bands), ["1", "1", "2", "11", "11", "12", "21", "21", "22"]),
@@ -287,6 +290,12 @@ def v2_coverage():
             run("SET lakehouse.rowgroup_pruning=on")
             assert run(query) == expected, where
             check(query, keep)
+        # A partial hint could hide division by zero in an excluded file.
+        risky = ("SELECT id FROM managed WHERE 1/(id-11)>0 AND "
+                 "(id=1 OR id=2 OR id=3 OR id=4 OR id=5)")
+        for mode in ("off", "on"):
+            run(f"SET lakehouse.rowgroup_pruning={mode}")
+            run(risky, "22012")
         query = "SELECT extra FROM managed WHERE id=1 ORDER BY extra"
         run("PREPARE anchor AS " + query)
         check("EXECUTE anchor", [0])

@@ -1401,38 +1401,88 @@ condition_depth(Node *node)
 }
 
 /*
+ * Host conversion proof for a complete, matching managed descriptor.
+ * Only these types may omit conversion. A type tag is not permission
+ * to translate arbitrary operators (in particular floating comparisons).
+ */
+const char *
+lakehouse_cut_scalar_type(Oid type)
+{
+	switch (type)
+	{
+		case BOOLOID:
+			return "boolean";
+		case INT4OID:
+			return "int";
+		case INT8OID:
+			return "long";
+		case FLOAT4OID:
+			return "float";
+		case FLOAT8OID:
+			return "double";
+		case NUMERICOID:
+			return "decimal";
+		default:
+			return NULL;
+	}
+}
+
+static char *
+scalar_condition(Expr *expr, TupleDesc desc, Index relid)
+{
+	Node	   *arg;
+	Var		   *var;
+	char	   *name;
+	const char *type;
+	const char *op;
+	const char *value;
+
+	if (IsA(expr, NullTest) && !((NullTest *) expr)->argisrow)
+	{
+		NullTest   *test = (NullTest *) expr;
+
+		arg = (Node *) test->arg;
+		op = test->nulltesttype == IS_NULL ? "is_null" : "not_null";
+		value = "null";
+	}
+	else
+	{
+		arg = is_notclause(expr) ? (Node *) get_notclausearg(expr) : (Node *) expr;
+		if (!IsA(arg, Var) || ((Var *) arg)->vartype != BOOLOID)
+			return NULL;
+		op = "eq";
+		value = is_notclause(expr) ? "false" : "true";
+	}
+	name = column_name_json(arg, desc);
+	if (name == NULL)
+		return NULL;
+	if (!relid)
+	{
+		if (IsA(expr, NullTest))
+			return psprintf("{\"op\":\"%s\",\"field\":%s}", op, name);
+		return psprintf("{\"op\":\"eq\",\"field\":%s,\"value\":%s}", name, value);
+	}
+	var = (Var *) arg;
+	type = lakehouse_cut_scalar_type(var->vartype);
+	if ((Index) var->varno != relid || type == NULL)
+		return NULL;
+	return psprintf("{\"op\":\"%s\",\"field\":%s,\"type\":\"%s\",\"value\":%s}",
+					op, name, type, value);
+}
+
+/*
  * What is no comparison: OR and AND, a test for NULL, and a boolean column
  * that stands for itself or below NOT, as the planner writes a comparison
  * with true or false. Every part of an OR has to be translated, for a part
  * the reader does not know may be the one that holds. Below an AND the parts
- * it knows suffice.
+ * it knows suffice for ordinary FDW scans. Bound trees require every arm.
  */
 static char *
-translate_condition(Expr *expr, TupleDesc tupdesc)
+translate_condition(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 {
-	char	   *name;
-
 	check_stack_depth();
-	if (IsA(expr, NullTest))
-	{
-		NullTest   *test = (NullTest *) expr;
-
-		name = test->argisrow ? NULL : column_name_json((Node *) test->arg, tupdesc);
-		return name == NULL ? NULL :
-			psprintf("{\"op\":\"%s\",\"field\":%s}",
-					 test->nulltesttype == IS_NULL ? "is_null" : "not_null", name);
-	}
-	if (IsA(expr, Var) || is_notclause(expr))
-	{
-		Node	   *arg = IsA(expr, Var) ? (Node *) expr : (Node *) get_notclausearg(expr);
-
-		if (!IsA(arg, Var) || ((Var *) arg)->vartype != BOOLOID)
-			return NULL;
-		name = column_name_json(arg, tupdesc);
-		return name == NULL ? NULL :
-			psprintf("{\"op\":\"eq\",\"field\":%s,\"value\":%s}",
-					 name, IsA(expr, Var) ? "true" : "false");
-	}
+	if (!is_orclause(expr) && !is_andclause(expr))
+		return scalar_condition(expr, tupdesc, bound_relid);
 	if (is_orclause(expr) || is_andclause(expr))
 	{
 		BoolExpr   *list = (BoolExpr *) expr;
@@ -1447,9 +1497,9 @@ translate_condition(Expr *expr, TupleDesc tupdesc)
 		appendStringInfoString(&out, either ? "{\"or\":[" : "{\"and\":[");
 		foreach(lc, list->args)
 		{
-			char	   *part = TranslateQual(lfirst(lc), tupdesc, 0);
+			char	   *part = TranslateQual(lfirst(lc), tupdesc, bound_relid);
 
-			if (part == NULL && either)
+			if (part == NULL && (either || bound_relid))
 				return NULL;
 			if (part == NULL)
 				continue;
@@ -1493,9 +1543,15 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 	Node	   *a2;
 
 	if (IsA(expr, ScalarArrayOpExpr))
-		return translate_membership((ScalarArrayOpExpr *) expr, tupdesc, bound_relid);
+	{
+		ScalarArrayOpExpr *array = (ScalarArrayOpExpr *) expr;
+
+		if (bound_relid && !get_func_leakproof(get_opcode(array->opno)))
+			return NULL;
+		return translate_membership(array, tupdesc, bound_relid);
+	}
 	if (!IsA(expr, OpExpr))
-		return bound_relid == 0 ? translate_condition(expr, tupdesc) : NULL;
+		return translate_condition(expr, tupdesc, bound_relid);
 	op = (OpExpr *) expr;
 	if (list_length(op->args) != 2)
 		return NULL;
@@ -1509,7 +1565,7 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 	 * spelling alone is not semantics (13-review #4): same-named user
 	 * operators must stay local
 	 */
-	if (!operator_is_builtin(opno))
+	if (!operator_is_builtin(opno) || (bound_relid && !get_func_leakproof(get_opcode(opno))))
 		return NULL;
 	if (strcmp(opname, "=") == 0)
 		json_op = "eq";
@@ -1563,8 +1619,9 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 		if (bound_relid != 0 &&
 			(var->varlevelsup != 0 || (Index) var->varno != bound_relid ||
 			 var->vartype != attr->atttypid ||
-			 (var->vartype != INT4OID && var->vartype != INT8OID) ||
-			 (con->consttype != INT2OID && con->consttype != INT4OID && con->consttype != INT8OID) ||
+			 !(((var->vartype == INT4OID || var->vartype == INT8OID) &&
+				(con->consttype == INT2OID || con->consttype == INT4OID || con->consttype == INT8OID)) ||
+			   (var->vartype == NUMERICOID && con->consttype == NUMERICOID)) ||
 			 !lakehouse_safe_reader_predicate((Node *) op)))
 			return NULL;
 		attname = pstrdup(NameStr(attr->attname));
@@ -1756,7 +1813,7 @@ TranslateQual(Expr *expr, TupleDesc tupdesc, Index bound_relid)
 		append_json_string(&buf, attname);
 		if (bound_relid != 0)
 			return psprintf("{\"op\":\"%s\",\"field\":%s,\"type\":\"%s\",\"value\":%s}",
-							json_op, buf.data, var->vartype == INT8OID ? "long" : "int", value_buf);
+							json_op, buf.data, lakehouse_cut_scalar_type(var->vartype), value_buf);
 		return psprintf("{\"op\":\"%s\",\"field\":%s,\"value\":%s}",
 						json_op, buf.data, value_buf);
 	}
@@ -1845,6 +1902,12 @@ lakehouse_build_predicate_json(TupleDesc tupdesc, List *scan_clauses, Index boun
 
 		if (condition_depth((Node *) expr) <= MAX_CONDITION_DEPTH)
 			clause = TranslateQual(expr, tupdesc, bound_relid);
+		/* Do not skip rows before an unproved sibling expression. */
+		if (bound_relid && clause == NULL)
+		{
+			pfree(pred.data);
+			return NULL;
+		}
 		if (clause != NULL)
 		{
 			if (!first_pred)

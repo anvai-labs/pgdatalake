@@ -414,6 +414,7 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 	/* Bound paths can carry an integer candidate to the certified pin. */
 	bound = lakehouse_rel_is_capture_bound(rte->relid);
 	if (bound && (rte->securityQuals != NIL || appendrel_member ||
+				  !bms_is_empty(rel->lateral_relids) ||
 				  !lakehouse_rowgroup_pruning || root->parse->commandType != CMD_SELECT ||
 				  root->parse->hasModifyingCTE || root->qual_security_level != 0 ||
 				  contain_volatile_functions((Node *) scan_clauses)))
@@ -438,12 +439,22 @@ lakehouse_managed_set_rel_pathlist(PlannerInfo *root,
 			n_visible++;
 	}
 
+	if (bound)
+	{
+		/*
+		 * No partial proof. Even a local residual may throw before a
+		 * qualifying expression. Validate every Var against this RTE.
+		 */
+		pred_json = lakehouse_build_predicate_json(tupdesc, scan_clauses, rti);
+		start_value = false;
+	}
+	else
 	{
 		/* A lateral reference is not this table's column (fdw_plan.c). */
 		List	   *own = lakehouse_clauses_of_rel(scan_clauses, rti);
 
-		pred_json = lakehouse_build_predicate_json(tupdesc, own, bound ? rti : 0);
-		start_value = !bound && lakehouse_has_start_value(own);
+		pred_json = lakehouse_build_predicate_json(tupdesc, own, 0);
+		start_value = lakehouse_has_start_value(own);
 		list_free(own);
 	}
 	projection_attrs = lakehouse_projection_attrs(used_attrs);

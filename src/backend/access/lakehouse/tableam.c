@@ -20,6 +20,7 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "optimizer/optimizer.h"
 
 #include "access/genam.h"
 #include "access/multixact.h"
@@ -2992,6 +2993,7 @@ typedef struct ManagedReadAdmission
 static bool managed_v3_tombstone = false;
 #if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
 static bool managed_rls = false;
+static bool managed_rls_read_hints = false;
 #endif
 
 typedef struct LakehouseTableScanDescData
@@ -3068,6 +3070,7 @@ typedef struct LakehouseTableScanDescData
 	bool		analyze_prepared;
 	bool		analyze_first_block_seen;
 	Bitmapset  *projection_bms;
+	bool		protected_hints;
 	const int  *row_out;		/* lakehouse_scan_set_row, or NULL */
 	int			row_nout;
 
@@ -3237,18 +3240,7 @@ static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
 static bool
 lakehouse_cut_can_omit(Oid type)
 {
-	switch (type)
-	{
-		case BOOLOID:
-		case INT4OID:
-		case INT8OID:
-		case FLOAT4OID:
-		case FLOAT8OID:
-		case NUMERICOID:
-			return true;
-		default:
-			return false;
-	}
+	return lakehouse_cut_scalar_type(type) != NULL;
 }
 
 static bool
@@ -3432,7 +3424,7 @@ lakehouse_scan_release(void *arg)
  * Stock servers have no managed table reloptions and retain the refusal.
  */
 static bool
-lakehouse_bound_scan_allowed(Relation rel, uint32 flags)
+lakehouse_bound_scan_allowed(Relation rel, uint32 flags, Plan **scan_plan)
 {
 	Oid			relid = RelationGetRelid(rel);
 	int			rls = check_enable_rls(relid, lakehouse_effective_role(relid), false);
@@ -3441,7 +3433,7 @@ lakehouse_bound_scan_allowed(Relation rel, uint32 flags)
 		return true;
 #if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
 	if (managed_rls && rls == RLS_ENABLED && rel->rd_rel->relforcerowsecurity &&
-		(flags & SO_TYPE_SEQSCAN) && lakehouse_direct_invoker_scan(relid))
+		(flags & SO_TYPE_SEQSCAN) && lakehouse_direct_invoker_scan(relid, scan_plan))
 	{
 		Datum		options;
 
@@ -3455,6 +3447,92 @@ lakehouse_bound_scan_allowed(Relation rel, uint32 flags)
 #endif
 	return false;
 }
+
+#if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
+static bool
+lakehouse_plain_tally(Plan *root)
+{
+	TargetEntry *target;
+	Aggref	   *agg;
+	ListCell   *lc;
+
+	if (!IsA(root, Agg) || root->qual || list_length(root->targetlist) != 1)
+		return false;
+	target = linitial_node(TargetEntry, root->targetlist);
+	if (!IsA(target->expr, Aggref))
+		return false;
+	agg = (Aggref *) target->expr;
+	if (agg->aggfnoid != F_COUNT_ || !agg->aggstar || agg->args ||
+		agg->aggfilter || agg->aggorder || agg->aggdistinct || agg->aggdirectargs)
+		return false;
+
+	/*
+	 * Core may request a physical tlist even though count(*) ignores it.
+	 * Never omit an expression that the SeqScan would otherwise evaluate.
+	 */
+	foreach(lc, outerPlan(root)->targetlist)
+	{
+		TargetEntry *entry = lfirst_node(TargetEntry, lc);
+
+		if (!IsA(entry->expr, Var) || ((Var *) entry->expr)->varattno <= 0)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Only the admitted executor SeqScan supplies these expressions. Include
+ * every policy and user qual, even for an aggregate with an empty target.
+ * No SQL expression is evaluated here. Whole-row and system references
+ * retain the original scan. Never serialize part of a compound qual.
+ */
+static void
+lakehouse_protected_hints(LakehouseTableScanDesc scan, Plan *root, TupleDesc desc)
+{
+	Plan	   *plan = IsA(root, Agg) ? outerPlan(root) : root;
+	Bitmapset  *used = NULL;
+	bool		tally = lakehouse_plain_tally(root);
+	int			member;
+
+	if (!tally)
+		pull_varattnos((Node *) plan->targetlist, 1, &used);
+	pull_varattnos((Node *) plan->qual, 1, &used);
+	if (!used && tally && lakehouse_v2_can_prune(desc))
+	{
+		/*
+		 * With a row-independent policy we still need a batch length. Use one
+		 * narrow fixed-width field. NULLs count as rows too.
+		 */
+		int			width = INT_MAX;
+		int			attno = 0;
+
+		for (int i = 0; i < desc->natts; i++)
+		{
+			Form_pg_attribute attr = TupleDescAttr(desc, i);
+
+			if (attr->attlen > 0 && attr->attlen < width)
+			{
+				width = attr->attlen;
+				attno = i + 1;
+			}
+		}
+		if (attno)
+			used = bms_add_member(used, attno - FirstLowInvalidHeapAttributeNumber);
+	}
+	member = bms_next_member(used, -1);
+	if (member > -FirstLowInvalidHeapAttributeNumber)
+	{
+		scan->protected_hints = true;
+		do
+		{
+			scan->projection_bms = bms_add_member(scan->projection_bms,
+												  member + FirstLowInvalidHeapAttributeNumber);
+		} while ((member = bms_next_member(used, member)) >= 0);
+		scan->opts.predicate_json = lakehouse_build_predicate_json(desc, plan->qual, 1);
+	}
+	bms_free(used);
+}
+#endif
 
 /* `leader_attach_cid` is for a plan importer, a parallel worker, alone. */
 static TableScanDesc
@@ -3544,16 +3622,22 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 		 */
 		if (lookup_capture_binding(RelationGetRelid(rel), &binding))
 		{
+			Plan	   *scan_plan = NULL;
+
 			if (has_subclass(RelationGetRelid(rel)))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support inheritance scans")));
-			if (!lakehouse_bound_scan_allowed(rel, flags))
+			if (!lakehouse_bound_scan_allowed(rel, flags, &scan_plan))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("bound managed capture does not support row-level security scans")));
 			scan->capture_bound = true;
 			lakehouse_admit_managed_cut(scan);
+#if LAKEHOUSE_PG_HAS_AM_RELOPTIONS
+			if (scan_plan && managed_rls_read_hints && lakehouse_rowgroup_pruning)
+				lakehouse_protected_hints(scan, scan_plan, RelationGetDescr(rel));
+#endif
 		}
 	}
 
@@ -5923,13 +6007,19 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	/* ---- 6. plan the selected pin exactly (consumes the observation) ---- */
 	lakehouse_memory_configure();
 	errbuf[0] = '\0';
+	/* Protected hints may never remove catalog tasks or change v3 cuts. */
 	cut_hint = lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL;
-	if (cut_hint && !v3_anchor && !scan->for_count && n_overlay == 0 &&
-		lakehouse_v2_can_prune(tupdesc))
+	if (cut_hint && !v3_anchor && !scan->for_count &&
+		(n_overlay == 0 || scan->protected_hints) && lakehouse_v2_can_prune(tupdesc))
 		v2_descriptor = schema_json;
-	scan->session = pg_datalake_managed_read_plan_cut(&scan->read_observation, scan->cut_pin,
-													  cut_hint, v2_descriptor, &scan->cut_pruning_applied,
-													  &status, errbuf, sizeof(errbuf));
+	if (scan->protected_hints)
+		scan->session = pg_datalake_managed_read_plan_guarded(&scan->read_observation,
+															  scan->cut_pin, cut_hint, v2_descriptor, &scan->cut_pruning_applied,
+															  &status, errbuf, sizeof(errbuf));
+	else
+		scan->session = pg_datalake_managed_read_plan_cut(&scan->read_observation,
+														  scan->cut_pin, cut_hint, v2_descriptor, &scan->cut_pruning_applied,
+														  &status, errbuf, sizeof(errbuf));
 	if (scan->session == NULL)
 		ereport(ERROR,
 				(errcode(lakehouse_rows_error_sqlstate(errbuf, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)),
@@ -5942,8 +6032,12 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	load_managed_v3_tombstone(scan);
 	if (scan->projection_bms != NULL)
 	{
-		/* Overlay rows still require the complete slot map. */
-		if (n_overlay != 0 || scan->v3_has_tombstone ||
+		/*
+		 * The verified overlay retains all columns. delta_fill remaps each
+		 * batch by attno after the published projection is known.
+		 */
+		if ((n_overlay != 0 && !scan->protected_hints) || scan->v3_has_tombstone ||
+			(scan->protected_hints && v3_anchor) ||
 			!lakehouse_cut_prepare_projection(scan, tupdesc) ||
 			!pg_datalake_managed_read_enable_projection(scan->session, schema_json))
 		{
@@ -8263,6 +8357,10 @@ _PG_init(void)
 	DefineCustomBoolVariable("lakehouse.managed_rls",
 							 "Permit opted-in capture-bound scans under PostgreSQL row security.",
 							 NULL, &managed_rls, false, PGC_SIGHUP, 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("lakehouse.managed_rls_read_hints",
+							 "Permit projection and local row group pruning for protected v2 scans.",
+							 NULL, &managed_rls_read_hints, false, PGC_SIGHUP, 0,
 							 NULL, NULL, NULL);
 #endif
 

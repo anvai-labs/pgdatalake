@@ -49,6 +49,18 @@ fn pruning_keeps_every_task_after_a_panic() {
         refuses("join next task", &3, || {
             pg_datalake_join_next_task_before(null(), 3, 9)
         });
+        refuses("join next paired task", &3, || {
+            pg_datalake_join_next_paired_task_before(
+                null_mut(),
+                3,
+                9,
+                null(),
+                null(),
+                null(),
+                null(),
+                0,
+            )
+        });
         refuses("join add range", &false, || {
             pg_datalake_join_add_range(null_mut(), field.as_ptr(), 0, 1, false)
         });

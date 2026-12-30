@@ -396,7 +396,7 @@ lakehouse_effective_role(Oid relid)
  * the outer frame during nested executor startup.
  */
 bool
-lakehouse_direct_invoker_scan(Oid relid)
+lakehouse_direct_invoker_scan(Oid relid, Plan **scan_plan)
 {
 	LakehouseIdentityFrame *frame;
 	PlannedStmt *stmt;
@@ -429,8 +429,11 @@ lakehouse_direct_invoker_scan(Oid relid)
 		((SeqScan *) plan)->scan.scanrelid != 1)
 		return false;
 	rte = rt_fetch(1, stmt->rtable);
-	return rte->rtekind == RTE_RELATION && rte->relid == relid &&
-		rte->perminfoindex == 1 && !rte->inh && !rte->tablesample;
+	if (rte->rtekind != RTE_RELATION || rte->relid != relid ||
+		rte->perminfoindex != 1 || rte->inh || rte->tablesample)
+		return false;
+	*scan_plan = stmt->planTree;
+	return true;
 }
 
 void

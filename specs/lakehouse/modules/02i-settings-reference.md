@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-30 UTC)* The 75 settings visible on a Linux fork that preloads the library
+*(2026-12-30 UTC)* The 76 settings visible on a Linux fork that preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -19,14 +19,14 @@ superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
 **In the stock package** (`anvai_lake_fdw`) on PostgreSQL 19,
-74 settings are visible. Only the fork provides `managed_rls`. Four
+74 settings are visible. Only the fork provides `managed_rls` and `managed_rls_read_hints`. Four
 shared settings have different defaults. `cte_pivot`,
 `cte_predicate_pushdown` and `cte_stats_hook` are off there.
 `publish_database` is empty: no publisher starts until it names a database and
 the server restarts ([06n](06n-pg-compat.md#managed-tables-on-postgresql-19)).
 
 The packages for 17 and 18 contain only the reader. They also lack
-`managed_rls` and omit 15 settings available on stock 19.
+both row security settings and omit 15 settings available on stock 19.
 These are
 `cte_stats_hook`, `managed_v3_tombstone`,
 `publish_database`, `publish_max_delay`, `publish_max_lag`,
@@ -78,6 +78,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `join_count_session` | off | on, off | superuser | Keep a committed join count pair for later transactions in this backend. |
 | `join_key_pruning` | on | on, off | superuser | Use completed hash build keys or their range to skip files and row groups of an Iceberg probe scan. |
 | `managed_rls` | off | on, off | sighup | Fork only. Permit [capture-bound scans under row security](03c-managed-rls.md) on tables that also opt in. |
+| `managed_rls_read_hints` | off | on, off | sighup | Fork only. Allow [protected v2 projection and pruning](03c-managed-rls.md#typed-scan-hints) after admission. May reveal selectivity through requests. |
 | `managed_v3_tombstone` | off | on, off | superuser | Permit one local tombstone at a certified managed v3 anchor. |
 | `manifest_validation_concurrency` | 1 | 1 to 8 | user | Maximum simultaneous retained manifest checks per interruptible auto_prefix scan. |
 | `memory_budget` | off | on, off | postmaster | Enable the tracked lakehouse memory budget. |

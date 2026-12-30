@@ -306,6 +306,19 @@ def build_tables(root: Path, db: str):
             ], None),
         ])
 
+    # File 2 covers (250,2050). Both marginal sets overlap, but only
+    # the 65th aligned pair matches. The other input staggers NULLs.
+    tables["dim_pair"] = (
+        [fid("k", pa.int32(), 1), fid("v", pa.int64(), 2), fid("pos", pa.int32(), 3)],
+        [{"id": 1, "name": "k", "required": False, "type": "int"},
+         {"id": 2, "name": "v", "required": False, "type": "long"},
+         {"id": 3, "name": "pos", "required": False, "type": "int"}],
+        [("pairs.parquet", [
+            pa.array([250, 450] * 32 + [250, 450, 250, None, 150], type=pa.int32()),
+            pa.array([50, 2050] * 32 + [2050, None, 2050, 50, 1050], type=pa.int64()),
+            pa.array(range(1, 70), type=pa.int32()),
+        ], None)])
+
     tables["dim_cap"] = (
         [fid("k", pa.int32(), 1), fid("pos", pa.int32(), 2)],
         [{"id": 1, "name": "k", "required": False, "type": "int"},
@@ -388,6 +401,28 @@ def count_data_gets(calls, db, table):
     return sum(1 for method, path in calls if method == "GET" and path.startswith(prefix))
 
 
+def tuple_membership(db, serial):
+    # Semantics only. No planner rewrite or increase in the runtime key cap.
+    # Neither crossed pair matches. Independent IN lists would return both.
+    probe = "SELECT count(*) FROM fact f WHERE "
+    crossed = "VALUES (250,2020::bigint),(450,2010),(250,2020),(NULL,2010),(450,NULL)"
+    unpaired = ("f.d_date_sk IN (250,450) AND f.item_sk IN (2010,2020)")
+    assert sql(db, serial + probe + unpaired) == "2"
+    for size, expected in [(999, "0"), (1000, "1"), (1001, "2")]:
+        # Exactly size distinct non-null tuples. Include the last two
+        # possible matches only at and beyond the proposed cutoff.
+        keys = (f"{crossed} UNION ALL SELECT -i,-i FROM generate_series(1,997) i "
+                f"UNION ALL SELECT k,v FROM (VALUES (1000,250,2010),(1001,450,2020)) "
+                f"AS tail(pos,k,v) WHERE pos <= {size}")
+        exists = (f"EXISTS (SELECT 1 FROM ({keys}) d(k,v) "
+                  "WHERE d.k=f.d_date_sk AND d.v=f.item_sk)")
+        membership = f"(f.d_date_sk,f.item_sk) IN ({keys})"
+        for mode in ("off", "on"):
+            prefix = serial + f"SET lakehouse.join_key_pruning={mode}; " + probe
+            assert sql(db, prefix + exists) == expected, (size, mode)
+            assert sql(db, prefix + membership) == expected, (size, mode)
+
+
 def exercise(db, directory):
     objects, fact2_sum = build_tables(directory, db)
     delays = {}
@@ -408,6 +443,8 @@ def exercise(db, directory):
                 SERVER catalog OPTIONS (table '{db}.conversions');
             CREATE FOREIGN TABLE conversions_rg (d_date_sk int, amt smallint, pad text)
                 SERVER catalog OPTIONS (table '{db}.conversions_rg');
+            CREATE FOREIGN TABLE dim_pair (k int, v bigint, pos int)
+                SERVER catalog OPTIONS (table '{db}.dim_pair');
             CREATE FOREIGN TABLE dim_cap (k int, pos int) SERVER catalog OPTIONS (table '{db}.dim_cap');
             CREATE FOREIGN TABLE dim_item (
                 i_item_sk bigint, i_item_sk_i4 int, i_cat int
@@ -580,6 +617,83 @@ def exercise(db, directory):
             assert (("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls) == (size == 65)
             node = scan_node(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], "fact")
             assert node.get("Iceberg observed join keys") == size, node
+
+        tuple_membership(db, serial)
+
+        # Use the actual row scale to exercise a direct semi join. A
+        # scaled build may instead get a uniqueness step and an inner join.
+        direct = serial + "SET lakehouse.plan_rows_scale=1; "
+        for size, want in [(64, "6"), (65, "8")]:
+            q = ("SELECT count(*) FROM fact f WHERE EXISTS "
+                 f"(SELECT 1 FROM dim_cap d WHERE f.d_date_sk = d.k AND d.pos <= {size})")
+            assert sql(db, direct + off + q) == sql(db, serial + on + q) == want
+            calls.clear()
+            assert sql(db, direct + on + q) == want
+            assert (("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls) == (size == 65)
+            plan = json.loads(sql(db, direct + on + ex + q))[0]["Plan"]
+            assert any(n.get("Join Type") == "Semi" for n in iter_plans(plan))
+            assert scan_node(plan, "dim_cap")["Actual Loops"] == 1
+            assert scan_node(plan, "fact").get("Iceberg observed join keys") == size
+
+        # Matching pairs on rows 100 apart must both survive a semi join.
+        for restriction, expected, expect_file in [
+            ("d.pos <= 64", "0", False),  # both marginals match, no pair does
+            ("d.pos BETWEEN 64 AND 65", "2", True),  # matching pair within budget
+            ("d.pos <= 65", "2", True),  # the last row exceeds the cap
+            ("d.pos BETWEEN 66 AND 68", "2", True),  # equal key counts but misaligned NULLs
+        ]:
+            q = ("SELECT count(*) FROM fact f WHERE EXISTS (SELECT 1 FROM dim_pair d "
+                 f"WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND {restriction})")
+            assert sql(db, direct + off + q) == expected, restriction
+            calls.clear()
+            assert sql(db, direct + on + q) == expected
+            plan = json.loads(sql(db, direct + on + ex + q))[0]["Plan"]
+            assert any(n.get("Join Type") == "Semi" for n in iter_plans(plan)), plan
+            assert scan_node(plan, "dim_pair")["Actual Loops"] == 1
+            assert ("GET", f"/warehouse/{db}/fact/part-12-nobounds.parquet") in calls
+            assert (("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls) == expect_file, restriction
+
+        # A scoped reader can open the next footer speculatively.
+        # Pair (150,1050) keeps file 1, but file 2 must receive no GET.
+        md = json.loads(objects[f"/warehouse/{db}/fact/metadata.json"])
+        sql(db, f"""
+            CREATE SERVER paired_scope FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
+                endpoint '{endpoint}', catalog_prefix 'enrolled', warehouse 'smoke',
+                s3_endpoint '{endpoint}', s3_region 'us-east-1', storage_root '{md["location"]}',
+                expected_table_uuid '{md["table-uuid"]}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER paired_scope OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+            CREATE FOREIGN TABLE paired_fact (d_date_sk int, item_sk bigint, sale_date date,
+                amt int, pad text) SERVER paired_scope OPTIONS (table '{db}.fact', snapshot_id '1');
+        """)
+        scoped = ("SELECT count(*) FROM paired_fact f WHERE EXISTS (SELECT 1 FROM dim_pair d "
+                  "WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND (d.pos<=63 OR d.pos=69))")
+        for width in (1, 2, 4):
+            settings = direct + f"SET lakehouse.file_open_concurrency={width}; "
+            for mode in (off, on):
+                calls.clear()
+                assert sql(db, settings + mode + scoped) == "2"
+                assert ("GET", f"/warehouse/{db}/fact/part-01.parquet") in calls
+                assert (("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls) == (mode == off), width
+
+        # A conversion-sensitive projection cannot narrow gaps between pairs.
+        with_text = ("SELECT coalesce(sum(length(f.pad)),0) FROM fact f WHERE EXISTS "
+                     "(SELECT 1 FROM dim_pair d WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND d.pos<=64)")
+        calls.clear()
+        assert sql(db, direct + on + with_text) == "0"
+        assert ("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls
+
+        # A parameterized build retires the first pass's paired coverage.
+        paired_rescan = (
+            "SELECT m.cap,r.n FROM (VALUES (64),(65)) m(cap) CROSS JOIN LATERAL ("
+            "SELECT count(*) AS n FROM fact f WHERE EXISTS (SELECT 1 FROM dim_pair d "
+            "WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND d.pos <= (SELECT m.cap OFFSET 0)) "
+            "LIMIT 1) r ORDER BY m.cap")
+        assert sql(db, direct + off + paired_rescan) == sql(db, direct + on + paired_rescan) == "64|0\n65|2"
+        plan = json.loads(sql(db, direct + on + ex + paired_rescan))[0]["Plan"]
+        node = scan_node(plan, "fact")
+        assert node.get("Iceberg rescan calls", 0) >= 1, node
+        assert node.get("Iceberg completed join bound") is False, node
 
         # A built-in input function can still fail on valid Iceberg data.
         edge = (" FROM conversions f JOIN dim_date d ON f.d_date_sk=d.d_date_sk "
