@@ -30,9 +30,15 @@ retain an enabled and disabled control.
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
 | SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
 | SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Serial FDW pair checks through 64 observations, larger collector open |
-| SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Open |
+| SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
 
 ### Adapter checks
+
+- SP7. [Paired protected hints](03c-managed-rls.md#paired-protected-hints)
+  compares the same sorted mixed cut with hints off and on. The local
+  untimed run reduced requests and Parquet bytes in all 12 pairs.
+  The original single-group default and reuse checks retained 59,348
+  Parquet bytes per managed read. Timed qualification remains open.
 
 - SP2. The ordinary decoder previously returned the AND child when the
   same object also contained OR. The rejection test failed with

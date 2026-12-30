@@ -34,7 +34,7 @@ def disposable():
 
 
 @contextmanager
-def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=None):
+def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=None, row_group_size=None):
     with disposable() as (db, role), ExitStack() as stack:
         location = f"s3://warehouse/{db}"
         table_uuid = uuid4()
@@ -52,7 +52,8 @@ def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=N
                 values = pa.array([v + offset for v in columns[0][3]], type=pa.int64())
                 batch = batch.set_column(0, arrays[0], values)
                 metrics[data.name] = evidence
-            pq.write_table(batch, data, store_schema=False)
+            options = {} if row_group_size is None else {"row_group_size": row_group_size}
+            pq.write_table(batch, data, store_schema=False, **options)
             paths.append(data)
         analyze.write_snapshot(root, location, table_uuid, fields, paths, rows.num_rows, metrics=metrics)
         md = json.loads((root / "metadata.json").read_text())

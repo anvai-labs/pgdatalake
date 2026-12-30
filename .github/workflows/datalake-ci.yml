@@ -516,6 +516,7 @@ jobs:
                 python3 src/test/lakehouse/fixtures/managed-rls-projection.py
                 python3 src/test/lakehouse/fixtures/managed-rls-residuals.py
                 python3 -B scripts/perf/memory_budget/protected_reads.py --reuse
+                python3 -B scripts/perf/memory_budget/protected_reads.py --hints
                 # parallel scan parity (spec 22 follow-up Slice 2): workers consume
                 # the leader's exported plan; one catalog load per scan
                 python3 src/test/lakehouse/fixtures/fdw-parallel-check.py

@@ -101,3 +101,26 @@ class ProtectedReads(unittest.TestCase):
         run.samples.pop()
         with self.assertRaises(AssertionError):
             run.report()
+
+    def test_hint_pairs(self):
+        with self.assertRaises(ValueError):
+            Comparison(False, reuse=True, hints=True)
+        run = Comparison(False, hints=True)
+        self.assertEqual(run.schedule()[2:6], [(1, "off"), (1, "on"), (2, "on"), (2, "off")])
+        for percent in (1, 90):
+            for query in ("extra", "count(*)"):
+                for pair, arm in run.schedule():
+                    size = (50, 100, 80, 150)[pair] if arm == "off" else (40, 10, 110, 70)[pair]
+                    responses = [("GET", "data.parquet", size)]
+                    run.record(pair, percent, query, "managed", {}, responses, percent * 101, hints=arm)
+        report = run.report()
+        self.assertEqual(len(report["samples"]), 24)
+        self.assertEqual(len(report["groups"]), 8)
+        self.assertEqual(len(report["on_minus_off"]), 4)
+        for delta in report["on_minus_off"]:
+            self.assertEqual(delta["parquet_bytes"], [-90, -80, 30])
+            self.assertNotIn("client_ns", delta)
+        for invalid in ({"hints": "on"}, {"table": "reference_rows"}, {"pair": 3},
+                        {"requests": 0}, {"parquet_bytes": 0}, {"authorized": 0}):
+            with patch.dict(run.samples[0], invalid), self.assertRaises(AssertionError):
+                run.report()

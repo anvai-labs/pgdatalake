@@ -54,13 +54,17 @@ def check(*, observer=None):
         # Duplicate the first hundred payloads in staging. Every policy
         # bucket has one duplicate whose multiplicity must be preserved.
         published = list(range(10_000))
+        hints = observer is not None and observer.hints
+        if hints:
+            published.sort(key=lambda i: i % 100)
         staged = list(range(100))
         responses = []
         objects = {}
         with (patch.object(fixture, "ID", (*fixture.ID[:3], [i % 100 for i in published])),
               patch.object(fixture, "PAD", (*fixture.PAD[:3], [None] * len(published))),
               patch.object(fixture, "EXTRA", (*fixture.EXTRA[:3], published)),
-              fixture.enrolled_database(responses=responses, object_store=objects)
+              fixture.enrolled_database(responses=responses, object_store=objects,
+                                        row_group_size=1000 if hints else None)
               as (db, role, calls)):
             sql = fixture.sql
             sql(db, f"""
@@ -80,7 +84,17 @@ def check(*, observer=None):
                 """)
             with login(db, role) as reader:
                 reload_gate(reader, "on")
-            file_size, = (len(data) for path, data in objects.items() if path.endswith(".parquet"))
+            data, = (v for k, v in objects.items() if k.endswith(".parquet"))
+            file_size = len(data)
+            if hints:
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+                meta = pq.read_metadata(pa.BufferReader(data))
+                assert meta.num_row_groups == 10
+                for index in range(10):
+                    group = meta.row_group(index)
+                    stats = group.column(0).statistics
+                    assert group.num_rows == 1000 and (stats.min, stats.max) == (10 * index, 10 * index + 9)
             baseline = None
             for percent in (1, 90):
                 if percent == 90:
@@ -94,9 +108,22 @@ def check(*, observer=None):
                 assert len(rows) == 101 * percent
                 for query, expected in (("extra", rows), ("count(*)", [len(rows)])):
                     schedule = observer.schedule() if observer else [(0, "reference_rows"), (0, "managed")]
-                    for pair, table in schedule:
+                    if hints:
+                        with login(db, role) as control:
+                            calls.clear()
+                            responses.clear()
+                            assert sorted(map(int, control(f"SELECT {query} FROM reference_rows"))) == expected
+                            assert not calls and not responses
+                    for pair, arm in schedule:
+                        table = "managed" if hints else arm
+                        if hints:
+                            with login(db, role) as control:
+                                reload_gate(control, "on", hints=arm)
                         with login(db, role) as reader:
                             assert reader("SHOW lakehouse.managed_rls") == ["on"]
+                            assert reader("SHOW lakehouse.managed_rls_read_hints") == [arm if hints else "off"]
+                            if hints:
+                                assert reader("SHOW lakehouse.rowgroup_pruning") == ["on"]
                             assert reader("SELECT lakehouse.managed_read_cut_evidence() IS NULL") == ["t"]
                             reader("SET max_parallel_workers_per_gather=0")
                             assert reader("SHOW max_parallel_workers_per_gather") == ["0"]
@@ -127,15 +154,18 @@ def check(*, observer=None):
                                     assert cut == baseline
                                     payload = sum(n for _, path, n in responses if path.endswith(".parquet"))
                                     assert payload > 0 or phase == "repeat"
-                                    if not observer or not observer.reuse:
+                                    if not observer or not (observer.reuse or hints):
                                         print(json.dumps({"case": "protected-preflight", "percent": percent,
                                                           "query": query, "authorized_rows": len(rows),
                                                           "requests": len(calls), "parquet_bytes": payload,
                                                           "file_bytes": file_size, "cut": cut}), flush=True)
                                 if observer:
                                     observer.record(pair, percent, query, table, metrics, responses,
-                                                    len(rows), phase)
-            if observer and observer.reuse:
+                                                    len(rows), phase, hints=arm if hints else None)
+            if observer and (observer.reuse or hints):
+                if hints:
+                    with login(db, role) as control:
+                        reload_gate(control, "on", hints="on")
                 with login(db, role) as reader:
                     check_policy_change(reader, sql, db, role, calls, responses, rls, baseline,
                                         rows, sorted(i for i in published + staged if i % 100 == 0))
