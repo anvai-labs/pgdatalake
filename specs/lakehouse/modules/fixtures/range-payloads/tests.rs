@@ -318,3 +318,42 @@ fn expiry_retires_only_the_expired_edge_and_never_renews_on_a_hit() {
     m.advance_to(10);
     assert_eq!(m.usage(), Usage::default());
 }
+
+#[test]
+fn conflict_fences_queued_and_subsequent_links_only_for_this_identity() {
+    let mut m = setup(Mode::Link);
+    m.fill(1, FILE, DATA);
+    let queued = m.fetch(3, FILE, Ok(DATA)).unwrap();
+    let conflict = m.fetch(2, FILE, Ok(b"abcX")).unwrap();
+    assert_eq!(m.commit(conflict), Err(Error::Conflict));
+    assert_eq!(m.commit(queued), Ok(false));
+    m.fill(4, FILE, DATA);
+    assert_eq!(m.usage().payload, 8);
+    let other = Span { object: 22, ..FILE };
+    m.fill(2, other, DATA);
+    m.fill(3, other, DATA);
+    assert_eq!(m.usage().payload, 12);
+    assert_eq!(m.usage().logical, 16);
+    m.restart();
+    m.fill(1, FILE, DATA);
+    m.fill(2, FILE, DATA);
+    assert_eq!(m.usage().payload, 8);
+}
+
+#[test]
+fn publication_budgets_other_plans_before_making_them_stale() {
+    for mode in [Mode::Link, Mode::Partitioned] {
+        for (limit, slots, expected) in [(4104, 7, false), (4108, 6, false), (4108, 7, true)] {
+            let mut m = setup(mode);
+            m.limit = limit;
+            m.slots = slots;
+            m.fill(1, FILE, DATA);
+            let second = m.fetch(2, FILE, Ok(DATA)).unwrap();
+            let third = m.fetch(3, FILE, Ok(DATA)).unwrap();
+            assert_eq!(m.commit(second), Ok(expected));
+            assert_eq!(m.commit(third), Ok(!expected));
+            assert_eq!(m.usage().logical, 8);
+            assert_eq!(m.in_flight(), 0);
+        }
+    }
+}

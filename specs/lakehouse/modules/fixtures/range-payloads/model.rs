@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod tests;
 
@@ -24,7 +24,7 @@ enum Error {
 
 // Synthetic IDs stand for independently verified coordinates. Zero
 // generation models a missing witness. This fixture has no provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Span {
     namespace: Id,
     object: Id,
@@ -91,7 +91,8 @@ struct Model {
     fanout: u64,
     origin: Vec<(Id, Span)>,
     comparisons: u64,
-    pending: BTreeMap<Id, (Id, u64)>,
+    pending: BTreeMap<Id, u64>,
+    quarantined: BTreeSet<(Option<Id>, Span)>,
 }
 
 impl Model {
@@ -110,6 +111,7 @@ impl Model {
             origin: vec![],
             comparisons: 0,
             pending: BTreeMap::new(),
+            quarantined: BTreeSet::new(),
         }
     }
 
@@ -160,7 +162,7 @@ impl Model {
     }
 
     fn in_flight(&self) -> u64 {
-        self.pending.values().map(|(_, size)| size).sum()
+        self.pending.values().sum()
     }
 
     fn usage(&self) -> Usage {
@@ -198,7 +200,10 @@ impl Model {
         if bytes.len() as u64 != span.size {
             return Err(Error::Invalid);
         }
-        let candidate = if self.mode == Mode::Link && grant.domain.is_some() {
+        let candidate = if self.mode == Mode::Link
+            && grant.domain.is_some()
+            && !self.quarantined.contains(&(grant.domain, span))
+        {
             self.bodies.iter_mut().find_map(|(&id, b)| {
                 if b.edges > 0
                     && b.edges < self.fanout
@@ -215,7 +220,7 @@ impl Model {
             None
         };
         let request = self.origin.len() as u64;
-        self.pending.insert(request, (self.revision, span.size));
+        self.pending.insert(request, span.size);
         Ok(Fill {
             request,
             grant,
@@ -266,8 +271,9 @@ impl Model {
         }
         // A stale comparison might still pin a former candidate. Hold the
         // worst case in both modes until the publisher settles its plan.
-        for &(revision, size) in self.pending.values() {
-            if revision != self.revision {
+        // This commit advances the revision and makes every other plan stale.
+        for (&request, &size) in &self.pending {
+            if request != fill.request {
                 held += size;
                 slots += 1;
             }
@@ -282,6 +288,8 @@ impl Model {
             let body = self.bodies.get_mut(&id).unwrap();
             self.comparisons += 1;
             if body.bytes != fill.bytes {
+                self.quarantined.insert((g.domain, fill.span));
+                self.advance();
                 return Err(Error::Conflict);
             }
             body.edges += 1;

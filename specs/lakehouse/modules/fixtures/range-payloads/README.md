@@ -43,7 +43,12 @@ The fixture cannot derive or authenticate them for a real deployment.
   independent acquisition. Interleave eviction, revocation, restart,
   time advance or a competing commit before finishing. A conservative
   global revision discards stale plans, even on unrelated changes.
-  A failed retention decision leaves the direct read intact. Settle
+  Quota refusal leaves the valid direct read intact. A confirmed byte
+  conflict fails the exact read, invalidates staged work and fences
+  further linking for this domain and interval across RAM restart.
+  The model keeps this fence in host state for the rest of the trace.
+  Future production work needs bounded durable fencing or a fail-closed
+  domain shutdown if it cannot retain the fence. Settle
   every staged fill with commit or cancel and each copy with delivery.
 - Compare all modeled fields and the whole body before linking. An
   unknown domain keeps its own backing. At full fanout create a separate
@@ -55,8 +60,9 @@ The fixture cannot derive or authenticate them for a real deployment.
   retained body lengths. Logical admission reserves three slots per live
   scope at full price. Physical receipt counts include each backing once.
   A retired scope holds a logical body debit through its final copy pin.
-  A stale comparison holds one worst-case body debit in either arm until
-  settlement. Count pending incoming bytes separately. These arithmetic
+  Each commit budgets every other pending plan as stale before advancing
+  the revision. Hold one worst-case body debit per stale plan in both
+  arms until settlement. Count pending incoming bytes separately. These arithmetic
   units exclude allocator capacity, index growth, execution windows,
   wire copies, reserve enforcement and actual ledger settlement.
 
