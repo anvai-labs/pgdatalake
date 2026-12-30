@@ -1,7 +1,9 @@
 //! Isolated owner experiments. No production entry point, lease or provider.
 mod capacity;
 mod copies;
+mod cutover;
 mod drain;
+mod footprint;
 mod funding;
 mod grants;
 mod hosted;
@@ -195,7 +197,12 @@ impl Owner {
     }
 
     fn hosted_control_bytes(slots: usize) -> Option<usize> {
-        Self::control_bytes(slots)?.checked_add(Book::hosted_bytes(slots)?)
+        // A copy can outlive the extent metadata. Each scoped wrapper
+        // and each distinct body still owns a record in its own view.
+        let wrappers = slots.checked_mul(size_of::<Payload>() + size_of::<Body>())?;
+        Self::control_bytes(slots)?
+            .checked_add(Book::hosted_bytes(slots)?)?
+            .checked_add(wrappers)
     }
 
     fn hosted(total: u64, slots: usize, reserve_percent: u8) -> Option<Self> {

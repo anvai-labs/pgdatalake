@@ -1,6 +1,12 @@
-//! The owner's socket protocol for memory admission (memory plan M1): one
-//! owner on its own thread with the table beside it, clients from the test
-//! thread — whose generation is therefore the one the owner observes.
+//! Memory admission over the local owner socket. Most clients use the test
+//! process. The exit tests also exercise a distinct Linux peer or owner.
+#[path = "instance_tests/child.rs"]
+mod child;
+#[path = "instance_tests/owner_loss.rs"]
+mod owner_loss;
+#[path = "instance_tests/peer_exit.rs"]
+mod peer_exit;
+
 use super::super::segments;
 use super::{Budget, Client, GrantClass, ReleaseOutcome};
 use crate::memory::admission::Limits;

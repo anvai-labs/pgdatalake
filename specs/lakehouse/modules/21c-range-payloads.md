@@ -782,6 +782,53 @@ copies awaiting settlement and the receiver's overlap at handoff.
 The test rebuilds indexes on attach and omits their allocation cost.
 It establishes neither a memory high-water mark nor a latency bound.
 
+### Process loss and pinned allocations
+
+**2026-12-30 · C2f, isolated tests.** A scope owns its authority
+and logical reference. A physical match shares only a body. Keep
+both wrappers funded through the last pin. C2f extends the hosted
+control floor above with a [slot-based allowance](21e-cache-sizing.md#capacity-through-eviction)
+for those layouts. A zero byte target stops growth but leaves a
+retired, pinned allocation in debt. Count bytes and records separately.
+
+```text
+  1. scoped files A and B -> two prepared copies + staged C
+                                     |
+  2. pause workers ------------------+   directory and books unlocked
+                                     |
+  3. revoke A, expire/reissue A, or restart
+     remove B and fill D             |
+                                     v
+  4. compare C with pinned bytes before either handoff
+            /                                  \
+       equal                               different
+         |                                      |
+  A refused, B still valid                 fence the object
+  unless the owner restarted               refuse A, B and D
+            \                                  /
+  5. recheck C -> reject stale or conflicting plan -> settle
+```
+
+[The controlled schedules](21d-payload-tests.md#concurrent-retirement)
+pause before comparison and final delivery. The synthetic grant
+clock and directory mutex exercise ordering. They do not authorize
+a match by catalog, object identity or user, or qualify live locking.
+
+**Process boundary.** The [Linux socket controls](21d-payload-tests.md#linux-owner-and-peer-exit)
+use the current partitioned Reader and local protocol. A kernel
+peer generation identifies the holder of a grant. It cannot decide
+whether that holder may read a file, see a column or share a body.
+Keep those decisions with the host. On replacement advance the epoch,
+reconcile the ledger before serving, and start with empty RAM and no
+positive checks. A paused client may still own a funded response. Its
+credit survives owner death. Confirm exit for the exact generation
+before reclaiming abandoned credit. Silence alone proves nothing.
+
+The host image here is copied under exclusive access between requests.
+No linked payload crosses the socket. Live shared-memory interruption,
+catalog authorization, PostgreSQL cursors and adapter adoption remain
+separate gates.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition

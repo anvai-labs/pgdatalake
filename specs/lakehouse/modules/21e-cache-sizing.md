@@ -490,8 +490,66 @@ to 5,468 lowers that ceiling to 4,101. The three-byte debt stops
 even a one-byte read requiring a new copy, despite idle bytes.
 A previously funded copy may still complete with valid authority.
 The test values illustrate rounding and debt. They propose no new
-defaults. Real host drain and execution slot policy must still be
-applied before allocation, alongside measured non-payload costs.
+defaults. [C2e](21c-range-payloads.md#host-records-and-fixed-costs)
+applies host record limits during admission in the test owner.
+
+### Capacity through eviction
+
+**2026-12-30 · C2f.** The [live allocation count](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/footprint.rs)
+starts with directory entries **and** held copy parts. Count each
+scoped payload once by its live allocation, then each distinct backing
+once, including any reached only through a pin. Each pin still needs
+its own part and destination capacities. A census of just the directory
+can report zero while two copies still refer to eight payload bytes.
+
+```text
+       9 scopes, 16 bytes each, fanout bound 8
+       1  2  3  4  5  6  7  8     9       scoped payloads
+       |  |  |  |  |  |  |  |     |
+       +--+--+--+--+--+--+--+     |
+                |                 |
+             16 bytes          16 bytes   distinct bodies
+       nine private outputs and nine part vectors
+```
+
+With 24-byte parts, 37 slots and a 25% reserve on 32,768 bytes,
+the settled example gives these costs. The metadata tariff models
+nine files and nine extents. All sizes are bytes.
+
+| View | Payload | Metadata | Copy vectors | Total | Records |
+|---|---:|---:|---:|---:|---:|
+| Logical, either arm | 144 | 18,432 | 360 | 18,936 | 36 |
+| Physical, independent | 144 | 18,432 | 360 | 18,936 | 36 |
+| Physical, linked | 32 | 18,432 | 360 | 18,824 | 29 |
+
+The difference is 112 payload bytes. Each scope supplied its own input.
+At eight scopes with eight pins, 32 records are occupied and retention
+stops at 34. Staging the ninth complete fill takes four more logical
+records including comparison. Releasing one copy still falls short.
+Releasing two lets the fill proceed. A larger byte target alone cannot
+help. After publication the temporary comparison record retires.
+
+**Fixed allowance.** Extent metadata can retire before the wrappers
+that own the scoped and physical receipts. For S slots, C2f adds
+`S * (size_of(Payload) + size_of(Body))` to the hosted test floor
+in addition to both table buffers. Each live wrapper owns a record
+in the corresponding view. A shared body counts once. This is a
+conservative bound for the fixture, independent of the percentage
+reserve. It leaves the variable byte target unchanged and creates no
+operator setting. Exclude these layouts from any separate estimate
+for index nodes. Measure actual allocator, reference-count, map,
+recovery scratch and concurrent receiver costs before choosing a
+production floor. The totals above exclude the fixed allowance.
+
+The [Linux owner test](21d-payload-tests.md#linux-owner-and-peer-exit)
+uses a different budget. A four-byte hit sends a fifth byte for the
+tier. Removing the tag leaves the reply vector at five bytes of
+capacity. The fixture explicitly reserves those five before lookup.
+At refill, 2,052 bytes for the entry plus five for the client and
+four for the owner's copy fit exactly in 2,061 bytes. This is an
+isolated overlap check. Price framing and spare capacity for each
+transport during sizing. An existing read window can already cover
+that cost, so check available credit before adding another charge.
 
 ## Delivery gates
 

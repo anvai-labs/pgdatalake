@@ -27,8 +27,8 @@ pub(super) struct CopyPin {
     grant: u64,
     epoch: Arc<()>,
     // Drop the storage before either receipt on cancellation or refusal.
-    parts: Vec<Part>,
-    output: Vec<u8>,
+    pub(super) parts: Vec<Part>,
+    pub(super) output: Vec<u8>,
     _bytes: CopyCredit,
     _slot: Receipt,
 }

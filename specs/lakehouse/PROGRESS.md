@@ -25,6 +25,15 @@ rejects duplicate handoff after reattachment and keeps a paused
 generation funded on PID reuse. These controls leave serving and
 operator settings unchanged. Aggregate costs and live IPC remain open.
 
+**C2f · 2026-12-30.** [Concurrent retirement](modules/21c-range-payloads.md#process-loss-and-pinned-allocations)
+now checks two paused copies and an unpublished comparison. Count
+[wrapper layouts and held allocations](modules/21e-cache-sizing.md#capacity-through-eviction)
+through final release. Separate [Linux socket tests](modules/21d-payload-tests.md#linux-owner-and-peer-exit)
+verify that the next epoch removes only the exited generation's
+charges. No aliasing on the socket, service change or permission
+inference. Remaining [C2 gates](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)
+still precede PostgreSQL shadow work.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)

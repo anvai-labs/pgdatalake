@@ -227,6 +227,71 @@ These traces use ordinary stores and unknown liveness. They leave
 authenticated IPC, atomic writes during process loss, simultaneous
 peers, allocator overhead and adapter parity open.
 
+### Concurrent retirement
+
+C2f runs the [capacity cases](21e-cache-sizing.md#capacity-through-eviction)
+and [cutover test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/cutover.rs)
+in both profiles. The test uses channels to hold two prepared copies
+and a pending comparison. Timeouts bound failures only. Cross fanout
+zero and three with revocation, expiry followed by regrant, and RAM
+restart. Repeat with an equal response and a final-byte contradiction.
+
+1. Require the directory, fence and receipt locks to be available at
+   the pause. Retire both original directory entries. Eight logical
+   records survive. Require seven physical records in the control and
+   six when linked. Publish another scope before resuming comparison.
+2. Compare against the pinned bytes. Require a contradiction to fence
+   the replacement before the staged publication attempts to commit.
+   When bytes agree, a plain unlink preserves the second reader's
+   right to finish unless the RAM epoch changed.
+3. Never deliver the first copy. Refuse the staged publication, remove
+   the replacement and require all three books to settle. This checks
+   selected R2 and R3 schedules with synthetic authority.
+
+### Linux owner and peer exit
+
+Run the host profile on Linux with
+`cargo test --locked -p pgdatalake-core --lib reuse::ranges::instance::instance_tests`.
+The tests launch the same unit-test executable as a child and use
+local Unix sockets. Each parent waits for an observed checkpoint,
+terminates its child and waits for exit before reattachment.
+
+```text
+  owner exits                                  backend exits
+  ---------------------------                  ------------------------
+  epoch 1   owner 2052 + peer 5                parent 4 + child 4
+            save live table image              same request key
+            refuse takeover while alive        replace owner thread
+            kill and reap owner                       |
+                     |                                v
+  epoch 2   peer 5 survives                    8 booked, limit 5, debt 3
+            no RAM or positive checks          reject wrong holder
+            replay -> same ID                  kill and reap child
+            drop copy -> release                      |
+            refill and recheck                        v
+  epoch 3                                      parent 4, debt 0
+                                               1 fits, 2 refused
+```
+
+- [Owner loss](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/owner_loss.rs)
+  exercises parts of R5 and R6. With disk disabled, publish four bytes
+  and record a positive check. Save only the committed table while
+  the child is parked. A stale socket yields no hit. Reuse the exact
+  object identity after recovery and require zero check time and
+  write epoch even after refill. Replay the old release against a
+  different live receipt and verify its charge remains.
+- [Backend exit](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/peer_exit.rs)
+  uses the same execution size and key in two processes. Verify
+  PID and start ticks in the holder list, preserve both across shrink
+  and reconcile at the next attachment. The fixture has no timer.
+  Require the surviving grant's original ID and a final empty ledger.
+
+These checks use the existing socket peer credentials and local
+process observation. Test inputs supply the grants, keys and proof
+timestamps. They cover neither torn shared-memory stores nor a
+PostgreSQL process crash inside a request. Keep interrupted marker
+tests and synthetic PID reuse as separate controls.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

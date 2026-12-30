@@ -557,6 +557,12 @@ impl<'a> Host<'a> {
         Ok(host)
     }
 
+    /// Copy the image between requests while the test owner is still alive.
+    #[cfg(all(test, feature = "host-integration", target_os = "linux"))]
+    pub(crate) fn checkpoint(&self) -> Vec<u8> {
+        self.bytes.to_vec()
+    }
+
     /// Let go of the table, which outlives this owner.
     #[must_use]
     pub fn into_table(self) -> &'a mut [u8] {

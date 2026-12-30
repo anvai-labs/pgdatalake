@@ -1464,6 +1464,14 @@ pub(crate) mod local {
         SERVER.set(None);
     }
 
+    #[cfg(test)]
+    pub(super) fn checkpoint() -> Vec<u8> {
+        SERVER.with_borrow(|server| match &server.as_ref().unwrap().1.memory {
+            Memory::On(host) => host.checkpoint(),
+            _ => panic!("expected an attached test ledger"),
+        })
+    }
+
     /// Stop the owner and hand its table back, as shared memory outlives it.
     #[cfg(test)]
     pub(crate) fn stop_with_table() -> Option<&'static mut [u8]> {
