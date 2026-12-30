@@ -3234,14 +3234,15 @@ static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
  * An omitted attribute is never converted. Keep every v2 or v3 attribute whose
  * conversion can reject an Iceberg value (even unbounded text rejects NUL,
  * and dates and timestamps have narrower ranges). The descriptor check
- * fixes integer and float widths and decimal precision and scale. Retain
- * the full read if no column can be omitted. Skipping a file omits every
+ * fixes integer and float widths. Even when a decimal descriptor matches,
+ * a physical value can exceed its declared precision. Keep its conversion
+ * and decline v2 pruning. Skipping a file omits every
  * attribute, including those used in the SELECT or the residual.
  */
 static bool
 lakehouse_cut_can_omit(Oid type)
 {
-	return lakehouse_cut_scalar_type(type) != NULL;
+	return type != NUMERICOID && lakehouse_cut_scalar_type(type) != NULL;
 }
 
 static bool

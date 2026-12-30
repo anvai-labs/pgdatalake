@@ -47,6 +47,66 @@ existing exact execution proofs separately. A pruning hint never grants
 authority to remove a host check. A missing mandatory object, invalid
 capture or revoked grant fails even if no row could qualify.
 
+## Where to apply a predicate
+
+The host describes semantics, snapshot, required fields, error obligations
+and permitted exclusions. Anvai Lake I/O owns physical placement. Reuse
+a typed predicate at every eligible layer where the expected work avoided
+pays for acquiring the evidence. Keep uncertain candidates for the next
+layer. The residual runs after conversion, while policy and exact SQL
+checks remain mandatory wherever the host requires them.
+
+```text
+  authorized snapshot + typed predicate + required conversions
+       |
+  partition / file bounds  -> skip a whole object when permitted
+       |
+  footer statistics/Bloom  -> skip whole row groups
+       |
+  page and offset indexes  -> skip aligned row ranges when supported
+       |
+  decode filter columns    -> select candidates before wider decoding
+       |
+  Arrow batch mask         -> avoid converting rejected rows
+       |
+  host                     -> residual, exact checks and policy
+```
+
+Projection acts across these layers. Read only output, predicate,
+identity, delete, policy and conversion dependencies. A row-group Bloom
+miss can exclude a group. A hit still needs evaluation. A page index
+can cost more requests than it saves. Count file opens, requests,
+bytes and decoded rows separately from mask rejections.
+
+### Decimal bounds before decoding
+
+Compare signed unscaled integers at the column scale. Never compare
+encoded bytes lexicographically or round a literal to force a match.
+The following are reader capabilities when the caller can admit the
+predicate. Managed PostgreSQL numeric cuts retain conversions under
+[scalar conversion parity](#scalar-conversion-parity).
+
+| Layer | Evidence and action |
+| --- | --- |
+| Iceberg data file | Schema-bound lower and upper metrics can rule out the object before a data GET |
+| Parquet footer | Exact column bounds for a row group can exclude that group. Decode INT32, INT64 and supported signed big-endian bounds |
+| Parquet page index | The footer locates optional column and offset indexes. Check page locations, NULL counts and agreement with the group. Use INT32 and INT64 decimal bounds when admitted. Byte-encoded page bounds may be shortened, so use only NULL evidence there |
+| Arrow | Compare surviving Decimal128 arrays at the correct scale. Preserve unknowns for the host |
+
+For `amount > 100.00` at scale 2, an upper bound of 9000 excludes
+the region. A bound of 12000 keeps it for finer evaluation. Computing
+a minimum after decoding cannot avoid reading those bytes. SQL
+`MIN` and `MAX` results separately require exact snapshot, predicate,
+delete, NULL and policy semantics.
+
+**Future decimal admission.** A shared reader could consume trusted
+validation tied to immutable object identity, physical field ID, logical
+precision and scale, and the exact covered ranges. It must cover all
+values the host would have converted in each skipped range. Never infer
+that proof from a type tag, cache hit or statistics alone. A missing,
+stale or partial proof keeps the conversion. An adapter still supplies
+the target type, rounding and error rules. No such proof is used today.
+
 ## Shared Arrow filtering and evidence
 
 The shared compiler consumes the existing typed predicate tree. Host
@@ -109,7 +169,7 @@ of a cached plan. Never strip a pruning-only wrapper from a received hint.
 ordinary static SELECT + certified base-only pin + pruning enabled
                  |
     v2 single unpartitioned spec, exact descriptor
-    and full proof, fields int, long or Boolean
+    and full proof of eligible scalar types
                  |
       bind_typed_filter (whole tree)
                  |
@@ -161,7 +221,8 @@ have total conversion. The following rules extend the published path.)*
 | Guarded | Separate protected entry point | Existing metadata guard only, even with the same descriptor |
 
 Allow row masks on ordinary scans only when **every** field is int,
-long or Boolean. Test true, false, negation, NULL and disjunction against
+long, Boolean or an [exact floating type](#scalar-conversion-parity).
+Test true, false, negation, NULL and disjunction against
 the pruning-off control. Keep coverage-only lists out of masks. An
 unsupported mixed schema retains the original read. Decimal payloads
 outside the declared precision could otherwise disappear before an
@@ -175,6 +236,31 @@ tasks. An overlay-only match must survive empty published results.
 A missing published input must still fail a full scan. Reuse only
 [physical metadata](21b-parquet-metadata.md), never the selection
 or mask from a previous query.
+
+## Scalar conversion parity
+
+*(Superseded 2026-12-30: the original mixed mask allowlist stopped at
+Boolean. Exact float and double transfers are total. Decimal metadata
+alone was also treated as proof that converted values would fit.)*
+
+Use the same scope and typed tree as [mixed v2 masks](#mixed-v2-masks).
+Preserve all existing visibility, file retention and recheck requirements.
+
+| Declared type | Allowed on an ordinary proven v2 cut | What must still reach PostgreSQL |
+| --- | --- | --- |
+| Exact float or double | Arrow validity masks and masks on other eligible fields | Every floating comparison, including NaN, infinities and signed zeros |
+| Numeric | Keep the numeric column in the projection. Withhold the host descriptor for v2 pruning | Conversion of every required numeric value, even on a rejected row |
+
+A disjunction or conjunction with an unsupported floating comparison
+cannot supply a partial cut predicate. Compare SQL results against
+pruning disabled on published and mixed inputs. Verify signed zeros
+using PostgreSQL binary output. This does not enable protected masks.
+
+A malformed Decimal128 value may exceed the declared precision even
+when the field tags agree. A projected-away column or a skipped region
+can then hide SQLSTATE `22003`. Check both failures independently with
+a value of 100.00 under decimal(4,2), plus valid boundary controls.
+Removing this restriction requires a payload-level proof before omission.
 
 ## Interface and alternatives
 

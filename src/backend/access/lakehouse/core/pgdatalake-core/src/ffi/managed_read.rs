@@ -189,10 +189,16 @@ impl V2PredicateScope {
         if matches!(self, Self::Guarded) {
             return bind_typed_pruning(schema, hint);
         }
+        // Exact floating transfers allow other predicates and validity
+        // tests. The typed binder still declines floating comparisons.
         if schema.fields.iter().all(|field| {
             matches!(
                 field.r#type,
-                IcebergType::Int | IcebergType::Long | IcebergType::Boolean
+                IcebergType::Int
+                    | IcebergType::Long
+                    | IcebergType::Boolean
+                    | IcebergType::Float
+                    | IcebergType::Double
             )
         }) {
             return bind_typed_filter(schema, hint);
@@ -804,14 +810,22 @@ mod tests {
     fn v2_static_masks_require_ordinary_reads_and_total_conversions() {
         let comparison = r#"{"and":[{"field":"id","op":"eq","type":"long","value":42}]}"#;
         let membership = r#"{"and":[{"field":"id","op":"in","type":"long","value":[1,2]}]}"#;
-        for ty in ["int", "long", "float", "boolean", "string"] {
+        for ty in [
+            "int",
+            "long",
+            "float",
+            "double",
+            "boolean",
+            "string",
+            "decimal(4, 2)",
+        ] {
             let schema: Schema = serde_json::from_value(json!({
                 "type":"struct", "schema-id":3, "fields":[
                     {"id":1,"name":"id","type":"long","required":false},
                     {"id":2,"name":"other","type":ty,"required":false}]
             }))
             .unwrap();
-            let safe = matches!(ty, "int" | "long" | "boolean");
+            let safe = matches!(ty, "int" | "long" | "boolean" | "float" | "double");
             for scope in [
                 V2PredicateScope::BaseOnly,
                 V2PredicateScope::Guarded,
