@@ -26,6 +26,12 @@ struct TaskScope {
     recorded_cache: Option<crate::reuse::ranges::RecordedData>,
     root: ScopedReadRoot,
     field_mode: ScopedFieldMode,
+}
+
+/// Only an admitted scope supplies these maps. Legacy plans keep empty
+/// headers in the inventory and allocate no map nodes.
+#[derive(Default)]
+struct FieldMaps {
     fields: IcebergFields,
     /// The expected field IDs a file may lack: those the table's admission
     /// found a retained schema without (module 06b), and those the
@@ -44,6 +50,7 @@ struct TaskScope {
 struct ReadInventory {
     plan: ScanPlan,
     schema: Schema,
+    maps: FieldMaps,
     deletes: LoadedDeletes,
     predicate: Option<ScanPredicate>,
     guarded_row_groups: Option<ScanPredicate>,
@@ -182,22 +189,8 @@ impl PreparedReadPlan {
             #[cfg(all(any(test, pgdatalake_backend_fixture), feature = "host-integration"))]
                 recorded: _,
         } = bound;
-        let fields = scoped_fields(&schema, &dropped);
-        Self::prepare(
-            plan,
-            schema,
-            s3,
-            predicate,
-            Some(TaskScope {
-                recorded_cache: None,
-                root,
-                field_mode,
-                fields,
-                absent,
-                dropped,
-            }),
-            authority,
-        )
+        let scope = TaskScope::bind(root, field_mode, &schema, absent, dropped);
+        Self::prepare(plan, schema, s3, predicate, Some(scope), authority)
     }
 
     /// Delete loading used the admission interrupt. Each owned cursor supplies
@@ -265,9 +258,6 @@ impl PreparedReadPlan {
                 recorded_cache: None,
                 root,
                 field_mode: scope.field_mode,
-                fields: scope.fields.clone(),
-                absent: scope.absent.clone(),
-                dropped: scope.dropped.clone(),
             }
         });
         Some(Self {
@@ -302,9 +292,7 @@ impl PreparedReadPlan {
     /// §4): always on the unscoped path, and on a scoped read only when its
     /// admission named fields a file may lack.
     fn reads_column_schema(&self) -> bool {
-        self.scope
-            .as_ref()
-            .is_none_or(|scope| !scope.absent.is_empty())
+        self.scope.is_none() || !self.inventory.maps.absent.is_empty()
     }
 }
 
@@ -391,14 +379,8 @@ impl PreparedReadPlan {
             guarded_row_groups: self.inventory.guarded_row_groups.clone(),
             field_mode: self.scope.as_ref().map(|s| s.field_mode),
             root_uri: self.scope.as_ref().map(|s| s.root.uri().to_string()),
-            absent: self
-                .scope
-                .as_ref()
-                .map_or_else(Default::default, |s| s.absent.clone()),
-            dropped: self
-                .scope
-                .as_ref()
-                .map_or_else(Default::default, |s| s.dropped.clone()),
+            absent: self.inventory.maps.absent.clone(),
+            dropped: self.inventory.maps.dropped.clone(),
             deletes: self.inventory.deletes.clone(),
             skip_file_head: self.skip_file_head,
             worker_bucket: match &self.authority {
@@ -480,25 +462,17 @@ impl PreparedReadPlan {
         // A scoped export must rebuild its scope exactly: dropping it would
         // turn a corrupted plan into an unscoped read in the importing
         // process, and an incomplete pair is not a scope anyone authorized.
-        let absent = e.absent;
-        let dropped = e.dropped;
-        let scope = match (e.root_uri.as_deref(), e.field_mode) {
+        let (scope, maps) = match (e.root_uri.as_deref(), e.field_mode) {
             (Some(uri), Some(mode)) => {
                 let root = ScopedReadRoot::parse_s3(uri.to_string()).map_err(|_| {
                     "plan import: the exported storage root is not a valid scope".to_string()
                 })?;
-                Some(TaskScope {
-                    recorded_cache: None,
-                    root,
-                    field_mode: mode,
-                    fields: scoped_fields(&e.schema, &dropped),
-                    absent,
-                    dropped,
-                })
+                Some(TaskScope::bind(root, mode, &e.schema, e.absent, e.dropped))
             }
             (None, None) => None,
             _ => return Err("plan import: the exported scope is incomplete".into()),
-        };
+        }
+        .unzip();
         e.plan
             .validate_task_readers(scope.is_some())
             .map_err(|e| e.1)?;
@@ -506,6 +480,7 @@ impl PreparedReadPlan {
             inventory: Arc::new(ReadInventory {
                 plan: e.plan,
                 schema: e.schema,
+                maps: maps.unwrap_or_default(),
                 deletes: e.deletes,
                 predicate: e.predicate,
                 guarded_row_groups: e.guarded_row_groups,
@@ -532,14 +507,14 @@ impl PreparedReadPlan {
         schema: Schema,
         s3: S3Options,
         predicate: Option<ScanPredicate>,
-        scope: Option<TaskScope>,
+        scope: Option<(TaskScope, FieldMaps)>,
         authority: ReadAuthority,
     ) -> Result<Self, StorageError> {
         let skip_file_head = skip_file_head();
-        let delete_schema = scope
-            .as_ref()
-            .filter(|scope| !scope.dropped.is_empty())
-            .map(|scope| delete_key_schema(&schema, &scope.dropped));
+        let (scope, maps) = scope.unzip();
+        let maps = maps.unwrap_or_default();
+        let delete_schema =
+            (!maps.dropped.is_empty()).then(|| delete_key_schema(&schema, &maps.dropped));
         let deletes = load_row_deletes_with_root(
             &plan,
             Some(&s3),
@@ -551,6 +526,7 @@ impl PreparedReadPlan {
         let inventory = ReadInventory {
             plan,
             schema,
+            maps,
             deletes,
             predicate,
             guarded_row_groups: None,
@@ -698,7 +674,7 @@ impl PreparedReadPlan {
         let Some(scope) = &mut self.scope else {
             return false;
         };
-        if !self.inventory.plan.delete_tasks.is_empty() || !scope.absent.is_empty() {
+        if !self.inventory.plan.delete_tasks.is_empty() || !self.inventory.maps.absent.is_empty() {
             return false;
         }
         match scope.field_mode {
@@ -764,10 +740,11 @@ impl PreparedReadPlan {
         }
         // Historical key fields are private to the delete evaluator. A
         // caller can supply its own column names, even on a worker.
-        if let Some(scope) = scope.filter(|scope| !scope.dropped.is_empty()) {
+        let maps = &self.inventory.maps;
+        if !maps.dropped.is_empty() {
             if let Some(name) = projection
                 .iter()
-                .find(|name| scope.dropped.contains_key(**name))
+                .find(|name| maps.dropped.contains_key(**name))
             {
                 return Err(StorageError::Decode(format!(
                     "column {name:?} is absent from the pinned schema"
@@ -782,9 +759,9 @@ impl PreparedReadPlan {
         )?;
 
         let fields = scope.map(|scope| ScopedFields {
-            fields: &scope.fields,
+            fields: &maps.fields,
             mode: scope.field_mode,
-            absent: &scope.absent,
+            absent: &maps.absent,
         });
         let predicate = FilePredicates::new(
             self.inventory.predicate.as_ref(),
@@ -812,7 +789,7 @@ impl PreparedReadPlan {
                 .fields
                 .iter()
                 .map(|field| &field.name)
-                .chain(scope.into_iter().flat_map(|scope| scope.dropped.keys()));
+                .chain(maps.dropped.keys());
             let defaults = self
                 .schema()
                 .fields
@@ -839,7 +816,7 @@ impl PreparedReadPlan {
         let schema_columns: BTreeMap<String, SchemaColumn>;
         let columns = if needs_columns {
             schema_columns = match scope {
-                Some(scope) => scoped_column_schema(self.schema(), &scope.dropped),
+                Some(_) => scoped_column_schema(self.schema(), &maps.dropped),
                 None => column_schema_map(self.schema()),
             };
             Some(&schema_columns)
@@ -912,19 +889,39 @@ impl PreparedReadPlan {
     }
 }
 
-/// The leader and workers bind the same physical IDs, including private
-/// keys that the selected schema omits.
-fn scoped_fields(schema: &Schema, dropped: &IcebergFields) -> IcebergFields {
-    schema
-        .fields
-        .iter()
-        .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
-        .chain(
-            dropped
-                .iter()
-                .map(|(name, field)| (name.clone(), field.clone())),
+impl TaskScope {
+    /// The leader and workers bind the same physical IDs, including private
+    /// keys that the selected schema omits. Only the maps enter the inventory.
+    fn bind(
+        root: ScopedReadRoot,
+        field_mode: ScopedFieldMode,
+        schema: &Schema,
+        absent: AbsentFields,
+        dropped: IcebergFields,
+    ) -> (Self, FieldMaps) {
+        let fields = schema
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
+            .chain(
+                dropped
+                    .iter()
+                    .map(|(name, field)| (name.clone(), field.clone())),
+            )
+            .collect();
+        (
+            Self {
+                recorded_cache: None,
+                root,
+                field_mode,
+            },
+            FieldMaps {
+                fields,
+                absent,
+                dropped,
+            },
         )
-        .collect()
+    }
 }
 
 /// The column map of a scoped read: the snapshot's schema, and the fields
@@ -1186,6 +1183,7 @@ mod v3_position_tests {
             inventory: Arc::new(ReadInventory {
                 plan,
                 schema,
+                maps: FieldMaps::default(),
                 deletes,
                 predicate: None,
                 guarded_row_groups: None,
@@ -1206,18 +1204,27 @@ mod v3_position_tests {
     }
 
     fn scoped_plan(absent: AbsentFields) -> PreparedReadPlan {
+        scoped_plan_with_drops(absent, BTreeMap::new())
+    }
+
+    fn scoped_plan_with_drops(absent: AbsentFields, dropped: IcebergFields) -> PreparedReadPlan {
         let mut prepared = plan();
-        prepared.scope = Some(TaskScope {
-            recorded_cache: None,
-            root: ScopedReadRoot::parse_s3("s3://warehouse/ns/events".into()).unwrap(),
-            field_mode: ScopedFieldMode::Evolved,
-            fields: BTreeMap::from([(
-                "id".to_owned(),
-                (1, crate::catalog::metadata::IcebergType::Long),
-            )]),
+        let inventory = Arc::get_mut(&mut prepared.inventory).unwrap();
+        inventory.schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "type": "long", "required": true}
+            ]
+        }))
+        .unwrap();
+        let (scope, maps) = TaskScope::bind(
+            ScopedReadRoot::parse_s3("s3://warehouse/ns/events".into()).unwrap(),
+            ScopedFieldMode::Evolved,
+            &inventory.schema,
             absent,
-            dropped: BTreeMap::new(),
-        });
+            dropped,
+        );
+        inventory.maps = maps;
+        prepared.scope = Some(scope);
         prepared
     }
 
@@ -1280,23 +1287,17 @@ mod v3_position_tests {
         use crate::catalog::metadata::IcebergType;
         use crate::memory::read::ReadBudget;
 
-        let mut prepared = scoped_plan(BTreeSet::new());
-        prepared.direct_managed = true;
-        let inventory = Arc::get_mut(&mut prepared.inventory).unwrap();
-        inventory.schema = serde_json::from_value(serde_json::json!({
-            "type": "struct", "schema-id": 0, "fields": [
-                {"id": 1, "name": "id", "type": "long", "required": true}
-            ]
-        }))
-        .unwrap();
-        let tasks = &mut inventory.plan.tasks;
-        tasks[0].entry.data_file.file_format = "ORC".into();
-        let unchanged = prepared.helper_read(&ReadCancellation::default()).unwrap();
-        let scope = prepared.scope.as_mut().unwrap();
-        scope.absent.insert(3);
-        scope.dropped.insert("privé".into(), (3, IcebergType::Long));
-        scope.fields = scoped_fields(&prepared.inventory.schema, &scope.dropped);
-        let evolved = prepared.helper_read(&ReadCancellation::default()).unwrap();
+        let helper = |mut prepared: PreparedReadPlan| {
+            prepared.direct_managed = true;
+            let inventory = Arc::get_mut(&mut prepared.inventory).unwrap();
+            inventory.plan.tasks[0].entry.data_file.file_format = "ORC".into();
+            prepared.helper_read(&ReadCancellation::default()).unwrap()
+        };
+        let unchanged = helper(scoped_plan(BTreeSet::new()));
+        let evolved = helper(scoped_plan_with_drops(
+            BTreeSet::from([3]),
+            BTreeMap::from([("privé".into(), (3, IcebergType::Long))]),
+        ));
         std::thread::spawn(move || {
             let bytes = ("id".len() + "privé".len()) as u64;
             let credit = ReadBudget::for_test(bytes);
@@ -1551,6 +1552,84 @@ mod v3_position_tests {
         drop(first);
         assert_eq!(second.schema(), imported.schema());
         assert_eq!(serde_json::to_vec(&second.to_export()).unwrap(), wire);
+    }
+
+    #[test]
+    fn helper_field_maps_are_shared_only_within_one_admission() {
+        use crate::catalog::metadata::IcebergType;
+
+        let prepare = || {
+            let mut read = scoped_plan_with_drops(
+                BTreeSet::from([3]),
+                BTreeMap::from([("privé".into(), (3, IcebergType::Long))]),
+            );
+            read.direct_managed = true;
+            read
+        };
+        let leader = prepare();
+        let independent = prepare();
+        let first = leader.helper_read(&ReadCancellation::default()).unwrap();
+        let second = leader.helper_read(&ReadCancellation::default()).unwrap();
+        let export = leader.to_export();
+        let wire = serde_json::to_vec(&export).unwrap();
+        let worker = PreparedReadPlan::from_export(serde_json::from_slice(&wire).unwrap()).unwrap();
+        let original = &leader.inventory.maps;
+        for helper in [&first, &second] {
+            let shared = &helper.inventory.maps;
+            assert!(std::ptr::eq(original, shared));
+            assert!(!std::ptr::eq(
+                leader.scope.as_ref().unwrap(),
+                helper.scope.as_ref().unwrap(),
+            ));
+        }
+        for other in [&independent, &worker] {
+            let separate = &other.inventory.maps;
+            assert!(!std::ptr::eq(original, separate));
+        }
+        drop(leader);
+        drop(first);
+        assert_eq!(serde_json::to_vec(&second.to_export()).unwrap(), wire);
+        for read in [&second, &worker] {
+            assert!(matches!(
+                read.open_task(0, &["privé"], ReadTaskOptions::default()),
+                Err(TaskOpenError::Storage(StorageError::Decode(message)))
+                    if message == "column \"privé\" is absent from the pinned schema"
+            ));
+        }
+    }
+
+    #[test]
+    fn worker_field_maps_require_a_complete_scope() {
+        use crate::catalog::metadata::IcebergType;
+
+        let leader = scoped_plan_with_drops(
+            BTreeSet::from([3]),
+            BTreeMap::from([("grade".into(), (3, IcebergType::Long))]),
+        );
+        for drop_root in [true, false] {
+            let mut export = leader.to_export();
+            if drop_root {
+                export.root_uri = None;
+            } else {
+                export.field_mode = None;
+            }
+            assert!(matches!(
+                PreparedReadPlan::from_export(export),
+                Err(message) if message == "plan import: the exported scope is incomplete"
+            ));
+        }
+
+        // A legacy plan cannot acquire a binding from stray map entries.
+        let mut export = plan().to_export();
+        let scoped = leader.to_export();
+        export.dropped = scoped.dropped;
+        export.absent = scoped.absent;
+        let legacy = PreparedReadPlan::from_export(export).unwrap();
+        assert!(!legacy.is_scoped());
+        assert!(legacy.inventory.maps.fields.is_empty());
+        let exported = legacy.to_export();
+        assert!(exported.absent.is_empty());
+        assert!(exported.dropped.is_empty());
     }
 
     #[test]
@@ -2125,18 +2204,10 @@ mod v3_position_tests {
     fn a_scope_carries_the_dropped_fields_through_an_export() {
         use crate::catalog::metadata::IcebergType;
         let long = IcebergType::Long;
-        let mut prepared = plan();
-        prepared.scope = Some(TaskScope {
-            recorded_cache: None,
-            root: ScopedReadRoot::parse_s3("s3://warehouse/ns/events".into()).unwrap(),
-            field_mode: ScopedFieldMode::Evolved,
-            fields: BTreeMap::from([
-                ("id".to_owned(), (1, long.clone())),
-                ("grade".to_owned(), (3, long.clone())),
-            ]),
-            absent: std::collections::BTreeSet::from([3]),
-            dropped: BTreeMap::from([("grade".to_owned(), (3, long.clone()))]),
-        });
+        let prepared = scoped_plan_with_drops(
+            BTreeSet::from([3]),
+            BTreeMap::from([("grade".to_owned(), (3, long.clone()))]),
+        );
         let exported = serde_json::to_value(prepared.to_export()).unwrap();
 
         let mut older = exported.clone();
@@ -2147,19 +2218,21 @@ mod v3_position_tests {
         );
         let imported =
             PreparedReadPlan::from_export(serde_json::from_value(older).unwrap()).unwrap();
-        let scope = imported.scope.as_ref().unwrap();
+        assert!(imported.is_scoped());
+        let maps = &imported.inventory.maps;
         assert!(
-            scope.dropped.is_empty(),
+            maps.dropped.is_empty(),
             "an older export carries no dropped field"
         );
-        assert!(!scope.fields.contains_key("grade"));
+        assert!(!maps.fields.contains_key("grade"));
 
         let imported =
             PreparedReadPlan::from_export(serde_json::from_value(exported).unwrap()).unwrap();
-        let scope = imported.scope.as_ref().unwrap();
-        assert_eq!(scope.dropped["grade"], (3, long.clone()));
-        assert_eq!(scope.fields["grade"], (3, long));
-        assert!(scope.absent.contains(&3));
+        assert!(imported.is_scoped());
+        let maps = &imported.inventory.maps;
+        assert_eq!(maps.dropped["grade"], (3, long.clone()));
+        assert_eq!(maps.fields["grade"], (3, long));
+        assert!(maps.absent.contains(&3));
     }
 
     /// Spec 05 §4: an Iceberg `initial-default` becomes the value the rows
@@ -2320,7 +2393,7 @@ mod v3_position_tests {
             .as_ref()
             .expect("the scope survived the export");
         assert!(matches!(scope.field_mode, ScopedFieldMode::Evolved));
-        assert_eq!(scope.absent, absent);
+        assert_eq!(imported.inventory.maps.absent, absent);
         assert!(imported.reads_column_schema());
 
         // an export from before the field existed names nothing: the
@@ -2329,7 +2402,8 @@ mod v3_position_tests {
         json.as_object_mut().unwrap().remove("absent");
         let imported =
             PreparedReadPlan::from_export(serde_json::from_value(json).unwrap()).unwrap();
-        assert!(imported.scope.as_ref().unwrap().absent.is_empty());
+        assert!(imported.is_scoped());
+        assert!(imported.inventory.maps.absent.is_empty());
         assert!(!imported.reads_column_schema());
 
         // unscoped reads always carry the column schema

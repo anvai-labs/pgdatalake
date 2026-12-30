@@ -198,6 +198,10 @@ check. No host dispatches or executes ScanUnits.
 2026-12-30 UTC · [Parquet row-group checks][pred06p] borrow
 text for a comparison. Compiled filters still need separate bounds.
 
+2026-12-30 UTC · [Scoped helper fixtures][inputs06p] share field
+maps in one inventory. Prepared metadata funding remains open.
+Real helper eligibility stays unchanged.
+
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
 tile prefixes before reading more boundaries. Local helpers share a
 selected schema within one admission and reserve [scoped ID scratch](modules/06m-scan-helpers.md#fund-scoped-field-id-lookups)
