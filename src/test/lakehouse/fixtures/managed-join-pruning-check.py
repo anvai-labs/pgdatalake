@@ -490,6 +490,15 @@ def exercise(db, directory, *, stock=False):
             plan = json.loads(sql(db, serial + ex + q))[0]["Plan"]
             assert pruned(plan) == expected, (label, plan)
 
+        # A managed build supplies ordinary scalar coverage to a foreign probe.
+        # It does not participate in paired FDW pruning.
+        sql(db, attach("dim_pair", "k int, v bigint, pos int", "dim_pair"))
+        mixed = ("SET lakehouse.plan_rows_scale=1; SELECT count(*) FROM f_fact f WHERE EXISTS "
+                 "(SELECT 1 FROM dim_pair d WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND d.pos<=64)")
+        calls.clear()
+        assert sql(db, serial + mixed) == "0"
+        assert ("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls
+
         # 7. A cursor over a pruned plan answers the same.
         cursor = "BEGIN; DECLARE c CURSOR FOR " + q_par + "; FETCH ALL c; CLOSE c; COMMIT;"
         assert sql(db, serial + cursor) == sql(db, serial + off + cursor) == want_par

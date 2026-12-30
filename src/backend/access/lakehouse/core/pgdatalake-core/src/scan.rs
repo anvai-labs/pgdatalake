@@ -246,6 +246,41 @@ impl ScanPlan {
         file_may_match(&task.entry.data_file, spec, schema, pred)
     }
 
+    /// Resolve the pair once per serial task window. The returned check
+    /// borrows both build columns and never enters a row filter or tile.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn paired_file_check<'a>(
+        &'a self,
+        schema: &'a Schema,
+        names: [&str; 2],
+        keys: [&'a [i64]; 2],
+    ) -> Option<impl Fn(usize) -> bool + 'a> {
+        let resolve = |name: &str| {
+            let mut fields = schema.fields.iter().filter(|f| f.name == name);
+            let field = fields.next()?;
+            (fields.next().is_none()
+                && matches!(field.r#type, IcebergType::Int | IcebergType::Long)
+                && schema.fields.iter().filter(|f| f.id == field.id).count() == 1)
+                .then_some(field)
+        };
+        let fields = [resolve(names[0])?, resolve(names[1])?];
+        if fields[0].id == fields[1].id {
+            return None;
+        }
+        Some(move |index: usize| {
+            let file = &self.tasks[index].entry.data_file;
+            let bounds = fields.map(|f| {
+                let bound =
+                    |bytes: &Vec<u8>| crate::stat_bounds::decode_integer_bound(bytes, &f.r#type);
+                Some((
+                    bound(file.lower_bounds.get(&f.id)?)?,
+                    bound(file.upper_bounds.get(&f.id)?)?,
+                ))
+            });
+            anvai_io_contracts::predicate::integer_pairs_may_match(keys[0], keys[1], bounds)
+        })
+    }
+
     /// Validate the complete selected inventory before any delete payload,
     /// rows, or manifest-only count can be consumed.
     pub(crate) fn validate_task_readers(&self, scoped: bool) -> Result<(), ReadError> {

@@ -1047,6 +1047,58 @@ pub unsafe extern "C" fn pg_datalake_join_next_task_before(
     })
 }
 
+/// Serial two-key semi join. Apply paired file evidence after the ordinary
+/// bounds and retain the original task indexes. No input pointer escapes.
+///
+/// # Safety
+/// The caller owns a live session and supplies NUL-terminated names and
+/// two aligned arrays of count signed keys from one complete build. The
+/// host has proved exact projection and absence of NULLs in both arrays.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
+    session: *const ScanSession,
+    start: u64,
+    end: u64,
+    left_name: *const c_char,
+    left: *const i64,
+    right_name: *const c_char,
+    right: *const i64,
+    count: usize,
+) -> u64 {
+    contained("join next paired task", start, || {
+        let Some(s) = (unsafe { session.as_ref() }) else {
+            return start;
+        };
+        if s.join_hint.is_none()
+            || left_name.is_null()
+            || right_name.is_null()
+            || left.is_null()
+            || right.is_null()
+            || !(1..=anvai_io_contracts::predicate::INTEGER_SET_MAX).contains(&count)
+        {
+            return start;
+        }
+        let names = unsafe { [CStr::from_ptr(left_name), CStr::from_ptr(right_name)] };
+        let [Ok(a), Ok(b)] = names.map(CStr::to_str) else {
+            return start;
+        };
+        let keys = unsafe {
+            [
+                std::slice::from_raw_parts(left, count),
+                std::slice::from_raw_parts(right, count),
+            ]
+        };
+        let plan = s.read.plan();
+        let check = plan.paired_file_check(s.read.schema(), [a, b], keys);
+        let len = plan.tasks.len();
+        let start = usize::try_from(start).unwrap_or(len).min(len);
+        let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
+        (start..end)
+            .find(|&i| s.join_keeps_task(i) && check.as_ref().is_none_or(|keep| keep(i)))
+            .unwrap_or(end) as u64
+    })
+}
+
 /// Narrow this scan to the files and row groups whose `field` can equal a
 /// key of a completed join build (`lo <= field <= hi`), AND-composed with
 /// the ranges installed by earlier calls. When `is_date` is false, `field`

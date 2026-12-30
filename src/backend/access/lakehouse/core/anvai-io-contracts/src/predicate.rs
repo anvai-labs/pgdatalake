@@ -270,6 +270,26 @@ pub struct IntegerPredicate {
     pub test: IntegerCondition,
 }
 
+/// Can any complete, row-aligned integer pair fall inside both closed
+/// intervals? The caller proves build EOF and preserves row alignment.
+/// Unknown bounds or incomplete observations must keep the candidate.
+#[must_use]
+pub fn integer_pairs_may_match(
+    left: &[i64],
+    right: &[i64],
+    bounds: [Option<(i64, i64)>; 2],
+) -> bool {
+    let [Some((a, b)), Some((c, d))] = bounds else {
+        return true;
+    };
+    if a > b || c > d || left.len() != right.len() || !(1..=INTEGER_SET_MAX).contains(&left.len()) {
+        return true;
+    }
+    left.iter()
+        .zip(right)
+        .any(|(x, y)| (a..=b).contains(x) && (c..=d).contains(y))
+}
+
 /// Constant-space summary. Only a host that reached successful build EOF may
 /// install it. NULLs do not match a strict equality.
 #[derive(Default)]
@@ -676,6 +696,25 @@ mod tests {
         ] {
             assert!(decode(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn pair_bounds_do_not_cross_rows_or_trust_incomplete_coverage() {
+        use super::integer_pairs_may_match as keeps;
+        let bounds = [Some((1, 1)), Some((2, 2))];
+        assert!(!keeps(&[1, 3], &[4, 2], bounds));
+        assert!(keeps(&[1, 3, 1], &[4, 2, 2], bounds));
+        assert!(keeps(&[1, 3], &[4], bounds));
+        assert!(keeps(&[], &[], bounds));
+        assert!(keeps(&[1; 65], &[4; 65], bounds));
+        assert!(!keeps(&[1; 64], &[4; 64], bounds));
+        assert!(keeps(&[1], &[4], [None, bounds[1]]));
+        assert!(keeps(&[1], &[4], [Some((2, 1)), bounds[1]]));
+        assert!(keeps(
+            &[i64::MAX],
+            &[i64::MIN],
+            [Some((i64::MAX, i64::MAX)), Some((i64::MIN, i64::MIN))]
+        ));
     }
 
     fn typed_field(ty: &serde_json::Value) -> super::Schema {

@@ -29,7 +29,7 @@ retain an enabled and disabled control.
 | SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
 | SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
-| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Local scalar checks, tuple collector open |
+| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Serial FDW pair checks through 64 observations, larger collector open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Open |
 
 ### Adapter checks
@@ -60,8 +60,16 @@ retain an enabled and disabled control.
   locally, including non-byte-aligned slices and a binary refusal.
   This qualifies the kernel only. Protected hints still bypass masks.
 - SP6. The [finite key contract](02d-embedded-published-reader.md#finite-semi-join-keys)
-  distinguishes scalar runtime limits from tuple equivalence experiments.
-  No extra correlated execution or increase to the memory budget.
+  now covers a [two-key file check](06r-scan-predicates.md#composite-file-coverage).
+  The red FDW control fetched part 02 for the first 64 observations despite
+  disjoint pairs. The new check skips it, keeps the unbounded file and
+  returns both matching rows when the final key arrives at observation
+  65. Staggered NULLs, conversion-sensitive projections and parameterized
+  rescans exercise fallback. A mixed managed build initially skipped
+  part 02 too. Restrict both faces to FDW and require the mixed control
+  to read it. No additional key storage or execution of the build.
+  The 999/1,000/1,001 checks remain SQL equivalence only. Require measured
+  cost and a separately accounted memory budget before increasing the cap.
 - SP7. Keep the recovery, reserved performance comparison, release tests
   and review gates open. Do not infer a deployment decision from local I/O.
 

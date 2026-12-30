@@ -899,6 +899,45 @@ pub(crate) fn cancel_live_view(
 }
 
 #[test]
+fn paired_join_window_retires_on_clear_and_rewind() {
+    let (read, requests) = crate::read_task_tests::scan_helpers::join_gap_fixture();
+    let mut session = ScanSession::from_read_plan(read);
+    // SAFETY: owned session, two C names and one value in each borrowed slice.
+    unsafe {
+        let next = |s: &ScanSession| {
+            pg_datalake_join_next_paired_task_before(
+                s,
+                0,
+                10,
+                c"prefix".as_ptr(),
+                [10].as_ptr(),
+                c"unknown".as_ptr(),
+                [11].as_ptr(),
+                1,
+            )
+        };
+        for rewind in [false, true] {
+            assert!(pg_datalake_join_add_range(
+                &raw mut session,
+                c"prefix".as_ptr(),
+                10,
+                12,
+                false
+            ));
+            // An unresolved pair retains the independently proven scalar bound.
+            assert_eq!(next(&session), 1);
+            if rewind {
+                pg_datalake_scan_file_open_rewind(&raw mut session);
+            } else {
+                pg_datalake_join_clear(&raw mut session);
+            }
+            assert_eq!(next(&session), 0);
+        }
+    }
+    assert_eq!(requests(), [] as [&str; 0]);
+}
+
+#[test]
 fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
     let (read, requests) = crate::read_task_tests::scan_helpers::join_gap_fixture();
     let mut session = ScanSession::from_read_plan(read);

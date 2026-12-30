@@ -131,6 +131,7 @@ struct LakehouseJoinBuild
 	ExecProcNodeMtd child_next; /* the build scan's own tuple source */
 	int			build_node;		/* plan node ID, stable across DSM export */
 	bool		parallel_hash;	/* the join shares its hash table */
+	bool		paired;			/* complete aligned integer build columns */
 	bool		sealed;			/* this process saw the build end */
 	bool		stopped;		/* retired for this pass */
 	int			nkeys;
@@ -496,7 +497,14 @@ observe_build(PlanState *node)
 				continue;
 			value = slot_getattr(slot, k->build_att, &isnull);
 			if (isnull)
+			{
+				/*
+				 * Per-column omission breaks row alignment even if counts
+				 * agree.
+				 */
+				build->paired = false;
 				continue;
+			}
 			if (!extract_key_value(value, k->build_type, &key))
 			{
 				k->nonfinite = true;
@@ -613,6 +621,11 @@ attach_hash_join(HashJoinState *join)
 	build->probe = probe;
 	build->build_node = build_scan->plan->plan_node_id;
 	build->parallel_hash = parallel_hash;
+	build->paired = !parallel_hash && !preserve_first && hj->join.jointype == JOIN_SEMI &&
+		IsA(build_scan, ForeignScanState) && IsA(probe->node, ForeignScanState) &&
+		list_length(hj->hashkeys) == 2 && build->nkeys == 2 &&
+		build->keys[0].values && build->keys[1].values &&
+		build->keys[0].probe_att != build->keys[1].probe_att;
 	build->child_next = build_scan->ExecProcNodeReal;
 	if (preserve_first)
 		probe->preserve_first_slot = true;
@@ -951,17 +964,47 @@ lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task)
 /* One ask of the core covers at most this many tasks of a serial scan. */
 #define LAKEHOUSE_JOIN_TASK_WINDOW 128
 
+/*
+ * Borrow only the intact build of one direct serial semi join.
+ * Independent filters and partial arrays cannot establish a pair.
+ */
+static LakehouseJoinKey *
+complete_pair_keys(LakehouseJoinFilter *filter)
+{
+	LakehouseJoinBuild *build;
+	LakehouseJoinKey *keys;
+
+	if (!filter->join_projection_exact || filter->join_retired ||
+		list_length(filter->join_deps) != 1)
+		return NULL;
+	build = linitial(filter->join_deps);
+	if (!build->paired || !build->sealed || build->stopped)
+		return NULL;
+	keys = build->keys;
+	if (keys[0].keys != keys[1].keys || keys[0].keys == 0 ||
+		keys[0].keys > PG_DATALAKE_INTEGER_SET_MAX)
+		return NULL;
+	return keys;
+}
+
 bool
 lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *session,
 								 uint64 *task, uint64 task_count)
 {
+	LakehouseJoinKey *keys;
 	uint64		end;
 	uint64		next;
 
 	if (filter == NULL || !filter->join_bound_active)
 		return true;
 	end = *task + Min(task_count - *task, LAKEHOUSE_JOIN_TASK_WINDOW);
-	next = pg_datalake_join_next_task_before(session, *task, end);
+	keys = complete_pair_keys(filter);
+	if (keys)
+		next = pg_datalake_join_next_paired_task_before(session, *task, end,
+														keys[0].probe_column, keys[0].values,
+														keys[1].probe_column, keys[1].values, keys[0].keys);
+	else
+		next = pg_datalake_join_next_task_before(session, *task, end);
 
 	CHECK_FOR_INTERRUPTS();
 

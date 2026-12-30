@@ -1148,6 +1148,17 @@ The fixture compares positive EXISTS and tuple IN with 999, 1,000 and
 1,001 distinct non-null pairs. This is a SQL equivalence check, with no
 change to runtime collection or permission to optimize NOT IN.
 
+Use a [file-only check](06r-scan-predicates.md#composite-file-coverage) for direct serial FDW hash semi joins
+on two signed integer columns. Borrow the two existing observation arrays
+only after successful build EOF. If either key was NULL anywhere, even
+equal array lengths cannot establish row alignment. Decline pairing for
+that build. Require the exact projection proof, both complete arrays,
+a single eligible join and no rescan. Compare at most 64 observations
+per candidate file in the existing cancellation window. Keep files
+with incomplete or invalid bounds. Avoid new retained arrays, expanded
+Boolean trees and extra executions of the inner query. Leave parallel,
+managed and scalar pruning unchanged.
+
 A future tuple collector must use complete build rows, discard tuples
 with any NULL under strict equality, and bound work as well as retained
 bytes. Cap distinct tuples at the lesser of 1,000 and the remaining

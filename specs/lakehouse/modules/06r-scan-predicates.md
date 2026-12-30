@@ -99,6 +99,47 @@ filtered aggregates and count(column) need their own dependency checks.
 Static bounds come from literals. Dynamic bounds come from a completed
 build. Both require eligible types, safe operators and useful statistics.
 
+### Composite file coverage
+
+A positive two-column EXISTS needs evidence for the same build row.
+The exact host join decides membership. The shared test asks a weaker
+question about the file, whether its two intervals can contain any
+complete pair. For example, independent lists keep this disjoint file.
+
+```text
+ build rows            file bounds          row can match both?
+ (250,   50)      k in [200,299]            yes on k, no on v
+ (450, 2050)      v in [2000,2099]          no on k, yes on v
+                                            -----------------
+                                            no pair, skip file
+
+ build EOF -> serial direct FDW semi join + exact projection?
+                   | no -> existing scalar coverage
+                  yes
+                   v
+       two intact arrays <= 64 observations, no NULLs?
+                   | no -> existing scalar coverage
+                  yes
+                   v
+       both file bounds known, decoded and ordered?
+                   | no -> keep scalar candidate
+                  yes
+                   v
+       any aligned pair in both closed intervals?
+                   | yes -> keep for exact join
+                  no
+                   v
+               skip file
+```
+
+`complete_pair_keys` checks build lifetime in the PostgreSQL adapter.
+`pg_datalake_join_next_paired_task_before` borrows both slices during
+one serial task window. `paired_file_check` resolves field identities
+once for that window. `integer_pairs_may_match` compares exact signed
+values in Anvai Lake I/O. No key pointers escape to file opens, page
+selection or Arrow. The existing scalar scan may still reject a file
+independently. Clearing or retiring its bound also disables pairing.
+
 ## Acceptance and rollback
 
 Use sorted and overlapping layouts with identical logical rows. Compare
