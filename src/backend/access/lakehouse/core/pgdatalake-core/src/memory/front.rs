@@ -112,7 +112,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 #[cfg(feature = "host-integration")]
-fn reserve(class: GrantClass, bytes: u64) -> Option<u64> {
+fn with_owner<T>(request: impl FnOnce(&Client) -> Option<T>) -> Option<T> {
     let client = client()?;
     if STATE.get() != State::On {
         let state = register(&client);
@@ -121,11 +121,30 @@ fn reserve(class: GrantClass, bytes: u64) -> Option<u64> {
             return None;
         }
     }
-    let grant = client.reserve(class, bytes);
+    let grant = request(&client);
     if grant.is_none() {
         STATE.set(State::Unknown);
     }
-    grant.map(|grant| grant.id)
+    grant
+}
+
+#[cfg(feature = "host-integration")]
+fn reserve(class: GrantClass, bytes: u64) -> Option<u64> {
+    with_owner(|client| client.reserve(class, bytes)).map(|grant| grant.id)
+}
+
+/// Credit for an ordered prefix. Keep only complete batches within the
+/// confirmed envelope. A missing or fenced owner funds no prefix.
+#[cfg(feature = "host-integration")]
+pub(crate) fn retain_prefix(minimum: u64, cap: u64) -> (usize, Option<ReleaseOnDrop>) {
+    let size = |bytes| usize::try_from(bytes).unwrap_or(usize::MAX);
+    if !enabled() || cap == 0 {
+        return (size(cap), None);
+    }
+    match with_owner(|client| client.reserve_prefix(minimum, cap)) {
+        Some((bytes, grant)) => (size(bytes), Some(ReleaseOnDrop::new(grant.id))),
+        None => (0, None),
+    }
 }
 
 /// Credit for exactly `bytes` of optional retention.

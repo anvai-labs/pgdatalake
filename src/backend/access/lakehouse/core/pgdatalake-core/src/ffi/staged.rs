@@ -15,18 +15,7 @@ pub struct DeltaDecoder {
     cols: Vec<PgDatalakeBatchColumn>,
     fallback: CString,
     // Drop all retained arrays before releasing the scan reservation.
-    _retention: Option<crate::memory::front::ReleaseOnDrop>,
-}
-
-fn delta_admit(requested_kb: u32) -> (usize, Option<crate::memory::front::ReleaseOnDrop>) {
-    use crate::memory::front::{acquire, Credit, ReleaseOnDrop};
-    let bytes = u64::from(requested_kb) * 1024;
-    let limit = usize::try_from(bytes).unwrap_or(usize::MAX);
-    match acquire(bytes) {
-        Credit::Refused => (0, None),
-        Credit::Unbudgeted => (limit, None),
-        Credit::Granted(id) => (limit, Some(ReleaseOnDrop::new(id))),
-    }
+    retention: Vec<crate::memory::front::ReleaseOnDrop>,
 }
 
 impl DeltaDecoder {
@@ -39,15 +28,20 @@ impl DeltaDecoder {
             .filter(|(_, keep)| **keep)
             .map(|(col, _)| col.ty.clone())
             .collect();
-        let (limit, retention) = delta_admit(requested_kb);
+        let limit = (requested_kb as usize).saturating_mul(1024);
+        let scan = if crate::memory::front::enabled() {
+            StagedScan::metered(columns, projection, limit)?
+        } else {
+            StagedScan::new(columns, projection, limit)?
+        };
         Ok(Self {
-            scan: StagedScan::new(columns, projection, limit)?,
+            scan,
             logical,
             batch: None,
             view: None,
             cols: Vec::new(),
             fallback: CString::default(),
-            _retention: retention,
+            retention: Vec::new(),
         })
     }
 
@@ -143,9 +137,17 @@ pub unsafe extern "C" fn pg_datalake_delta_rows_stream(
                 )?;
                 *decoder = Box::into_raw(Box::new(handle));
             }
-            let scan = &mut (**decoder).scan;
-            scan.append(
+            let DeltaDecoder {
+                scan, retention, ..
+            } = &mut **decoder;
+            scan.append_with_credit(
                 std::slice::from_raw_parts(payload, len),
+                |minimum, requested| {
+                    let (bytes, grant) =
+                        crate::memory::front::retain_prefix(minimum as u64, requested as u64);
+                    retention.extend(grant);
+                    bytes
+                },
                 |batch| {
                     let mut data = Vec::new();
                     {
@@ -274,9 +276,9 @@ mod tests {
     #[test]
     fn staged_store_declines_retention_without_a_live_owner() {
         use crate::memory::front;
-        assert_eq!(delta_admit(64).0, 64 * 1024);
+        assert_eq!(front::retain_prefix(1, 64 * 1024).0, 64 * 1024);
         front::set_enabled(true);
-        let allowed = delta_admit(64).0;
+        let allowed = front::retain_prefix(1, 64 * 1024).0;
         front::set_enabled(false);
         assert_eq!(allowed, 0);
     }

@@ -74,6 +74,15 @@ impl Limits {
         self.total - self.execution_reserve
     }
 
+    /// Free bytes under both the overall and retention caps, including
+    /// after a reload that left outstanding debt.
+    #[cfg(all(feature = "host-integration", target_os = "linux"))]
+    pub(crate) fn retention_available(self, usage: Usage) -> u64 {
+        self.total
+            .saturating_sub(usage.total())
+            .min(self.retention().saturating_sub(usage.retention))
+    }
+
     /// The total in bytes.
     #[must_use]
     pub const fn total(self) -> u64 {

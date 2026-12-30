@@ -17,6 +17,23 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Tracked staged reads grow in Arrow batches.** See the
+  [memory guide and reproducible spill check](STAGED-READS.md).
+  With tracked admission enabled, `work_mem` is a per-scan ceiling.
+  A scan can retain a smaller prefix when the full ceiling is unavailable.
+  The owner can receive multiple requests as that prefix grows. A refusal
+  counter alone does not establish how much spilled. Recheck disk usage
+  and concurrency under the intended load. No new setting or default
+  change is required. The conventional untracked path is unchanged.
+- **Catalog configuration reuse** ([#799](https://github.com/anvai-labs/pgdatalake/pull/799)).
+  Set `lakehouse.catalog_config_ttl` to the desired lifetime in
+  milliseconds. Zero disables retention across statements. The compatible
+  switch `lakehouse.cache_catalog_config` still vetoes a positive lifetime
+  when off. This does not control data-file access checks.
+- **Validation records at capacity** ([#797](https://github.com/anvai-labs/pgdatalake/pull/797)).
+  New records displace the oldest recorded check when the index fills.
+  The default data validation age remains zero. Invalidation on doubt
+  still clears checks.
 - **Staged reads use a bounded Arrow prefix** ([#786](https://github.com/anvai-labs/pgdatalake/pull/786)
   and [#787](https://github.com/anvai-labs/pgdatalake/pull/787)).
   Scans of unpublished segments check every stored value even for a narrow

@@ -379,6 +379,7 @@ pub struct StagedScan {
     selected: Vec<bool>,
     schema: SchemaRef,
     limit: usize,
+    funded: usize,
     used: usize,
     overflow: bool,
     retained: Vec<RecordBatch>,
@@ -401,11 +402,21 @@ impl StagedScan {
             selected: selected.to_vec(),
             schema: Arc::new(Schema::new(fields)),
             limit,
+            funded: limit,
             used: 0,
             overflow: false,
             retained: Vec::new(),
             rows: 0,
         })
+    }
+
+    /// Start with no retention credit. Supply a funding callback to
+    /// `append_with_credit` for this scan's lifetime. A plain `append`
+    /// uses only existing credit.
+    pub fn metered(columns: Vec<Column>, selected: &[bool], limit: usize) -> Result<Self, String> {
+        let mut scan = Self::new(columns, selected, limit)?;
+        scan.funded = 0;
+        Ok(scan)
     }
 
     #[must_use]
@@ -437,6 +448,20 @@ impl StagedScan {
     pub fn append(
         &mut self,
         payload: &[u8],
+        spill: impl FnMut(&RecordBatch) -> Result<(), String>,
+        check: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.append_with_credit(payload, |_, _| 0, spill, check)
+    }
+
+    /// As `append`, asking for more credit only at completed batch
+    /// boundaries. The callback receives minimum and desired additional
+    /// bytes and returns the amount secured until the scan and all its
+    /// borrowed buffers are released. Return zero to decline growth.
+    pub fn append_with_credit(
+        &mut self,
+        payload: &[u8],
+        mut fund: impl FnMut(usize, usize) -> usize,
         mut spill: impl FnMut(&RecordBatch) -> Result<(), String>,
         mut check: impl FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
@@ -473,7 +498,7 @@ impl StagedScan {
             }
             rows += 1;
             if rows == 1024 || bytes >= 64 * 1024 {
-                self.flush(&mut builders, rows, &mut spill)?;
+                self.flush(&mut builders, rows, &mut fund, &mut spill)?;
                 rows = 0;
                 bytes = 0;
             }
@@ -484,7 +509,7 @@ impl StagedScan {
         })
         .map_err(|e| error.unwrap_or_else(|| format!("payload json: {e}")))?;
         if rows > 0 {
-            self.flush(&mut builders, rows, &mut spill)?;
+            self.flush(&mut builders, rows, &mut fund, &mut spill)?;
         }
         Ok(())
     }
@@ -493,6 +518,7 @@ impl StagedScan {
         &mut self,
         builders: &mut [Builder],
         rows: usize,
+        fund: &mut impl FnMut(usize, usize) -> usize,
         spill: &mut impl FnMut(&RecordBatch) -> Result<(), String>,
     ) -> Result<(), String> {
         let arrays = builders
@@ -523,7 +549,25 @@ impl StagedScan {
                 .get_array_memory_size()
                 .saturating_add(batch.num_columns() * size_of::<ArrayRef>())
                 .saturating_add(4 * size_of::<RecordBatch>());
-            if charge <= self.limit - self.used {
+            if charge > self.funded - self.used && charge <= self.limit - self.used {
+                // Amortize owner traffic over growing groups of batches.
+                // A single wide batch can exceed the initial 1 MiB step.
+                let needed = self.used + charge;
+                let target = self
+                    .funded
+                    .saturating_mul(2)
+                    .max(1 << 20)
+                    .max(needed)
+                    .min(self.limit);
+                let requested = target - self.funded;
+                let granted = fund(needed - self.funded, requested).min(requested);
+                self.funded += granted;
+                // An owner at capacity should not be asked on each batch.
+                if granted < requested {
+                    self.limit = self.funded;
+                }
+            }
+            if charge <= self.funded - self.used {
                 self.used += charge;
                 self.retained.push(batch);
                 return Ok(());

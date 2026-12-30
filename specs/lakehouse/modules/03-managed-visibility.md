@@ -99,7 +99,11 @@ Borrowed views expire on advance, clear or close.
 
 A batch ends at a segment boundary, 1,024 rows or after the row that
 brings estimated values to 64 KiB. The scan retains an ordered prefix
-under its byte limit. Once a batch does not fit, the adapter writes it
+under its byte limit. With a tracked budget the shared reader requests
+[credit as batches fill](21a-instance-ranges.md#memory-budget--2026-12-15)
+and replays retained batches from their Arrow buffers. PostgreSQL supplies
+the ceiling and a rewindable spill destination. Once a batch does not
+fit, the adapter writes it
 and the whole suffix as Arrow IPC batches to a rewindable, zero-budget
 PostgreSQL tuplestore. Rescans replay the prefix and spill in order.
 Parallel readers discard both before refilling a claim. ANALYZE uses

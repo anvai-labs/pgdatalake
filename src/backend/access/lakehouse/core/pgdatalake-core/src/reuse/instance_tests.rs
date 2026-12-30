@@ -314,6 +314,7 @@ fn a_stale_epoch_on_the_wire_is_refused() {
             reservation: grant.id,
             following: Vec::new(),
             class: 0,
+            prefix: false,
         }) == Some(vec![3]),
         "not released: retryable under the current epoch"
     );
@@ -495,6 +496,7 @@ fn a_retry_of_another_shape_is_refused_on_the_wire() {
         reservation: 0,
         following: Vec::new(),
         class: 1,
+        prefix: false,
     });
     assert_eq!(
         other.as_deref(),
@@ -538,6 +540,7 @@ fn both_lookup_shapes_serve_the_same_charged_bytes() {
         reservation: 0,
         following: Vec::new(),
         class: 0,
+        prefix: false,
     });
     assert_eq!(
         plain.as_deref(),
@@ -1234,4 +1237,80 @@ fn an_owner_publishes_through_the_store_it_was_given() {
         STORE_CALLS.load(Ordering::SeqCst) > before,
         "the owner attached without the store it was given"
     );
+}
+#[test]
+fn staged_prefix_fits_both_live_limits_without_weakening_exact_requests() {
+    use crate::memory::front::{self, acquire, Credit};
+    let table = Table::new();
+    let server = Server::start(1, 8 * MIB, 2 * MIB, table.bytes(), &table);
+    super::set_owner(Some(&server.path));
+    front::set_enabled(true);
+    let client = server.client();
+    let first = client.reserve(GrantClass::Retention, MIB).unwrap();
+    for (execution, expected) in [(0, 5), (4, 3), (7, 0)] {
+        let other = (execution != 0).then(|| {
+            client
+                .reserve(GrantClass::Execution, execution * MIB)
+                .unwrap()
+        });
+        assert_eq!(acquire(9 * MIB), Credit::Refused);
+        let (bytes, grant) = front::retain_prefix(1, 9 * MIB);
+        assert_eq!(bytes as u64, expected * MIB);
+        assert_eq!(grant.is_some(), expected > 0);
+        assert_eq!(server.memory()["retention_bytes"], (expected + 1) * MIB);
+        assert_eq!(server.memory()["execution_bytes"], execution * MIB);
+        drop(grant);
+        front::flush_all();
+        assert_eq!(server.memory()["retention_bytes"], MIB);
+        if let Some(other) = other {
+            assert_eq!(client.release(other.id), Some(ReleaseOutcome::Released));
+        }
+    }
+    assert_eq!(client.release(first.id), Some(ReleaseOutcome::Released));
+    assert_eq!(server.memory()["records"], 0);
+    front::set_enabled(false);
+    super::set_owner(None);
+}
+
+#[test]
+fn a_superseded_offer_neither_funds_the_prefix_nor_chases_more_offers() {
+    let table = Table::new();
+    let server = Server::start(1, 8 * MIB, 2 * MIB, table.bytes(), &table);
+    let client = server.client();
+    let mut competing = None;
+    let mut requests = Vec::new();
+    let result = Client::fund_prefix(1, 9 * MIB, |bytes| {
+        requests.push(bytes);
+        assert!(requests.len() <= 2);
+        let reply = client.try_reserve(GrantClass::Retention, bytes, true)?;
+        if competing.is_none() {
+            assert_eq!(server.memory()["records"], 0);
+            competing = client.reserve(GrantClass::Retention, MIB);
+        }
+        Some(reply)
+    });
+    assert!(result.is_none());
+    assert_eq!(requests, [9 * MIB, 6 * MIB]);
+    assert_eq!(server.memory()["retention_bytes"], MIB);
+    assert_eq!(
+        client.release(competing.unwrap().id),
+        Some(ReleaseOutcome::Released)
+    );
+    assert_eq!(server.memory()["records"], 0);
+}
+
+#[test]
+fn a_lost_prefix_grant_is_released_before_another_reservation() {
+    let table = Table::new();
+    let server = Server::start(1, MIB, 0, table.bytes(), &table);
+    one_reserve(&server, true, |client| {
+        assert!(client.reserve_prefix(1, MIB).is_none());
+    });
+    assert_eq!(server.memory()["retention_bytes"], MIB);
+    let client = server.client();
+    let (size, next) = client.reserve_prefix(1, MIB).unwrap();
+    assert_eq!(size, MIB);
+    assert_eq!(server.memory()["records"], 1);
+    assert_eq!(client.release(next.id), Some(ReleaseOutcome::Released));
+    assert_eq!(server.memory()["records"], 0);
 }

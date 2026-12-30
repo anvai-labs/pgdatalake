@@ -124,7 +124,7 @@ def local_environment():
 
 
 @contextmanager
-def cluster(prefix, root):
+def cluster(prefix, root, *, tracked=False):
     """Only the new private directory can be the target of setup or eviction."""
     import psycopg2
     root.mkdir(mode=0o700)
@@ -143,6 +143,8 @@ def cluster(prefix, root):
                    "shared_preload_libraries = 'lakehouse'\n"
                    "lakehouse.publisher_enabled = off\nlog_temp_files = 0\n"
                    f"unix_socket_directories = '{root}'\n")
+        if tracked:
+            conf.write("lakehouse.memory_budget = on\nlakehouse.memory_total = '16MB'\n")
     log = root / "server.log"
     command("pg_ctl", "-w", "-l", log, "start")
     try:

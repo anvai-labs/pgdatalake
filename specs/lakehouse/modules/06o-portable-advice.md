@@ -45,6 +45,13 @@ can use two within the tile. Rewind clears that history. PostgreSQL still
 grants the permits. The default width stays at one. This correction leaves
 the 06l input, 08d gates and preferences wire unchanged.
 
+## 2026-12-30 · Staged retention on demand
+
+The [Arrow reader](03-managed-visibility.md#projected-staged-batches-2026-12-29)
+grows a funded prefix as whole projected batches arrive. PostgreSQL
+supplies a ceiling and owns the temporary file. Visibility, scheduling,
+06l evidence, 08d gates and the preferences wire are unchanged.
+
 ## 2026-12-29 · Catalog response ownership
 
 The shared Rust [configuration owner](../23-reader-reuse.md#rest-configuration-lifetime-2026-12-20)

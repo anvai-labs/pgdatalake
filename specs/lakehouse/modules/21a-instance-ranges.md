@@ -134,12 +134,18 @@ will implement:
   charge is released only after the bytes are actually free), and every
   backend's and worker's front-end grants. A
   [staged store](03-managed-visibility.md#projected-staged-batches-2026-12-29)
-  requests its work_mem envelope in retention bytes once at the first
-  payload. A grant stays with that scan through rewinds and parallel
-  claim changes and is queued for release on close or context reset.
-  Unavailable credit forces disk storage. The reservation can exceed
-  actual retained bytes, particularly for small reads. The staged
-  prefix charges Arrow arrays and batch slots against the envelope.
+  uses `work_mem` as the maximum retained Arrow prefix. The shared
+  reader charges arrays and batch slots. It asks for credit on the first
+  completed batch that fits the ceiling and again when the next whole
+  batch needs more space. The first target is 1 MiB, clipped to the
+  ceiling. Later targets double. A single large batch can raise either
+  target to the bytes needed. One grant per successful growth step
+  stays with the scan through rewinds and parallel claim changes.
+  Closing or resetting the context queues all these grants for release.
+  Rounding up trades some idle credit and ledger records for fewer
+  owner calls. A smaller offer ends growth for this scan once accepted.
+  On refusal the reader keeps the funded prefix and spills the suffix.
+  With tracking off the reader uses the same local cap without owner calls.
   Decode scratch, transient Arrow, IPC and FFI buffers, the planner memo (count-bounded), executor memory, allocator
   retention, kernel and socket memory and the page cache stay outside it and
   are reported separately.
@@ -161,6 +167,18 @@ will implement:
   for a bounded read window and a drain path. Optional retention gives up
   its allocation on refusal. A read that cannot fund its execution demand
   fails with SQLSTATE 53400, `lakehouse memory budget exhausted`.
+* **Staged growth (2026-12-30).** The local owner can answer a
+  spillable retention request with an offer after a byte refusal.
+  Available bytes are the smaller of total headroom and retention
+  headroom, each floored at zero. Leave resident ranges in place.
+  An offer carries no credit. If it covers the next batch the client
+  may make one smaller exact request with a fresh key. Another offer,
+  a race that consumes the credit or a lost owner ends growth. Ambiguous
+  replies still use the existing exact replay and settlement protocol.
+  The refused count includes the original refusal even if a smaller
+  request succeeds. Older owners ignore the optional prefix field and
+  retain their exact request behavior. Other allocations keep their
+  existing rules for exact grants and reclamation.
 * **Reloads and sources.** A limit applies live as a target: below live
   charges it blocks growth and starts reclamation, and the status shows use,
   the applied limit and debt. A setting is requested by

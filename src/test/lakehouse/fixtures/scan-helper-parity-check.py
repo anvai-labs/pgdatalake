@@ -19,7 +19,7 @@ Run with PG* and psql pointing to a disposable fork cluster that preloads the
 module, on at least three CPUs. A `lakehouse.scan_helper_server_limit` of 1 or
 2 also runs the case where one session holds every permit. On a cluster with
 `lakehouse.memory_budget` on, check the helper refusal and the managed
-staged store's fallback when retention credit is unavailable.
+staged store's retained prefix and forced overflow.
 """
 from collections import Counter
 from contextlib import contextmanager
@@ -570,17 +570,25 @@ def damage(path):
 
 
 def check_staged_budget(db):
-    """A staged scan must not retain its backlog on execution credit."""
+    """Grow by projected batch demand, then force a real overflow."""
     sql(db, "SET lakehouse.write_mode = 'staged'; "
-            "INSERT INTO loose SELECT i, 'x' FROM generate_series(1, 300) i")
-    # One KiB beyond the entire cluster budget is always refused, even
-    # if the other tests have dropped all their reservations.
+            "INSERT INTO loose SELECT i, repeat('x', 512) FROM generate_series(1, 300) i")
     kb = int(sql(db, "SELECT pg_size_bytes(current_setting('lakehouse.memory_total')) / 1024"))
     settings = ("SET lakehouse.write_mode = 'staged'; SET max_parallel_workers_per_gather = 0; "
                 f"SET work_mem = '{max(64, kb + 1)}kB'; ")
-    query = "SELECT sum(score), count(label) FROM loose"
+    query = "SELECT sum(score), count(label), sum(length(label)) FROM loose"
+    expected = "45150|300|153600"
+    # The 64 MiB fixture has room for these batches even though the
+    # configured ceiling exceeds the entire tracked budget.
+    held = sql(db, settings + "SET temp_file_limit = 0; BEGIN; DECLARE held NO SCROLL CURSOR FOR "
+               + query + "; FETCH 1 FROM held; "
+               "SELECT h->>'bytes' FROM jsonb_array_elements("
+               "lakehouse.cache_memory_stats()->'owner'->'memory'->'holders') h "
+               "WHERE (h->>'pid')::int = pg_backend_pid(); CLOSE held; COMMIT;")
+    assert held.splitlines() == [expected, str(1 << 20)], held
+    settings += "SET work_mem = '64kB'; "
     sql(db, settings + "SET temp_file_limit = 0; " + query, error="53400")
-    assert sql(db, settings + "SET temp_file_limit = -1; " + query) == "45150|300"
+    assert sql(db, settings + "SET temp_file_limit = -1; " + query) == expected
 
 
 def exercise(db, directory, foreign):
@@ -650,7 +658,7 @@ def exercise(db, directory, foreign):
             assert sql(db, SERIAL + ON + query) == sql(db, SERIAL + query)
             if not foreign:
                 check_staged_budget(db)
-                receipt["unfunded_staged_spill"] = True
+                receipt["staged_prefix_and_spill"] = True
             print(json.dumps(receipt | {"declined": ["memory budget"]}))
             return
         receipt["equal_to_serial"] = check_parity(db, calls, foreign)

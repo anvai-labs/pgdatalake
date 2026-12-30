@@ -201,3 +201,88 @@ fn projected_text_and_binary_validate_without_output() {
             .is_err());
     }
 }
+
+fn metered(limit: usize) -> StagedScan {
+    let columns = serde_json::from_str(r#"[{"name":"s","type":"string"}]"#).unwrap();
+    StagedScan::metered(columns, &[true], limit).unwrap()
+}
+
+#[test]
+fn growth_follows_batches_and_reuses_grants_across_claims() {
+    let mut store = metered(16 << 20);
+    let mut asks = vec![];
+    let payload = format!(r#"[["{}"]]"#, "x".repeat(65536));
+    for _ in 0..24 {
+        store
+            .append_with_credit(
+                payload.as_bytes(),
+                |min, want| {
+                    assert!(min > 0 && min <= want);
+                    asks.push(want);
+                    want
+                },
+                |_| panic!("unexpected spill"),
+                || Ok(()),
+            )
+            .unwrap();
+    }
+    assert_eq!(asks, [1 << 20, 1 << 20]);
+    assert_eq!(store.retained().len(), 24);
+    store.clear();
+    store
+        .append_with_credit(b"[[null]]", |_, _| panic!(), |_| panic!(), || Ok(()))
+        .unwrap();
+    assert_eq!(store.retained().len(), 1);
+}
+
+#[test]
+fn a_smaller_grant_covers_one_whole_batch_then_the_suffix_spills_in_order() {
+    let mut store = metered(4096);
+    let mut asks = 0;
+    let mut spilled = vec![];
+    for text in ["a", "b", "c"] {
+        let payload = format!(r#"[["{text}"]]"#);
+        store
+            .append_with_credit(
+                payload.as_bytes(),
+                |min, want| {
+                    assert_eq!(want, 4096);
+                    asks += 1;
+                    min
+                },
+                |batch| {
+                    let col = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    spilled.push(col.value(0).to_owned());
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+    }
+    assert_eq!(asks, 1);
+    assert_eq!(store.retained().len(), 1);
+    assert_eq!(spilled, ["b", "c"]);
+}
+
+#[test]
+fn an_oversized_first_batch_spills_without_a_grant_request() {
+    let mut store = metered(1);
+    let mut writes = 0;
+    store
+        .append_with_credit(
+            br#"[["a"]]"#,
+            |_, _| panic!(),
+            |_| {
+                writes += 1;
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(writes, 1);
+    assert_eq!(store.retained(), []);
+}
