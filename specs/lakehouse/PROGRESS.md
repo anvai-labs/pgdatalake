@@ -76,8 +76,10 @@ and fetched 717 Parquet payload bytes. The
 [post-merge smoke](https://github.com/anvai-labs/pgdatalake/actions/runs/52652503178)
 passed.
 
-P3 remains open for external object loss and rebuild, crash recovery,
-declared budgets and deployment review. Use the
+P3 adds a [published file loss and rebuild drill](modules/03c-managed-rls.md#loss-of-a-published-data-file)
+and an immediate shutdown with an open writer transaction. Require
+reviewed evidence for both. Keep remote recovery, catalog loss,
+declared budgets and deployment review open. Use the
 [sampler](modules/03c-managed-rls.md#resource-observations) for the
 PostgreSQL workload. Trino remains an independent verification fixture.
 Synthetic byte counts grant no capacity credit.

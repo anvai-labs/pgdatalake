@@ -89,6 +89,13 @@ suites. Its historical comparisons separate DuckDB proxy counts from
 PostgreSQL logical reads. It changes no 06l scan fact, 08d gate, authorization policy,
 consumer pin or preferences field. The planning work remains in shadow.
 
+## Protected data file loss
+
+[Published object replay](03c-managed-rls.md#loss-of-a-published-data-file)
+keeps the snapshot and staged membership fixed. A missing file must
+fail the protected read even when a local segment can provide a partial
+answer. PostgreSQL owns recovery checks and policy decisions.
+
 ## 2026-12-29 · Protected recovery checks
 
 [Recovery](03c-managed-rls.md#restart-and-physical-restore) compares
