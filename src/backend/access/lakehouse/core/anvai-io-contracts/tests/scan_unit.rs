@@ -750,6 +750,37 @@ fn tiled_coverage_checks_the_complete_dispatch_in_one_pass() {
 }
 
 #[test]
+fn tiled_coverage_checks_ordered_dispatch_and_late_duplicates() {
+    let witness = input().metadata_identity.unwrap();
+    let trusted = TrustedInventory {
+        table_uuid: input().table_uuid,
+        snapshot_id: 9_007_199_254_740_993,
+        schema_id: 2,
+        metadata_identity: &witness,
+        sha256: digest("inventory_sha256"),
+        tasks: 3,
+    };
+    let at =
+        |partition, start| unit(|c| (c.partition, c.start, c.end) = (partition, start, start + 1));
+    let mut units = [at(0, 0), at(7, 1), at(u64::MAX, 2)];
+    check_tiled_coverage(&trusted, &units, [1, 2, 3]).unwrap();
+    assert_eq!(
+        check_tiled_coverage(&trusted, &units, [1, 3]),
+        Err(Refusal::MisalignedInterval)
+    );
+
+    // Task order alone proves neither uniqueness nor partition order.
+    units[2] = at(1, 2);
+    check_tiled_coverage(&trusted, &units, [1, 2, 3]).unwrap();
+    units[2] = at(0, 2);
+    let unread = std::iter::from_fn(|| panic!("read a tile"));
+    assert_eq!(
+        check_tiled_coverage(&trusted, &units, unread),
+        Err(Refusal::DuplicatePartition)
+    );
+}
+
+#[test]
 fn a_set_of_units_describes_one_scan() {
     type Change = fn(&mut ScanUnitClaims);
     let pair = |change: Change| {

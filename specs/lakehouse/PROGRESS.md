@@ -241,6 +241,10 @@ keeps its batch charged in the Rust fixture.
 checks actual direct package names for contracts and the planner.
 The independent Reader graph remains open.
 
+2026-12-30 UTC · The [F2 coverage checks][sequence06p] skip the
+reference vector and both sorts for increasing task starts and
+partition IDs. The host keeps its dispatch order.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

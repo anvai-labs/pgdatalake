@@ -1123,8 +1123,10 @@ file limit even though the digest and final end match. This exercises
 the record checks only. ScanUnit execution remains open.
 
 **2026-12-30 · F2 dispatch cuts.** A minting host can use
-`check_tiled_coverage` for one scan. Reuse one vector of references
-to check partition uniqueness and exact coverage in task order.
+`check_tiled_coverage` for one scan. If both partition IDs and
+task starts strictly increase, check coverage in place. IDs may
+have gaps. Otherwise reuse one vector of references to sort by
+partition for uniqueness and then by task interval for coverage.
 Check the common binding against the trusted inventory before
 reading any tile ends. Consume the complete planner output once.
 Each unit must finish on a boundary and the last boundary must
@@ -1136,6 +1138,13 @@ fixture in both Rust profiles. Even with exact task coverage the
 three interior tile cuts must fail. The host supplies the planner
 output for these limits and enforces statement-wide uniqueness.
 This adds no dispatch, authority check or executor.
+
+**2026-12-30 · Ordered assignments.** Test IDs 0, 7 and the
+unsigned 64-bit maximum in task order. Require no reference
+vector allocation, and still refuse an interior cut. Reverse
+the units to exercise sorting. Keep the tasks ordered and repeat
+the first partition ID at the end. Reject it before reading any
+tile end.
 
 **2026-12-30 · Manifest byte targets.** Stop consulting file sizes
 as soon as the tile reaches the target or an oversized first file
