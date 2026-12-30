@@ -3,7 +3,7 @@
 
 The attest path of .github/workflows/stock-package.yml does not run on a pull
 request, and neither do the two jobs that publish: release-draft, on the push
-of a tag v*, and image, on a manual run on such a tag with the input
+of a release tag, and image, on a manual run on such a tag with the input
 push_image. Purpose: a change to the workflow's signing-related or publishing
 jobs or top-level settings is meant to turn the majors job red until the
 copies held in this file are changed in the same diff, which is where a
@@ -319,11 +319,15 @@ RELEASE_DRAFT = {'needs': ['majors', 'verify-artifacts', 'verify-attestations'],
                    '[ "$at" = "$GITHUB_SHA" ] \\\n'
                    '    || { echo "FAIL: the tag $GITHUB_REF_NAME names $at now, and the files are of $GITHUB_SHA" '
                    '>&2; exit 1; }\n'
-                   'if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then\n'
+                   'if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null '
+                   '2>"$RUNNER_TEMP/view.err"; then\n'
                    '    echo "FAIL: the tag $GITHUB_REF_NAME already has a release; delete it first if it is a stale '
                    'draft" >&2\n'
                    '    exit 1\n'
                    'fi\n'
+                   'grep -qx \'release not found\' "$RUNNER_TEMP/view.err" \\\n'
+                   '    || { echo "FAIL: no answer that the tag $GITHUB_REF_NAME has no release:" >&2\n'
+                   '         cat "$RUNNER_TEMP/view.err" >&2; exit 1; }\n'
                    'expected="draft=true assets=$(ls -A | grep -c .)"\n'
                    '{\n'
                    '    echo "Draft made by the package workflow for the tag $GITHUB_REF_NAME, at commit '
@@ -558,7 +562,7 @@ def problems(doc):
         out.append("release-draft does not wait for majors, verify-artifacts and verify-attestations")
     if not same(needs(jobs["image"]), ["majors", "verify-artifacts"]):
         out.append("image does not wait for majors and verify-artifacts")
-    token = [(n, s.get("name")) for n, j in jobs.items() for s in j.get("steps", [])
+    token = [(n, str(s.get("name"))) for n, j in jobs.items() for s in j.get("steps", [])
              if "token" in str(s.get("env", "")).lower()]
     if sorted(token) != sorted(TOKEN_STEPS):
         out.append("the token is given to steps other than the one that creates the draft and the one that logs in")
@@ -751,6 +755,8 @@ class Workflow(unittest.TestCase):
                 GH_TOKEN="${{ github.token }}"),
             "the token for the gathering step": lambda d: d["jobs"]["release-draft"]["steps"][1].update(
                 env={"GH_TOKEN": "${{ github.token }}"}),
+            "the token for a step without a name": lambda d: d["jobs"]["release-draft"]["steps"].append(
+                {"run": "true", "env": {"GH_TOKEN": "${{ github.token }}"}}),
             "the draft's download is given a token": lambda d: d["jobs"]["release-draft"]["steps"][0]["with"].update(
                 {"github-token": "${{ github.token }}"}),
             "the draft job takes any tag": lambda d: rerun(d, "release-draft", "Gather", "grep -Eqx", "grep -Eq"),
@@ -925,7 +931,7 @@ class Workflow(unittest.TestCase):
         for name in ('anvai-lake-fdw-*-pg"$MAJOR"-*.tar.gz', "anvai-lake-fdw-*-source.zip", "SHA256SUMS; do"):
             cases["verify skips " + name] = (
                 lambda n: lambda d: rerun(d, V, "Each file has", n, "nothing"))(name)
-        self.assertGreater(len(cases), 160)
+        self.assertGreater(len(cases), 160)  # 172 when this was written
         for name, change in cases.items():
             with self.subTest(name):
                 self.assertNotEqual(broken(change), [], name + " was not caught")
@@ -935,7 +941,7 @@ class Workflow(unittest.TestCase):
         good = ("  pull_request:\n    branches: [lakehouse-dev, main]\n  workflow_dispatch:\n"
                 "    inputs:\n      attest: {description: x, type: boolean, default: false}\n"
                 "      push_image: {description: x, type: boolean, default: false}\n"
-                "  push:\n    tags: ['v*']\n")
+                "  push:\n    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+']\n")
 
         def in_attest(old, new):
             # the first occurrence after the attest job begins
@@ -954,8 +960,8 @@ class Workflow(unittest.TestCase):
             "a step's run twice": swap(
                 source, "      - name: The files are the three verify-artifacts checked\n        run: |\n",
                 "      - name: The files are the three verify-artifacts checked\n        run: 'true'\n        run: |\n"),
-            "push under on, the good events under true": swap(
-                source, "\non:\n  pull_request:\n", "\non:\n  push:\n  pull_request:\n") + "\ntrue:\n" + good,
+            "create under on, the good events under true": swap(
+                source, "\non:\n  pull_request:\n", "\non:\n  create:\n  pull_request:\n") + "\ntrue:\n" + good,
             "the events under true alone": swap(source, "\non:\n  pull_request:\n", "\ntrue:\n  pull_request:\n"),
             "the events under yes": swap(source, "\non:\n  pull_request:\n", "\nyes:\n  pull_request:\n"),
             "the default is off": attest_default(source, "        default: off\n"),
@@ -1082,6 +1088,8 @@ class Workflow(unittest.TestCase):
                 GH_TOKEN="${{ github.token }}"),
             "the token for the gathering step": lambda d: d["jobs"]["release-draft"]["steps"][1].update(
                 env={"GH_TOKEN": "${{ github.token }}"}),
+            "the token for a step without a name": lambda d: d["jobs"]["release-draft"]["steps"].append(
+                {"run": "true", "env": {"GH_TOKEN": "${{ github.token }}"}}),
             "the draft's download is given a token": lambda d: d["jobs"]["release-draft"]["steps"][0]["with"].update(
                 {"github-token": "${{ github.token }}"}),
             "the draft job takes any tag": lambda d: rerun(d, "release-draft", "Gather", "grep -Eqx", "grep -Eq"),
