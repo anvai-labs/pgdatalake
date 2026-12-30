@@ -6301,7 +6301,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(clippy::float_cmp)] // All admitted pair counts fit exactly in float8.
+    // All admitted pair counts fit exactly in float8: compare them bit for bit.
     fn filtered_join_checks_both_selectors_and_ordered_keys() {
         let row = |first, second, selector| PgDatalakeFilteredKey {
             first,
@@ -6320,14 +6320,14 @@ mod tests {
         let pairs = |l, r, value| unsafe {
             pg_datalake_shadow_filtered_join(left.as_ptr(), l, -7, right.as_ptr(), r, value)
         };
-        assert_eq!(pairs(3, 5, 4), 6.0);
-        assert_eq!(pairs(3, 5, 0), 0.0);
-        assert_eq!(pairs(0, 5, 4), 0.0);
-        assert_eq!(pairs(3, 0, 4), 0.0);
+        assert_eq!(pairs(3, 5, 4).to_bits(), 6.0_f64.to_bits());
+        assert_eq!(pairs(3, 5, 0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(pairs(0, 5, 4).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(pairs(3, 0, 4).to_bits(), 0.0_f64.to_bits());
     }
 
     #[test]
-    #[allow(clippy::float_cmp)] // The maximum pair count is 2^30.
+    // The maximum pair count is 2^30, which float8 holds exactly.
     fn filtered_join_refuses_invalid_inputs_and_excess_candidates() {
         let limit = PG_DATALAKE_FILTERED_LIMIT;
         let mut rows: Vec<_> = (0..=limit)
@@ -6345,7 +6345,10 @@ mod tests {
         assert!(pairs(p.wrapping_byte_add(1), 1, p, 1) < 0.0);
         assert!(pairs(p, limit + 1, p, 1) < 0.0);
         assert!(pairs(p, 1, p, limit + 1) < 0.0);
-        assert_eq!(pairs(p, limit, p, limit), 1_073_741_824.0);
+        assert_eq!(
+            pairs(p, limit, p, limit).to_bits(),
+            1_073_741_824.0_f64.to_bits()
+        );
         for (i, row) in rows.iter_mut().enumerate() {
             row.first = i as i64;
         }
