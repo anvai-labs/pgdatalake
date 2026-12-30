@@ -406,14 +406,12 @@ mod tests {
         )
         .unwrap();
         std::thread::spawn(move || {
-            // File zero has three renamed roots. Only the private label
-            // enters the read set, but all names overlap the group list.
+            // File zero has three renamed roots. Both ID lookups
+            // overlap the logical names, then drop before the read set,
+            // mask, chunk map and group indices for the single private key.
             let names = 3 * size_of::<&str>();
-            let mask = 3 * size_of::<bool>();
-            let slot = size_of::<&str>() + size_of::<usize>();
-            let map = size_of::<std::ops::Range<u64>>() + size_of::<usize>();
-            let group = size_of::<usize>();
-            let total = front::MINIMUM_WINDOW + (names + mask + slot + map + group) as u64;
+            let scratch = 3 * (size_of::<(i64, &str)>() + size_of::<(i64, usize)>());
+            let total = front::MINIMUM_WINDOW + (names + scratch) as u64;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
 
@@ -426,13 +424,12 @@ mod tests {
                         StorageError::MemoryBudgetExhausted(_)
                     )))
                 ),
-                "private key opened one logical name byte short: {short:?}"
+                "private key opened one scoped ID byte short: {short:?}"
             );
             drop(held);
             assert_eq!(credit.free(), total);
 
-            // Refund the names before allocating the page iterator's
-            // group copy. The equality delete still excludes row zero.
+            // The equality delete still excludes row zero.
             let mut live = Vec::new();
             plan.run_file(0, |batch| {
                 assert_eq!(batch.data.num_columns(), 0);

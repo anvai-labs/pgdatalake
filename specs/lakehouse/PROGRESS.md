@@ -187,6 +187,13 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
+tile prefixes before reading more boundaries. Local helpers share a
+selected schema within one admission and reserve [scoped ID scratch](modules/06m-scan-helpers.md#fund-scoped-field-id-lookups)
+in funded tests. [Arrow output](modules/06m-scan-helpers.md#sharing-retained-arrow-storage-with-the-reader-s4f)
+can reuse exact column slots. No ScanUnit executor or change in real
+helper eligibility. Decoder bounds and escaping metadata remain open.
+
 2026-12-30 UTC · [Reader checks][sequence06p] cover bounded
 ScanUnit encoding and repeated Arrow field IDs. The [cursor][batch06p]
 transfers augmented column vectors on full ordered projections.

@@ -1621,6 +1621,27 @@ Tree nodes, field names, scoped ID maps, diagnostics, plan copies
 and decoder storage still need bounds. Keep real helpers disabled
 when the memory budget is on.
 
+### Fund scoped field ID lookups
+
+When scoped name resolution uses IDs, reserve two temporary tables
+on a funded helper. One holds an ID and a borrowed name per binding
+field. The other has room for an ID and a position per physical root.
+Check both array layouts and their sum before allocating either.
+Sort in place. The credit overlaps the logical names and returns
+after both tables drop, before building the read set. Unscoped reads
+and accepted ID-less legacy files skip this work.
+
+Report duplicate binding IDs in name order of the second occurrence.
+Check physical roots in file order, including unknown IDs. An earlier
+type error must win over a later duplicate. For evolved reads, report
+the lowest missing required ID after checking physical roots. An
+optional absence still needs the table's admission.
+
+Tests withhold one byte, restore exact credit and check the refund
+after success and error. This funds the two lookup vectors only.
+Scoped maps on the prepared plan, decoder allocations and escaping
+metadata still need bounds. Keep real budgeted helpers disabled.
+
 ### Fund absent Parquet fields on a helper
 
 An old file can lack more fields than it has physical roots. At

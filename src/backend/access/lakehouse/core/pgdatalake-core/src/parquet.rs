@@ -2960,6 +2960,17 @@ pub(crate) struct ScopedFields<'a> {
     pub(crate) absent: &'a AbsentFields,
 }
 
+/// Sort by ID and then source order. Return the earliest second
+/// occurrence in that order (binding name or physical root position).
+fn sort_scoped_ids<T: Ord + Copy>(entries: &mut [(i64, T)]) -> Option<(i64, T)> {
+    entries.sort_unstable();
+    entries
+        .windows(2)
+        .filter(|pair| pair[0].0 == pair[1].0)
+        .map(|pair| pair[1])
+        .min_by_key(|&(_, position)| position)
+}
+
 /// Return logical names in physical root order. Fully ID-less legacy files
 /// retain the name lookup only without an explicit Iceberg name mapping.
 /// Once IDs are present, an unknown physical field
@@ -2998,17 +3009,45 @@ fn logical_parquet_names<'a>(
             "Parquet root fields disagree with the Arrow projection".into(),
         ));
     }
-    let mut expected = BTreeMap::new();
+    // Temporary, sorted lookup tables. Drop both before the helper can
+    // reuse the debit for the projection or private delete keys.
+    #[cfg(feature = "host-integration")]
+    let _scratch = if front::on_helper() && front::enabled() {
+        use std::alloc::Layout;
+        let overflow = || StorageError::MemoryBudgetExhausted("helper scoped IDs too large".into());
+        let expected =
+            Layout::array::<(i64, &str)>(binding.fields.len()).map_err(|_| overflow())?;
+        let actual = Layout::array::<(i64, usize)>(physical.len()).map_err(|_| overflow())?;
+        let bytes = expected
+            .size()
+            .checked_add(actual.size())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(overflow)?;
+        ExecutionPermit::take(bytes)?
+    } else {
+        ExecutionPermit::Free
+    };
+    let mut expected = Vec::with_capacity(binding.fields.len());
     for (name, (id, _)) in binding.fields {
-        if expected.insert(*id, name.as_str()).is_some() {
-            return Err(StorageError::Decode(format!(
-                "duplicate Iceberg field ID {id}"
-            )));
+        expected.push((*id, name.as_str()));
+    }
+    if let Some((id, _)) = sort_scoped_ids(&mut expected) {
+        return Err(StorageError::Decode(format!(
+            "duplicate Iceberg field ID {id}"
+        )));
+    }
+    let mut actual = Vec::with_capacity(physical.len());
+    for (ordinal, field) in physical.iter().enumerate() {
+        let info = field.get_basic_info();
+        if info.has_id() && info.id() > 0 {
+            actual.push((i64::from(info.id()), ordinal));
         }
     }
-    let mut seen = BTreeSet::new();
+    // Defer reporting until the offending root. Earlier type and ID
+    // errors must still win, even for a zero-column projection.
+    let duplicate = sort_scoped_ids(&mut actual).map(|(_, ordinal)| ordinal);
     let mut names = Vec::with_capacity(physical.len());
-    for (field, arrow_field) in physical.iter().zip(arrow.fields()) {
+    for (ordinal, (field, arrow_field)) in physical.iter().zip(arrow.fields()).enumerate() {
         let info = field.get_basic_info();
         // As in root_field_ids, zero and negative IDs mean unbound.
         // Even an unprojected root can change ordinary name resolution.
@@ -3022,22 +3061,24 @@ fn logical_parquet_names<'a>(
             continue;
         }
         let id = i64::from(info.id());
-        if !seen.insert(id) {
+        if duplicate == Some(ordinal) {
             return Err(StorageError::Decode(format!(
                 "duplicate Parquet field ID {id}"
             )));
         }
-        let name = expected.get(&id).copied().unwrap_or_default();
+        let name = expected
+            .binary_search_by_key(&id, |&(key, _)| key)
+            .map_or("", |index| expected[index].1);
         if exact && !name.is_empty() {
             validate_iceberg_type(name, arrow_field.data_type(), binding.fields)?;
         }
         names.push(name);
     }
     if exact {
-        if let Some(id) = expected
-            .keys()
-            .find(|id| !seen.contains(id) && !binding.absent.contains(id))
-        {
+        if let Some((id, _)) = expected.iter().find(|(id, _)| {
+            actual.binary_search_by_key(id, |&(key, _)| key).is_err()
+                && !binding.absent.contains(id)
+        }) {
             return Err(StorageError::Decode(format!(
                 "evolved Parquet file is missing expected field ID {id}"
             )));
@@ -6886,6 +6927,116 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn scoped_ids_keep_binding_and_file_error_order() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "duplicate", Some([9, 9]), None);
+        write_evolution_file(dir.path(), "renamed", Some([9, 4]), None);
+        let io = evolution_io(dir.path());
+        let check = |file, fields: &IcebergFields| {
+            let error = ParquetRows::open_with_field_ids(
+                &io,
+                file,
+                &[],
+                RowDeletes::default(),
+                None,
+                Some(ScopedFields {
+                    fields,
+                    mode: ScopedFieldMode::Evolved,
+                    absent: &NO_ABSENT_FIELDS,
+                }),
+                None,
+            )
+            .unwrap_err();
+            let StorageError::Decode(message) = error else {
+                panic!("unexpected scoped read error: {error:?}");
+            };
+            message
+        };
+        let fields = IcebergFields::from([
+            ("a".into(), (9, IcebergType::String)),
+            ("b".into(), (2, IcebergType::Long)),
+            ("c".into(), (9, IcebergType::Long)),
+            ("d".into(), (2, IcebergType::Long)),
+        ]);
+        // The second occurrence of 9 precedes the second occurrence of 2.
+        assert_eq!(check("duplicate", &fields), "duplicate Iceberg field ID 9");
+        let wrong = IcebergFields::from([("a".into(), (9, IcebergType::String))]);
+        assert!(check("duplicate", &wrong).contains("incompatible physical type"));
+        let missing = IcebergFields::from([
+            ("a".into(), (8, IcebergType::Long)),
+            ("b".into(), (2, IcebergType::Long)),
+        ]);
+        // An unknown physical ID still participates in duplicate checks.
+        assert_eq!(check("duplicate", &missing), "duplicate Parquet field ID 9");
+        assert_eq!(
+            check("renamed", &missing),
+            "evolved Parquet file is missing expected field ID 2"
+        );
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_scoped_ids_fund_both_lookups_until_name_resolution() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "ids", Some([9, 4]), None);
+            write_evolution_file(dir.path(), "legacy", None, None);
+            let io = evolution_io(dir.path());
+            let fields = IcebergFields::from([
+                ("renamed".into(), (9, IcebergType::Long)),
+                ("optional".into(), (3, IcebergType::Long)),
+                ("other".into(), (5, IcebergType::Long)),
+            ]);
+            let absent = BTreeSet::from([3, 5]);
+            let open = |file, mode| {
+                ParquetRows::open_with_field_ids(
+                    &io,
+                    file,
+                    &[],
+                    RowDeletes::default(),
+                    None,
+                    Some(ScopedFields {
+                        fields: &fields,
+                        mode,
+                        absent: &absent,
+                    }),
+                    None,
+                )
+            };
+            let names = 2 * size_of::<&str>();
+            let scratch = 3 * size_of::<(i64, &str)>() + 2 * size_of::<(i64, usize)>();
+            let total = front::MINIMUM_WINDOW + (names + scratch) as u64;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let byte = ExecutionPermit::take(1).unwrap();
+            for mode in [ScopedFieldMode::Stable, ScopedFieldMode::Evolved] {
+                assert!(
+                    matches!(
+                        open("ids", mode),
+                        Err(StorageError::MemoryBudgetExhausted(_))
+                    ),
+                    "scoped ID lookup opened one byte short"
+                );
+            }
+            drop(byte);
+            assert_eq!(credit.free(), total);
+            let rows = open("ids", ScopedFieldMode::Evolved).unwrap();
+            assert_eq!(credit.free(), (names + scratch) as u64);
+            drop(rows);
+            // An ID-less stable file skips both lookups.
+            let held = ExecutionPermit::take(
+                scratch as u64 - (2 * size_of::<bool>() + size_of::<usize>()) as u64,
+            )
+            .unwrap();
+            drop(open("legacy", ScopedFieldMode::Stable).unwrap());
+            drop(held);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[cfg(feature = "host-integration")]
     #[test]
     fn helper_logical_names_precede_field_id_checks_and_refund_on_error() {
@@ -6912,16 +7063,21 @@ mod tests {
             };
 
             // Two file roots even with one expected field and no outputs.
-            let total = front::MINIMUM_WINDOW + (2 * size_of::<&str>()) as u64;
+            let names = (2 * size_of::<&str>()) as u64;
+            let scratch = (size_of::<(i64, &str)>() + 2 * size_of::<(i64, usize)>()) as u64;
+            let total = front::MINIMUM_WINDOW + names + scratch;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
-            let held = ExecutionPermit::take(1).unwrap();
-            assert!(
-                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
-                "field ID validation ran without credit for both logical names"
-            );
-            drop(held);
-            assert_eq!(credit.free(), total);
+            for (held_bytes, refused) in [(scratch + 1, names), (1, scratch)] {
+                let held = ExecutionPermit::take(held_bytes).unwrap();
+                assert!(matches!(
+                    open(),
+                    Err(StorageError::MemoryBudgetExhausted(message))
+                        if message == format!("{refused} bytes for a Parquet buffer")
+                ));
+                drop(held);
+                assert_eq!(credit.free(), total);
+            }
             assert!(matches!(
                 open(),
                 Err(StorageError::Decode(message))

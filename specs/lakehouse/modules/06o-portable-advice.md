@@ -750,6 +750,13 @@ paths. No change to payload charging, 06l facts, preferences or
 
 [slots06o]: 06m-scan-helpers.md#sharing-retained-arrow-storage-with-the-reader-s4f
 
+**2026-12-30 · Scoped IDs.** The [helper checks][scopedIds06o]
+cover temporary field-ID scratch, original error order and refund
+on scoped reads. No change to 06l evidence, preferences, scheduling
+or 08d gates.
+
+[scopedIds06o]: 06m-scan-helpers.md#fund-scoped-field-id-lookups
+
 **2026-12-30 · Block cache setting.** PostgreSQL derives the existing
 Boolean scan report from a positive [block limit][cache06o]. Both
 managed and foreign adapters use the same policy. Keep capacity in
