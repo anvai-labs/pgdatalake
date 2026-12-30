@@ -157,8 +157,24 @@ equal-length corrupted candidate before installing any replacement.
 Restore the exact bytes only on a digest match. Compare both queries
 to the heap again and require the original pin and overlay. This
 is a same-writer synthetic replay. A different encoding requires
-separate publication and verification. Catalog loss, remote provider
-recovery, durable source custody and recovery time remain open.
+separate publication and verification.
+
+## Loss of a catalog entry
+
+Keep the metadata, manifests, Parquet file and staged overlay intact.
+Remove the table entry from the loopback catalog. For a protected
+projection and count, each on a fresh restricted connection, require
+`0A000` on a missing entry (HTTP 404) and `42501` when the replacement
+pointer names a sibling storage root. In both cases require only one
+catalog GET, no object requests and no installed cut. The heap must
+still return 13 and 15.
+
+Restore the original entry from a trusted fixture copy. Require fresh
+projection and count connections to fetch that entry and the approved
+metadata again. Compare both results with the heap and require the
+original pin and overlay. This covers one synthetic table entry.
+Full catalog rebuild, remote provider recovery, durable source custody
+and recovery time remain open.
 
 ## Untimed selectivity preflight
 

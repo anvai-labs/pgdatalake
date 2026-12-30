@@ -1,6 +1,7 @@
 """Check managed cut projection against a private origin and a disposable fork cluster."""
 
 import argparse
+from collections import ChainMap
 from contextlib import ExitStack, contextmanager, closing
 from importlib import import_module
 import json
@@ -33,7 +34,7 @@ def disposable():
 
 
 @contextmanager
-def fixture(columns, *, bands=None, responses=None, object_store=None):
+def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=None):
     with disposable() as (db, role), ExitStack() as stack:
         location = f"s3://warehouse/{db}"
         table_uuid = uuid4()
@@ -62,8 +63,12 @@ def fixture(columns, *, bands=None, responses=None, object_store=None):
         objects[f"/warehouse/{db}/metadata/snap.avro"] = objects.pop(f"/warehouse/{db}/snap.avro")
         objects[f"/warehouse/{db}/metadata/metadata.json"] = json.dumps(md).encode()
         route = f"/v1/enrolled/namespaces/{db}/tables/events"
+        entries = {} if catalog is None else catalog
+        assert not entries
+        entries[route] = json.dumps({"metadata-location": location + "/metadata/metadata.json"}).encode()
+        # Keep catalog rows and object bytes independently removable at one loopback origin.
         origin, calls = stack.enter_context(guard.origins(
-            objects, route, location + "/metadata/metadata.json", responses=responses))
+            ChainMap(entries, objects), responses=responses))
         yield db, role, origin, md, fields, calls
 
 

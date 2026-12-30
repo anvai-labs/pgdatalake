@@ -93,8 +93,12 @@ In the [untimed preflight](modules/03c-managed-rls.md#untimed-selectivity-prefli
 the narrow and broad policies returned 101 and 9,090 rows respectively.
 Each projection and count made 12 requests and fetched 59,348 Parquet
 bytes from the same 59,352-byte file. Fewer visible rows did not reduce
-those bytes in this layout. Keep P3 open for remote recovery, catalog
-loss, declared budgets and deployment review. Use the
+those bytes in this layout.
+
+The [catalog entry drill](modules/03c-managed-rls.md#loss-of-a-catalog-entry)
+adds missing and wrong-root checks before restoring one trusted pointer.
+Require reviewed evidence. Keep P3 open for full catalog rebuild, remote
+recovery, declared budgets and deployment review. Use the
 [sampler](modules/03c-managed-rls.md#resource-observations) for the
 PostgreSQL workload. Trino remains an independent verification fixture.
 Synthetic byte counts grant no capacity credit.
