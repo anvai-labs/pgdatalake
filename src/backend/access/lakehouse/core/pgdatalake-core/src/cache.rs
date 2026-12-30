@@ -124,7 +124,9 @@ impl BlockCache {
     pub fn set_max_bytes(&self, max_bytes: u64) {
         let mut inner = self.lock();
         inner.max_bytes = max_bytes;
-        if inner.metadata.charged() > inner.metadata_limit() {
+        // A disabled directory must also fence unpublished misses. It
+        // can be empty while another reader is parsing its first footer.
+        if inner.metadata_limit() == 0 || inner.metadata.charged() > inner.metadata_limit() {
             let retired = inner.metadata.clear();
             drop(inner);
             drop(retired);

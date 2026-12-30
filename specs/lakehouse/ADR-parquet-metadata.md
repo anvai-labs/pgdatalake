@@ -197,6 +197,19 @@ and a capacity reduction that no longer fits retires the directory.
 Concurrent misses parse independently and publish once. No waiter
 depends on another backend, and no process shares Rust pointers.
 
+A lookup first takes a temporary reference without updating recency.
+Compare the exact bytes outside the lock. Reacquire the lock and
+use reference identity to confirm and promote that entry in one
+map operation. A replacement under the same key cannot pass this
+check while the original allocation is pinned. This adds one short
+lock acquisition on matches and avoids refreshing stale entries.
+
+Publication uses the existing capacity check to reject infeasible fills
+before requesting credit or copying parser input. Run the same
+admission plan again after funding. The first pass only inspects
+eligible victims. The second collects the current victims and unlinks
+them atomically. No directory lock spans a funding call or input copy.
+
 Under pressure, compare the incoming cost with **charged** bytes. A
 retired reader can still hold bytes outside the resident directory.
 Walk the two existing recency indexes from oldest to newest, skipping
@@ -220,9 +233,9 @@ entries. A footer tries those first and can then use idle footers.
 ```
 
 A hit or admission with spare capacity needs no victim walk. A pressured
-attempt examines at most 4,096 positions and keeps one temporary key
-reference per candidate. No second pin registry or background worker
-is needed. A racing publisher, clear or resize can still win during
+attempt examines at most 4,096 positions per pass. Only the second
+pass keeps a temporary key reference per candidate. No second pin
+registry or background worker is needed. A racing publisher, clear or resize can still win during
 release. The caller already has its parsed result and never waits
 for a reader to relinquish a pin.
 

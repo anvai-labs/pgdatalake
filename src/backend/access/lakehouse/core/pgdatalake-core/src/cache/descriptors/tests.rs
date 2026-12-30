@@ -1,0 +1,270 @@
+use super::*;
+use parquet::file::metadata::FileMetaData;
+use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+
+const INPUT: &[u8] = b"footer";
+
+struct Fixture {
+    cache: BlockCache,
+    io: StorageIo,
+    footer: Arc<ParquetMetaData>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let cache = BlockCache::new(1 << 20);
+        cache.set_metadata_mode(MetadataMode::Full);
+        let io = StorageIo::test_handle(Box::new(object_store::memory::InMemory::new()), "local");
+        let message = parse_message_type("message m { REQUIRED INT32 x; }").unwrap();
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(message)));
+        let file = FileMetaData::new(2, 0, None, None, schema, None);
+        let footer = Arc::new(ParquetMetaData::new(file, vec![]));
+        Self { cache, io, footer }
+    }
+
+    fn lookup(&self, path: &str) -> Lookup {
+        self.cache.lookup_footer(&self.io, path, 128, INPUT)
+    }
+
+    fn miss(&self, path: &str) -> Miss {
+        let Lookup::Load(miss) = self.lookup(path) else {
+            panic!("expected a miss for {path}");
+        };
+        miss
+    }
+
+    fn insert(&self, path: &str) -> Arc<Entry> {
+        self.cache
+            .publish_footer(&self.io, self.miss(path), INPUT, self.footer.clone())
+            .unwrap()
+    }
+
+    fn limit_to_residents(&self) {
+        let cost = self.cache.metadata_stats().resident;
+        self.cache
+            .set_max_bytes((100 * cost).div_ceil(super::super::METADATA_PERCENT));
+        assert_eq!(self.cache.lock().metadata_limit(), cost);
+    }
+
+    fn expect_no_credit_request(&self, miss: Miss) {
+        assert!(self
+            .cache
+            .publish_with(
+                &self.io,
+                miss,
+                INPUT,
+                Physical::Footer(self.footer.clone()),
+                |_| panic!("unnecessary credit request")
+            )
+            .is_none());
+    }
+}
+
+#[test]
+fn only_verified_bytes_promote_a_candidate() {
+    for (probe, victim) in [
+        (b"FOOTER".as_slice(), "a"),
+        (&INPUT[1..], "a"),
+        (INPUT, "b"),
+    ] {
+        let f = Fixture::new();
+        drop(f.insert("a"));
+        drop(f.insert("b"));
+        f.limit_to_residents();
+        let result = f.cache.lookup_footer(&f.io, "a", 128, probe);
+        assert_eq!(matches!(result, Lookup::Hit(_)), probe == INPUT);
+        drop(result);
+        drop(f.insert("c"));
+        assert!(
+            matches!(f.lookup(victim), Lookup::Load(_)),
+            "wrong victim after {probe:?}"
+        );
+        assert_eq!(f.cache.metadata_stats().entries, 2);
+    }
+}
+
+#[test]
+fn already_lost_publications_skip_credit() {
+    let f = Fixture::new();
+    let stale = f.miss("old");
+    f.cache.set_metadata_mode(MetadataMode::Footer);
+    f.expect_no_credit_request(stale);
+    let duplicate = f.miss("a");
+    let pin = f.insert("a");
+    crate::read_profile::set_enabled(true);
+    let before = crate::read_profile::metadata_work().duplicate_loads;
+    f.expect_no_credit_request(duplicate);
+    assert_eq!(
+        crate::read_profile::metadata_work().duplicate_loads,
+        before + 1
+    );
+    crate::read_profile::set_enabled(false);
+    f.limit_to_residents();
+    f.expect_no_credit_request(f.miss("b"));
+    f.cache.set_metadata_mode(MetadataMode::Full);
+    f.expect_no_credit_request(f.miss("b"));
+    drop(pin);
+    drop(f.insert("b"));
+}
+
+#[test]
+fn grant_cannot_override_a_new_pin_or_epoch() {
+    let f = Fixture::new();
+    drop(f.insert("a"));
+    f.limit_to_residents();
+    let mut pin = None;
+    let publish = |reserve| {
+        f.cache.publish_with(
+            &f.io,
+            f.miss("b"),
+            INPUT,
+            Physical::Footer(f.footer.clone()),
+            reserve,
+        )
+    };
+    let result = publish(|_| {
+        let Lookup::Hit(entry) = f.lookup("a") else {
+            panic!("evicted before funding")
+        };
+        pin = Some(entry);
+        Credit::Unbudgeted
+    });
+    assert!(result.is_none());
+    assert_eq!(f.cache.metadata_stats().entries, 1);
+    drop(pin.unwrap());
+    let result = f.cache.publish_with(
+        &f.io,
+        f.miss("b"),
+        INPUT,
+        Physical::Footer(f.footer.clone()),
+        |_| {
+            f.cache.set_metadata_mode(MetadataMode::Off);
+            Credit::Unbudgeted
+        },
+    );
+    assert!(result.is_none());
+    assert_eq!(f.cache.metadata_stats().charged, 0);
+}
+
+#[test]
+fn zero_capacity_fences_in_flight_misses_even_in_an_empty_cache() {
+    let f = Fixture::new();
+    let stale = f.miss("old");
+    f.cache.set_max_bytes(0);
+    assert!(matches!(f.lookup("new"), Lookup::Parse));
+    f.cache.set_max_bytes(1 << 20);
+    f.expect_no_credit_request(stale);
+    drop(f.insert("new"));
+}
+
+#[test]
+fn optional_sections_cannot_spend_a_footer_and_refusal_preserves_it() {
+    let f = Fixture::new();
+    drop(f.insert("a"));
+    f.limit_to_residents();
+    let section = Section {
+        group: 0,
+        leaf: 1,
+        start: 32,
+        kind: Kind::Bloom,
+    };
+    let bytes = [0u8; 32];
+    let Lookup::Load(miss) = f
+        .cache
+        .lookup_descriptor(&f.io, "a", 128, &bytes, Some(section))
+    else {
+        panic!("expected an empty section directory");
+    };
+    let bloom = Physical::Bloom(parquet::bloom_filter::Sbbf::new_with_num_of_bytes(32));
+    assert!(
+        miss.key
+            .cost(bytes.len(), bloom.heap(bytes.len()).unwrap())
+            .unwrap()
+            <= f.cache.metadata_stats().resident
+    );
+    assert!(f
+        .cache
+        .publish_with(&f.io, miss, &bytes, bloom, |_| panic!(
+            "no eligible section victim"
+        ))
+        .is_none());
+
+    let mut requested = false;
+    assert!(f
+        .cache
+        .publish_with(
+            &f.io,
+            f.miss("b"),
+            INPUT,
+            Physical::Footer(f.footer.clone()),
+            |_| {
+                requested = true;
+                Credit::Refused
+            }
+        )
+        .is_none());
+    assert!(requested);
+    assert!(matches!(f.lookup("a"), Lookup::Hit(_)));
+}
+
+#[test]
+fn replacement_during_funding_wins_without_losing_another_victim() {
+    let f = Fixture::new();
+    drop(f.insert("a"));
+    drop(f.insert("b"));
+    f.limit_to_residents();
+    let mut winner = None;
+    let result = f.cache.publish_with(
+        &f.io,
+        f.miss("c"),
+        INPUT,
+        Physical::Footer(f.footer.clone()),
+        |_| {
+            winner = Some(f.insert("c"));
+            Credit::Unbudgeted
+        },
+    );
+    assert!(result.is_none());
+    assert!(matches!(f.lookup("b"), Lookup::Hit(_)));
+    let Lookup::Hit(entry) = f.lookup("c") else {
+        panic!("lost winner")
+    };
+    assert!(Arc::ptr_eq(&entry, &winner.unwrap()));
+}
+
+#[test]
+fn a_late_confirmation_cannot_promote_a_replacement_under_the_same_key() {
+    let f = Fixture::new();
+    let key = Key::new(&f.io, "a", 128).unwrap();
+    let original = f.insert("a");
+    f.cache.set_metadata_mode(MetadataMode::Footer);
+    drop(f.insert("a"));
+    drop(f.insert("b"));
+    assert!(!f.cache.lock().metadata.confirm(&key, &original));
+    drop(original);
+    f.limit_to_residents();
+    drop(f.insert("c"));
+    assert!(matches!(f.lookup("a"), Lookup::Load(_)));
+    assert!(matches!(f.lookup("b"), Lookup::Hit(_)));
+}
+
+#[test]
+fn a_spare_byte_budget_cannot_replace_a_pinned_slot() {
+    let f = Fixture::new();
+    f.cache.set_max_bytes(256 << 20);
+    let mut pins: Vec<_> = (0..MAX_ENTRIES).map(|i| f.insert(&i.to_string())).collect();
+    let before = f.cache.metadata_stats();
+    assert_eq!(before.entries, MAX_ENTRIES);
+    assert!(before.charged + pins[0].charge.cost <= f.cache.lock().metadata_limit());
+    f.expect_no_credit_request(f.miss("extra"));
+    drop(pins.pop().unwrap());
+    drop(f.insert("extra"));
+    let after = f.cache.metadata_stats();
+    assert_eq!(after.entries, before.entries);
+    assert_eq!(after.charged, before.charged);
+    assert!(matches!(f.lookup("0"), Lookup::Hit(_)));
+    assert!(matches!(
+        f.lookup(&(MAX_ENTRIES - 1).to_string()),
+        Lookup::Load(_)
+    ));
+}

@@ -167,6 +167,12 @@ impl Directory {
         }
     }
 
+    fn confirm(&mut self, key: &Key, entry: &Arc<Entry>) -> bool {
+        self.map(key)
+            .access_if(key, |current| Arc::ptr_eq(current, entry))
+            .is_some()
+    }
+
     fn len(&self) -> usize {
         self.footers.len() + self.sections.len()
     }
@@ -198,15 +204,43 @@ impl Directory {
         retired
     }
 
-    /// Called under pressure, so even if no bytes are needed we need
-    /// a slot. Skip reader pins, and leave both queues intact if the
-    /// eligible idle entries cannot pay the entire shortfall.
-    fn victims(&self, mut needed: u64, allow_footer: bool) -> Option<Vec<Arc<Key>>> {
+    /// All three checks use the current generation and live charges,
+    /// including retired pins. Count a competing publisher just once.
+    fn shortfall(&mut self, key: &Key, epoch: u64, cap: u64, cost: u64) -> Option<u64> {
+        if !super::enabled() || epoch != self.epoch || cost > cap {
+            return None;
+        }
+        if self.map(key).contains_key(key) {
+            observe_metadata(|work| work.duplicate_loads += 1);
+            return None;
+        }
+        Some(self.charged().saturating_sub(cap - cost))
+    }
+
+    /// Inspect without making a reservation or disturbing either queue.
+    /// The preflight discards candidates. Only the locked recheck collects
+    /// victims, since a reader can pin an entry during funding.
+    fn plan_admission(
+        &mut self,
+        key: &Key,
+        epoch: u64,
+        cap: u64,
+        cost: u64,
+        mut select: impl FnMut(&Arc<Key>),
+    ) -> Option<()> {
+        let mut needed = self.shortfall(key, epoch, cap, cost)?;
+        if needed == 0 && self.len() < MAX_ENTRIES {
+            return Some(());
+        }
         if needed > self.resident {
             return None;
         }
-        let mut keys = Vec::new();
-        let footer_count = if allow_footer { self.footers.len() } else { 0 };
+        // Even a zero shortfall needs one idle slot at the entry limit.
+        let footer_count = if key.section.is_none() {
+            self.footers.len()
+        } else {
+            0
+        };
         for (key, entry) in self
             .sections
             .oldest_first()
@@ -215,10 +249,10 @@ impl Directory {
             if Arc::strong_count(entry) != 1 {
                 continue;
             }
-            keys.push(key.clone());
+            select(key);
             needed = needed.saturating_sub(entry.charge.cost);
             if needed == 0 {
-                return Some(keys);
+                return Some(());
             }
         }
         None
@@ -317,13 +351,16 @@ impl BlockCache {
             return Lookup::Parse;
         };
         let mut inner = self.lock();
+        if inner.metadata_limit() == 0 {
+            return Lookup::Parse;
+        }
         let d = &mut inner.metadata;
         let mode = d.mode;
         if mode == MetadataMode::Off || (section.is_some() && mode != MetadataMode::Full) {
             return Lookup::Parse;
         }
         key.section = section;
-        let Some(entry) = d.map(&key).access(&key).cloned() else {
+        let Some(entry) = d.map(&key).peek(&key).cloned() else {
             return Lookup::Load(Miss {
                 key,
                 epoch: d.epoch,
@@ -333,6 +370,13 @@ impl BlockCache {
         if entry.input.as_ref() != bytes {
             // No mutation or replacement on inconsistent input. The ordinary
             // parser and the lease remain authoritative for this open.
+            observe_metadata(|work| work.bypasses += 1);
+            return Lookup::Parse;
+        }
+        // Do not promote an inconsistent input. Compare large footers
+        // outside the lock, then confirm the exact allocation is still
+        // resident. A reset can republish the same key in the meantime.
+        if !super::enabled() || !self.lock().metadata.confirm(&key, &entry) {
             observe_metadata(|work| work.bypasses += 1);
             return Lookup::Parse;
         }
@@ -368,11 +412,26 @@ impl BlockCache {
         bytes: &[u8],
         physical: Physical,
     ) -> Option<Arc<Entry>> {
+        self.publish_with(io, miss, bytes, physical, front::acquire)
+    }
+
+    fn publish_with(
+        &self,
+        io: &StorageIo,
+        miss: Miss,
+        bytes: &[u8],
+        physical: Physical,
+        acquire: impl FnOnce(u64) -> Credit,
+    ) -> Option<Arc<Entry>> {
         let cost = miss.key.cost(bytes.len(), physical.heap(bytes.len())?)?;
-        if cost > self.lock().metadata_limit() {
-            return None;
+        {
+            let mut inner = self.lock();
+            let cap = inner.metadata_limit();
+            inner
+                .metadata
+                .plan_admission(&miss.key, miss.epoch, cap, cost, |_| {})?;
         }
-        let credit = match front::acquire(cost) {
+        let credit = match acquire(cost) {
             Credit::Refused => return None,
             Credit::Unbudgeted => None,
             Credit::Granted(id) => Some(ReleaseOnDrop::new(id)),
@@ -384,29 +443,18 @@ impl BlockCache {
         let mut inner = self.lock();
         let cap = inner.metadata_limit();
         let d = &mut inner.metadata;
-        if !super::enabled() || miss.epoch != d.epoch || cost > cap {
-            return None;
-        }
-        if d.map(&key).contains_key(&key) {
-            observe_metadata(|work| work.duplicate_loads += 1);
-            return None;
-        }
-        // Retired pins still consume capacity. Select and unlink under
-        // the same lock, then release allocations and credits outside it.
-        let needed = d.charged().saturating_sub(cap - cost);
-        if needed > 0 || d.len() >= MAX_ENTRIES {
-            let victims = d.victims(needed, key.section.is_none())?;
+        let mut victims = Vec::new();
+        d.plan_admission(&key, miss.epoch, cap, cost, |k| victims.push(k.clone()))?;
+        // Select and unlink under the same lock, then release allocations
+        // and credits outside it.
+        if !victims.is_empty() {
             let retired: Vec<_> = victims.into_iter().map(|k| d.evict(&k)).collect();
             drop(inner);
             drop(retired);
             inner = self.lock();
+            let cap = inner.metadata_limit();
             let d = &mut inner.metadata;
-            if !super::enabled()
-                || miss.epoch != d.epoch
-                || d.map(&key).contains_key(&key)
-                || d.len() >= MAX_ENTRIES
-                || d.charged().checked_add(cost)? > inner.metadata_limit()
-            {
+            if d.shortfall(&key, miss.epoch, cap, cost)? != 0 || d.len() >= MAX_ENTRIES {
                 return None;
             }
         }
@@ -440,3 +488,6 @@ impl BlockCache {
         Some(entry)
     }
 }
+
+#[cfg(test)]
+mod tests;

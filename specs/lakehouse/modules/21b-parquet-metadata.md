@@ -139,6 +139,21 @@ bytes at sampling time. Pinned and resident overlap. These charges share
 `cache_max_bytes_kb` with `block_cache` and consume retention credit where
 the owner applies. A zero limit retires lookups and bypasses reuse in
 all modes. Live pins keep their charges until released.
+Reaching a zero descriptor allowance also fences parses that have
+not yet published, even in an empty directory. Restoring capacity
+does not revive an old miss.
+
+A key match alone must not change eviction order. Compare the exact
+parser input outside the lock. Promote only the same resident allocation
+after the comparison. On mismatch or retirement parse normally. Apply
+this rule to both footers and optional sections.
+
+Before requesting retention credit or copying input, decline a stale
+miss, duplicate key or admission that cannot reclaim enough idle
+capacity. This check reserves nothing. Repeat it under the directory
+lock after funding, including the current pin and victim checks.
+A newly pinned entry must survive. Losing a race after funding can
+still cost a reservation and a copy.
 
 When enabled, the directory can admit descriptors up to 13% of the
 [per-backend Anvai Lake I/O block cache](02j-settings-guide.md#cache-capacity),
