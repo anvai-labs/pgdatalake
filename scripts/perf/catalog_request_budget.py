@@ -19,11 +19,12 @@ min–max wall time per arm, with the result digests checked equal.
 
 usage:
   catalog_request_budget.py measure --arm tip --build <sha> \\
-      --database smoke10 --label sf10 --queries 4,14,72,96 --out tip.json
+      --host <host> --port <port> --database sf10=smoke10 --queries sf10=4,14,72,96 --out tip.json
   catalog_request_budget.py compare tip.json branch.json --out receipt.json
 """
 
 import argparse
+from contextlib import closing
 import json
 import statistics
 import sys
@@ -141,12 +142,17 @@ def table(receipt):
 # ------------------------------------------------------------------ measuring
 
 SETTINGS = ("lakehouse.stats_source", "lakehouse.reuse_scope", "lakehouse.cache_catalog_config",
-            "lakehouse.table_max_age", "max_parallel_workers_per_gather", "work_mem", "statement_timeout")
+            "lakehouse.catalog_config_ttl", "lakehouse.table_max_age", "lakehouse.catalog_concurrency",
+            "max_parallel_workers_per_gather", "work_mem", "statement_timeout")
 
 
 def measure_database(cur, label, database, queries, samples, digest):
     cur.execute("SELECT left(lakehouse.version(), 1)")   # load the library: its hooks plan
-    record = {"label": label, "database": database, "queries": []}
+    # Read after loading. On a non-preloaded server, pg_settings did not
+    # previously include the controls that decide the requests below.
+    cur.execute("SELECT name, setting FROM pg_settings WHERE name = ANY(%s) ORDER BY name",
+                (list(SETTINGS),))
+    record = {"label": label, "database": database, "settings": dict(cur.fetchall()), "queries": []}
     for number in queries:
         text = query_sql(number)
         cur.execute("SELECT lakehouse.request_stats_reset()")
@@ -180,16 +186,13 @@ def measure(args):
     for spec in args.database:
         label, _, database = spec.partition("=")
         queries = [int(q) for q in args.queries[label].split(",")]
-        conn = psycopg2.connect(dbname=database, host=args.host, port=args.port)
-        conn.autocommit = True
-        cur = conn.cursor()
-        cur.execute("SELECT set_config('statement_timeout', %s, false)", (f"{args.timeout}s",))
-        cur.execute("SELECT name, setting FROM pg_settings WHERE name = ANY(%s) ORDER BY name",
-                    (list(SETTINGS),))
-        out["settings"][label] = dict(cur.fetchall())
-        out["databases"].append(measure_database(cur, label, database, queries, args.samples,
-                                                 result_digest))
-        conn.close()
+        with closing(psycopg2.connect(dbname=database, host=args.host, port=args.port)) as conn:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('statement_timeout', %s, false)", (f"{args.timeout}s",))
+                record = measure_database(cur, label, database, queries, args.samples, result_digest)
+        out["settings"][label] = record.pop("settings")
+        out["databases"].append(record)
     Path(args.out).write_text(json.dumps(out, indent=1) + "\n")
 
 

@@ -30,26 +30,7 @@ trait MergeCatalogConfig {
 
 impl MergeCatalogConfig for S3ClientOptions {
     fn merged(&self, catalog_cfg: &CatalogConfig) -> S3Options {
-        // catalog config first (defaults + overrides), client settings win
-        let mut effective = catalog_cfg.defaults.clone();
-        effective.extend(catalog_cfg.overrides.clone());
-        let mut opts = S3Options::from_config(&effective);
-        if let Some(ep) = &self.endpoint {
-            opts.endpoint = Some(ep.clone());
-        }
-        if let Some(r) = &self.region {
-            opts.region = Some(r.clone());
-        }
-        if let Some(k) = &self.access_key_id {
-            opts.access_key_id = Some(k.clone());
-        }
-        if let Some(sec) = &self.secret_access_key {
-            opts.secret_access_key = Some(sec.clone());
-        }
-        if self.path_style {
-            opts.path_style = true;
-        }
-        opts
+        S3Options::from_lookup(self, |key| catalog_cfg.value(key))
     }
 }
 
@@ -114,7 +95,7 @@ pub(crate) struct PlannedWalk {
 /// lookups"): what it is asked under, noted before the request is sent.
 pub(crate) struct PendingLookup {
     key: [u8; 32],
-    config: CatalogConfig,
+    config: Arc<CatalogConfig>,
     s3: S3Options,
     /// Whether this lookup asked for the configuration itself, as the first
     /// walk through a catalog would.
@@ -429,7 +410,7 @@ impl TableReader {
     /// this catalog fetched; else the backend's memory of it serves (spec 23
     /// §4); else it is fetched, and kept when it may be. Either way it is
     /// lent to the walks that follow.
-    pub(crate) fn lent_config(&self) -> Result<(CatalogConfig, bool), StorageError> {
+    pub(crate) fn lent_config(&self) -> Result<(Arc<CatalogConfig>, bool), StorageError> {
         let key = self.statement_key;
         let (config, asked) = match key.and_then(|catalog| scope::config(&catalog)) {
             Some(config) => (config, false),
@@ -469,7 +450,7 @@ impl TableReader {
 
     /// Lend the config, with this client, to the walks that follow in the
     /// statement or the planning cycle.
-    fn share(&self, key: Option<[u8; 32]>, config: &CatalogConfig) {
+    fn share(&self, key: Option<[u8; 32]>, config: &Arc<CatalogConfig>) {
         if let Some(catalog) = key {
             scope::remember_config(catalog, config.clone(), self.rest.clone());
         }
@@ -482,10 +463,11 @@ impl TableReader {
     }
 
     /// `GET /v1/config`, kept for the backend when it may be (spec 23 §4).
-    fn fetch_and_keep(&self, key: Option<[u8; 32]>) -> Result<CatalogConfig, StorageError> {
+    fn fetch_and_keep(&self, key: Option<[u8; 32]>) -> Result<Arc<CatalogConfig>, StorageError> {
         let config = self
             .rest
             .fetch_config(Some(&self.warehouse))
+            .map(Arc::new)
             .map_err(|e| StorageError::Config(e.to_string()))?;
         if let Some(catalog) = key {
             config_cache::remember(catalog, config.clone());
@@ -823,6 +805,30 @@ mod tests {
     use crate::reuse::test_origin::{
         table_objects, Origin, DEFAULT_KEY, DEFAULT_WAREHOUSE, METADATA,
     };
+
+    #[test]
+    fn catalog_storage_options_only_take_the_winning_values() {
+        let config: CatalogConfig = serde_json::from_str(r#"{
+            "defaults":{"s3.region":"default","s3.endpoint":"initial","s3.path-style-access":"true","s3.access-key-id":"base"},
+            "overrides":{"s3.endpoint":"changed","s3.path-style-access":"false","s3.access-key-id":"changed","s3.secret-access-key":"catalog"}
+        }"#).unwrap();
+        let client = S3ClientOptions::default();
+        let mut flat = config.defaults.clone();
+        flat.extend(config.overrides.clone());
+        assert_eq!(client.merged(&config), S3Options::from_config(&flat));
+        let client = S3ClientOptions {
+            path_style: true,
+            access_key_id: Some("client".into()),
+            secret_access_key: Some("fixture".into()),
+            ..client
+        };
+        let result = client.merged(&config);
+        assert!(result.path_style);
+        assert_eq!(result.endpoint.as_deref(), Some("changed"));
+        assert_eq!(result.region.as_deref(), Some("default"));
+        assert_eq!(result.access_key_id.as_deref(), Some("client"));
+        assert_eq!(result.secret_access_key.as_deref(), Some("fixture"));
+    }
 
     /// With no statement running, a statistics walk still has one scope from
     /// its first request to its plan: metadata and manifests are read

@@ -136,6 +136,7 @@ to verify the effective values when a connection opens.
 | Observation | Start here | Check before changing anything else |
 |---|---|---|
 | Many small GETs on repeat reads | `data_validation_max_age` | Zero asks again on each eligible file open and can still reuse the bytes. A positive age up to 600 seconds can delay noticing a deletion or revoked access. A server value is a default. A role with a parameter SET grant can raise it to the maximum. |
+| Repeated REST configuration requests | `catalog_config_ttl` | Set one lifetime from 0 to 600000 ms. Leave `cache_catalog_config` on. Off forces the effective lifetime to zero even with a positive TTL. A configuration that vends storage credentials is ineligible. |
 | Repeated metadata traffic | `reuse_metadata`, then `validation_max_age` | Off bypasses retained metadata. A zero age keeps validation fresh. Catalog pointer freshness is separate. [Spec 23](../23-reader-reuse.md) lists the eligibility rules. |
 | Too few active readers | `scan_parallelism` | Four includes the leader. Zero leaves one CPU free and allows planner sizing. Check the worker pool, per-Gather source, relation size and workers actually launched. Helpers serve eligible serial plans. |
 | Temp files | PostgreSQL `work_mem` and `temp_file_limit` | Check sort and hash nodes. The staged reader also requests a work_mem envelope and spools overflow. More instance cache does not fund a sort. |
