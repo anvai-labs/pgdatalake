@@ -227,6 +227,79 @@ def boolean_masks():
         print("passed Boolean masks and overlay-only results", flush=True)
 
 
+def floating_masks():
+    for pg, ice, ty, send, zeros, tiny, largest in (
+        ("real", "float", pa.float32(), "float4send", 7, 2.0**-149, float.fromhex("0x1.fffffep127")),
+        ("float8", "double", pa.float64(), "float8send", 15, 2.0**-1074, float.fromhex("0x1.fffffffffffffp1023")),
+    ):
+        values = [None, float("nan"), float("inf"), -float("inf"), 0.0, -0.0, tiny, largest]
+        ids = list(range(len(values)))
+        columns = [("id", "long", pa.int64(), ids), ("val", ice, ty, values),
+                   ("extra", "long", pa.int64(), ids)]
+        with enrolled(columns=columns, descriptor=f"id bigint, val {pg}, extra bigint") as (db, _, run, _):
+            for mixed in (False, True):
+                if mixed:
+                    sql(db, "INSERT INTO managed VALUES (8,NULL,8),(9,0,9)")
+                for where, base, local, rejected in (
+                    ("val IS NULL", [0], [8], 7),
+                    ("val IS NOT NULL", list(range(1, 8)), [9], 1),
+                    ("id = 2 OR val IS NULL", [0, 2], [8], 6),
+                    ("val > 42", [1, 2, 7], [], None),
+                    ("val = 'NaN'", [1], [], None),
+                    ("val = 0", [4, 5], [9], None),
+                    ("id = 3 OR val > 42", [1, 2, 3, 7], [], None),
+                    ("id < 7 AND val > 42", [1, 2], [], None),
+                ):
+                    stmt = "SELECT extra FROM managed WHERE " + where + " ORDER BY extra"
+                    for mode in ("off", "on"):
+                        run("SET lakehouse.rowgroup_pruning=" + mode)
+                        assert run(stmt) == list(map(str, base + (local if mixed else []))), stmt
+                        scan, = scans(run, stmt)
+                        if mode == "off" or rejected is None:
+                            assert "Iceberg Arrow mask rows examined" not in scan, scan
+                            assert not scan.get("Lakehouse Cut Pruning Applied"), scan
+                        else:
+                            assert scan["Iceberg Arrow mask rows examined"] == len(values), scan
+                            assert scan["Iceberg Arrow mask rows rejected"] == rejected, scan
+                signed = f"SELECT encode({send}(val),'hex') FROM managed WHERE id BETWEEN 4 AND 5 ORDER BY id"
+                assert run(signed) == ["0" * (zeros + 1), "8" + "0" * zeros]
+                scan, = scans(run, signed)
+                assert scan["Iceberg Arrow mask rows rejected"] == 6, scan
+        print("passed floating side fields, validity and SQL comparisons", ice, flush=True)
+
+
+def decimal_input(invalid):
+    # Build unscaled physical values directly so the malformed input
+    # reaches the reader without being rejected by the Python constructor.
+    ty = pa.decimal128(4, 2)
+    raw = b"".join(v.to_bytes(16, "little", signed=True)
+                   for v in (10000 if invalid else 9999, -9999))
+    amounts = pa.Array.from_buffers(ty, 2, [None, pa.py_buffer(raw)])
+    columns = [("id", "long", pa.int64(), [1, 2]), ("amount", "decimal(4, 2)", ty, amounts),
+               ("extra", "long", pa.int64(), [11, 12])]
+    return dict(columns=columns, descriptor="id bigint, amount numeric(4,2), extra bigint")
+
+
+def decimal_error_parity():
+    for invalid in (True, False):
+        with enrolled(**decimal_input(invalid)) as (db, _, run, _):
+            for mixed in (False, True):
+                if mixed:
+                    sql(db, "INSERT INTO managed VALUES (2,5.21,13)")
+                for mode in ("off", "on"):
+                    run("SET lakehouse.rowgroup_pruning=" + mode)
+                    for stmt, base, local in (
+                        ("SELECT extra FROM managed WHERE id=2 ORDER BY extra", ["12"], ["13"]),
+                        ("SELECT amount FROM managed WHERE id=9", [], []),
+                        ("SELECT amount FROM managed WHERE id>0 ORDER BY extra", ["99.99", "-99.99"], ["5.21"]),
+                    ):
+                        if invalid:
+                            run(stmt, "22003")
+                        else:
+                            assert run(stmt) == base + (local if mixed else []), stmt
+    print("passed numeric projection and disjoint group error parity", flush=True)
+
+
 def cut_mask_rescan():
     """A correlated LIMIT rescans the same cut while an append commits."""
     with enrolled() as (db, _, run, calls):
@@ -523,18 +596,22 @@ def domain(pg_type, ice_type, arrow_type, value, failure=None, applied=None, *, 
             assert sql(db, prefix + query + " ORDER BY id").splitlines() == ["1", "1", "2"]
             plan = json.loads(sql(db, prefix + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) " + query))[0]["Plan"]
             assert plan["Lakehouse Cut Projected Columns Applied"] == applied, plan
-            # Unsupported side columns prevent masks even when projecting only id.
-            assert "Iceberg Arrow mask rows examined" not in plan, plan
-            assert "Iceberg Arrow mask rows rejected" not in plan, plan
+            if ice_type in ("float", "double"):
+                assert plan["Iceberg Arrow mask rows examined"] == 3, plan
+                assert plan["Iceberg Arrow mask rows rejected"] == 0, plan
+            else:
+                assert "Iceberg Arrow mask rows examined" not in plan, plan
+                assert "Iceberg Arrow mask rows rejected" not in plan, plan
             # A column whose conversion must not be omitted widens the candidate.
             assert "Lakehouse Projection" not in plan, plan
             if ice_type in ("float", "double"):
                 sql(db, "INSERT INTO managed VALUES (1,7,NULL)")
                 mixed = json.loads(sql(db, prefix + "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) "
                                        "SELECT id FROM managed WHERE id = 2"))[0]["Plan"]
-                assert not mixed["Lakehouse Cut Pruning Applied"], mixed
-                assert "Iceberg Arrow mask rows examined" not in mixed, mixed
-                assert mixed["Rows Removed by Filter"] == 3, mixed
+                assert mixed["Lakehouse Cut Pruning Applied"], mixed
+                assert mixed["Iceberg Arrow mask rows examined"] == 3, mixed
+                assert mixed["Iceberg Arrow mask rows rejected"] == 2, mixed
+                assert mixed["Rows Removed by Filter"] == 1, mixed
         assert any(path.endswith("rows.parquet") for _, path in calls)
         print("passed", pg_type, failure or applied, flush=True)
 
@@ -638,6 +715,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     mask_evidence()
     boolean_masks()
+    decimal_error_parity()
+    floating_masks()
     cut_mask_rescan()
     v3_conversion()
     projection_only()

@@ -122,7 +122,7 @@ hints may include literal bounds. Keep them out of telemetry.
 | --- | --- | --- |
 | Signed int and long | Range, equality and bounded membership with width checks | Require built-in operators and a matching descriptor. |
 | Boolean | Equality, including a Boolean column and its negation | Preserve SQL NULL semantics. |
-| Decimal | Compare after exact scale and precision checks | Keep numeric comparisons local. Retain numeric columns and withhold v2 pruning [until conversion is proven](06r-scan-predicates.md#scalar-conversion-parity). |
+| Decimal | Compare after exact scale and precision checks | Keep numeric comparisons local because PostgreSQL numeric comparisons lack the required leakproof flag. Retain numeric columns and withhold v2 pruning [until conversion is proven](06r-scan-predicates.md#scalar-conversion-parity). |
 | Date and timestamp | Tagged days or microseconds. Keep timestamp and zoned timestamp tags distinct | Keep conversion local where a value can overflow or round. No raw integer substitution. |
 | String | Equality only under a byte-exact host contract | Keep conversion, collation and regex in PostgreSQL on this path. |
 | Float and double | Null tests only | Finite statistics cannot exclude NaN matches. |

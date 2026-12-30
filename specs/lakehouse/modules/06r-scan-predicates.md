@@ -109,7 +109,7 @@ of a cached plan. Never strip a pruning-only wrapper from a received hint.
 ordinary static SELECT + certified base-only pin + pruning enabled
                  |
     v2 single unpartitioned spec, exact descriptor
-    and full proof, fields int, long or Boolean
+    and full proof of eligible scalar types
                  |
       bind_typed_filter (whole tree)
                  |
@@ -161,7 +161,8 @@ have total conversion. The following rules extend the published path.)*
 | Guarded | Separate protected entry point | Existing metadata guard only, even with the same descriptor |
 
 Allow row masks on ordinary scans only when **every** field is int,
-long or Boolean. Test true, false, negation, NULL and disjunction against
+long, Boolean or an [exact floating type](#scalar-conversion-parity).
+Test true, false, negation, NULL and disjunction against
 the pruning-off control. Keep coverage-only lists out of masks. An
 unsupported mixed schema retains the original read. Decimal payloads
 outside the declared precision could otherwise disappear before an

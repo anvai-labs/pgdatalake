@@ -265,6 +265,23 @@ def scalar_cases(fixture, login, reload_gate):
                 assert (sizes[1] < full if narrower else sizes[1] == full), (expression, sizes, full)
 
 
+def decimal_conversion(fixture, login, reload_gate):
+    """A protected projection or disjoint group must preserve numeric errors."""
+    with fixture.enrolled_database(**fixture.decimal_input(True)) as (db, role, _):
+        fixture.sql(db, f"""
+            ALTER ROLE {role} LOGIN;
+            ALTER TABLE managed SET (managed_rls=on);
+            ALTER TABLE managed ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE managed FORCE ROW LEVEL SECURITY;
+            CREATE POLICY visible ON managed FOR SELECT USING (id > 0);
+        """)
+        with login(db, role) as reader:
+            for mode in ("off", "on"):
+                reload_gate(reader, "on", hints=mode)
+                reader("SELECT extra FROM managed WHERE id=2", "22003")
+                reader("SELECT amount FROM managed WHERE id=9", "22003")
+
+
 def parquet_chunks(meta):
     for group in range(meta.num_row_groups):
         rg = meta.row_group(group)
@@ -375,6 +392,7 @@ def check():
         preflight = import_module("managed-rls-preflight")
         login = import_module("scoped-read-check").login
         scalar_cases(fixture, login, reload_gate)
+        decimal_conversion(fixture, login, reload_gate)
         v3_fallback(fixture, login, reload_gate)
         truth_table(fixture, login, reload_gate)
         multiple_files(fixture, login, reload_gate)

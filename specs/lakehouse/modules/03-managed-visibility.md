@@ -1371,10 +1371,13 @@ field's presence and type using the stable binding rules. The same footer
 supplies the projected ranges. A missing or incompatible field raises
 the existing schema error even when the query omits that field. The check
 reuses the existing name lookup for legacy files without field IDs.
-For both v2 and v3 the host can omit boolean, integer, bigint, real, double
-precision and numeric with matching decimal precision and scale. The descriptor and
-footer checks establish the Iceberg type. The host keeps every other
-column in the physical read, even when the query does not mention it.
+For both v2 and v3 the host can omit boolean, integer, bigint, real and
+double precision. The descriptor and footer checks establish the Iceberg
+type. The host keeps numeric columns and withholds v2 pruning on their
+presence to preserve [conversion errors](06r-scan-predicates.md#scalar-conversion-parity).
+*(Superseded 2026-12-30: a matching precision and scale previously
+allowed numeric omission. Malformed values can exceed that precision.)*
+The host retains every other column even when the query omits it.
 This preserves conversion errors such as a smallint overflow, an interior
 NUL in a string, a length violation or an out-of-range date or timestamp.
 For example, a scan requesting only the key of a table with a key, a text

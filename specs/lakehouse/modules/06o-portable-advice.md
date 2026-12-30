@@ -51,7 +51,7 @@ retain an enabled and disabled control.
 | SP9 | SP6, SP8 | Same-column integer OR membership under one Bloom cost gate, preserving disjunction semantics | Extractor and writer Bloom controls passed |
 | SP10a | SP8, 02d, 03c | [Published v2 masks](06r-scan-predicates.md#published-v2-masks) on integer schemas, SQL rechecks and cached plan fallback | Fork mask and fallback controls passed |
 | SP10b | SP10a, 03, 21b | [Mixed v2 masks](06r-scan-predicates.md#mixed-v2-masks) and Boolean fields. Preserve tasks and every staged row | Fork mixed and Boolean controls passed |
-| SP10b.2 | SP10b, 03c | [Scalar conversion parity](06r-scan-predicates.md#scalar-conversion-parity) for floating-point fields and malformed decimals | Qualification in progress |
+| SP10b.2 | SP10b, 03c | [Scalar conversion parity](06r-scan-predicates.md#scalar-conversion-parity) for floating-point fields and malformed decimals | Fork ordinary, mixed and protected controls passed |
 | SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
 | SP10d | SP8, 06q | Aggregate execution requires profiling, permission, hook and error parity | Open, shadow only |
 
@@ -80,6 +80,12 @@ retain an enabled and disabled control.
   A missing disjoint file still fails with `LD001`. Full metadata cache
   mode and file open widths 1 and 4 preserve results when alternating
   predicates. Short native output buffers now refuse the whole selection.
+- SP10b.2. On the previous build a malformed 100.00 under decimal(4,2)
+  raised 22003 in a full scan. Selecting an unrelated column returned
+  a row instead and a disjoint group returned no rows. Both now raise
+  22003 on published, mixed and protected controls. Ordinary float and
+  double validity masks preserve SQL comparisons and both signs of zero.
+  Protected masks remain disabled.
 - SP9. The [Bloom extractor](02g-predicate-evidence.md#implemented-optional-bloom-strategy)
   originally found no membership for two integer chunks. Accept only a
   complete bounded union. Exercise a hit in the last chunk, all misses,
