@@ -133,6 +133,14 @@ impl ScanPredicate {
     /// Decode ordinary scan clauses. This checks expression shape only.
     /// Use the strict binders on the original input for pinned pruning hints.
     /// Errors must not include host expressions or literal values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed message when `node` is not an object, when an `and` or
+    /// `or` group has other members, is not an array or is an empty `or`, when
+    /// `op`, `field` or a needed `value` is missing, when the `in` list is not
+    /// a bounded integer list, or when `op` is unknown. A nested clause fails
+    /// the same way.
     pub fn from_json(node: &serde_json::Value) -> Result<Self, String> {
         let object = node.as_object().ok_or("expected a predicate object")?;
         for kind in ["and", "or"] {

@@ -24,6 +24,12 @@ pub struct InventoryDelete<'a> {
 /// Feed the inventory to `sink` in small parts, so that a host can hash it
 /// without holding it. Both lists are in plan order. After a refusal the sink
 /// has seen a part of the bytes, so throw its digest away.
+///
+/// # Errors
+///
+/// Returns [`ScanUnitRefusal::InvalidInventory`] when a file size, content
+/// offset or content length is negative, or when a list yields fewer or more
+/// entries than the length it reported.
 pub fn write_inventory<'a, D, E>(
     table_uuid: Uuid,
     snapshot_id: i64,

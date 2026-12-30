@@ -105,6 +105,12 @@ fn bounded_tag(tag: Vec<u8>) -> Result<Vec<u8>, ScanUnitRefusal> {
 impl SealedScanUnit {
     /// Take the two values as received. This checks their sizes only, so that
     /// a host never hashes an unbounded message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanUnitRefusal::InvalidUnit`] when `json` is longer than the
+    /// unit limit, and [`ScanUnitRefusal::InvalidTag`] when `tag` is empty or
+    /// longer than the tag limit.
     pub fn new(json: Vec<u8>, tag: Vec<u8>) -> Result<Self, ScanUnitRefusal> {
         if json.len() > MAX_UNIT_BYTES {
             return Err(ScanUnitRefusal::InvalidUnit);
@@ -138,6 +144,14 @@ impl SealedScanUnit {
     /// message that the tag covers, and the tag, and compares in constant
     /// time. Nothing else is read before it agrees. `audience` is the
     /// enrollment of this executor.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of `accept` unchanged. After it agrees, returns
+    /// [`ScanUnitRefusal::InvalidUnit`] when the record is malformed or breaks
+    /// a rule of [`ScanUnit::new`], [`ScanUnitRefusal::UnsupportedContract`]
+    /// when its version is not this one, and [`ScanUnitRefusal::WrongAudience`]
+    /// when it was minted for another enrollment.
     pub fn open(
         &self,
         audience: &str,
@@ -154,6 +168,12 @@ impl SealedScanUnit {
 
 impl ScanUnit {
     /// Check the claims of a new unit. Reading one applies the same rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanUnitRefusal::InvalidUnit`] when the audience or statement
+    /// is blank, when `max_files` is zero, when the interval is empty or ends
+    /// past `tasks`, or when the input is not resolved to a snapshot ID.
     pub fn new(claims: ScanUnitClaims) -> Result<Self, ScanUnitRefusal> {
         let good = nonblank(&claims.audience)
             && nonblank(&claims.statement)
@@ -174,6 +194,13 @@ impl ScanUnit {
 
     /// Write the unit and let the host tag it. `sign` gets the message that
     /// the tag must cover. Check the whole set with [`check_coverage`] first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanUnitRefusal::InvalidUnit`] when the unit cannot be written
+    /// within the unit limit, the refusal of `sign` unchanged, and
+    /// [`ScanUnitRefusal::InvalidTag`] when the tag it gives is empty or longer
+    /// than the tag limit.
     pub fn seal(
         &self,
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, ScanUnitRefusal>,
@@ -185,6 +212,12 @@ impl ScanUnit {
 
     /// Step 4. `received` is the SHA-256 of the evidence bytes that came with
     /// the unit, or `None` if none came.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanUnitRefusal::EvidenceMismatch`] when `received` differs
+    /// from the digest in the unit, including when only one of the two is
+    /// present.
     pub fn check_evidence(&self, received: Option<[u8; 32]>) -> Result<(), ScanUnitRefusal> {
         if self.0.predicate == received {
             Ok(())
@@ -197,6 +230,16 @@ impl ScanUnit {
     /// including the effects of the byte target and unknown file sizes.
     /// Check progress and the file cap only through this unit's end.
     /// A valid prefix alone cannot establish how the tiles were planned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanUnitRefusal::ChangedBinding`] when the table differs,
+    /// [`ScanUnitRefusal::PinMismatch`] when the snapshot, schema or metadata
+    /// identity differs, and [`ScanUnitRefusal::InventoryMismatch`] when the
+    /// inventory digest or task count differs. Returns
+    /// [`ScanUnitRefusal::MisalignedInterval`] when the tile ends do not rise
+    /// in steps of at most `max_files`, when a tile straddles this unit's
+    /// start, or when none ends exactly at this unit's end.
     pub fn check_inventory(
         &self,
         trusted: &TrustedInventory<'_>,
@@ -254,6 +297,14 @@ impl ScanUnit {
 /// `tasks` it planned exactly once, and that they describe one scan. Audience
 /// and expiry may differ. An empty inventory has no units. This sees one scan:
 /// a host whose statement has several keeps partition IDs distinct across them.
+///
+/// # Errors
+///
+/// Returns [`ScanUnitRefusal::MixedUnits`] when the units describe different
+/// scans, [`ScanUnitRefusal::InventoryMismatch`] when their task count is not
+/// `tasks`, [`ScanUnitRefusal::DuplicatePartition`] when two share a partition
+/// ID, [`ScanUnitRefusal::CoverageOverlap`] when two intervals overlap, and
+/// [`ScanUnitRefusal::CoverageGap`] when a task up to `tasks` is in none.
 pub fn check_coverage(tasks: u64, units: &[ScanUnit]) -> Result<(), ScanUnitRefusal> {
     check_dispatch(tasks, units).map(drop)
 }
@@ -262,6 +313,15 @@ pub fn check_coverage(tasks: u64, units: &[ScanUnit]) -> Result<(), ScanUnitRefu
 /// complete tile ends. Supply the same limits as the units, including the
 /// byte target. This checks the cuts in one pass without reordering dispatch.
 /// Like [`check_coverage`], it sees only one scan. No authority check is implied.
+///
+/// # Errors
+///
+/// Returns every refusal of [`check_coverage`] for `trusted.tasks`. Returns
+/// [`ScanUnitRefusal::ChangedBinding`], [`ScanUnitRefusal::PinMismatch`] or
+/// [`ScanUnitRefusal::InventoryMismatch`] when the units do not bind to
+/// `trusted`, and [`ScanUnitRefusal::MisalignedInterval`] when a unit does not
+/// end on a planned tile end, a tile is wider than `max_files`, or tile ends
+/// are left over after the last unit.
 pub fn check_tiled_coverage(
     trusted: &TrustedInventory<'_>,
     units: &[ScanUnit],
