@@ -114,18 +114,69 @@ struct Envelope {
     peak_output_bytes: usize,
 }
 
-#[test]
-fn releasing_retention_admits_the_refused_output() -> Result<(), CreditUnavailable> {
-    use CreditClass::{Execution, Output, Retention};
-
+fn envelope() -> Envelope {
     let json = include_str!("fixtures/reader-f5-v1.json");
     assert!(json.trim_start().starts_with('{'));
     let v: Envelope = serde_json::from_str(json).unwrap();
     assert_eq!(v.version, 1);
-    let charges = [v.output_bytes, v.execution_bytes, v.retention_bytes];
     assert!(v.output_bytes > 0 && v.output_bytes < v.execution_bytes);
     assert!(v.execution_bytes < v.retention_bytes);
+    v
+}
 
+#[test]
+fn releasing_output_on_another_thread_admits_the_refused_execution() -> Result<(), CreditUnavailable>
+{
+    use CreditClass::{Execution, Output, Retention};
+
+    let v = envelope();
+    let pool = Pool::new(v.capacity_bytes);
+    let owner = host(&pool);
+    let balances = || CLASSES.map(|class| owner.reserved_bytes(class));
+    let output = Arc::new(owner.reserve(Output, v.output_bytes)?);
+    let execution = owner.reserve(Execution, v.execution_bytes)?;
+    let retention = owner.reserve(Retention, v.retention_bytes)?;
+
+    // The consumer holds the last output reference until the host has refused.
+    let (release, wait) = std::sync::mpsc::channel();
+    let consumer = Arc::clone(&output);
+    let worker = thread::spawn(move || {
+        wait.recv().unwrap();
+        drop(consumer);
+    });
+    drop(output);
+    let request = || owner.reserve(Execution, v.output_bytes);
+    let refused = request().unwrap_err();
+    assert_eq!((refused.class, refused.bytes), (Execution, v.output_bytes));
+    assert_eq!(
+        balances(),
+        [v.output_bytes, v.execution_bytes, v.retention_bytes]
+    );
+    assert_eq!((pool.free(), owner.retained_batches()), (0, 1));
+
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!((pool.free(), owner.retained_batches()), (v.output_bytes, 0));
+    assert!(owner.reserve(Execution, v.output_bytes + 1).is_err());
+    let retry = request()?;
+    assert_eq!(
+        balances(),
+        [0, v.execution_bytes + v.output_bytes, v.retention_bytes]
+    );
+    assert_eq!(pool.free(), 0);
+    drop((execution, retention, retry));
+    assert_eq!(balances(), [0; 3]);
+    assert_eq!(pool.free(), v.capacity_bytes);
+    assert_eq!(owner.peak_retained_bytes(), v.output_bytes);
+    Ok(())
+}
+
+#[test]
+fn releasing_retention_admits_the_refused_output() -> Result<(), CreditUnavailable> {
+    use CreditClass::{Execution, Output, Retention};
+
+    let v = envelope();
+    let charges = [v.output_bytes, v.execution_bytes, v.retention_bytes];
     let pool = Pool::new(v.capacity_bytes);
     let owner = host(&pool);
     let balances = || CLASSES.map(|class| owner.reserved_bytes(class));

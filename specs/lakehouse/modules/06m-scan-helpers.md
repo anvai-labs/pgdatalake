@@ -808,7 +808,8 @@ before its row filter.)*
 ### Sharing one admitted inventory with helpers (S4j)
 
 The [Reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs)
-keeps the ordered scan plan and loaded delete membership together.
+keeps the ordered scan plan, loaded delete membership, base predicate
+and guarded row-group restriction together.
 A caller and its local helper pools reference one inventory for the
 lifetime of that admission. Independent admissions get separate inventories.
 The original session may close first. The last reference releases the
@@ -820,6 +821,15 @@ already share their prepared plan and keep the inventory inside it.
   owned inventory can be pruned in place. Reject a late restriction while
   another plan holds the inventory, preserving task indexes, row totals,
   delete membership and predicates. Do not copy the inventory to apply it.
+* Install, replace or clear the guard only on an exclusive inventory.
+  Also require exclusive ownership to add a predicate that retains
+  every task, including on mixed managed reads. Always wrap an
+  installed guard in `PruningOnly`. Keep the per-file
+  schema checks. A helper shares both prepared trees by reference.
+  [Late join bounds](#borrow-predicates-during-file-open) remain separate
+  so that they can change between opens. A worker export owns its
+  predicates and import creates an independent inventory. An older
+  export without a guard still imports without one.
 * Give each helper pool its own root with its Rust cancellation token.
   Keep host probes, storage credentials and cache clients outside the
   shared inventory. Preserve the serial fallback and existing eligibility
@@ -830,11 +840,11 @@ already share their prepared plan and keep the inventory inside it.
   cancellation. The [pruning tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/integer_filter.rs)
   cover late refusal and private in-place selection.
 
-Sharing removes the per-pool copy of tasks and loaded deletes. It does
-not bound their storage. Before enabling budgeted plans, charge the
-inventory through its last reference and bound remaining copies, including
-schema, projection, predicates and root state. Until then a budgeted scan
-starts no helper.
+Sharing removes the per-pool copies of tasks, loaded deletes and
+prepared predicates. Before enabling budgeted plans, charge the
+inventory through its last reference and bound remaining allocations,
+including schema, projection, compiled rules and root state. Until
+then a budgeted scan starts no helper.
 
 ### Owning projection names once (S4k)
 
@@ -1639,11 +1649,31 @@ projection builds a separate slice and shares individual fields.
 [Field lifetime tests][field-life] show that an output field can
 outlive the projected batch and its buffers. The two debits cover
 only the augmented schema's reference slots. Projected schemas,
-individual fields and names, shared allocation headers, nested
-types, map nodes, plans and decoder storage still need bounds.
+escaping fields and names, shared allocation headers, nested types,
+map nodes, plans and decoder storage still need bounds.
 Keep real budgeted helpers disabled.
 
 [field-life]: 06h-lake-io-frame.md#reader-vectors
+
+### Fund private missing fields
+
+File open resolves projected names before equality delete keys. Record
+how many distinct missing names came from the projection. The remaining
+names belong only to the delete evaluator, even when a key occurs in
+multiple layouts. A key also requested as output stays in the first
+set. Reuse the physical fields already present in the file.
+
+A funded helper reserves one Arrow `Field` body and the UTF-8 bytes
+of its copied name for each distinct private missing field. Check the
+sum before building the augmented schema. Hold it with the projection
+credit through cursor drop, including after discarding batches. Keep
+the two reference arrays and default payloads charged separately.
+
+Tests cover repeated keys, multibyte names, zero outputs, one byte
+short, exact credit, drop and unwind. Both Rust profiles check that the
+private field expires even when the visible batch survives. An output
+field can escape the cursor. Its funding and the remaining bounds
+above stay open. Real budgeted helpers remain disabled.
 
 ### Fund column map names
 

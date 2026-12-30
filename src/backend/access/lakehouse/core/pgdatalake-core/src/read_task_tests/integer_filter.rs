@@ -488,12 +488,17 @@ fn published_partition_proof_precedes_file_open_but_preserves_deletes() {
 #[test]
 fn helper_snapshots_prevent_late_pruning_and_keep_private_pruning_in_place() {
     let fixture = SignedFixture::new(filter_objects(true), ProviderResponse::Available);
-    let mut read = fixture.plan(None).prepare_managed().unwrap();
+    let base = ScanPredicate::NotNull {
+        field: "prefix".into(),
+    };
+    let mut read = fixture.plan(Some(&base)).prepare_managed().unwrap();
     let hint = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Ge {
         field: "prefix".into(),
         value: json!(20),
     }));
     let before = read.plan().clone();
+    let prepared = serde_json::to_value(read.to_export()).unwrap();
+    assert_eq!(prepared["predicate"], json!(base));
     let tasks = read.plan().tasks.as_ptr();
     let token = ReadCancellation::default();
     let first = read.helper_read(&ReadCancellation::default()).unwrap();
@@ -508,6 +513,7 @@ fn helper_snapshots_prevent_late_pruning_and_keep_private_pruning_in_place() {
     );
     assert_eq!(read.plan(), &before);
     assert_eq!(second.plan(), &before);
+    assert_eq!(serde_json::to_value(second.to_export()).unwrap(), prepared);
     drop(second);
     let cancelled = ReadCancellation::default();
     cancelled.cancel();
@@ -516,7 +522,8 @@ fn helper_snapshots_prevent_late_pruning_and_keep_private_pruning_in_place() {
         Err(StorageError::ReadInterrupted)
     ));
     assert_eq!(read.plan(), &before);
-    read.restrict_coverage(hint, &token).unwrap();
+    assert_eq!(serde_json::to_value(read.to_export()).unwrap(), prepared);
+    read.restrict_coverage(hint.clone(), &token).unwrap();
     let plan = read.plan();
     assert_eq!(plan.tasks.as_ptr(), tasks);
     assert_eq!(plan.tasks, before.tasks[1..]);
@@ -528,6 +535,10 @@ fn helper_snapshots_prevent_late_pruning_and_keep_private_pruning_in_place() {
     );
     let next = read.helper_read(&ReadCancellation::default()).unwrap();
     assert!(std::ptr::eq(plan, next.plan()));
+    assert_eq!(
+        serde_json::to_value(next.to_export()).unwrap()["predicate"],
+        json!(ScanPredicate::And(vec![base, hint]))
+    );
     assert_eq!(
         next.plan().tasks[0].entry.data_file.file_path,
         format!("{ROOT}/{LATER}")

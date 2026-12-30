@@ -3447,8 +3447,8 @@ pub struct ParquetRows {
     absent_as: Vec<Absence>,
     /// The file's projected fields followed by one per absent name.
     null_schema: Option<SchemaRef>,
-    // Drop current, names, indices, defaults and the schema's reference
-    // slice before the refund. Projected batches have their own slice.
+    // Drop current, names, indices, defaults, private fields and the
+    // schema's reference slice before refunding the cursor's credit.
     #[cfg(feature = "host-integration")]
     _projection_credit: ExecutionPermit,
 }
@@ -3501,11 +3501,25 @@ fn helper_schema_bytes(physical: usize, missing: usize) -> Option<u64> {
 }
 
 #[cfg(feature = "host-integration")]
-fn helper_absence_bytes(missing: &[&str], columns: Option<SchemaColumns<'_>>) -> Option<u64> {
+fn helper_absence_bytes(
+    missing: &[&str],
+    projected: usize,
+    columns: Option<SchemaColumns<'_>>,
+) -> Option<u64> {
     let slots = std::alloc::Layout::array::<Absence>(missing.len())
         .ok()?
         .size();
-    let bytes = missing.iter().try_fold(slots, |total, name| {
+    // Only the suffix used exclusively by equality deletes stays private
+    // to this cursor. Projected fields can outlive even the batch buffers.
+    let bytes = missing
+        .get(projected..)?
+        .iter()
+        .try_fold(slots, |total, name| {
+            total
+                .checked_add(size_of::<arrow::datatypes::Field>())?
+                .checked_add(name.len())
+        })?;
+    let bytes = missing.iter().try_fold(bytes, |total, name| {
         let payload = match columns?.get(*name)?.absent.as_ref()? {
             Absence::Default(_, CellValue::Str(value)) => value.len(),
             Absence::Default(_, CellValue::Bytes(value)) => value.len(),
@@ -4016,6 +4030,8 @@ impl ParquetRows {
         let mut read_field_indices = Vec::with_capacity(read_capacity);
         #[cfg(feature = "host-integration")]
         let mut missing_credit = ExecutionPermit::Free;
+        #[cfg(feature = "host-integration")]
+        let mut projected_missing = 0;
         let mut missing: Vec<&str> = Vec::new();
         let eq_names = equality::layouts(&deletes.equality)
             .flat_map(|group| group[0].columns.iter().map(String::as_str));
@@ -4052,6 +4068,12 @@ impl ParquetRows {
             }
             if !missing.contains(&name) {
                 missing.push(name);
+                // Outputs precede all private keys. A repeated key that
+                // also appears in the projection stays in this prefix.
+                #[cfg(feature = "host-integration")]
+                if ordinal < projection.len() {
+                    projected_missing = missing.len();
+                }
             }
         }
         let projection_len = projection.len();
@@ -4561,7 +4583,9 @@ impl ParquetRows {
                 layouts,
                 key_widths(),
             )
-            .and_then(|bytes| bytes.checked_add(helper_absence_bytes(&missing, columns)?))
+            .and_then(|bytes| {
+                bytes.checked_add(helper_absence_bytes(&missing, projected_missing, columns)?)
+            })
             .and_then(|bytes| bytes.checked_add(fields))
             .ok_or_else(|| {
                 StorageError::MemoryBudgetExhausted("helper projection too large".into())
@@ -7086,7 +7110,7 @@ mod tests {
             write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
             let io = evolution_io(dir.path());
             let mut columns = BTreeMap::new();
-            for (name, id) in [("a", 3), ("b", 4), ("c", 5), ("private", 6)] {
+            for (name, id) in [("a", 3), ("b", 4), ("c", 5), ("privé", 6), ("秘", 7)] {
                 let value = if id == 3 {
                     Absence::Default(DataType::Utf8, CellValue::Str("été".into()))
                 } else {
@@ -7105,17 +7129,25 @@ mod tests {
             // NULL in this file, so none of the keys removes a row.
             for key in 0..8 {
                 deletes.equality.push(EqDeleteMatch {
-                    columns: vec!["private".into()],
+                    columns: vec!["privé".into()],
                     values: vec![CellValue::Int64(key)],
                     sequence_number: 1,
                 });
             }
             let open = || {
+                // One repeated private name, a second private name and
+                // a key that also appears in the projection.
+                let mut mixed = deletes.clone();
+                mixed.equality.push(EqDeleteMatch {
+                    columns: vec!["privé".into(), "秘".into(), "b".into()],
+                    values: vec![CellValue::Int64(1), CellValue::Null, CellValue::Null],
+                    sequence_number: 1,
+                });
                 ParquetRows::open_with_field_ids(
                     &io,
                     "old.parquet",
                     &["a", "b", "a", "c"],
-                    deletes.clone(),
+                    mixed,
                     None,
                     None,
                     Some(&columns),
@@ -7124,14 +7156,17 @@ mod tests {
             // Only the matched read set is capped at two roots. No
             // physical leaf survives projection, so there is no chunk map.
             let read_set = 2 * (size_of::<&str>() + size_of::<usize>());
-            let missing = 4 * size_of::<&str>();
+            let missing = 5 * size_of::<&str>();
             let output = 4 * (size_of::<String>() + size_of::<usize>() + 1);
             let private = size_of::<equality::Layout>() + size_of::<usize>();
-            let defaults = 4 * size_of::<Absence>() + "été".len();
+            let mixed = size_of::<equality::Layout>() + 3 * size_of::<usize>();
+            let first = size_of::<Field>() + "privé".len();
+            let second = size_of::<Field>() + "秘".len();
+            let defaults = 5 * size_of::<Absence>() + "été".len();
             // Both the construction vector and the retained Arrow
             // slice have one reference per distinct missing field.
-            let fields = 4 * size_of::<arrow::datatypes::FieldRef>();
-            let retained = (output + private + defaults + fields) as u64;
+            let fields = 5 * size_of::<arrow::datatypes::FieldRef>();
+            let retained = (output + private + mixed + defaults + fields + first + second) as u64;
             let scratch = (read_set + missing + fields) as u64;
             let total = front::MINIMUM_WINDOW + scratch + retained;
             let credit = ReadBudget::for_test(total);
@@ -7139,49 +7174,65 @@ mod tests {
             let held = ExecutionPermit::take(1).unwrap();
             assert!(
                 matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
-                "absent metadata opened one byte short"
+                "private missing fields opened one byte short"
             );
             drop(held);
             assert_eq!(credit.free(), total);
             let mut rows = open().unwrap();
             assert_eq!(credit.free(), scratch);
             assert_eq!(rows.column_indices, [0, 1, 0, 2]);
-            assert_eq!(rows.null_columns, 4);
-            assert_eq!(rows.eq_col_indices.len(), 1);
+            assert_eq!(rows.null_columns, 5);
+            assert_eq!(rows.eq_col_indices.len(), 2);
             assert_eq!(&*rows.eq_col_indices[0].indices, &[3]);
+            assert_eq!(&*rows.eq_col_indices[1].indices, &[3, 4, 1]);
+            let schema = rows.null_schema.as_ref().unwrap();
+            let hidden = [3, 4].map(|i| Arc::downgrade(&schema.fields()[i]));
             // Allow the separately funded Arrow buffers during decode.
             assert!(rows.next().unwrap());
             assert_eq!(rows.value(2), CellValue::Str("été".into()));
             rows.discard_batches();
             assert_eq!(credit.free(), total - retained);
+            assert!(hidden.iter().all(|field| field.upgrade().is_some()));
             drop(rows);
+            assert!(hidden.iter().all(|field| field.upgrade().is_none()));
             assert_eq!(credit.free(), total);
 
             // With no outputs the one private layout needs just one
             // read-set slot, even though the file has two roots.
             let field = size_of::<arrow::datatypes::FieldRef>();
             let scratch = (2 * size_of::<&str>() + size_of::<usize>() + field) as u64;
-            let retained = (private + size_of::<Absence>() + field) as u64;
+            let retained = (private + size_of::<Absence>() + field + first) as u64;
             let available = front::MINIMUM_WINDOW + scratch + retained;
             let held = ExecutionPermit::take(total - available).unwrap();
-            let rows = ParquetRows::open_with_field_ids(
-                &io,
-                "old.parquet",
-                &[],
-                deletes,
-                None,
-                None,
-                Some(&columns),
-            )
-            .expect("private layout charged per tuple");
+            let empty = || {
+                ParquetRows::open_with_field_ids(
+                    &io,
+                    "old.parquet",
+                    &[],
+                    deletes.clone(),
+                    None,
+                    None,
+                    Some(&columns),
+                )
+            };
+            let byte = ExecutionPermit::take(1).unwrap();
+            assert!(matches!(
+                empty(),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            drop(byte);
+            assert_eq!(credit.free(), available);
+            let rows = empty().expect("private layout charged per tuple");
             assert_eq!(credit.free(), scratch);
             assert_eq!(rows.null_columns, 1);
             assert_eq!(rows.column_indices, [] as [usize; 0]);
+            let hidden = Arc::downgrade(&rows.null_schema.as_ref().unwrap().fields()[0]);
             let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let _cursor = rows;
                 std::panic::resume_unwind(Box::new(()));
             }));
             assert!(unwind.is_err());
+            assert!(hidden.upgrade().is_none());
             assert_eq!(credit.free(), available);
             drop(held);
             assert_eq!(credit.free(), total);
