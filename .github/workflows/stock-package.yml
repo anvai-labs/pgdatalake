@@ -13,8 +13,8 @@
 # "Package artifacts" in src/backend/access/lakehouse/stock/README.md.
 #
 # A manual run with the input "attest" set also signs a build provenance
-# attestation for each major's three files and then verifies it (the last
-# two jobs). That writes to the repository's public attestation store and to
+# attestation for each major's three files and then verifies it (the jobs
+# attest and verify-attestations). That writes to the repository's public attestation store and to
 # a public transparency log. The log entry, which names the repository, this
 # workflow, the ref and the commit, cannot be removed; the stored copy can be
 # deleted from the repository's list of attestations, and "gh attestation
@@ -22,18 +22,23 @@
 # both jobs require a manual run with the input or the push of a version
 # tag, and the signing job alone holds the permissions that sign.
 #
-# The push of a tag v* is a release build: the same jobs run at the tag, the
+# The push of a release tag is a release build. A release tag is
+# v<n>.<n>.<n> or v<n>.<n>.<n>-rc.<n> and nothing else: the fork's source
+# checkpoints (v0.1.0-reader.<n>), which have pre-releases of their own,
+# start no run here. The same jobs run at the tag, the
 # three files of each major are signed and verified for the tag's ref, and
 # the job release-draft then creates a DRAFT release for the tag with each
 # major's tarball, each major's checksums file under a name of its own, and
 # the source archive. A draft is not public: someone with write access
 # publishes it, or deletes it. The signatures are public at once, as above.
 #
-# A manual run on a tag v* with the input "push_image" set builds the image
-# of each major at that tag and pushes it to ghcr.io/anvai-labs/anvai-lake
-# as <version>-pg<major>, where <version> is the tag without its "v". It
-# pushes no other tag, and refuses a tag the registry already holds. On any
-# other ref the input does nothing. A pushed image cannot be made unseen.
+# A manual run on a release tag with the input "push_image" set builds the
+# image of each major at that tag and pushes it to
+# ghcr.io/anvai-labs/anvai-lake as <version>-pg<major>, where <version> is
+# the tag without its "v". It pushes no other tag. It pushes only when the
+# registry answers that the tag is absent; any other answer stops the job.
+# On a branch the input does nothing, and on another tag the job fails
+# before it builds. Treat a pushed image as public at once and for good.
 name: stock-package
 
 on:
@@ -57,13 +62,16 @@ on:
         default: false
       push_image:
         description: >-
-          On a tag v*: build the image of each major at that tag and push it
-          to ghcr.io/anvai-labs/anvai-lake as <version>-pg<major>. Public and
+          On a release tag (v<n>.<n>.<n> or v<n>.<n>.<n>-rc.<n>): build the
+          image of each major at that tag and push it to
+          ghcr.io/anvai-labs/anvai-lake as <version>-pg<major>. Public and
           not reversible.
         type: boolean
         default: false
   push:
-    tags: ['v*']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
 
 # A newer run for the same ref cancels an older one, except a run that
 # signs or publishes (a tag's run, or a manual run with an input set): it has
@@ -240,8 +248,8 @@ jobs:
   # Build provenance, on a manual run that asks for it and on the push of a
   # version tag, and never on a pull request. The subjects are the three
   # files verify-artifacts has just checked: the tarball, the source archive
-  # and SHA256SUMS of one major. The attestation says that this workflow, at this commit and ref, on a GitHub
-  # runner, produced files with these digests. It is signed with a
+  # and SHA256SUMS of one major. The attestation says that this workflow, at
+  # this commit and ref, on a GitHub runner, produced files with these digests. It is signed with a
   # certificate issued for this run and stored with the repository; for a
   # public repository the signature also goes to a public transparency log.
   # This job builds nothing, checks out nothing and runs no file of the
@@ -462,7 +470,6 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       MAJORS: ${{ needs.majors.outputs.list }}
     steps:
       - name: Download the package files of every major
@@ -474,13 +481,8 @@ jobs:
 
       - name: Gather the release files
         run: |
-          case "$GITHUB_REF_NAME" in
-              v[0-9]*) ;;
-              *) echo "FAIL: the tag $GITHUB_REF_NAME does not begin with v and a digit" >&2; exit 1 ;;
-          esac
-          case "$GITHUB_REF_NAME" in
-              */*) echo "FAIL: the tag $GITHUB_REF_NAME has a slash" >&2; exit 1 ;;
-          esac
+          printf '%s\n' "$GITHUB_REF_NAME" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?' \
+              || { echo "FAIL: the tag $GITHUB_REF_NAME is not v<n>.<n>.<n> or v<n>.<n>.<n>-rc.<n>" >&2; exit 1; }
           majors=$(printf '%s' "$MAJORS" | tr -d '[] "' | tr ',' ' ') || exit 1
           [ -n "$majors" ] || { echo "FAIL: no major is named" >&2; exit 1; }
           cd "$RUNNER_TEMP/packages" || exit 1
@@ -517,9 +519,23 @@ jobs:
           ls -l
           sha256sum ./*
 
+      # The one step of this job that gets the token. It refuses a tag that
+      # no longer names the commit the files were built and signed from, and
+      # a tag that already has a release it can see.
       - name: Create the draft release for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP/release" || exit 1
+          at=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq .sha) \
+              || { echo "FAIL: the commit of the tag $GITHUB_REF_NAME could not be read" >&2; exit 1; }
+          [ "$at" = "$GITHUB_SHA" ] \
+              || { echo "FAIL: the tag $GITHUB_REF_NAME names $at now, and the files are of $GITHUB_SHA" >&2; exit 1; }
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "FAIL: the tag $GITHUB_REF_NAME already has a release; delete it first if it is a stale draft" >&2
+              exit 1
+          fi
+          expected="draft=true assets=$(ls -A | grep -c .)"
           {
               echo "Draft made by the package workflow for the tag $GITHUB_REF_NAME, at commit $GITHUB_SHA"
               echo "(run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
@@ -535,16 +551,24 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$@" \
               --title "Anvai Lake $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" ./* \
               || { echo "FAIL: the draft release could not be created" >&2; exit 1; }
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
-              --jq '"draft=\(.isDraft) assets=\(.assets | length)"'
+          made=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+              --jq '"draft=\(.isDraft) assets=\(.assets | length)"') || made="not read"
+          echo "$made"
+          [ "$made" = "$expected" ] \
+              || { echo "FAIL: expected $expected; a draft may exist, look before running this job again" >&2; exit 1; }
 
-  # The image of each major, pushed on a manual run on a tag v* with the
+  # The image of each major, pushed on a manual run on a release tag with the
   # input "push_image" set, and on nothing else. The same run has built the
   # image of that commit with compose, run the quickstart on it and verified
-  # the package; this job builds the image again from the same checkout with
-  # the same Dockerfile and base image, so it is the same recipe and not the
-  # same bytes. It pushes one tag, <version>-pg<major>, and refuses when the
-  # registry already answers for that tag. The job holds the permission to
+  # the package; this job checks the same commit out again on a runner of its
+  # own and builds with the same Dockerfile and base image, so it is the same
+  # recipe and not the same bytes. It pushes one tag, <version>-pg<major>,
+  # and only when the registry answers that the tag is absent: an answer it
+  # does not know, a refusal or no answer stops the job. Two runs for one tag
+  # and major wait for each other, so the second finds the first one's tag.
+  # The texts the registry gives for an absent tag are taken from the
+  # registry protocol's error names and have not been seen from this
+  # registry; if they differ, the job refuses and pushes nothing. The job holds the permission to
   # write packages; the token is given to the login step alone, after the
   # build, and the checkout keeps no credentials.
   image:
@@ -560,6 +584,9 @@ jobs:
       fail-fast: false
       matrix:
         major: ${{ fromJSON(needs.majors.outputs.list) }}
+    concurrency:
+      group: stock-package-image-${{ github.ref }}-pg${{ matrix.major }}
+      cancel-in-progress: false
     env:
       MAJOR: ${{ matrix.major }}
       IMAGE: ghcr.io/anvai-labs/anvai-lake
@@ -572,13 +599,8 @@ jobs:
 
       - name: Build the image of this major
         run: |
-          case "$GITHUB_REF_NAME" in
-              v[0-9]*) ;;
-              *) echo "FAIL: the tag $GITHUB_REF_NAME does not begin with v and a digit" >&2; exit 1 ;;
-          esac
-          case "$GITHUB_REF_NAME" in
-              */*) echo "FAIL: the tag $GITHUB_REF_NAME has a slash" >&2; exit 1 ;;
-          esac
+          printf '%s\n' "$GITHUB_REF_NAME" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?' \
+              || { echo "FAIL: the tag $GITHUB_REF_NAME is not v<n>.<n>.<n> or v<n>.<n>.<n>-rc.<n>" >&2; exit 1; }
           selected=$(sh scripts/stock_package.sh compose-env "$MAJOR") || exit 1
           base=$(printf '%s\n' "$selected" | sed -n 's/^PG_IMAGE=//p') || exit 1
           [ -n "$base" ] || { echo "FAIL: no base image for PostgreSQL $MAJOR" >&2; exit 1; }
@@ -595,12 +617,16 @@ jobs:
         run: |
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin || exit 1
 
-      - name: Push the one tag, unless the registry already has it
+      - name: Push the one tag, only if the registry says it is absent
         run: |
           name=$(cat "$RUNNER_TEMP/image-name") || exit 1
-          if docker manifest inspect "$name" >/dev/null 2>&1; then
+          if docker manifest inspect "$name" >/dev/null 2>"$RUNNER_TEMP/inspect.err"; then
               echo "FAIL: $name is already in the registry" >&2; exit 1
           fi
+          grep -Eqi 'manifest unknown|name unknown|no such manifest' "$RUNNER_TEMP/inspect.err" \
+              || { echo "FAIL: the registry did not answer that $name is absent:" >&2
+                   cat "$RUNNER_TEMP/inspect.err" >&2; exit 1; }
           docker push "$name" || exit 1
-          docker image inspect --format '{{index .RepoDigests 0}}' "$name" || exit 1
-          docker logout ghcr.io
+          # the image is pushed: nothing after this line fails the job
+          docker image inspect --format '{{index .RepoDigests 0}}' "$name" || echo "no digest to show for $name"
+          docker logout ghcr.io || echo "the logout failed"

@@ -105,9 +105,9 @@ These files are what the build can collect; they are not a legal review, and no 
 
 ### Releases
 
-No release has been made and no image has been pushed; this is what the workflow does when one is.
+No binary package has been released and no image has been pushed; this is what the workflow does when one is. The pre-releases the repository has (`v0.1.0-reader.1`, `v0.1.0-reader.2`) are source checkpoints of the fork with no files of this package, and tags of that series start nothing here.
 
-The push of a tag `v*` (for example `v0.1.0`, or `v0.1.0-rc.1` for a pre-release) runs the same jobs at the tag: build, quickstart and `verify` for 17, 18 and 19, then the signatures of [Build provenance](#build-provenance) for the tag's ref, and their check. The job `release-draft` then creates a **draft** release for the tag. A draft is not public until someone with write access publishes it. A tag with a hyphen is marked a pre-release. The draft holds, with `<tag>` as the label:
+A release tag is `v<n>.<n>.<n>` (for example `v0.1.0`) or `v<n>.<n>.<n>-rc.<n>` (`v0.1.0-rc.1`, a pre-release), and nothing else. The push of one runs the same jobs at the tag: build, quickstart and `verify` for 17, 18 and 19, then the signatures of [Build provenance](#build-provenance) for the tag's ref, and their check. The job `release-draft` then creates a **draft** release for the tag. A draft is not public until someone with write access publishes it. An `-rc.` tag is marked a pre-release. The draft holds, with `<tag>` as the label:
 
 | File | Content |
 |---|---|
@@ -115,15 +115,17 @@ The push of a tag `v*` (for example `v0.1.0`, or `v0.1.0-rc.1` for a pre-release
 | `anvai-lake-fdw-<tag>-pg<major>.SHA256SUMS` | That major's `SHA256SUMS`, unchanged but for its name, so the signature made for it fits. It names the tarball and the source archive: `sha256sum -c anvai-lake-fdw-<tag>-pg<major>.SHA256SUMS` beside both. |
 | `anvai-lake-fdw-<tag>-source.zip` | The source archive, once. The job refuses to go on when the three majors' copies differ. |
 
-The draft's text is a placeholder to replace before publishing. The signatures and their public log entries exist as soon as the tag's run signs, whether or not the draft is ever published. To check a file of a release, use the command above with `--source-ref refs/tags/<tag>` and the tag in `--cert-identity`.
+The draft's text is a placeholder to replace before publishing. The job refuses a tag that no longer names the commit the files were built from, and a tag that already has a release it can see.
 
-The image is pushed only by a manual run on the tag with the input `push_image`:
+The signatures and their public log entries exist as soon as the tag's run signs, whether or not a draft follows and whether or not it is ever published. When `release-draft` fails, look at the repository's releases before anything else: a draft, whole or partial, may exist, and it is deleted by hand. Then run the failed job again, not all jobs: running all of them builds again and signs new digests for the same tag and commit. The run's files expire after seven days, and after that a draft needs a new tag. To check a file of a release, use the command above with `--source-ref refs/tags/<tag>` and the tag in `--cert-identity`.
+
+The image is pushed only by a manual run on a release tag with the input `push_image`:
 
 ```sh
 gh workflow run stock-package.yml -R anvai-labs/pgdatalake --ref <tag> -f push_image=true
 ```
 
-That run builds, runs the quickstart and verifies the package as every run does, then builds the image of each major again from the same checkout and pushes `ghcr.io/anvai-labs/anvai-lake:<version>-pg<major>`, where `<version>` is the tag without its `v`. It is the same recipe as the image the quickstart ran, not the same bytes. No other tag is pushed: there is no `latest` and no tag that moves. A tag the registry already has is refused. On a ref that is not a tag `v*` the input does nothing. The image is not signed. A package the registry has not seen before starts private there; making it public is a setting of the package, changed by hand once.
+That run builds, runs the quickstart and verifies the package as every run does, then checks the same commit out again, builds the image of each major and pushes `ghcr.io/anvai-labs/anvai-lake:<version>-pg<major>`, where `<version>` is the tag without its `v`. It is the same recipe as the image the quickstart ran, not the same bytes. No other tag is pushed: there is no `latest` and no tag that moves. The job pushes only when the registry answers that the tag is absent; a tag it already has, a refusal and no answer all stop the job, and two runs for one tag and major wait for each other. The answers it takes for "absent" come from the registry protocol's error names and have not been seen from this registry: if they differ, the first push is refused and the job needs a change. On a branch the input does nothing; on any other tag the job fails before it builds. The image is not signed. Treat a pushed image as public from the first push: the repository is public, and whether the registry starts a new package private has not been tried here. A leg that goes red after its push line has pushed its image.
 
 ## Managed tables on PostgreSQL 19
 
