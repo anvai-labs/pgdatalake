@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 
 from cgroup import Scope
+from matrix import verify_limits
 
 
 SETTINGS = ("server_version", "lakehouse.managed_rls", "row_security",
@@ -23,6 +24,7 @@ class Comparison:
         self.settings = None
         self.samples = []
         self.peak = None
+        self.limits = None
 
     @staticmethod
     def schedule():
@@ -44,11 +46,19 @@ class Comparison:
     def execute(self, reader, statement):
         if not self.scope:
             return reader(statement), {}
+        limits = verify_limits(self.scope.dir, 4, 2048)
+        if self.limits is None:
+            self.limits = limits
+        assert self.limits == limits
         before = self.scope.sample()
         start = time.monotonic_ns()
         result = reader(statement)
         elapsed = time.monotonic_ns() - start
         after = self.scope.sample()
+        assert verify_limits(self.scope.dir, 4, 2048) == limits
+        assert before["cpu_usage_usec"] >= 0
+        assert before["memory_peak"] >= (self.peak or 0)
+        assert after["memory_peak"] >= before["memory_peak"]
         cpu = after["cpu_usage_usec"] - before["cpu_usage_usec"]
         assert cpu >= 0 and elapsed > 0
         assert not after["events"]["oom"] and not after["events"]["oom_kill"]
@@ -86,7 +96,7 @@ class Comparison:
             assert self.peak is not None
             assert all(r["client_ns"] > 0 and r["server_cpu_us"] >= 0 for r in self.samples)
         return dict(mode="measured" if self.scope else "untimed", settings=self.settings,
-                    cluster_peak_bytes=self.peak,
+                    cluster_peak_bytes=self.peak, observed_limits=self.limits,
                     groups=groups, samples=self.samples)
 
 

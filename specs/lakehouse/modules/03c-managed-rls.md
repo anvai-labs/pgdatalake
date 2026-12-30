@@ -194,7 +194,7 @@ runs. Do not include local paths in public receipts.
 | Fixed before launch | Canary rule |
 | --- | --- |
 | Workload | Use the 10,100-row mixed cut above. Require zero result differences and the original membership for each read. |
-| Isolation | Give the disposable postmaster scope four CPUs of quota, 2 GiB of memory and zero swap. Reject OOM events. The client and object emulator run outside. |
+| Isolation | Give the disposable postmaster scope four CPUs of quota, 2 GiB of memory and zero swap. Verify all three limits around every sample. Reject OOM events and decreasing peak counters. The client and object emulator run outside. |
 | Order | One untimed warm-up per arm. Then three matched pairs per policy and query, alternating heap-first, managed-first, heap-first. |
 | Client | Fresh restricted backend per query, JIT off and no parallel query workers. Compare effective settings across sessions. |
 | Summary | Report all samples and min, median and max per arm. No tail percentile estimate from three samples. |
@@ -209,6 +209,9 @@ single query or arm. Report origin response bytes separately from
 Parquet response bytes. This small canary checks accounting and
 correctness. It sets no production latency, throughput or cost threshold
 and cannot close P3. Set those budgets before running a scale test.
+Withhold execution cost. This canary lacks full launch-to-teardown
+duration, provider request classes, storage and network accounting
+and a priced machine shape.
 
 ## Resource observations
 

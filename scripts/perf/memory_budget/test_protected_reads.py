@@ -34,17 +34,37 @@ class ProtectedReads(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.run_case.report()
 
-    def test_metrics(self):
+    @patch("protected_reads.verify_limits", side_effect=ValueError("unexpected scope limits"))
+    def test_limit_mismatch(self, verify):
+        self.run_case.scope = Mock()
+        reader = Mock()
+        with self.assertRaises(ValueError):
+            self.run_case.execute(reader, "query")
+        reader.assert_not_called()
+
+    @patch("protected_reads.verify_limits", return_value={})
+    def test_peak_reset(self, verify):
+        scope = self.run_case.scope = Mock()
+        for first, last in [(999, 55), (55, 999)]:
+            self.run_case.peak = 800
+            scope.sample.side_effect = [dict(memory_peak=value, memory_current=10, cpu_usage_usec=1,
+                                             events={"oom": 0, "oom_kill": 0})
+                                        for value in (first, last)]
+            with self.assertRaises(AssertionError):
+                self.run_case.execute(lambda _: [], "query")
+
+    @patch("protected_reads.verify_limits", return_value={"memory.swap.max": "0"})
+    def test_metrics(self, verify):
         scope = self.run_case.scope = Mock()
         after = {"cpu_usage_usec": 75, "memory_peak": 999, "memory_current": 821,
                  "events": {"oom": 0, "oom_kill": 0}}
-        scope.sample.side_effect = [{"cpu_usage_usec": 50}, after]
+        scope.sample.side_effect = [{"cpu_usage_usec": 50, "memory_peak": 999}, after]
         with patch("protected_reads.time.monotonic_ns", side_effect=[100, 222]):
             rows, metrics = self.run_case.execute(lambda _: ["101"], "query")
         self.assertEqual(rows, ["101"])
         self.assertEqual(metrics, {"client_ns": 122, "server_cpu_us": 25})
         self.assertEqual(self.run_case.peak, 999)
         after["events"]["oom"] = 1
-        scope.sample.side_effect = [{"cpu_usage_usec": 50}, after]
+        scope.sample.side_effect = [{"cpu_usage_usec": 50, "memory_peak": 999}, after]
         with self.assertRaises(AssertionError):
             self.run_case.execute(lambda _: [], "query")
