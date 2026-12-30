@@ -10,12 +10,62 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[repr(u8)]
 pub enum MetadataMode {
     #[default]
     Off,
     /// Retain and compare, but always parse the caller's own input.
     Shadow,
     Footer,
+    /// Also retain demanded, validated page indexes and Bloom filters.
+    Full,
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Offset,
+    Column(parquet::basic::Type),
+    Bloom,
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(crate) struct Section {
+    pub group: usize,
+    pub leaf: usize,
+    pub start: u64,
+    pub kind: Kind,
+}
+
+pub(crate) enum Physical {
+    Footer(Arc<ParquetMetaData>),
+    Offset(parquet::file::page_index::offset_index::OffsetIndexMetaData),
+    Column(parquet::file::page_index::column_index::ColumnIndexMetaData),
+    Bloom(parquet::bloom_filter::Sbbf),
+}
+
+impl Physical {
+    fn heap(&self, input: usize) -> Option<usize> {
+        use parquet::file::page_index::column_index::ColumnIndexMetaData as C;
+        match self {
+            Self::Footer(md) => Some(md.memory_size()),
+            Self::Bloom(filter) => filter.num_blocks().checked_mul(64),
+            Self::Offset(index) => {
+                let locations = index.page_locations();
+                let bytes = locations.capacity().checked_mul(size_of::<
+                    parquet::file::page_index::offset_index::PageLocation,
+                >())?;
+                let sizes = index
+                    .unencoded_byte_array_data_bytes()
+                    .map_or(0, Vec::capacity);
+                bytes.checked_add(sizes.checked_mul(size_of::<i64>())?)
+            }
+            // Fixed-width min/max, flags, counts and optional histograms.
+            // Thrift encodes at least one byte per scalar, each expands
+            // to at most eight. Allow four times that for vector slack.
+            Self::Column(C::BOOLEAN(_) | C::INT32(_) | C::INT64(_)) => input.checked_mul(32),
+            Self::Column(_) => None,
+        }
+    }
 }
 
 #[derive(Hash, Eq, PartialEq)]
@@ -32,6 +82,7 @@ enum Scope {
 struct Key {
     scope: Scope,
     len: u64,
+    section: Option<Section>,
 }
 
 impl Key {
@@ -43,7 +94,11 @@ impl Key {
             }
             None => Scope::Handle(io.scope_id.clone(), fingerprint(&[path])),
         };
-        Some(Self { scope, len })
+        Some(Self {
+            scope,
+            len,
+            section: None,
+        })
     }
 
     fn cost(&self, bytes: usize, heap: usize) -> Option<u64> {
@@ -76,7 +131,7 @@ impl Drop for Charge {
 
 pub(crate) struct Entry {
     input: Box<[u8]>,
-    pub(crate) metadata: Arc<ParquetMetaData>,
+    pub(crate) physical: Physical,
     charge: Charge,
 }
 
@@ -84,7 +139,8 @@ pub(crate) struct Entry {
 pub(super) struct Directory {
     mode: MetadataMode,
     epoch: u64,
-    entries: RecencyMap<Key, Arc<Entry>>,
+    footers: RecencyMap<Key, Arc<Entry>>,
+    sections: RecencyMap<Key, Arc<Entry>>,
     scopes: HashMap<Arc<str>, HashSet<Arc<Key>>>,
     resident: u64,
     live: Arc<AtomicU64>,
@@ -101,6 +157,18 @@ pub struct MetadataStats {
 }
 
 impl Directory {
+    fn map(&mut self, key: &Key) -> &mut RecencyMap<Key, Arc<Entry>> {
+        if key.section.is_some() {
+            &mut self.sections
+        } else {
+            &mut self.footers
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.footers.len() + self.sections.len()
+    }
+
     pub(super) fn charged(&self) -> u64 {
         self.live.load(Ordering::Relaxed)
     }
@@ -119,7 +187,7 @@ impl Directory {
         let mut retired = Vec::new();
         if let Some(keys) = self.scopes.remove(scope) {
             for key in keys {
-                if let Some(entry) = self.entries.remove(&key) {
+                if let Some(entry) = self.map(&key).remove(&key) {
                     self.resident -= entry.charge.cost;
                     retired.push(entry);
                 }
@@ -128,8 +196,14 @@ impl Directory {
         retired
     }
 
-    fn evict(&mut self) -> Option<Arc<Entry>> {
-        let (key, entry) = self.entries.pop_oldest()?;
+    fn evict(&mut self, allow_footer: bool) -> Option<Arc<Entry>> {
+        let (key, entry) = if let Some(pair) = self.sections.pop_oldest() {
+            pair
+        } else if allow_footer {
+            self.footers.pop_oldest()?
+        } else {
+            return None;
+        };
         if let Scope::Handle(name, _) = &key.scope {
             if let Some(keys) = self.scopes.get_mut(name) {
                 keys.remove(&key);
@@ -156,14 +230,17 @@ pub(crate) enum Lookup {
 }
 
 impl BlockCache {
+    pub(crate) fn retain_sections(&self) -> bool {
+        super::enabled() && self.descriptor_mode.load(Ordering::Relaxed) == MetadataMode::Full as u8
+    }
+
     /// A mode change retires all existing lookups. Readers keep their pins.
     pub fn set_metadata_mode(&self, mode: MetadataMode) {
         let mut inner = self.lock();
         if inner.metadata.mode != mode {
             let retired = inner.metadata.clear();
             inner.metadata.mode = mode;
-            self.observe_descriptors
-                .store(mode != MetadataMode::Off, Ordering::Relaxed);
+            self.descriptor_mode.store(mode as u8, Ordering::Relaxed);
             drop(inner);
             drop(retired);
             front::flush_if_due();
@@ -176,13 +253,14 @@ impl BlockCache {
         let d = &inner.metadata;
         let charged = d.charged();
         let idle: u64 = d
-            .entries
+            .footers
             .values()
+            .chain(d.sections.values())
             .filter(|e| Arc::strong_count(e) == 1)
             .map(|e| e.charge.cost)
             .sum();
         MetadataStats {
-            entries: d.entries.len(),
+            entries: d.len(),
             charged,
             resident: d.resident,
             pinned: charged - idle,
@@ -196,20 +274,34 @@ impl BlockCache {
         len: u64,
         bytes: &[u8],
     ) -> Lookup {
-        if !self.observe_descriptors.load(Ordering::Relaxed) || !super::enabled() {
+        self.lookup_descriptor(io, path, len, bytes, None)
+    }
+
+    pub(crate) fn lookup_descriptor(
+        &self,
+        io: &StorageIo,
+        path: &str,
+        len: u64,
+        bytes: &[u8],
+        section: Option<Section>,
+    ) -> Lookup {
+        if !super::enabled()
+            || self.descriptor_mode.load(Ordering::Relaxed) == MetadataMode::Off as u8
+        {
             return Lookup::Parse;
         }
-        let Some(key) = Key::new(io, path, len) else {
+        let Some(mut key) = Key::new(io, path, len) else {
             observe_metadata(|work| work.bypasses += 1);
             return Lookup::Parse;
         };
         let mut inner = self.lock();
         let d = &mut inner.metadata;
         let mode = d.mode;
-        if mode == MetadataMode::Off {
+        if mode == MetadataMode::Off || (section.is_some() && mode != MetadataMode::Full) {
             return Lookup::Parse;
         }
-        let Some(entry) = d.entries.access(&key).cloned() else {
+        key.section = section;
+        let Some(entry) = d.map(&key).access(&key).cloned() else {
             return Lookup::Load(Miss {
                 key,
                 epoch: d.epoch,
@@ -222,11 +314,18 @@ impl BlockCache {
             observe_metadata(|work| work.bypasses += 1);
             return Lookup::Parse;
         }
-        observe_metadata(|work| work.matches += 1);
+        if section.is_none() {
+            observe_metadata(|work| work.matches += 1);
+        }
         if mode == MetadataMode::Shadow {
             return Lookup::Parse;
         }
-        observe_metadata(|work| work.hits += 1);
+        observe_metadata(|work| match section.map(|s| s.kind) {
+            None => work.hits += 1,
+            Some(Kind::Offset) => work.offset_hits += 1,
+            Some(Kind::Column(_)) => work.column_hits += 1,
+            Some(Kind::Bloom) => work.bloom_hits += 1,
+        });
         Lookup::Hit(entry)
     }
 
@@ -237,7 +336,17 @@ impl BlockCache {
         bytes: &[u8],
         metadata: Arc<ParquetMetaData>,
     ) -> Option<Arc<Entry>> {
-        let cost = miss.key.cost(bytes.len(), metadata.memory_size())?;
+        self.publish(io, miss, bytes, Physical::Footer(metadata))
+    }
+
+    pub(crate) fn publish(
+        &self,
+        io: &StorageIo,
+        miss: Miss,
+        bytes: &[u8],
+        physical: Physical,
+    ) -> Option<Arc<Entry>> {
+        let cost = miss.key.cost(bytes.len(), physical.heap(bytes.len())?)?;
         if cost > self.lock().max_bytes / 10 {
             return None;
         }
@@ -256,25 +365,29 @@ impl BlockCache {
         if !super::enabled() || miss.epoch != d.epoch || cost > cap {
             return None;
         }
-        if d.entries.contains_key(&key) {
+        if d.map(&key).contains_key(&key) {
             observe_metadata(|work| work.duplicate_loads += 1);
             return None;
         }
         // No waiting for another producer or reader. Drop retired pins
         // outside the lock, then recheck the epoch and capacity.
-        if d.charged() > cap - cost || d.entries.len() >= 4096 {
+        if d.charged() > cap - cost || d.len() >= 4096 {
             let mut retired = Vec::new();
-            while d.resident > cap - cost || d.entries.len() >= 4096 {
-                retired.push(d.evict()?);
+            while d.resident > cap - cost || d.len() >= 4096 {
+                let Some(entry) = d.evict(key.section.is_none()) else {
+                    drop(inner);
+                    return None;
+                };
+                retired.push(entry);
             }
             drop(inner);
             drop(retired);
             inner = self.lock();
-            let d = &inner.metadata;
+            let d = &mut inner.metadata;
             if !super::enabled()
                 || miss.epoch != d.epoch
-                || d.entries.contains_key(&key)
-                || d.entries.len() >= 4096
+                || d.map(&key).contains_key(&key)
+                || d.len() >= 4096
                 || d.charged().checked_add(cost)? > inner.max_bytes / 10
             {
                 return None;
@@ -289,7 +402,7 @@ impl BlockCache {
         d.live.fetch_add(cost, Ordering::Relaxed);
         let entry = Arc::new(Entry {
             input,
-            metadata,
+            physical,
             charge,
         });
         if let Scope::Handle(name, _) = &key.scope {
@@ -298,7 +411,7 @@ impl BlockCache {
                 .or_default()
                 .insert(key.clone());
         }
-        d.entries.insert(key, entry.clone());
+        d.map(&key).insert(key, entry.clone());
         d.resident += cost;
         inner.trim_data();
         drop(inner);

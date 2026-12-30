@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 /// scope, caller namespace, object key and range. Oversized and empty
 /// entries pass through uncached.
 pub struct BlockCache {
-    observe_descriptors: std::sync::atomic::AtomicBool,
+    descriptor_mode: std::sync::atomic::AtomicU8,
     inner: Arc<Mutex<CacheInner>>,
 }
 
@@ -81,7 +81,7 @@ impl BlockCache {
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         BlockCache {
-            observe_descriptors: std::sync::atomic::AtomicBool::new(false),
+            descriptor_mode: std::sync::atomic::AtomicU8::new(MetadataMode::Off as u8),
             inner: Arc::new(Mutex::new(CacheInner {
                 metadata: descriptors::Directory::default(),
                 max_bytes,

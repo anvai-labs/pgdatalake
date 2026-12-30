@@ -197,6 +197,15 @@ and a capacity reduction that no longer fits retires the directory.
 Concurrent misses parse independently and publish once. No waiter
 depends on another backend, and no process shares Rust pointers.
 
+The optional tier uses a second recency index under the same accounting
+lock. Its entries cannot displace footers. A footer can displace either
+kind. Each key adds group, leaf, offset, section kind and the physical
+type where decoding uses it. Equality checks the entire input and its
+length. Offset vector capacities are charged directly. Reserve two
+blocks per decoded split block and 32 bytes per encoded byte for eligible
+fixed-width column indexes, plus the input and entry charges above.
+Unmeasured auxiliary types stay on the existing decoder.
+
 Use a soft metadata target inside available capacity. Try 0%, 5%, 10%
 and 20% in qualification only. Allow borrowing unused capacity. Shed
 one-pass data first under scan pressure, then low-value auxiliary entries.

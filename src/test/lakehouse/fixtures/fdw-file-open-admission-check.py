@@ -151,7 +151,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
             assert all(json.loads(row) == expected for row in output[-3:-1]), output
             assert len(conditional) == len(data_paths) and set(conditional) == data_paths, conditional
             n = 2 * len(data_paths) if profile == "on" else 0
-            hits = len(data_paths) if mode == "footer" else 0
+            hits = len(data_paths) if mode in ("footer", "full") else 0
             assert work["opens"] == n and work["hits"] == hits, work
             assert work["parses"] == work["parsed"] == n - hits, work
             if mode != "off":
@@ -161,7 +161,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, modul
         assert sql("SHOW lakehouse.parquet_metadata_cache") == "off"
         sql("SET lakehouse.parquet_metadata_cache=footer", user="batch", error="42501")
         control = observe("off")
-        for mode in ("off", "shadow", "footer"):
+        for mode in ("off", "shadow", "footer", "full"):
             assert observe("on", mode) == control, mode
 
 

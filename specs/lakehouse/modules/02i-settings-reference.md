@@ -88,7 +88,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `nestloop_guard` | on | on, off | user | Avoid unmaterialized Nested Loop rescans over remote lakehouse inner inputs when safer join strategies exist. |
 | `parallel_small_ranges` | off | on, off | user | Overlap bounded small Parquet ranges requested for one batch. |
 | `parquet_compression` | zstd | zstd, snappy, uncompressed | user | Compression codec for Parquet data. |
-| `parquet_metadata_cache` | off | off, shadow, footer | superuser | Retain backend-local Parquet descriptors after ordinary acquisition. |
+| `parquet_metadata_cache` | off | off, shadow, footer, full | superuser | Retain backend-local Parquet descriptors after ordinary acquisition. |
 | `parquet_range_gap_bytes` | 16384 | 0 to 65536 | superuser | Maximum extra bytes between demanded Parquet ranges in a continued row group. |
 | `parquet_row_group_rows` | 262144 | 1 to 1048576 | user | Maximum rows in one Parquet row group. |
 | `parquet_row_group_size` | 32 MB | 1 to 131072 kB | user | Uncompressed byte budget of one Parquet row group. |

@@ -488,6 +488,7 @@ lakehouse_fdw_plan_guc_init(void)
 		{"off", PG_DATALAKE_DESCRIPTORS_OFF, false},
 		{"shadow", PG_DATALAKE_DESCRIPTORS_SHADOW, false},
 		{"footer", PG_DATALAKE_DESCRIPTORS_FOOTER, false},
+		{"full", PG_DATALAKE_DESCRIPTORS_FULL, false},
 		{NULL, 0, false}
 	};
 	static const struct config_enum_entry plan_rows_modes[] = {

@@ -1,6 +1,7 @@
 //! Optional evidence for flat membership of signed integers and of texts. A missing or
 //! unsupported section leaves coverage intact. An actual read failure is fatal.
 use super::{ParquetMetaData, ParquetRangePath, RangeBatch, RangedReader, StorageError};
+use crate::cache::descriptors::{Kind, Physical, Section};
 use anvai_io_contracts::predicate::{ScanPredicate, JOIN_BUILD_MAX};
 use anvai_io_plan::parquet::{bloom_filter_pays, BLOOM_FILTER_MIN_PAYLOAD};
 use arrow::datatypes::{DataType, Schema};
@@ -327,11 +328,29 @@ pub(super) fn prune(
             budget = budget.saturating_sub(run.size());
             for (place, block) in &run.filters {
                 let column = md.row_group(keep[*place]).column(index);
+                let section = Section {
+                    group: keep[*place],
+                    leaf: index,
+                    start: run.span.start + block.start as u64,
+                    kind: Kind::Bloom,
+                };
                 absent[*place] = bytes
                     .get(block.clone())
-                    .and_then(decode)
-                    .filter(|filter| holds_bounds(filter, column))
-                    .is_some_and(|filter| !keys.may_be_in(&filter, physical));
+                    .and_then(|input| {
+                        ranged.section(
+                            section,
+                            input,
+                            |input| decode(input).map(Physical::Bloom),
+                            |decoded| {
+                                let Physical::Bloom(filter) = decoded else {
+                                    return None;
+                                };
+                                holds_bounds(filter, column)
+                                    .then(|| !keys.may_be_in(filter, physical))
+                            },
+                        )
+                    })
+                    .unwrap_or(false);
             }
         }
         let mut absent = absent.into_iter();

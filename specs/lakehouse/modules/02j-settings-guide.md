@@ -67,7 +67,7 @@ validation age still permits serving the validated bytes.
 | Settings | What changes together |
 |---|---|
 | `cache_enabled`, `cache_max_bytes` | Toggle the immutable block cache and size it per backend. Off bypasses automatic retention. The size controls neither the shared owner nor PostgreSQL shared buffers. |
-| `parquet_metadata_cache` | Experimental. Leave `off` for normal reads. With `cache_enabled` and eligible manifest-length reads, `shadow` retains and compares but still parses. `footer` reuses exact physical parses. The modes share the block budget and keep the same access checks. For diagnostics and limits see [21b](21b-parquet-metadata.md#evidence-and-rollout). |
+| `parquet_metadata_cache` | Experimental. Leave `off` for normal reads. With `cache_enabled` and eligible manifest-length reads, `shadow` retains and compares but still parses. `footer` reuses exact footer parses. `full` also retains eligible page indexes and Bloom filters on demand. The modes share the block budget and keep the same access checks. For diagnostics and limits see [21b](21b-parquet-metadata.md#evidence-and-rollout). |
 | `skip_file_head` | Use the manifest length for eligible data and deletion-vector opens. A conflicting length is an error. Turning this off also loses the shared range path. A HEAD returns metadata and cannot prove body access. |
 | `cross_execution_cache`, `disk_cache_max_bytes` | Private Parquet memory and Linux spill per backend. Zero memory bypasses all validated range retention. Zero disk selects private memory only, bypassing shared ranges even if the owner has RAM. |
 | `instance_cache`, `instance_cache_memory` | Off selects private retention. Shared use requires positive private memory, private disk and owner memory, statement sharing, cache enabled, manifest length and eligible mapped credentials. A missing grant or unsupported binding can still bypass sharing. |
@@ -242,7 +242,7 @@ In a fresh superuser connection to a **disposable preloaded cluster**,
 run the [session matrix](../../../src/test/lakehouse/fixtures/settings-check.sql)
 with `psql -X -v ON_ERROR_STOP=1`. It checks both Boolean values, all
 visible enum labels, numeric endpoints and directory alternatives, then
-verifies rollback. On the fork and stock 19 it exercised 137 values for
+verifies rollback. On the fork and stock 19 it exercised 138 values for
 64 session settings each. It does not issue reads at the limits. The
 [restart fixture](../../../src/test/lakehouse/fixtures/catalog-config-age.py)
 runs the matrix on the preloaded fork.

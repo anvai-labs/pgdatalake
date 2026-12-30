@@ -5013,6 +5013,7 @@ pub unsafe extern "C" fn pg_datalake_core_cache_set_enabled(on: bool) {
 pub const PG_DATALAKE_DESCRIPTORS_OFF: i32 = 0;
 pub const PG_DATALAKE_DESCRIPTORS_SHADOW: i32 = 1;
 pub const PG_DATALAKE_DESCRIPTORS_FOOTER: i32 = 2;
+pub const PG_DATALAKE_DESCRIPTORS_FULL: i32 = 3;
 
 /// Select backend-local physical metadata reuse. Unknown codes disable it.
 #[no_mangle]
@@ -5021,6 +5022,7 @@ pub extern "C" fn pg_datalake_core_parquet_metadata_mode(code: i32) {
     let mode = match code {
         PG_DATALAKE_DESCRIPTORS_SHADOW => MetadataMode::Shadow,
         PG_DATALAKE_DESCRIPTORS_FOOTER => MetadataMode::Footer,
+        PG_DATALAKE_DESCRIPTORS_FULL => MetadataMode::Full,
         _ => MetadataMode::Off,
     };
     crate::cache::global().set_metadata_mode(mode);

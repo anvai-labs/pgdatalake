@@ -5,6 +5,7 @@
 use super::{
     row_positions::SelectedRows, BatchReader, RangeBatch, RangedReader, RgTruth, StorageError,
 };
+use crate::cache::descriptors::{Kind, Physical, Section};
 use crate::read_profile::ParquetRangePath;
 use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::record_batch::RecordBatch;
@@ -417,7 +418,7 @@ impl<'a> Question<'a> {
             ),
         };
         let cut = |at: &Range<u64>| &bytes[(at.start - start) as usize..(at.end - start) as usize];
-        Ok(self.decide(options, &wanted, ceiling, cut))
+        Ok(self.decide(ranged, options, &wanted, ceiling, cut))
     }
 
     fn wanted(&self, asked: &BTreeSet<usize>, footer: u64) -> Option<Wanted> {
@@ -463,6 +464,7 @@ impl<'a> Question<'a> {
 
     fn decide<'b>(
         &self,
+        ranged: &RangedReader,
         options: ArrowReaderOptions,
         wanted: &Wanted,
         ceiling: u64,
@@ -491,13 +493,46 @@ impl<'a> Question<'a> {
                 if !declares_what_it_holds(cut(at)) {
                     return None;
                 }
-                let places_of = decode_offset_index(cut(at)).ok()?;
-                let rows = page_rows(&places_of, group.column(leaf), count)?;
+                let section = |kind, start| Section {
+                    group: number,
+                    leaf,
+                    start,
+                    kind,
+                };
+                let column = group.column(leaf);
+                // The builder takes ownership. Keep the ordinary path
+                // move-only when optional retention is unavailable.
+                let (places_of, rows) = if ranged.cache.retain_sections() {
+                    ranged.section(
+                        section(Kind::Offset, at.start),
+                        cut(at),
+                        |input| decode_offset_index(input).ok().map(Physical::Offset),
+                        |physical| {
+                            let Physical::Offset(places) = physical else {
+                                return None;
+                            };
+                            let rows = page_rows(places, column, count)?;
+                            Some((places.clone(), rows))
+                        },
+                    )?
+                } else {
+                    let places = decode_offset_index(cut(at)).ok()?;
+                    let rows = page_rows(&places, column, count)?;
+                    (places, rows)
+                };
                 if let Some(at) = wanted.bounds.get(&(number, leaf)) {
-                    let column = group.column(leaf);
-                    let found = decode_column_index(cut(at), column.column_type())
-                        .ok()
-                        .and_then(|index| column_pages(&index, &rows, column));
+                    let ty = column.column_type();
+                    let found = ranged.section(
+                        section(Kind::Column(ty), at.start),
+                        cut(at),
+                        |input| decode_column_index(input, ty).ok().map(Physical::Column),
+                        |physical| {
+                            let Physical::Column(index) = physical else {
+                                return None;
+                            };
+                            column_pages(index, &rows, column)
+                        },
+                    );
                     if let Some(found) = found {
                         pages.insert(leaf, found);
                     }
@@ -1668,6 +1703,43 @@ mod tests {
             ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
         writer.write(&batch).unwrap();
         writer.into_inner().unwrap()
+    }
+
+    #[test]
+    fn repeated_indexes_rebind_the_current_predicate() {
+        let data = paged(20_000, 1_000);
+        let len = data.len() as u64;
+        let io = memory(data).with_declared_len(len);
+        let cache = Box::leak(Box::new(BlockCache::new(2 * 1024 * 1024)));
+        cache.set_metadata_mode(crate::cache::MetadataMode::Full);
+        crate::read_profile::set_enabled(true);
+        for n in [5_i64, 19_999] {
+            let predicate = ScanPredicate::Eq {
+                field: "up".into(),
+                value: json!(n * 1_000_003),
+            };
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["up"],
+                RowDeletes::default(),
+                Some(&predicate),
+                cache,
+                None,
+            )
+            .unwrap();
+            assert!(rows.page_rows_skipped > 0);
+            let mut found = Vec::new();
+            while let Some(batch) = rows.next_batch().unwrap() {
+                for &i in &batch.live_idx {
+                    found.push(batch.cols[0].i64s[i as usize]);
+                }
+            }
+            assert_eq!(found, [n * 1_000_003]);
+        }
+        let work = crate::read_profile::metadata_work();
+        assert_eq!((work.hits, work.offset_hits, work.column_hits), (1, 1, 1));
+        crate::read_profile::set_enabled(false);
     }
 
     fn one() -> ScanPredicate {

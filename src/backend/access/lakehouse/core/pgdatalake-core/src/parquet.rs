@@ -513,6 +513,34 @@ impl RangedReader {
         }
     }
 
+    fn section<T>(
+        &self,
+        section: crate::cache::descriptors::Section,
+        bytes: &[u8],
+        decode: impl FnOnce(&[u8]) -> Option<crate::cache::descriptors::Physical>,
+        validate: impl FnOnce(&crate::cache::descriptors::Physical) -> Option<T>,
+    ) -> Option<T> {
+        use crate::cache::descriptors::Lookup;
+        let lookup = if self.cache.retain_sections()
+            && self.read_budget.is_none()
+            && self.io.declared_len() == Some(self.len)
+        {
+            self.cache
+                .lookup_descriptor(&self.io, &self.key, self.len, bytes, Some(section))
+        } else {
+            Lookup::Parse
+        };
+        if let Lookup::Hit(pin) = lookup {
+            return validate(&pin.physical);
+        }
+        let physical = decode(bytes)?;
+        let result = validate(&physical)?;
+        if let Lookup::Load(miss) = lookup {
+            self.cache.publish(&self.io, miss, bytes, physical);
+        }
+        Some(result)
+    }
+
     fn observe_declared_footer(&self, footer: &crate::read_parallel::ParquetFooter) {
         self.observe_footer(footer.file_len, &footer.bytes);
         if !footer.prefix.is_empty() {
@@ -3704,7 +3732,12 @@ impl ParquetRows {
                 .cache
                 .lookup_footer(&ranged.io, &ranged.key, footer.file_len, &footer.bytes);
         let (metadata, pin) = match lookup {
-            Lookup::Hit(pin) => (pin.metadata.clone(), Some(pin)),
+            Lookup::Hit(pin) => {
+                let crate::cache::descriptors::Physical::Footer(metadata) = &pin.physical else {
+                    unreachable!("footer keys hold only footers")
+                };
+                (metadata.clone(), Some(pin))
+            }
             lookup => {
                 crate::read_profile::observe_metadata(|work| work.parses += 1);
                 let mut reader = ParquetMetaDataReader::new();
@@ -12406,7 +12439,37 @@ mod pos_delete_applicability_tests {
         for batch in &batches {
             writer.write(batch).unwrap();
         }
-        let fixture = RangeFixture::new(writer.into_inner().unwrap());
+        let data = writer.into_inner().unwrap();
+        let len = data.len() as u64;
+        let fixture = RangeFixture::new(data);
+        // A different value on each open must still pick its own group.
+        let cache = Box::leak(Box::new(BlockCache::new(16 * 1024 * 1024)));
+        cache.set_metadata_mode(crate::cache::MetadataMode::Full);
+        let io = fixture.io.clone().with_declared_len(len);
+        crate::read_profile::set_enabled(true);
+        for group in 1..4 {
+            let predicate = ScanPredicate::Eq {
+                field: "t".into(),
+                value: value(group, 777).into(),
+            };
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["t"],
+                RowDeletes::default(),
+                Some(&predicate),
+                cache,
+                None,
+            )
+            .unwrap();
+            let mut found = 0;
+            while let Some(view) = rows.next_batch().unwrap() {
+                found += view.live_idx.len();
+            }
+            assert_eq!((rows.row_groups_pruned, found), (3, 1));
+        }
+        assert_eq!(crate::read_profile::metadata_work().bloom_hits, 6);
+        crate::read_profile::set_enabled(false);
         // One request, or one for each filter of 128 KiB.
         for (kib, slots) in [(1024, 1), (256, 1), (256, 4)] {
             let owner = RangeAdmission::new(2, kib * 1024).unwrap();

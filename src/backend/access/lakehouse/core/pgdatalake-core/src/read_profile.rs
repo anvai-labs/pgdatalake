@@ -37,6 +37,9 @@ pub(crate) struct MetadataWork {
     pub evictions: u64,
     pub bypasses: u64,
     pub duplicate_loads: u64,
+    pub offset_hits: u64,
+    pub column_hits: u64,
+    pub bloom_hits: u64,
 }
 
 pub(crate) fn metadata_work() -> MetadataWork {

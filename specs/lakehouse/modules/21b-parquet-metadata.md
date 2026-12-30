@@ -146,6 +146,16 @@ The decoder always binds the current Arrow schema, projection, deletes
 and predicates. The generic Arrow builder, including budgeted opens,
 does not participate. No request savings are assumed.
 
+The experimental `full` setting adds demanded offset indexes, Boolean
+and integer column indexes, and trusted split-block Bloom filters.
+`offset_hits`, `column_hits` and `bloom_hits` count physical decode
+reuse separately. The reader still validates extents, compares bytes,
+checks row locations and column bounds, and tests current predicates.
+Unsupported or unprofitable indexes continue down the ordinary path.
+Cache hits never carry a row selection. The decoder takes ownership
+of offset vectors, so a hit there still copies the vector.
+No optional read is scheduled to populate the cache.
+
 Require these controls before enabling each path.
 
 - Test shared code without PostgreSQL. Compare fork and stock FDW and
