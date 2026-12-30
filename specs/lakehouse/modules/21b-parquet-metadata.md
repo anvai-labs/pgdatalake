@@ -1,8 +1,9 @@
 # 21b · Reusing Parquet metadata
 
-**2026-12-30 · Proposed.** [Delivery tracker](06o-portable-advice.md#parquet-metadata)
-and [implementation design](../ADR-parquet-metadata.md). The proposal
-changes no permission, SQL result, default, release or consumer pin.
+**2026-12-30 · Experimental, off by default.** [Delivery tracker](06o-portable-advice.md#parquet-metadata)
+and [implementation design](../ADR-parquet-metadata.md). The [local study](../parquet-descriptor-study.md)
+qualifies an opt-in reader. Permissions, SQL semantics, existing defaults
+and consumer pins stay unchanged.
 Use the existing read when additional reuse is unavailable. A failed
 mandatory read or check remains an error.
 
@@ -117,6 +118,63 @@ admissions, evictions, retained and pinned bytes. Keep origin requests,
 validation probes, actual bytes and CPU separate from cache events.
 An incomplete pass cannot supply whole-scan evidence. Missing means
 unknown. Never infer fewer GETs from fewer parses.
+
+With `lakehouse.read_profile` enabled, the privileged memory diagnostic
+reports thread-local `parquet_metadata` counters. `opens` counts consumed
+declared-length footers after acquisition, `footer_bytes` their exact input
+including trailers, `parses` physical decode attempts and `parsed` successful
+decodes. The generic Arrow builder, HEAD-derived lookahead and discarded
+speculation are outside this scope. The same manifest-length gate covers
+serial and speculative consumers, including optional sections. Reset with the read profile where available.
+
+### Experimental physical descriptors
+
+`lakehouse.parquet_metadata_cache` defaults to `off`. With `shadow` the
+reader retains and compares, then parses normally. With `footer` a match
+reuses only the Parquet descriptor. Enable `read_profile` to see `matches`,
+`hits` (parses saved), `admissions`, pressure `evictions`, identity or
+input `bypasses` and lost publication races (`duplicate_loads`).
+`parquet_retention` reports entries, resident, pinned and total charged
+bytes at sampling time. Pinned and resident overlap. These charges share
+`cache_max_bytes` with `block_cache` and consume retention credit where
+the owner applies. All modes respect `cache_enabled`.
+
+The shared Rust entry point is `BlockCache::set_metadata_mode`.
+Cross-handle remote reuse requires the existing successful range lease
+and validator. Otherwise a handle without a lease can match only its own
+remote scope. Local immutable roots keep the block cache scope. A failed
+or unpinned lease bypasses. Exact bytes and length must still agree.
+The decoder always binds the current Arrow schema, projection, deletes
+and predicates. The generic Arrow builder, including budgeted opens,
+does not participate. No request savings are assumed.
+
+The experimental `full` setting adds demanded offset indexes, Boolean
+and integer column indexes, and trusted split-block Bloom filters.
+`offset_hits`, `column_hits` and `bloom_hits` count physical decode
+reuse separately. The reader still validates extents, compares bytes,
+checks row locations and column bounds, and tests current predicates.
+Unsupported or unprofitable indexes continue down the ordinary path.
+Cache hits never carry a row selection. The decoder takes ownership
+of offset vectors, so a hit there still copies the vector.
+No optional read is scheduled to populate the cache. Avoid retaining
+a common single-page offset list and column indexes that cover a single
+page. A one-page chunk offers no within-group split. The compact list
+prefix only declines caching. It cannot establish validity or skip
+decoding.
+
+The local PostgreSQL qualification uses
+[FDW admission](../../../src/test/lakehouse/fixtures/fdw-file-open-admission-check.py),
+[shared ranges](../../../src/test/lakehouse/fixtures/data-age-check.py)
+and [protected projection](../../../src/test/lakehouse/fixtures/managed-rls-projection.py).
+A new worker sees its own parsed directory. Only the existing instance
+byte path can satisfy a different worker's read. The fixture compares
+zero and positive TTLs with the existing write-epoch restrictions.
+The fork and stock 19 export the diagnostic implementation. Stock
+17 and 18 omit it. On those versions the fixture checks results,
+plans, requests, error codes and permissions directly. Only builds
+exporting the diagnostic supply evidence about parse and pin counts.
+These checks do not qualify concurrent live catalog commits or relax
+the deployment gates.
 
 Require these controls before enabling each path.
 

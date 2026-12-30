@@ -1,6 +1,6 @@
 # Keep immutable Parquet metadata close to the reader
 
-**Proposed 2026-12-30.** [Contract and safety cases](modules/21b-parquet-metadata.md)
+**Experimental 2026-12-30.** [Local study](parquet-descriptor-study.md) · [Contract and safety cases](modules/21b-parquet-metadata.md)
 · [Implementation tracker](modules/06o-portable-advice.md#parquet-metadata).
 One shared implementation in Anvai Lake I/O serves eligible Arrow readers.
 The host remains responsible for policy, visibility and execution.
@@ -186,6 +186,25 @@ separately from transient decoder and execution buffers. Use checked
 arithmetic, conservative estimates and a hard entry bound. If accounting
 or funding is unavailable, skip insertion. A smaller cache is preferable
 to hiding memory from the owner. Avoid an extra raw data cache.
+
+The first opt-in implementation uses a 10% ceiling within the block
+budget and at most 4,096 entries. Raw data can borrow the entire unused
+share. The reader charges the library's physical size estimate, exact
+owned input, scope bytes and a conservative 2 KiB per entry for keys and
+indexes. These are estimated retained bytes, not allocator RSS. Memory
+pressure can refuse admission. A mode change or clear fences publication,
+and a capacity reduction that no longer fits retires the directory.
+Concurrent misses parse independently and publish once. No waiter
+depends on another backend, and no process shares Rust pointers.
+
+The optional tier uses a second recency index under the same accounting
+lock. Its entries cannot displace footers. A footer can displace either
+kind. Each key adds group, leaf, offset, section kind and the physical
+type where decoding uses it. Equality checks the entire input and its
+length. Offset vector capacities are charged directly. Reserve two
+blocks per decoded split block and 32 bytes per encoded byte for eligible
+fixed-width column indexes, plus the input and entry charges above.
+Unmeasured auxiliary types stay on the existing decoder.
 
 Use a soft metadata target inside available capacity. Try 0%, 5%, 10%
 and 20% in qualification only. Allow borrowing unused capacity. Shed

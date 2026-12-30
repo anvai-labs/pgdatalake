@@ -23,7 +23,39 @@ pub struct PgDatalakeReadProfile {
     pub slot_rows: u64,
 }
 
+/// Declared-length footer work on this thread. A parse is independent of
+/// whether acquisition hit a byte cache or reached a provider.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(crate) struct MetadataWork {
+    pub opens: u64,
+    pub footer_bytes: u64,
+    pub parses: u64,
+    pub parsed: u64,
+    pub matches: u64,
+    pub hits: u64,
+    pub admissions: u64,
+    pub evictions: u64,
+    pub bypasses: u64,
+    pub duplicate_loads: u64,
+    pub offset_hits: u64,
+    pub column_hits: u64,
+    pub bloom_hits: u64,
+}
+
+pub(crate) fn metadata_work() -> MetadataWork {
+    METADATA.get()
+}
+
+pub(crate) fn observe_metadata(update: impl FnOnce(&mut MetadataWork)) {
+    if ENABLED.get() {
+        let mut work = METADATA.get();
+        update(&mut work);
+        METADATA.set(work);
+    }
+}
+
 thread_local! {
+    static METADATA: Cell<MetadataWork> = Cell::new(MetadataWork::default());
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static TOTALS: Cell<PgDatalakeReadProfile> = Cell::new(PgDatalakeReadProfile::default());
 }
@@ -36,6 +68,7 @@ pub(crate) fn set_enabled(enabled: bool) {
 #[cfg(feature = "host-integration")]
 pub(crate) fn snapshot(reset: bool) -> PgDatalakeReadProfile {
     if reset {
+        METADATA.take();
         TOTALS.take()
     } else {
         TOTALS.get()

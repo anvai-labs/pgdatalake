@@ -1,0 +1,425 @@
+//! Private physical Parquet descriptors. Admission always follows acquisition.
+//! Keys narrow the search. Only an exact match may replace a physical parse.
+use super::{BlockCache, RecencyMap};
+use crate::memory::front::{self, Credit, ReleaseOnDrop};
+use crate::read_profile::observe_metadata;
+use crate::storage::{identity::fingerprint, StorageIo};
+use parquet::file::metadata::ParquetMetaData;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MetadataMode {
+    #[default]
+    Off,
+    /// Retain and compare, but always parse the caller's own input.
+    Shadow,
+    Footer,
+    /// Also retain demanded, validated page indexes and Bloom filters.
+    Full,
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Offset,
+    Column(parquet::basic::Type),
+    Bloom,
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(crate) struct Section {
+    pub group: usize,
+    pub leaf: usize,
+    pub start: u64,
+    pub kind: Kind,
+}
+
+pub(crate) enum Physical {
+    Footer(Arc<ParquetMetaData>),
+    Offset(parquet::file::page_index::offset_index::OffsetIndexMetaData),
+    Column(parquet::file::page_index::column_index::ColumnIndexMetaData),
+    Bloom(parquet::bloom_filter::Sbbf),
+}
+
+impl Physical {
+    fn heap(&self, input: usize) -> Option<usize> {
+        use parquet::file::page_index::column_index::ColumnIndexMetaData as C;
+        match self {
+            Self::Footer(md) => Some(md.memory_size()),
+            Self::Bloom(filter) => filter.num_blocks().checked_mul(64),
+            Self::Offset(index) => {
+                let locations = index.page_locations();
+                let bytes = locations.capacity().checked_mul(size_of::<
+                    parquet::file::page_index::offset_index::PageLocation,
+                >())?;
+                let sizes = index
+                    .unencoded_byte_array_data_bytes()
+                    .map_or(0, Vec::capacity);
+                bytes.checked_add(sizes.checked_mul(size_of::<i64>())?)
+            }
+            // Fixed-width min/max, flags, counts and optional histograms.
+            // Thrift encodes at least one byte per scalar, each expands
+            // to at most eight. Allow four times that for vector slack.
+            Self::Column(C::BOOLEAN(_) | C::INT32(_) | C::INT64(_)) => input.checked_mul(32),
+            Self::Column(_) => None,
+        }
+    }
+}
+
+#[derive(Hash, Eq, PartialEq)]
+enum Scope {
+    // Range admission already partitions by authority, table, schema,
+    // snapshot and object. Also separate accepted strong validators.
+    Lease([u8; 32], [u8; 32]),
+    // Unbound remote handles have unique names and retire on last drop.
+    // Local roots have the same lifetime as their immutable block cache.
+    Handle(Arc<str>, [u8; 32]),
+}
+
+#[derive(Hash, Eq, PartialEq)]
+struct Key {
+    scope: Scope,
+    len: u64,
+    section: Option<Section>,
+}
+
+impl Key {
+    fn new(io: &StorageIo, path: &str, len: u64) -> Option<Self> {
+        let scope = match &io.data_lease {
+            Some(lease) => {
+                let (id, tag) = lease.descriptor_identity(path, len)?;
+                Scope::Lease(id, fingerprint(&[tag]))
+            }
+            None => Scope::Handle(io.scope_id.clone(), fingerprint(&[path])),
+        };
+        Some(Self {
+            scope,
+            len,
+            section: None,
+        })
+    }
+
+    fn cost(&self, bytes: usize, heap: usize) -> Option<u64> {
+        let scope = match &self.scope {
+            Scope::Handle(name, _) => name.len(),
+            Scope::Lease(..) => 0,
+        };
+        // Include shared allocations, both recency indexes, the scope
+        // directory and allocator slack even for a single entry.
+        u64::try_from(
+            heap.checked_add(bytes)?
+                .checked_add(scope)?
+                .checked_add(2048)?,
+        )
+        .ok()
+    }
+}
+
+struct Charge {
+    live: Arc<AtomicU64>,
+    cost: u64,
+    _credit: Option<ReleaseOnDrop>,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.cost, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct Entry {
+    input: Box<[u8]>,
+    pub(crate) physical: Physical,
+    charge: Charge,
+}
+
+#[derive(Default)]
+pub(super) struct Directory {
+    mode: MetadataMode,
+    epoch: u64,
+    footers: RecencyMap<Key, Arc<Entry>>,
+    sections: RecencyMap<Key, Arc<Entry>>,
+    scopes: HashMap<Arc<str>, HashSet<Arc<Key>>>,
+    resident: u64,
+    live: Arc<AtomicU64>,
+}
+
+#[derive(serde::Serialize)]
+pub struct MetadataStats {
+    pub entries: usize,
+    /// Includes evicted entries still serving readers.
+    pub charged: u64,
+    pub resident: u64,
+    /// Resident entries with a reader and outstanding retired entries.
+    pub pinned: u64,
+}
+
+impl Directory {
+    fn map(&mut self, key: &Key) -> &mut RecencyMap<Key, Arc<Entry>> {
+        if key.section.is_some() {
+            &mut self.sections
+        } else {
+            &mut self.footers
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.footers.len() + self.sections.len()
+    }
+
+    pub(super) fn charged(&self) -> u64 {
+        self.live.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn clear(&mut self) -> Self {
+        let next = Self {
+            mode: self.mode,
+            epoch: self.epoch.wrapping_add(1),
+            live: self.live.clone(),
+            ..Self::default()
+        };
+        std::mem::replace(self, next)
+    }
+
+    pub(super) fn retire(&mut self, scope: &str) -> Vec<Arc<Entry>> {
+        let mut retired = Vec::new();
+        if let Some(keys) = self.scopes.remove(scope) {
+            for key in keys {
+                if let Some(entry) = self.map(&key).remove(&key) {
+                    self.resident -= entry.charge.cost;
+                    retired.push(entry);
+                }
+            }
+        }
+        retired
+    }
+
+    fn evict(&mut self, allow_footer: bool) -> Option<Arc<Entry>> {
+        let (key, entry) = if let Some(pair) = self.sections.pop_oldest() {
+            pair
+        } else if allow_footer {
+            self.footers.pop_oldest()?
+        } else {
+            return None;
+        };
+        if let Scope::Handle(name, _) = &key.scope {
+            if let Some(keys) = self.scopes.get_mut(name) {
+                keys.remove(&key);
+                if keys.is_empty() {
+                    self.scopes.remove(name);
+                }
+            }
+        }
+        self.resident -= entry.charge.cost;
+        observe_metadata(|work| work.evictions += 1);
+        Some(entry)
+    }
+}
+
+pub(crate) struct Miss {
+    key: Key,
+    epoch: u64,
+}
+
+pub(crate) enum Lookup {
+    Hit(Arc<Entry>),
+    Load(Miss),
+    Parse,
+}
+
+impl BlockCache {
+    pub(crate) fn retain_sections(&self) -> bool {
+        super::enabled() && self.descriptor_mode.load(Ordering::Relaxed) == MetadataMode::Full as u8
+    }
+
+    /// A mode change retires all existing lookups. Readers keep their pins.
+    pub fn set_metadata_mode(&self, mode: MetadataMode) {
+        let mut inner = self.lock();
+        if inner.metadata.mode != mode {
+            let retired = inner.metadata.clear();
+            inner.metadata.mode = mode;
+            self.descriptor_mode.store(mode as u8, Ordering::Relaxed);
+            drop(inner);
+            drop(retired);
+            front::flush_if_due();
+        }
+    }
+
+    #[must_use]
+    pub fn metadata_stats(&self) -> MetadataStats {
+        let inner = self.lock();
+        let d = &inner.metadata;
+        let charged = d.charged();
+        let idle: u64 = d
+            .footers
+            .values()
+            .chain(d.sections.values())
+            .filter(|e| Arc::strong_count(e) == 1)
+            .map(|e| e.charge.cost)
+            .sum();
+        MetadataStats {
+            entries: d.len(),
+            charged,
+            resident: d.resident,
+            pinned: charged - idle,
+        }
+    }
+
+    pub(crate) fn lookup_footer(
+        &self,
+        io: &StorageIo,
+        path: &str,
+        len: u64,
+        bytes: &[u8],
+    ) -> Lookup {
+        self.lookup_descriptor(io, path, len, bytes, None)
+    }
+
+    pub(crate) fn lookup_descriptor(
+        &self,
+        io: &StorageIo,
+        path: &str,
+        len: u64,
+        bytes: &[u8],
+        section: Option<Section>,
+    ) -> Lookup {
+        if !super::enabled()
+            || self.descriptor_mode.load(Ordering::Relaxed) == MetadataMode::Off as u8
+        {
+            return Lookup::Parse;
+        }
+        let Some(mut key) = Key::new(io, path, len) else {
+            observe_metadata(|work| work.bypasses += 1);
+            return Lookup::Parse;
+        };
+        let mut inner = self.lock();
+        let d = &mut inner.metadata;
+        let mode = d.mode;
+        if mode == MetadataMode::Off || (section.is_some() && mode != MetadataMode::Full) {
+            return Lookup::Parse;
+        }
+        key.section = section;
+        let Some(entry) = d.map(&key).access(&key).cloned() else {
+            return Lookup::Load(Miss {
+                key,
+                epoch: d.epoch,
+            });
+        };
+        drop(inner);
+        if entry.input.as_ref() != bytes {
+            // No mutation or replacement on inconsistent input. The ordinary
+            // parser and the lease remain authoritative for this open.
+            observe_metadata(|work| work.bypasses += 1);
+            return Lookup::Parse;
+        }
+        if section.is_none() {
+            observe_metadata(|work| work.matches += 1);
+        }
+        if mode == MetadataMode::Shadow {
+            return Lookup::Parse;
+        }
+        observe_metadata(|work| match section.map(|s| s.kind) {
+            None => work.hits += 1,
+            Some(Kind::Offset) => work.offset_hits += 1,
+            Some(Kind::Column(_)) => work.column_hits += 1,
+            Some(Kind::Bloom) => work.bloom_hits += 1,
+        });
+        Lookup::Hit(entry)
+    }
+
+    pub(crate) fn publish_footer(
+        &self,
+        io: &StorageIo,
+        miss: Miss,
+        bytes: &[u8],
+        metadata: Arc<ParquetMetaData>,
+    ) -> Option<Arc<Entry>> {
+        self.publish(io, miss, bytes, Physical::Footer(metadata))
+    }
+
+    pub(crate) fn publish(
+        &self,
+        io: &StorageIo,
+        miss: Miss,
+        bytes: &[u8],
+        physical: Physical,
+    ) -> Option<Arc<Entry>> {
+        let cost = miss.key.cost(bytes.len(), physical.heap(bytes.len())?)?;
+        if cost > self.lock().max_bytes / 10 {
+            return None;
+        }
+        let credit = match front::acquire(cost) {
+            Credit::Refused => return None,
+            Credit::Unbudgeted => None,
+            Credit::Granted(id) => Some(ReleaseOnDrop::new(id)),
+        };
+        // Copy only parser input. A suffix may share a much larger backing
+        // allocation containing data from unrelated projected columns.
+        let input = Box::from(bytes);
+        let key = Arc::new(miss.key);
+        let mut inner = self.lock();
+        let cap = inner.max_bytes / 10;
+        let d = &mut inner.metadata;
+        if !super::enabled() || miss.epoch != d.epoch || cost > cap {
+            return None;
+        }
+        if d.map(&key).contains_key(&key) {
+            observe_metadata(|work| work.duplicate_loads += 1);
+            return None;
+        }
+        // No waiting for another producer or reader. Drop retired pins
+        // outside the lock, then recheck the epoch and capacity.
+        if d.charged() > cap - cost || d.len() >= 4096 {
+            let mut retired = Vec::new();
+            while d.resident > cap - cost || d.len() >= 4096 {
+                let Some(entry) = d.evict(key.section.is_none()) else {
+                    drop(inner);
+                    return None;
+                };
+                retired.push(entry);
+            }
+            drop(inner);
+            drop(retired);
+            inner = self.lock();
+            let d = &mut inner.metadata;
+            if !super::enabled()
+                || miss.epoch != d.epoch
+                || d.map(&key).contains_key(&key)
+                || d.len() >= 4096
+                || d.charged().checked_add(cost)? > inner.max_bytes / 10
+            {
+                return None;
+            }
+        }
+        let d = &mut inner.metadata;
+        let charge = Charge {
+            live: d.live.clone(),
+            cost,
+            _credit: credit,
+        };
+        d.live.fetch_add(cost, Ordering::Relaxed);
+        let entry = Arc::new(Entry {
+            input,
+            physical,
+            charge,
+        });
+        if let Scope::Handle(name, _) = &key.scope {
+            d.scopes
+                .entry(name.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+        d.map(&key).insert(key, entry.clone());
+        d.resident += cost;
+        inner.trim_data();
+        drop(inner);
+        if let Some(guard) = &io.scope_guard {
+            guard.record(&self.inner);
+        }
+        observe_metadata(|work| work.admissions += 1);
+        front::flush_if_due();
+        Some(entry)
+    }
+}

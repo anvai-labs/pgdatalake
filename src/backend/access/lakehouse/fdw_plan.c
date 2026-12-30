@@ -313,6 +313,7 @@ int			lakehouse_range_prefetch_concurrency = PG_DATALAKE_RANGE_PREFETCH_DEFAULT;
 static int	lakehouse_decode_batch_rows = PG_DATALAKE_BATCH_ROWS_DEFAULT;
 int			lakehouse_read_window_growth;
 bool		lakehouse_read_profile_enabled = false;
+static int	lakehouse_parquet_metadata_cache;
 bool		lakehouse_rowgroup_pruning = true;
 
 static void
@@ -469,6 +470,12 @@ assign_read_window_growth(int mode, void *extra)
 }
 
 static void
+assign_parquet_metadata_cache(int mode, void *extra)
+{
+	pg_datalake_core_parquet_metadata_mode(mode);
+}
+
+static void
 assign_read_profile(bool enabled, void *extra)
 {
 	pg_datalake_core_read_profile_set_enabled(enabled);
@@ -477,6 +484,13 @@ assign_read_profile(bool enabled, void *extra)
 void
 lakehouse_fdw_plan_guc_init(void)
 {
+	static const struct config_enum_entry metadata_modes[] = {
+		{"off", PG_DATALAKE_DESCRIPTORS_OFF, false},
+		{"shadow", PG_DATALAKE_DESCRIPTORS_SHADOW, false},
+		{"footer", PG_DATALAKE_DESCRIPTORS_FOOTER, false},
+		{"full", PG_DATALAKE_DESCRIPTORS_FULL, false},
+		{NULL, 0, false}
+	};
 	static const struct config_enum_entry plan_rows_modes[] = {
 		{"default", PLAN_ROWS_DEFAULT, false},
 		{"metadata", PLAN_ROWS_METADATA, false},
@@ -683,6 +697,12 @@ lakehouse_fdw_plan_guc_init(void)
 							 read_window_modes,
 							 PGC_USERSET, 0,
 							 NULL, assign_read_window_growth, NULL);
+	DefineCustomEnumVariable("lakehouse.parquet_metadata_cache",
+							 "Retain backend-local Parquet descriptors after ordinary acquisition.",
+							 "Shadow counts matches but still parses each acquired footer.",
+							 &lakehouse_parquet_metadata_cache,
+							 PG_DATALAKE_DESCRIPTORS_OFF, metadata_modes, PGC_SUSET, 0,
+							 NULL, assign_parquet_metadata_cache, NULL);
 	DefineCustomBoolVariable("lakehouse.read_profile",
 							 "Collect backend-local timing and Parquet range diagnostics.",
 							 NULL,

@@ -885,6 +885,16 @@ impl PartialRange {
 }
 
 impl Lease {
+    /// Only the ordinary range path can establish a generation. A descriptor
+    /// lookup cannot start a probe, refresh a grant or repair a failed pin.
+    pub(crate) fn descriptor_identity(&self, path: &str, len: u64) -> Option<(Id, &str)> {
+        if self.len != len || self.object != identity::fingerprint(&[path]) {
+            return None;
+        }
+        let tag = self.pin.get()?.as_ref().ok()?.as_deref()?;
+        Some((self.id, tag))
+    }
+
     /// Before the first response, no previous handle may serve a hit, unless
     /// a check that counts for a while stands for it (spec 23 §6).
     /// After an unsupported validator, the active handle can cache its own bytes.

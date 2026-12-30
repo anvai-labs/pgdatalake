@@ -23,12 +23,12 @@ on the named path. Serving and deployment decisions remain distinct.
 | ID | Depends on | Work and exit check | State |
 |---|---|---|---|
 | PM0 | 05e, 06r, 21, 23 | Map physical hierarchy, caller boundaries and loss behavior | Design recorded, 2026-12-30 |
-| PM1 | PM0, 06l, 08d | Observe authorized repeated footer work on PostgreSQL. Compare exact plans, requests and answers with observation off | Open |
-| PM2 | PM1, 21a | Bound parsed footer retention, pin lifetime, admission, reset and concurrent publication. Test the shared code without PostgreSQL | Open |
-| PM3 | PM2, 06m | Reuse parsed footers after ordinary acquisition. Verify FDW and managed parity, bypass and pressure under data eviction | Open |
-| PM4 | PM3, 05e | Reuse eligible page and Bloom evidence lazily. Test missing, malformed, unsupported, positive and negative cases | Open |
-| PM5 | PM3, 03c, 06b | Qualify protected reads, workers and instance bytes. Prove column isolation, loss, regrant and concurrent writes. Preserve mandatory acquisitions | Open |
-| PM6 | PM4, PM5 | Compare pressure and cold and warm controls on pinned inputs. Decide separately on broader sharing, skipping acquisition and rollout | Open |
+| PM1 | PM0, 06l, 08d | Observe authorized repeated footer work on PostgreSQL. Compare exact plans, requests and answers with observation off | Local on fork and stock 19. `fdw-file-open-admission-check.py` compares plans, request multisets and exact rows over 14 files. Both passes parse all 28 acquired footers with the observer enabled |
+| PM2 | PM1, 21a | Bound parsed footer retention, pin lifetime, admission, reset and concurrent publication. Test the shared code without PostgreSQL | Local. `footer_publication_is_scoped_and_fenced` races eight producers, retires a handle and churns raw blocks. `footer_reuse_rebinds_and_keeps_pins_charged_after_reset` checks last release |
+| PM3 | PM2, 06m | Reuse parsed footers after ordinary acquisition. Verify FDW and managed parity, bypass and pressure under data eviction | Local FDW on fork and stock 19. Two scans under `footer` parse 14 instead of 28 with the same requests. HEAD-derived lookahead bypasses retention at widths one and two. The `gucs` regression pins the diagnostic keys and empty backend state. Protected evidence tracked in PM5 |
+| PM4 | PM3, 05e | Reuse eligible page and Bloom evidence lazily. Test missing, malformed, unsupported, positive and negative cases | Local. `repeated_indexes_rebind_the_current_predicate` and `a_bloom_filter_decides_for_its_own_group` change matches on warm opens. Parquet suite passed 250 tests, eight ignored. `single_page_indexes_do_not_compete_with_footers` covers the PM6 pressure regression |
+| PM5 | PM3, 03c, 06b | Qualify protected reads, workers and instance bytes. Prove column isolation, loss, regrant and concurrent writes. Preserve mandatory acquisitions | Local on fork and stock 17–19. `data-age-check.py` launches two workers on fork and 19. Versions 17 and 18 always revalidate and omit the private diagnostic. `fdw-file-open-admission-check.py` checks revocation, regrant, credential rotation and 403/412. `managed-rls-projection.py` repeats six-file loss, a concurrent staged commit across snapshots and policy changes on the fork. Live catalog commit races remain a rollout gate |
+| PM6 | PM4, PM5 | Compare pressure and cold and warm controls on pinned inputs. Decide separately on broader sharing, skipping acquisition and rollout | [Untimed local comparison](../parquet-descriptor-study.md) on a pinned projection and synthetic pressure. Withdrawn timing series excluded by §10. Keep acquisition and backend-local sharing. No default change. Capacity sweep and broader rollout remain open |
 
 ## Predicate delivery
 

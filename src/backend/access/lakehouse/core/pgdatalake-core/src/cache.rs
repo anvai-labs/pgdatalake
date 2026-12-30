@@ -6,6 +6,8 @@
 //! A local profile's entries are keyed by its configured root and stay.
 
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
+pub(crate) mod descriptors;
+pub use descriptors::{MetadataMode, MetadataStats};
 pub(crate) mod recency;
 use crate::reuse::store::Funded;
 use recency::RecencyMap;
@@ -16,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 /// scope, caller namespace, object key and range. Oversized and empty
 /// entries pass through uncached.
 pub struct BlockCache {
+    descriptor_mode: std::sync::atomic::AtomicU8,
     inner: Arc<Mutex<CacheInner>>,
 }
 
@@ -40,7 +43,11 @@ pub fn enabled() -> bool {
 pub fn clear() {
     #[cfg(feature = "host-integration")]
     crate::reuse::ranges::clear();
-    let _released = global().lock().reset();
+    let mut inner = global().lock();
+    let retired = inner.metadata.clear();
+    inner.reset();
+    drop(inner);
+    drop(retired);
     crate::memory::front::flush_all();
 }
 
@@ -53,6 +60,7 @@ struct CacheKey {
 }
 
 struct CacheInner {
+    metadata: descriptors::Directory,
     max_bytes: u64,
     map: RecencyMap<CacheKey, Funded>,
     scopes: HashMap<Arc<str>, HashSet<Arc<CacheKey>>>,
@@ -73,7 +81,9 @@ impl BlockCache {
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         BlockCache {
+            descriptor_mode: std::sync::atomic::AtomicU8::new(MetadataMode::Off as u8),
             inner: Arc::new(Mutex::new(CacheInner {
+                metadata: descriptors::Directory::default(),
                 max_bytes,
                 map: RecencyMap::default(),
                 scopes: HashMap::new(),
@@ -98,7 +108,13 @@ impl BlockCache {
     pub fn set_max_bytes(&self, max_bytes: u64) {
         let mut inner = self.lock();
         inner.max_bytes = max_bytes;
-        while inner.used > max_bytes {
+        if inner.metadata.charged() > max_bytes / 10 {
+            let retired = inner.metadata.clear();
+            drop(inner);
+            drop(retired);
+            inner = self.lock();
+        }
+        while inner.used > inner.data_limit() {
             let bytes = inner.remove_oldest();
             inner.released += bytes;
         }
@@ -313,7 +329,7 @@ impl BlockCache {
             crate::memory::front::Credit::Unbudgeted => None,
         };
         let mut inner = self.lock();
-        if cost > inner.max_bytes {
+        if cost > inner.data_limit() {
             inner.rejected += cost;
             drop(inner);
             if let Some(reservation) = budget {
@@ -329,7 +345,7 @@ impl BlockCache {
             }
             return;
         }
-        while cost > inner.max_bytes - inner.used {
+        while cost > inner.data_limit().saturating_sub(inner.used) {
             let bytes = inner.remove_oldest();
             inner.evicted += bytes;
         }
@@ -437,6 +453,7 @@ pub fn global() -> &'static BlockCache {
 fn lock_cache(cache: &Mutex<CacheInner>) -> MutexGuard<'_, CacheInner> {
     cache.lock().unwrap_or_else(|poisoned| {
         let mut inner = poisoned.into_inner();
+        inner.metadata.clear();
         inner.forget_all();
         cache.clear_poison();
         inner
@@ -444,6 +461,17 @@ fn lock_cache(cache: &Mutex<CacheInner>) -> MutexGuard<'_, CacheInner> {
 }
 
 impl CacheInner {
+    fn data_limit(&self) -> u64 {
+        self.max_bytes.saturating_sub(self.metadata.charged())
+    }
+
+    fn trim_data(&mut self) {
+        while self.used > self.data_limit() {
+            let bytes = self.remove_oldest();
+            self.evicted += bytes;
+        }
+    }
+
     fn remove_oldest(&mut self) -> u64 {
         let (key, data) = self.map.pop_oldest().expect("nonempty cache");
         let keys = self
@@ -542,7 +570,11 @@ impl Drop for ScopeGuard {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for cache in caches.iter().filter_map(Weak::upgrade) {
-            lock_cache(&cache).forget_scope(&self.scope);
+            let mut inner = lock_cache(&cache);
+            let retired = inner.metadata.retire(&self.scope);
+            inner.forget_scope(&self.scope);
+            drop(inner);
+            drop(retired);
         }
         crate::memory::front::flush_all();
         #[cfg(all(test, feature = "host-integration"))]

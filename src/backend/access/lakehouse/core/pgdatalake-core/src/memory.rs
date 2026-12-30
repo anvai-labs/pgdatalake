@@ -78,6 +78,8 @@ pub fn global_json(owner: Option<&str>) -> String {
     let (spool_budget, spool_charged) = crate::reuse::ranges::spool_usage();
     let doc = serde_json::json!({
         "version": 1,
+        "parquet_metadata": crate::read_profile::metadata_work(),
+        "parquet_retention": crate::cache::global().metadata_stats(),
         "block_cache": crate::cache::global().memory_stats().to_value(),
         "metadata_store": crate::reuse::store::global().memory_stats().to_value(),
         "private_ranges": crate::reuse::ranges::private_memory_stats().to_value(),

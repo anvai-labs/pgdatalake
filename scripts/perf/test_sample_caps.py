@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 # Third-party engines only; never a module of this repository.
-STUBBED = ("duckdb", "_duckdb", "pyarrow", "psycopg2", "avro")
+STUBBED = ("duckdb", "_duckdb", "pyarrow", "psycopg2", "avro", "psycopg", "psutil")
 
 SITECUSTOMIZE = textwrap.dedent(f"""
     import importlib.abc, importlib.machinery, sys, types
@@ -104,6 +104,16 @@ class SampleCapTest(unittest.TestCase):
         run = self.parse(script, *args, flags=flags, stop=stop)
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn(message, run.stderr)
+
+    def test_descriptor_rounds(self):
+        script = "scripts/perf/parquet_descriptor_check.py"
+        args = ("--baseline", ".", "--candidate", ".", "--source", ".")
+        for count in ("4", "0"):
+            self.refuse(script, *args, "--rounds", count, message="invalid choice", stop=True)
+        for extra in ((), ("--rounds", "3")):
+            run = self.parse(script, *args, *extra, stop=True)
+            self.assertEqual(run.returncode, 77, run.stderr)
+        self.refuse(script, *args, "--warm", "3", message="unrecognized arguments", stop=True)
 
     def test_join_runners_refuse_four_rounds(self):
         for script in ("published_join.py", "published_join_batch.py", "published_join_resources.py"):
