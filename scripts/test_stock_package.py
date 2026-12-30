@@ -531,11 +531,25 @@ class ManagedExtension(unittest.TestCase):
                     r = self.collect(shell, major, dict(files_of(major), **{EMPTY_DIRECTORY: ""}))
                     self.refused(r, "build stage", "lakehouse_managed", "PostgreSQL %s" % major)
                     self.assertNotIn("notices", r.stderr)
-            # on 19 a directory is neither the control file nor a script
-            with self.subTest(shell=shell, major="19"):
-                r = self.collect(shell, "19", dict(files_of("19"), **{EMPTY_DIRECTORY: ""}))
-                self.refused(r, "notices")
-                self.assertNotIn("lakehouse_managed", r.stderr)
+            # on 19 a directory is neither the control file nor a script,
+            # whatever its name: the stage is judged as verify judges the
+            # tarball, whose listing ends a directory in "/"
+            for extra in (EMPTY_DIRECTORY, "other/lakehouse_managed.control/",
+                          "other/lakehouse_managed.control/notes.txt",
+                          "other/lakehouse_managed--%s.sql/" % MANAGED_VERSION):
+                with self.subTest(shell=shell, major="19", extra=extra):
+                    r = self.collect(shell, "19", dict(files_of("19"), **{extra: ""}))
+                    self.refused(r, "notices")
+                    self.assertNotIn("lakehouse_managed", r.stderr)
+            for name, text in ((MANAGED_CONTROL, "exactly one lakehouse_managed.control"),
+                               (MANAGED_SCRIPT, "no lakehouse_managed--*.sql")):
+                for inside in ("/", "/notes.txt"):
+                    with self.subTest(shell=shell, major="19", directory_for=name + inside):
+                        files = {k: v for k, v in files_of("19").items() if k != name}
+                        files[name + inside] = ""
+                        r = self.collect(shell, "19", files)
+                        self.refused(r, "build stage", text)
+                        self.assertNotIn("notices", r.stderr)
 
 
 if __name__ == "__main__":
