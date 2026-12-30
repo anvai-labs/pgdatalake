@@ -41,6 +41,24 @@ These are deterministic model cases. The implementation still needs an
 independent event trace for actual reservations, multiple gaps, pressure
 and cancellation inside the owner. No PostgreSQL or release credit.
 
+### Multi-extent controls
+
+**2026-12-30 · Test-only inputs in the shared Reader.** Run both
+[range suites](#c2a-partitioned-owner-cases). The
+[flat oracle](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/oracle.rs)
+records each byte of a 16-byte file under its synthetic scope. A run
+of previously absent bytes gets a new allocation number. Reconstruct
+file and extent charges from current coverage, and body charges from
+the union of resident allocations and held copies. A replacement may
+occupy the same offset while an old pin holds the previous body.
+
+The [receipt tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding.rs)
+use the Reader admission ledger. Check grant sizes, record counts,
+stale acknowledgements, the reserved execution slot and shrink debt.
+The [binding tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/identity.rs)
+change synthetic evidence one component at a time. They cannot
+authenticate a deployment. No production caller can select these tests.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
