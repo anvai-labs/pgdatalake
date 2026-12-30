@@ -130,6 +130,16 @@ cannot promise future work. Do not issue fresh remote calls to fill an
 unknown during planning. The host decides whether to apply a bound.
 The [delivery ledger](06o-portable-advice.md) records implementation.
 
+### Parquet reuse observations
+
+The [21b proposal](21b-parquet-metadata.md#evidence-and-rollout) scopes
+physical metadata observations to the existing scan evidence input.
+Report attempted and completed parses, lookup coverage and bytes by
+component when observed. A match after acquisition says nothing about
+origin work avoided. Bind current field, predicate, delete and authority
+scope before any export. Leave unobserved components unknown. Keep
+physical read preferences unchanged.
+
 ### Observing selected rows
 
 **2026-12-30 UTC.** [ReaderObservation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow.rs)

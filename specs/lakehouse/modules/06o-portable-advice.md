@@ -14,6 +14,22 @@
     authorized batches  --------->  join, filter, spool and schedule
 ```
 
+## Parquet metadata
+
+[21b contract](21b-parquet-metadata.md) · [Design](../ADR-parquet-metadata.md).
+Update the row and its evidence with every slice. Local means tested
+on the named path. Serving and deployment decisions remain distinct.
+
+| ID | Depends on | Work and exit check | State |
+|---|---|---|---|
+| PM0 | 05e, 06r, 21, 23 | Map physical hierarchy, caller boundaries and loss behavior | Design recorded, 2026-12-30 |
+| PM1 | PM0, 06l, 08d | Observe authorized repeated footer work on PostgreSQL. Compare exact plans, requests and answers with observation off | Open |
+| PM2 | PM1, 21a | Bound parsed footer retention, pin lifetime, admission, reset and concurrent publication. Test the shared code without PostgreSQL | Open |
+| PM3 | PM2, 06m | Reuse parsed footers after ordinary acquisition. Verify FDW and managed parity, bypass and pressure under data eviction | Open |
+| PM4 | PM3, 05e | Reuse eligible page and Bloom evidence lazily. Test missing, malformed, unsupported, positive and negative cases | Open |
+| PM5 | PM3, 03c, 06b | Qualify protected reads, workers and instance bytes. Prove column isolation, loss, regrant and concurrent writes. Preserve mandatory acquisitions | Open |
+| PM6 | PM4, PM5 | Compare pressure and cold and warm controls on pinned inputs. Decide separately on broader sharing, skipping acquisition and rollout | Open |
+
 ## Predicate delivery
 
 [Specification and design](06r-scan-predicates.md) · Update this table in

@@ -1,5 +1,9 @@
 # 05e · Auxiliary data in written Parquet files
 
+[21b](21b-parquet-metadata.md) applies the same optional-section
+checks to repeated reads. The [writer tests](../../../src/backend/access/lakehouse/core/anvai-io-writer/src/sections_tests.rs)
+exercise both page indexes. External files can omit either.
+
 2026-12-25 · Direction decided, nothing here is built. It extends the
 [emission contract](05d-parquet-emission.md) and serves the reader rules of
 [02g](02g-predicate-evidence.md).

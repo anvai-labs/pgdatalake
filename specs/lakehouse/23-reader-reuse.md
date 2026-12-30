@@ -1,5 +1,9 @@
 # 23 — Reader request reuse: statement scope, manifest-length open, validated cross-statement reuse
 
+[Parquet descriptor reuse](modules/21b-parquet-metadata.md#generation-contract)
+inherits the data object's proof. A footer is part of that object.
+The metadata validation age for Iceberg files cannot authorize it.
+
 Status: v1 (2026-12-05), implemented in part as of 2026-12-08. Slices 0
 (§2, measure), 1 (§4, statement scope) and 2 (§5, manifest-length open) are
 implemented, and their two settings are on by default since 2026-12-06

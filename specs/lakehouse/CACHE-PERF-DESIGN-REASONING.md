@@ -1,5 +1,10 @@
 # Cache performance design reasoning
 
+For the proposed split between physical descriptors and payload ranges,
+see the [Parquet cache decision](ADR-parquet-metadata.md) and its
+[contract](modules/21b-parquet-metadata.md). The historical measurements
+below predate this proposal.
+
 Reviewed `feat/origin-stats` at `487e4638f79` for [the implementation
 handoff](HANDOFF-CACHE-PERF.md) and [spec 21 v2](21-cache-performance-plan.md).
 The q9 numbers below are the accepted paired receipt. Slice C and D
