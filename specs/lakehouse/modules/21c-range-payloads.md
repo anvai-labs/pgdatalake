@@ -610,12 +610,17 @@ from `ReaderCache`, PostgreSQL, Python, Rust applications or ProximaDB.
    during a possible comparison, even when no candidate exists.
    The ordinary partitioned trace has no enrollment. Enter the synthetic
    profile with a new RAM epoch and discard earlier entries. Inside the
-   profile, zero fanout prevents new links. It leaves existing references,
-   their charges and approved object fences intact. Lowering or raising
-   the limit cannot grant a new domain or clear evidence of a conflict.
+   profile, zero fanout prevents new links. The matched control still
+   compares approved exact candidates and keeps independent storage.
+   Existing references, charges and object fences remain intact.
+   Lowering or raising the limit cannot grant a new domain or clear
+   evidence of a conflict.
 3. **Matching.** Search at most 256 live scoped files for one complete
-   response with matching coordinates. Reject clipped and partial
-   entries. Compare bytes outside the owner borrow. At full fanout
+   response with matching coordinates. Only an entire response forming
+   one new gap can enter comparison across scopes. A clipped fill checks
+   overlap within its own file and funds the remaining gaps independently.
+   It cannot establish agreement with another scope. Compare complete
+   candidates outside the owner borrow. At full fanout
    keep an independently funded copy. The fixture scans live edges
    to avoid stale directory state. It does not qualify an indexed
    directory or its performance.

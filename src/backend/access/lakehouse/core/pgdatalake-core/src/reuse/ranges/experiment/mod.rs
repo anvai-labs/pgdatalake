@@ -235,9 +235,8 @@ impl Owner {
     // The fixture uses at most 256 visible files. Search their live edges
     // directly so no directory entry or pin can resurrect retired storage.
     fn candidate(&self, key: identity::Key, start: u64, limit: usize) -> Option<Candidate> {
-        if limit == 0 {
-            return None;
-        }
+        // Enrollment authorizes the comparison even at zero fanout.
+        // Only the decision to install another edge depends on the limit.
         let body = self.files.iter().find_map(|(&scope, file)| {
             let extent = file.extents.get(&start)?;
             (extent.complete
@@ -321,8 +320,8 @@ impl Owner {
             .limit
             .zip(binding.candidate(start, size))
             .filter(|_| extents.get(&start).is_some_and(|e| e.complete));
-        // Charge the same comparison headroom before consulting any other
-        // file, including when the matched control never takes a pin.
+        // Reserve comparison headroom before inspecting a peer. The
+        // zero-limit control checks evidence but keeps its own backing.
         let comparison = eligible
             .map(|_| self.logical.reserve(size).ok_or(Error::Full))
             .transpose()?;

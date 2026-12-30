@@ -466,3 +466,32 @@ fn enrollment_does_not_index_previous_partitioned_fills() {
     fill(&mut owner, 2, 0, b"abc").unwrap();
     assert_eq!(owner.logical.receipts(), owner.physical.receipts());
 }
+
+#[test]
+fn fanout_never_controls_evidence_comparison() {
+    for initial in 0..=3 {
+        for next in 0..=3 {
+            for newcomer in [0, 4] {
+                let mut owner = experiment(initial);
+                fill(&mut owner, 1, 0, b"abcd").unwrap();
+                fill(&mut owner, 2, 0, b"abcd").unwrap();
+                let pin = owner.hold(1, 0, 4).unwrap();
+                owner.set_limit(next);
+                let before = owner.physical.receipts();
+                assert_eq!(
+                    fill(&mut owner, newcomer, 0, b"abcX"),
+                    Err(Error::Conflict),
+                    "limit {initial} to {next}, scope {newcomer}"
+                );
+                assert_eq!(owner.physical.receipts(), before);
+                owner.set_limit(3);
+                assert!(owner.deliver(pin).is_none());
+                assert_eq!(fill(&mut owner, 3, 0, b"abcX"), Err(Error::Conflict));
+                owner.restart();
+                assert_eq!(fill(&mut owner, 1, 0, b"abcd"), Err(Error::Conflict));
+                assert_eq!(owner.logical.receipts(), Vec::<u64>::new());
+                assert_eq!(owner.physical.receipts(), Vec::<u64>::new());
+            }
+        }
+    }
+}
