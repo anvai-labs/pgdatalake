@@ -144,6 +144,9 @@ to portable planning, gates or preferences.
 keeps the snapshot and staged membership fixed. A missing file must
 fail the protected read even when a local segment can provide a partial
 answer. PostgreSQL owns recovery checks and policy decisions.
+[Catalog entry loss](03c-managed-rls.md#loss-of-a-catalog-entry)
+must stop the protected read before object access. A missing pointer
+supplies no evidence of an empty scan.
 The [selectivity preflight](03c-managed-rls.md#untimed-selectivity-preflight)
 records authorized rows separately from physical response bytes.
 
