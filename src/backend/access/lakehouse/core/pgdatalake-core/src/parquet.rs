@@ -39,6 +39,8 @@ use crate::read_parallel::{read_footer, FooterFetch};
 use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
 
+#[cfg(test)]
+mod absent_tests;
 mod coalescing;
 #[cfg(feature = "host-integration")]
 pub(crate) mod column_budget;
@@ -3367,10 +3369,6 @@ pub struct ParquetRows {
     deletes: RowDeletes,
     /// Bound hidden and projected fields per equality-key layout.
     eq_col_indices: Vec<equality::Layout>,
-    // Fields drop in declaration order. A sibling can reuse these bytes
-    // only after all index vectors and names have been freed.
-    #[cfg(feature = "host-integration")]
-    _projection_credit: ExecutionPermit,
     /// Columns of the projection or the equality-delete keys this file
     /// provably lacks (schema evolution, spec 05 §4): every batch gains
     /// that many columns of their own types after the file's own -- NULL,
@@ -3379,6 +3377,9 @@ pub struct ParquetRows {
     null_columns: usize,
     /// What each of those columns carries, in their order.
     absent_as: Vec<Absence>,
+    // Drop the names, indices and copied defaults before the refund.
+    #[cfg(feature = "host-integration")]
+    _projection_credit: ExecutionPermit,
     /// The batch schema with those NULL columns (the file's projected
     /// fields, then one all-NULL field per absent name).
     null_schema: Option<SchemaRef>,
@@ -3401,8 +3402,40 @@ struct LiveIndices<T> {
     credit: T,
 }
 
-// Each distinct matched name identifies a root with that logical name.
-// Reserve at most one slot per root even for a long list of delete tuples.
+// Neither list needs more slots than requested names. Physical matches
+// are capped by the file roots and missing names by the table column map.
+#[cfg(feature = "host-integration")]
+fn helper_name_capacity(
+    limit: usize,
+    projected: usize,
+    keys: impl Iterator<Item = usize>,
+) -> usize {
+    let mut capacity = projected.min(limit);
+    for width in keys {
+        if capacity == limit {
+            break;
+        }
+        capacity += width.min(limit - capacity);
+    }
+    capacity
+}
+
+#[cfg(feature = "host-integration")]
+fn helper_absence_bytes(missing: &[&str], columns: Option<SchemaColumns<'_>>) -> Option<u64> {
+    let slots = std::alloc::Layout::array::<Absence>(missing.len())
+        .ok()?
+        .size();
+    let bytes = missing.iter().try_fold(slots, |total, name| {
+        let payload = match columns?.get(*name)?.absent.as_ref()? {
+            Absence::Default(_, CellValue::Str(value)) => value.len(),
+            Absence::Default(_, CellValue::Bytes(value)) => value.len(),
+            _ => 0,
+        };
+        total.checked_add(payload)
+    })?;
+    u64::try_from(bytes).ok()
+}
+
 #[cfg(feature = "host-integration")]
 fn helper_read_set_layout(
     roots: usize,
@@ -3410,13 +3443,7 @@ fn helper_read_set_layout(
     key_widths: impl Iterator<Item = usize>,
 ) -> Option<(usize, u64)> {
     use std::alloc::Layout;
-    let mut capacity = projected.min(roots);
-    for width in key_widths {
-        if capacity == roots {
-            break;
-        }
-        capacity += width.min(roots - capacity);
-    }
+    let capacity = helper_name_capacity(roots, projected, key_widths);
     let names = Layout::array::<&str>(capacity).ok()?.size();
     let indices = Layout::array::<usize>(capacity).ok()?.size();
     Some((capacity, u64::try_from(names.checked_add(indices)?).ok()?))
@@ -3425,7 +3452,8 @@ fn helper_read_set_layout(
 #[cfg(feature = "host-integration")]
 fn helper_projection_bytes(
     mut lengths: impl ExactSizeIterator<Item = usize>,
-    mut key_widths: impl ExactSizeIterator<Item = usize>,
+    layouts: usize,
+    mut key_widths: impl Iterator<Item = usize>,
 ) -> Option<u64> {
     use std::alloc::Layout;
     let names = Layout::array::<String>(lengths.len()).ok()?.size();
@@ -3433,9 +3461,7 @@ fn helper_projection_bytes(
     let bytes = lengths.try_fold(names.checked_add(indices)?, |total, len| {
         total.checked_add(Layout::array::<u8>(len).ok()?.size())
     })?;
-    let keys = Layout::array::<equality::Layout>(key_widths.len())
-        .ok()?
-        .size();
+    let keys = Layout::array::<equality::Layout>(layouts).ok()?.size();
     let bytes = key_widths.try_fold(bytes.checked_add(keys)?, |total, width| {
         total.checked_add(Layout::array::<usize>(width).ok()?.size())
     })?;
@@ -3828,15 +3854,15 @@ impl ParquetRows {
         // Both temporary vectors drop before their credit on errors and
         // unwind. Borrow the names from the projection and delete keys.
         #[cfg(feature = "host-integration")]
+        let key_widths =
+            || equality::layouts(&deletes.equality).map(|group| group[0].columns.len());
+        #[cfg(feature = "host-integration")]
         let (read_capacity, read_credit) = if funded_helper {
-            let (capacity, bytes) = helper_read_set_layout(
-                logical_names.len(),
-                projection.len(),
-                deletes.equality.iter().map(|eq| eq.columns.len()),
-            )
-            .ok_or_else(|| {
-                StorageError::MemoryBudgetExhausted("helper read set too large".into())
-            })?;
+            let (capacity, bytes) =
+                helper_read_set_layout(logical_names.len(), projection.len(), key_widths())
+                    .ok_or_else(|| {
+                        StorageError::MemoryBudgetExhausted("helper read set too large".into())
+                    })?;
             (capacity, ExecutionPermit::take(bytes)?)
         } else {
             (projection.len(), ExecutionPermit::Free)
@@ -3845,26 +3871,44 @@ impl ParquetRows {
         let read_capacity = projection.len();
         let mut read_names: Vec<&str> = Vec::with_capacity(read_capacity);
         let mut read_field_indices = Vec::with_capacity(read_capacity);
+        #[cfg(feature = "host-integration")]
+        let mut missing_credit = ExecutionPermit::Free;
         let mut missing: Vec<&str> = Vec::new();
         let eq_names = equality::layouts(&deletes.equality)
             .flat_map(|group| group[0].columns.iter().map(String::as_str));
         let mut projected_fields = 0;
         for (ordinal, name) in projection.iter().copied().chain(eq_names).enumerate() {
-            match logical_field_index(name, &logical_names, parquet_schema, columns)? {
-                Some(index) => {
-                    if !read_names.contains(&name) {
-                        read_names.push(name);
-                        read_field_indices.push(index);
-                        if ordinal < projection.len() {
-                            projected_fields += 1;
-                        }
+            if let Some(index) = logical_field_index(name, &logical_names, parquet_schema, columns)?
+            {
+                if !read_names.contains(&name) {
+                    read_names.push(name);
+                    read_field_indices.push(index);
+                    if ordinal < projection.len() {
+                        projected_fields += 1;
                     }
                 }
-                None => {
-                    if !missing.contains(&name) {
-                        missing.push(name);
-                    }
-                }
+                continue;
+            }
+            // No allocation until the first proven absence. Each
+            // distinct name must have an entry in this same map.
+            #[cfg(feature = "host-integration")]
+            if funded_helper && missing.is_empty() {
+                let capacity = helper_name_capacity(
+                    columns.expect("absent field has a schema").len(),
+                    projection.len(),
+                    key_widths(),
+                );
+                let bytes = std::alloc::Layout::array::<&str>(capacity)
+                    .ok()
+                    .and_then(|layout| u64::try_from(layout.size()).ok())
+                    .ok_or_else(|| {
+                        StorageError::MemoryBudgetExhausted("helper absent names too large".into())
+                    })?;
+                missing_credit = ExecutionPermit::take(bytes)?;
+                missing = Vec::with_capacity(capacity);
+            }
+            if !missing.contains(&name) {
+                missing.push(name);
             }
         }
         let projection_len = projection.len();
@@ -4368,13 +4412,16 @@ impl ParquetRows {
                     .expect("absent name")
             }
         };
+        let layouts = equality::layouts(&deletes.equality).count();
         // Declare credit first so an unwind frees all local vectors first.
         #[cfg(feature = "host-integration")]
-        let projection_credit = if front::on_helper() && front::enabled() {
+        let projection_credit = if funded_helper {
             let bytes = helper_projection_bytes(
                 projection.iter().map(|name| name.len()),
-                deletes.equality.iter().map(|key| key.columns.len()),
+                layouts,
+                key_widths(),
             )
+            .and_then(|bytes| bytes.checked_add(helper_absence_bytes(&missing, columns)?))
             .ok_or_else(|| {
                 StorageError::MemoryBudgetExhausted("helper projection too large".into())
             })?;
@@ -4432,7 +4479,7 @@ impl ParquetRows {
         // its initial default -- in every row, exactly as that row's value
         // reads, so the delete matches what it would match in SQL
         // (`col IS NULL` keys match a NULL, any other value none)
-        let mut eq_col_indices = Vec::with_capacity(equality::layouts(&deletes.equality).count());
+        let mut eq_col_indices = Vec::with_capacity(layouts);
         let mut end = 0;
         for group in equality::layouts(&deletes.equality) {
             end += group.len();
@@ -4444,6 +4491,9 @@ impl ParquetRows {
         drop(physical);
         #[cfg(feature = "host-integration")]
         drop(roots_credit);
+        drop(missing);
+        #[cfg(feature = "host-integration")]
+        drop(missing_credit);
         drop(read_names);
         drop(read_field_indices);
         #[cfg(feature = "host-integration")]
@@ -6244,7 +6294,7 @@ mod tests {
     /// Write `id` (long) and `val` (string) rows 1..=3 whose fields carry
     /// the given Iceberg field IDs (`None` writes no IDs at all), then an
     /// optional third string column.
-    fn write_evolution_file(
+    pub(super) fn write_evolution_file(
         dir: &std::path::Path,
         key: &str,
         ids: Option<[i64; 2]>,
@@ -6706,6 +6756,148 @@ mod tests {
 
     #[cfg(feature = "host-integration")]
     #[test]
+    fn helper_missing_fields_outnumber_roots_and_keep_their_defaults() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
+            let io = evolution_io(dir.path());
+            let mut columns = BTreeMap::new();
+            for (name, id) in [("a", 3), ("b", 4), ("c", 5), ("private", 6)] {
+                let value = if id == 3 {
+                    Absence::Default(DataType::Utf8, CellValue::Str("été".into()))
+                } else {
+                    Absence::Null(DataType::Int64)
+                };
+                columns.insert(
+                    name.to_owned(),
+                    SchemaColumn {
+                        id,
+                        absent: Some(value),
+                    },
+                );
+            }
+            let mut deletes = RowDeletes::default();
+            // Eight keys share one index layout. The private field is
+            // NULL in this file, so none of the keys removes a row.
+            for key in 0..8 {
+                deletes.equality.push(EqDeleteMatch {
+                    columns: vec!["private".into()],
+                    values: vec![CellValue::Int64(key)],
+                    sequence_number: 1,
+                });
+            }
+            let open = || {
+                ParquetRows::open_with_field_ids(
+                    &io,
+                    "old.parquet",
+                    &["a", "b", "a", "c"],
+                    deletes.clone(),
+                    None,
+                    None,
+                    Some(&columns),
+                )
+            };
+            // Only the matched read set is capped at two roots. No
+            // physical leaf survives projection, so there is no chunk map.
+            let read_set = 2 * (size_of::<&str>() + size_of::<usize>());
+            let missing = 4 * size_of::<&str>();
+            let output = 4 * (size_of::<String>() + size_of::<usize>() + 1);
+            let private = size_of::<equality::Layout>() + size_of::<usize>();
+            let defaults = 4 * size_of::<Absence>() + "été".len();
+            let retained = (output + private + defaults) as u64;
+            let scratch = (read_set + missing) as u64;
+            let total = front::MINIMUM_WINDOW + scratch + retained;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "absent metadata opened one byte short"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            let mut rows = open().unwrap();
+            assert_eq!(credit.free(), scratch);
+            assert_eq!(rows.column_indices, [0, 1, 0, 2]);
+            assert_eq!(rows.null_columns, 4);
+            assert_eq!(rows.eq_col_indices.len(), 1);
+            assert_eq!(&*rows.eq_col_indices[0].indices, &[3]);
+            // Allow the separately funded Arrow buffers during decode.
+            assert!(rows.next().unwrap());
+            assert_eq!(rows.value(2), CellValue::Str("été".into()));
+            rows.discard_batches();
+            assert_eq!(credit.free(), total - retained);
+            drop(rows);
+            assert_eq!(credit.free(), total);
+
+            // With no outputs the one private layout needs just one
+            // read-set slot, even though the file has two roots.
+            let scratch = (2 * size_of::<&str>() + size_of::<usize>()) as u64;
+            let retained = (private + size_of::<Absence>()) as u64;
+            let available = front::MINIMUM_WINDOW + scratch + retained;
+            let held = ExecutionPermit::take(total - available).unwrap();
+            let rows = ParquetRows::open_with_field_ids(
+                &io,
+                "old.parquet",
+                &[],
+                deletes,
+                None,
+                None,
+                Some(&columns),
+            )
+            .expect("private layout charged per tuple");
+            assert_eq!(credit.free(), scratch);
+            assert_eq!(rows.null_columns, 1);
+            assert_eq!(rows.column_indices, [] as [usize; 0]);
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _cursor = rows;
+                std::panic::resume_unwind(Box::new(()));
+            }));
+            assert!(unwind.is_err());
+            assert_eq!(credit.free(), available);
+            drop(held);
+            assert_eq!(credit.free(), total);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn helper_missing_names_overlap_lookup_and_refund_on_error() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
+            let io = evolution_io(dir.path());
+            let columns = BTreeMap::from([
+                ("extra".to_owned(), SchemaColumn {id: 3, absent: Some(Absence::Null(DataType::Int64))}),
+                ("renamed".to_owned(), SchemaColumn {id: 1, absent: None}),
+            ]);
+            let open = || ParquetRows::open_with_field_ids(
+                &io, "old.parquet", &["extra", "renamed"], RowDeletes::default(),
+                None, None, Some(&columns),
+            );
+            let names = 2 * size_of::<&str>();
+            let read_set = 2 * (size_of::<&str>() + size_of::<usize>());
+            let missing = 2 * size_of::<&str>();
+            let ids = 2 * size_of::<Option<i64>>();
+            let total = front::MINIMUM_WINDOW + (names + read_set + missing + ids) as u64;
+            let credit = ReadBudget::for_test(total);
+            front::install_helper(Some(credit.clone()));
+            let held = ExecutionPermit::take(1).unwrap();
+            assert!(
+                matches!(open(), Err(StorageError::MemoryBudgetExhausted(_))),
+                "lookup ran without credit for the missing names"
+            );
+            drop(held);
+            assert_eq!(credit.free(), total);
+            assert!(matches!(open(), Err(StorageError::Config(reason)) if reason.contains("written as \"id\"")));
+            assert_eq!(credit.free(), total);
+        }).join().unwrap();
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
     fn helper_roots_reuse_file_order_and_copy_only_reordered_matches() {
         std::thread::spawn(|| {
             let dir = tempfile::tempdir().unwrap();
@@ -6757,7 +6949,17 @@ mod tests {
             let groups = (2 * size_of::<usize>()) as u64;
             let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
             let roots = (2 * size_of::<usize>()) as u64;
-            let total = front::MINIMUM_WINDOW + retained + read_set + groups + map + roots;
+            // The absent name is temporary. Its default stays in the cursor.
+            let missing = size_of::<&str>() as u64;
+            let default = size_of::<Absence>() as u64;
+            let total = front::MINIMUM_WINDOW
+                + retained
+                + read_set
+                + groups
+                + map
+                + roots
+                + missing
+                + default;
             let credit = ReadBudget::for_test(total);
             front::install_helper(Some(credit.clone()));
 
@@ -6778,7 +6980,7 @@ mod tests {
                 let held = ExecutionPermit::take(roots - copy_bytes).unwrap();
                 let mut rows = open(&names, 1).unwrap();
                 assert_eq!(rows.column_indices, indices);
-                assert_eq!(credit.free(), read_set + copy_bytes);
+                assert_eq!(credit.free(), read_set + copy_bytes + missing);
                 let schema = rows.null_schema.as_ref().unwrap();
                 assert_eq!(schema.field(0).name(), "id");
                 assert_eq!(schema.field(1).name(), "val");
@@ -6822,7 +7024,7 @@ mod tests {
                 sequence_number: 1,
             });
             // Empty output projection. All three index slots are private.
-            let retained = (2 * size_of::<Vec<usize>>() + 3 * size_of::<usize>()) as u64;
+            let retained = (2 * size_of::<equality::Layout>() + 3 * size_of::<usize>()) as u64;
             // Both private leaves retain one group index.
             let copies = (2 * size_of::<usize>()) as u64;
             let map = (2 * (size_of::<Range<u64>>() + size_of::<usize>())) as u64;
@@ -6865,28 +7067,28 @@ mod tests {
     #[test]
     fn helper_projection_checks_layout_and_total_overflow() {
         assert_eq!(
-            helper_projection_bytes(std::iter::empty(), std::iter::repeat_n(0, usize::MAX)),
+            helper_projection_bytes(std::iter::empty(), usize::MAX, std::iter::empty()),
             None
         );
         assert_eq!(
-            helper_projection_bytes(std::iter::empty(), [usize::MAX].into_iter()),
+            helper_projection_bytes(std::iter::empty(), 1, [usize::MAX].into_iter()),
             None
         );
         let large = isize::MAX as usize / size_of::<usize>();
         assert_eq!(
-            helper_projection_bytes(std::iter::empty(), [large; 2].into_iter()),
+            helper_projection_bytes(std::iter::empty(), 2, [large; 2].into_iter()),
             None
         );
         assert_eq!(
-            helper_projection_bytes(std::iter::repeat_n(0, usize::MAX), std::iter::empty()),
+            helper_projection_bytes(std::iter::repeat_n(0, usize::MAX), 0, std::iter::empty()),
             None
         );
         assert_eq!(
-            helper_projection_bytes([usize::MAX].into_iter(), std::iter::empty()),
+            helper_projection_bytes([usize::MAX].into_iter(), 0, std::iter::empty()),
             None
         );
         assert_eq!(
-            helper_projection_bytes([isize::MAX as usize; 2].into_iter(), std::iter::empty()),
+            helper_projection_bytes([isize::MAX as usize; 2].into_iter(), 0, std::iter::empty()),
             None
         );
     }
@@ -7053,7 +7255,7 @@ mod tests {
         );
     }
 
-    fn evolution_io(dir: &std::path::Path) -> StorageIo {
+    pub(super) fn evolution_io(dir: &std::path::Path) -> StorageIo {
         crate::storage::test_allow_local_stores();
         StorageIo::open(
             &parse_location(&format!("file://{}", dir.display())).unwrap(),

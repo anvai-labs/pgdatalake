@@ -1,0 +1,104 @@
+use super::tests::{evolution_io, write_evolution_file};
+use super::{
+    Absence, CellValue, EqDeleteMatch, IcebergFields, IcebergType, ParquetRows, RowDeletes,
+    SchemaColumn, ScopedFieldMode, ScopedFields,
+};
+use arrow::array::{AsArray, Int64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+#[test]
+fn more_absent_names_than_roots_preserve_projection_and_deletes() {
+    use CellValue::{Int64, Null, Str};
+    let dir = tempfile::tempdir().unwrap();
+    write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
+    let io = evolution_io(dir.path());
+    let fields = IcebergFields::from([
+        ("id".into(), (1, IcebergType::Long)),
+        ("val".into(), (2, IcebergType::String)),
+        ("label".into(), (3, IcebergType::String)),
+        ("rank".into(), (4, IcebergType::Long)),
+        ("dropped".into(), (5, IcebergType::Long)),
+    ]);
+    let absent = BTreeSet::from([3, 4, 5]);
+    let missing = |id, value| SchemaColumn {
+        id,
+        absent: Some(value),
+    };
+    let label = Absence::Default(DataType::Utf8, Str("été".into()));
+    let rank = Absence::Default(DataType::Int64, Int64(9));
+    let columns = BTreeMap::from([
+        ("label".into(), missing(3, label)),
+        ("rank".into(), missing(4, rank)),
+        ("dropped".into(), missing(5, Absence::Null(DataType::Int64))),
+    ]);
+
+    // Eight tuples share one indexed layout. Row 1 differs only on the
+    // private dropped key, row 3 on rank. Only row 2 matches every key.
+    let mut deletes = RowDeletes::default();
+    for id in [8, 1, 7, 2, 6, 3, 5, 4] {
+        let dropped = if id == 1 { Int64(0) } else { Null };
+        let rank = if id == 3 { Int64(8) } else { Int64(9) };
+        deletes.equality.push(EqDeleteMatch {
+            columns: vec!["id".into(), "dropped".into(), "rank".into(), "label".into()],
+            values: vec![Int64(id), dropped, rank, Str("été".into())],
+            sequence_number: 0,
+        });
+    }
+    let open = |projection: &[&str]| {
+        ParquetRows::open_with_field_ids(
+            &io,
+            "old.parquet",
+            projection,
+            deletes.clone(),
+            None,
+            Some(ScopedFields {
+                fields: &fields,
+                mode: ScopedFieldMode::Evolved,
+                absent: &absent,
+            }),
+            Some(&columns),
+        )
+        .unwrap()
+    };
+
+    // Even with zero output columns all three missing names are delete keys.
+    let projected = Schema::new(vec![
+        Field::new("label", DataType::Utf8, true),
+        Field::new("id", DataType::Int64, true),
+        Field::new("rank", DataType::Int64, true),
+        Field::new("label", DataType::Utf8, true),
+    ]);
+    for schema in [Arc::new(projected), Arc::new(Schema::empty())] {
+        let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let mut owned = open(&names);
+        let batch = owned.next_visible_batch(&schema).unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.num_columns(), names.len());
+        let mut adapter = open(&names);
+        let view = adapter.next_batch().unwrap().unwrap();
+        assert_eq!(view.live_idx, [0, 2]);
+        assert_eq!(view.cols.len(), names.len());
+        if !names.is_empty() {
+            for col in [0, 3] {
+                assert_eq!(
+                    batch.column(col).as_string::<i32>(),
+                    &StringArray::from(vec!["été", "été"])
+                );
+                for row in [0, 2] {
+                    assert_eq!(view.cols[col].spans[row].len, "été".len() as u64);
+                }
+            }
+            for (col, values) in [(1, [1, 3]), (2, [9, 9])] {
+                assert_eq!(
+                    batch.column(col).as_primitive::<Int64Type>(),
+                    &Int64Array::from(values.to_vec())
+                );
+                assert_eq!([view.cols[col].i64s[0], view.cols[col].i64s[2]], values);
+            }
+        }
+        assert!(owned.next_visible_batch(&schema).unwrap().is_none());
+        assert!(adapter.next_batch().unwrap().is_none());
+    }
+}
