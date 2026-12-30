@@ -48,6 +48,10 @@ BEGIN
        OR current_setting('lakehouse.metadata_validation_ttl_sec') <> '10min' THEN
         RAISE EXCEPTION 'reader age override failed';
     END IF;
+    RESET lakehouse.catalog_config_ttl_sec;
+    IF current_setting('lakehouse.catalog_config_ttl_sec') <> '10min' THEN
+        RAISE EXCEPTION 'catalog config TTL reset failed';
+    END IF;
     BEGIN
         SET LOCAL lakehouse.metadata_validation_ttl_sec = 601;
         RAISE EXCEPTION 'accepted an invalid metadata age';

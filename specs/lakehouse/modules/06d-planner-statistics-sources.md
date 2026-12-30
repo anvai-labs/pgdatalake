@@ -224,7 +224,7 @@ Two pins live in the fixtures that own those tables. `fdw-count-check.py`'s mixe
 
 The default itself is pinned beside the fixtures that noticed it change:
 
-- `gucs`: `SHOW lakehouse.stats_source` answers `dynamic`, `recorded` is accepted, and `RESET` returns to `dynamic`; `SHOW lakehouse.catalog_config_ttl_sec` answers `10min`, zero is accepted, and `RESET` returns to `10min`;
+- `gucs`: `SHOW lakehouse.stats_source` answers `dynamic`, `recorded` is accepted, and `RESET` returns to `dynamic`; the regression checks that `current_setting('lakehouse.catalog_config_ttl_sec')` returns `10min`, accepts a local override of zero and returns `10min` after `RESET`.
 - `reader-reuse-smoke.py` (`probe_config_memory`), with the statement scope off and the configuration memory on: a backend's first statement costs 1 configuration and 1 load-table request, the statement after it 0 and 1, two tables of one warehouse in one statement 0 and 2, a table of another warehouse 1 and 1 and then 0 and 1; with the memory off 1 and 1, and 2 and 2;
 - `analyze-check.py`: before `ANALYZE`, an equality on a 5,000-row table estimates 25 rows under the default and 1,000 under `recorded`;
 - `relsize-check.py`: before `ANALYZE`, 5,000 rows under the default with the operator's mode at its default, and 1,000 under `recorded`; the operator's row clamp declines the default's rows as it declines the metadata mode's;
