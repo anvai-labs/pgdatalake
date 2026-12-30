@@ -4,6 +4,12 @@
 See how projected Arrow batches use memory, when they spill, and how
 to check a query before changing server defaults.
 
+Check [reader ages](reader_ages.sql) on the workload connection.
+The optional [analytics profile](analytics_data_age.sql) allows up to
+600 seconds of delayed detection of revoked data access. Review
+[eligibility, reset and upgrade instructions](../../src/backend/access/lakehouse/READER-AGES.md)
+before applying it. Unconfigured installations keep fresh Parquet checks.
+
 For staged scan throughput see the [four-reader method and raw measurements](staged_readers_20261229/README.md).
 It uses independent PostgreSQL roles sharing one local ledger. The
 published-table sweep and the forced eviction experiment answer different questions.

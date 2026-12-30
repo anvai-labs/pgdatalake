@@ -4,6 +4,8 @@
 See how projected Arrow batches use memory, when they spill, and how
 to check a query before changing server defaults.
 
+For cache freshness and migration see [reader ages and the optional analytics profile](../../src/backend/access/lakehouse/READER-AGES.md).
+
 Track shared read strategy, host adapters and their qualification in
 the portable planning ledger.
 See [scan evidence](modules/06o-portable-advice.md).

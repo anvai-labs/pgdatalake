@@ -9,14 +9,15 @@ to check a query before changing server defaults.
 On the preloaded Linux fork, a cached Parquet range can still require
 a one-byte GET to check current access and object identity. A HEAD
 only returns metadata. Keep the default for prompt access checks.
-These settings have different scopes and units.
+All four ages are in seconds. See [how to migrate the old setting
+and opt in to ten minutes for analytics](READER-AGES.md).
 
 | Setting | Default | Affects |
 |---|---:|---|
 | `lakehouse.data_validation_max_age` | 0 s | Parquet checks. A privileged operator can allow up to 600 seconds of reuse. |
 | `lakehouse.validation_max_age` | 300 s | Eligible stored metadata checks, up to 600 seconds effective. The manifest list still needs a check. |
 | `lakehouse.table_max_age` | 300 s | Eligible catalog table answers. |
-| `lakehouse.catalog_config_ttl` | 600000 ms | REST service configuration. The compatibility switch can force zero. |
+| `lakehouse.catalog_config_max_age` | 600 s | REST service configuration. The compatibility switch can force zero. |
 
 A positive data age requires the instance cache and an eligible statement.
 It can delay detection of revoked object access or deletion. A hit does

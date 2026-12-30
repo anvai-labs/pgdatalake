@@ -1155,12 +1155,23 @@ def probe_config_memory(backend, origin, objects, relation, other, elsewhere, ar
         assert shape(pair) == (0, 2), pair["requests"]
         assert shape(other_warehouse) == (1, 1), other_warehouse["requests"]
         assert shape(other_again) == (0, 1), other_again["requests"]
-        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_ttl = 0;")
+        seconds = ("SELECT setting || '|' || unit FROM pg_settings "
+                   "WHERE name = 'lakehouse.catalog_config_max_age'")
+        assert backend.must(seconds) == "600|s"
+        assert backend.must("SELECT count(*) FROM pg_settings "
+                            "WHERE name = 'lakehouse.catalog_config_ttl'") == "0"
+        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_max_age = 0;")
         assert shape(measure(backend, origin, objects, one)) == (1, 1)
         assert shape(measure(backend, origin, objects, one)) == (1, 1)
         backend.must("ROLLBACK;")
+        assert backend.must(seconds) == "600|s"
         assert shape(measure(backend, origin, objects, one)) == (1, 1)
         assert shape(measure(backend, origin, objects, one)) == (0, 1)
+        backend.must("BEGIN; SET LOCAL lakehouse.catalog_config_max_age = 15;")
+        assert backend.must(seconds) == "15|s"
+        assert shape(measure(backend, origin, objects, one)) == (1, 1)
+        assert shape(measure(backend, origin, objects, one)) == (0, 1)
+        backend.must("ROLLBACK;")
         backend.must("SET lakehouse.cache_catalog_config = off;")
         single = measure(backend, origin, objects, one)
         pair_off = measure(backend, origin, objects, two)

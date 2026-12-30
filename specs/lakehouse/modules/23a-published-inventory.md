@@ -270,7 +270,7 @@ The owner never reads command lines, process variables or PostgreSQL GUCs.
 
 | Layer | Existing control | Effective scope |
 |---|---|---|
-| PostgreSQL REST routing | lakehouse.cache_catalog_config, lakehouse.catalog_config_ttl | Backend configuration response only, on and at most 600 seconds |
+| PostgreSQL REST routing | lakehouse.cache_catalog_config, lakehouse.catalog_config_max_age | Backend configuration response only, on and at most 600 seconds |
 | PostgreSQL statement and planning | lakehouse.reuse_scope | off or statement, default statement |
 | PostgreSQL metadata objects | lakehouse.reuse_metadata, lakehouse.reuse_max_bytes | auto by default, 64 MiB per backend. Revalidate retained objects, except as lakehouse.validation_max_age allows |
 | Validated inventory | InventoryCache, with_inventory_cache | One host owner for pre-pruning tasks. Explicit opt-in |

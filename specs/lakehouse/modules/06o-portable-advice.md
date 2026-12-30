@@ -45,6 +45,16 @@ can use two within the tile. Rewind clears that history. PostgreSQL still
 grants the permits. The default width stays at one. This correction leaves
 the 06l input, 08d gates and preferences wire unchanged.
 
+## 2026-12-30 · Reader ages in seconds
+
+PostgreSQL imports a legacy REST configuration age at shared preload.
+The shared reader receives seconds and bounds configuration reuse.
+A separate analytics session profile opts in to 600 seconds for eligible
+data checks. The default still asks on open. See
+[scope and upgrade](../../../src/backend/access/lakehouse/READER-AGES.md).
+No new scan facts, preference fields or scheduling inputs. The 06l
+evidence and 08d gates are unchanged.
+
 ## 2026-12-30 · Staged retention on demand
 
 The [Arrow reader](03-managed-visibility.md#projected-staged-batches-2026-12-29)

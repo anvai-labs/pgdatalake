@@ -583,6 +583,7 @@ jobs:
                 PGHOST="$HOLD_PGHOST" PGPORT=52599 python3 src/test/lakehouse/fixtures/table-answers-hold-check.py
                 pg_ctl -D "$HOLD_PGHOST/data" -m fast -w stop
                 python3 src/test/lakehouse/fixtures/fixture_suite.py counters
+                python3 src/test/lakehouse/fixtures/catalog-config-age.py
                 python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py
                 python3 src/test/lakehouse/fixtures/reader-reuse-smoke.py --arm on
                 # validated cross-statement reuse of stored metadata (spec 23 §6)

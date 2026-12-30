@@ -137,7 +137,9 @@ def exercise(db, directory):
             assert asked(run) == ([TOTAL], 0), "they end no check"
             run("SET lakehouse.data_validation_max_age = 0")
             assert asked(run) == ([TOTAL], FILES), "zero"
-            run("SET lakehouse.data_validation_max_age = '5min'")
+            # Use the analytics profile's upper bound for the revocation
+            # cases. The second backend still uses a shorter window.
+            run("SET lakehouse.data_validation_max_age = 600")
             assert asked(run) == ([TOTAL], 0), "a changed setting ends no check"
 
             with backend() as other:

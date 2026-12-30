@@ -46,7 +46,7 @@
 //!
 //! An answer is kept and used only while the statement shares (`lakehouse.
 //! reuse_scope`), and only while the catalog's configuration may be kept
-//! (`lakehouse.cache_catalog_config`, `lakehouse.catalog_config_ttl`), for
+//! (`lakehouse.cache_catalog_config`, `lakehouse.catalog_config_max_age`), for
 //! the shorter of the two ages: the answer carries the storage options that
 //! configuration merged.
 //!

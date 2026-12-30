@@ -3,12 +3,10 @@
 //! for one catalog endpoint, warehouse and bearer token, kept from one
 //! statement to the next.
 //!
-//! A statement's first scan loads its table afresh, or takes the answer its
-//! own planning cycle received (spec 23 §4; a scan that opens at its first
-//! fetch takes it later), and reads the metadata and manifests itself;
-//! across statements only the warehouse's configuration is kept. It is not
-//! kept when it carries storage keys: a catalog that vends credentials ends
-//! their life on its own schedule, and the client cannot see it. A kept
+//! The configuration cache holds only the warehouse configuration. Table
+//! answers have their own eligibility and expiry in the `table_answers` module.
+//! A configuration containing storage keys stays out of this cache. Only
+//! the catalog knows when the credentials expire. A kept
 //! configuration is used for [`MAX_AGE`] at most. A table the
 //! catalog refuses or no longer knows under it drops it, and the walk asks
 //! again at once (`table_reader.rs`, `load`): a catalog that moved its route is
@@ -687,8 +685,8 @@ mod tests {
     }
 
     #[test]
-    fn config_ttl_changes_fence_old_answers_and_respect_the_switch() {
-        use crate::ffi::pg_datalake_core_catalog_config_ttl_set as ttl;
+    fn config_seconds_fence_old_answers_and_respect_the_switch() {
+        use crate::ffi::pg_datalake_core_catalog_config_age_set as seconds;
         let origin = Origin::start(table_objects(), METADATA);
         scope::set_mode(ReuseScope::Statement);
         set_enabled(true);
@@ -700,17 +698,19 @@ mod tests {
         };
         assert_eq!(scan(1), catalog(1, 1));
         assert_eq!(scan(2), catalog(0, 1));
-        ttl(10_000);
+        seconds(10);
+        assert_eq!(max_age(), Duration::from_secs(10));
         assert_eq!(scan(3), catalog(1, 1));
-        ttl(10_000);
+        seconds(10);
         assert_eq!(scan(4), catalog(0, 1));
-        ttl(0);
+        seconds(0);
         assert_eq!(scan(5), catalog(1, 1));
         assert_eq!(scan(6), catalog(1, 1));
-        ttl(600_000);
+        seconds(600);
+        assert_eq!(max_age(), MAX_AGE);
         assert_eq!(scan(7), catalog(1, 1));
         set_enabled(false);
-        ttl(30_000);
+        seconds(30);
         assert_eq!(scan(8), catalog(1, 1));
         assert_eq!(scan(9), catalog(1, 1));
         set_max_age(MAX_AGE);

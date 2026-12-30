@@ -8,6 +8,9 @@ what it costs, is in the owning spec; the ones most often changed are in
 [02 §5](../02-sql-surface.md#5-gucs). Every name below carries the prefix
 `lakehouse.`.
 
+For the four cache ages, the old millisecond setting and the 600-second
+analytics profile, see [reader ages](../../../src/backend/access/lakehouse/READER-AGES.md).
+
 **Who may set it** is PostgreSQL's own word: `user` any session, `superuser` a
 superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
@@ -52,7 +55,7 @@ metadata, which is ten minutes at most
 | `cache_enabled` | on | on, off | user | Serve immutable-path reads through the per-backend block cache (off bypasses entries and counters). |
 | `cache_max_bytes` | 256 MB | 32768 to 4194304 kB | user | Byte cap of the per-backend immutable-object read cache (spec 15 §6.2). |
 | `catalog_concurrency` | 8 | 1 to 32 | user | Maximum table lookups one statement has in flight at once. |
-| `catalog_config_ttl` | 600000 ms | 0 to 600000 ms | user | Maximum time to reuse a REST catalog configuration across statements. |
+| `catalog_config_max_age` | 600 s | 0 to 600 s | user | Maximum time to reuse a REST catalog configuration across statements. |
 | `commit_retries` | 3 | 0 to 20 | user | commitTable attempts after the first for an Iceberg append commit when the catalog reports a requirement conflict. Not used for an append to a managed table with a published base. |
 | `cross_execution_cache` | 64 MB | 0 to 4194304 kB | superuser | Private memory budget for validated Parquet ranges. |
 | `cte_pivot` | on | on, off | user | Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3). |
@@ -136,7 +139,7 @@ to verify the effective values when a connection opens.
 | Observation | Start here | Check before changing anything else |
 |---|---|---|
 | Many small GETs on repeat reads | `data_validation_max_age` | Zero asks again on each eligible file open and can still reuse the bytes. A positive age up to 600 seconds can delay noticing a deletion or revoked access. A server value is a default. A role with a parameter SET grant can raise it to the maximum. |
-| Repeated REST configuration requests | `catalog_config_ttl` | Set one lifetime from 0 to 600000 ms. Leave `cache_catalog_config` on. Off forces the effective lifetime to zero even with a positive TTL. A configuration that vends storage credentials is ineligible. |
+| Repeated REST configuration requests | `catalog_config_max_age` | Set one lifetime from 0 to 600 s. Leave `cache_catalog_config` on. Off forces the effective lifetime to zero even with a positive age. A configuration that vends storage credentials is ineligible. |
 | Repeated metadata traffic | `reuse_metadata`, then `validation_max_age` | Off bypasses retained metadata. A zero age keeps validation fresh. Catalog pointer freshness is separate. [Spec 23](../23-reader-reuse.md) lists the eligibility rules. |
 | Too few active readers | `scan_parallelism` | Four includes the leader. Zero leaves one CPU free and allows planner sizing. Check the worker pool, per-Gather source, relation size and workers actually launched. Helpers serve eligible serial plans. |
 | Temp files | PostgreSQL `work_mem` and `temp_file_limit` | Check sort and hash nodes. For staged scans, `work_mem` caps the per-scan Arrow prefix. Tracked scans grow on demand within shared retention credit. Only overflow uses the temporary store. More instance cache does not fund a sort. |

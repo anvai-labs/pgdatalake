@@ -297,7 +297,7 @@ static int	lakehouse_reuse_metadata = PG_DATALAKE_REUSE_METADATA_AUTO;
 
 /* Whether a backend keeps each catalog's configuration response (spec 23 §4). */
 static bool lakehouse_cache_catalog_config;
-static int	lakehouse_catalog_config_ttl;
+static int	lakehouse_catalog_config_max_age;
 int			lakehouse_catalog_concurrency = PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT;
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
 static int	lakehouse_table_max_age = PG_DATALAKE_TABLE_MAX_AGE_DEFAULT;
@@ -403,9 +403,46 @@ assign_reuse_max_bytes(int bytes, void *extra)
 }
 
 static void
-assign_catalog_config_ttl(int ms, void *extra)
+assign_catalog_config_max_age(int seconds, void *extra)
 {
-	pg_datalake_core_catalog_config_ttl_set(ms);
+	pg_datalake_core_catalog_config_age_set(seconds);
+}
+
+/*
+ * The old integer GUC used milliseconds. Import a preloaded server's
+ * placeholder as a dynamic default once, before the fork reserves its
+ * prefix. An explicit new setting takes precedence. A late LOAD cannot
+ * promote a transaction-local placeholder to a session default.
+ */
+static void
+import_catalog_config_age(void)
+{
+	const char *legacy = GetConfigOption("lakehouse.catalog_config_ttl", true, false);
+	int			ms;
+	int			seconds;
+	char		value[16];
+
+	if (legacy == NULL)
+		return;
+
+	if (!process_shared_preload_libraries_in_progress ||
+		!parse_int(legacy, &ms, GUC_UNIT_MS, NULL) || ms < 0 ||
+		ms > PG_DATALAKE_CATALOG_CONFIG_MAX_SECONDS * 1000)
+	{
+		seconds = 0;
+		ereport(WARNING,
+				(errmsg("cannot import lakehouse.catalog_config_ttl, using a zero catalog configuration age as fallback"),
+				 errhint("Replace the removed setting with lakehouse.catalog_config_max_age in seconds.")));
+	}
+	else
+	{
+		seconds = (ms + 500) / 1000;
+		ereport(WARNING,
+				(errmsg("lakehouse.catalog_config_ttl has been removed"),
+				 errhint("Replace it with lakehouse.catalog_config_max_age = %d in seconds.", seconds)));
+	}
+	snprintf(value, sizeof(value), "%d", seconds);
+	SetConfigOption("lakehouse.catalog_config_max_age", value, PGC_USERSET, PGC_S_DYNAMIC_DEFAULT);
 }
 
 static void
@@ -608,12 +645,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 PG_DATALAKE_CATALOG_CONFIG_DEFAULT,
 							 PGC_USERSET, 0,
 							 NULL, assign_catalog_config_cache, NULL);
-	DefineCustomIntVariable("lakehouse.catalog_config_ttl",
-							"Maximum time to reuse a REST catalog configuration across statements.",
-							"Zero disables retention. Changes clear this backend's configurations. Table loads and statement sharing are independent.",
-							&lakehouse_catalog_config_ttl,
-							pg_datalake_core_catalog_config_max_ms(), 0, pg_datalake_core_catalog_config_max_ms(),
-							PGC_USERSET, GUC_UNIT_MS, NULL, assign_catalog_config_ttl, NULL);
+	DefineCustomIntVariable("lakehouse.catalog_config_max_age",
+							"Maximum REST catalog configuration age in seconds across statements.",
+							"Zero disables retention. The compatibility switch cache_catalog_config off forces zero.",
+							&lakehouse_catalog_config_max_age,
+							PG_DATALAKE_CATALOG_CONFIG_MAX_SECONDS, 0, PG_DATALAKE_CATALOG_CONFIG_MAX_SECONDS,
+							PGC_USERSET, GUC_UNIT_S, NULL, assign_catalog_config_max_age, NULL);
+	import_catalog_config_age();
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
 	DefineCustomIntVariable("lakehouse.table_max_age",
 							"Maximum time a backend uses a table's catalog answer across statements.",

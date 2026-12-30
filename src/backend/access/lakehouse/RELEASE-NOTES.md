@@ -17,6 +17,14 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Upgrade the REST configuration age** ([#802](https://github.com/anvai-labs/pgdatalake/pull/802)).
+  Replace `lakehouse.catalog_config_ttl` in milliseconds with
+  `lakehouse.catalog_config_max_age` in seconds. Shared preload imports a
+  legacy startup value once as a fallback, rounded to the nearest second
+  with ties up. Replace database, role and session settings separately.
+  See [upgrade instructions and the optional analytics profile](READER-AGES.md).
+  The latter permits up to ten minutes of delayed detection of revoked
+  data access. Fresh data checks remain the default.
 - **Tracked staged reads grow in Arrow batches** ([#800](https://github.com/anvai-labs/pgdatalake/pull/800)). See the
   [memory guide and reproducible spill check](STAGED-READS.md).
   With tracked admission enabled, `work_mem` is a per-scan ceiling.
@@ -26,8 +34,8 @@ The [stock README](stock/README.md) describes the packages.
   and concurrency under the intended load. No new setting or default
   change is required. The conventional untracked path is unchanged.
 - **Catalog configuration reuse** ([#799](https://github.com/anvai-labs/pgdatalake/pull/799)).
-  Set `lakehouse.catalog_config_ttl` to the desired lifetime in
-  milliseconds. Zero disables retention across statements. The compatible
+  This change originally used milliseconds. See the upgrade above.
+  Zero disables retention across statements. The compatible
   switch `lakehouse.cache_catalog_config` still vetoes a positive lifetime
   when off. This does not control data-file access checks.
 - **Validation records at capacity** ([#797](https://github.com/anvai-labs/pgdatalake/pull/797)).
