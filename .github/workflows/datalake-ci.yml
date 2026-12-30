@@ -564,7 +564,7 @@ jobs:
                 MOUNT_PGHOST="$RUNNER_TEMP/mount-smoke"
                 mkdir -m 700 "$MOUNT_PGHOST"
                 initdb -D "$MOUNT_PGHOST/data" -A trust -U "$PGUSER" --no-locale
-                pg_ctl -D "$MOUNT_PGHOST/data" -l "$MOUNT_PGHOST/server.log" -o "-k $MOUNT_PGHOST -p 52593 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off -c lakehouse.instance_cache_memory=512kB" -w start
+                pg_ctl -D "$MOUNT_PGHOST/data" -l "$MOUNT_PGHOST/server.log" -o "-k $MOUNT_PGHOST -p 52593 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off -c lakehouse.instance_cache_memory_kb=512kB" -w start
                 PGHOST="$MOUNT_PGHOST" PGPORT=52593 python3 scripts/perf/instance_cache_probe.py --mounts --restart-fixture "$MOUNT_PGHOST/data"
                 pg_ctl -D "$MOUNT_PGHOST/data" -m fast -w stop
                 # the tracked memory budget (module 21a, memory plan M1): the cap
@@ -573,7 +573,7 @@ jobs:
                 BUDGET_PGHOST="$RUNNER_TEMP/budget-smoke"
                 mkdir -m 700 "$BUDGET_PGHOST"
                 initdb -D "$BUDGET_PGHOST/data" -A trust -U "$PGUSER" --no-locale
-                printf "lakehouse.memory_budget = on\nlakehouse.memory_total = '64MB'\n" >> "$BUDGET_PGHOST/data/postgresql.conf"
+                printf "lakehouse.memory_budget = on\nlakehouse.memory_total_kb = '64MB'\n" >> "$BUDGET_PGHOST/data/postgresql.conf"
                 pg_ctl -D "$BUDGET_PGHOST/data" -l "$BUDGET_PGHOST/server.log" -o "-k $BUDGET_PGHOST -p 52594 -c listen_addresses='' -c shared_preload_libraries=lakehouse -c lakehouse.publisher_enabled=off" -w start
                 PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 scripts/perf/instance_cache_probe.py --budget
                 PGHOST="$BUDGET_PGHOST" PGPORT=52594 python3 src/test/lakehouse/fixtures/managed-v3-delete-guard.py

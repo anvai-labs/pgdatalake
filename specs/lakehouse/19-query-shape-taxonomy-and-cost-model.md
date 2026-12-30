@@ -148,39 +148,40 @@ decode. Each of the following breaks the first condition:
 2. **Working set larger than the retention tiers.** Validated Parquet
    ranges under an explicit storage grant are retained by the instance
    cache, or, with it off, by the backend's private budget
-   (`lakehouse.cross_execution_cache`, 64 MiB by default) and its private
-   spill (`lakehouse.disk_cache_max_bytes`). The instance cache evicts its
-   memory tier (`lakehouse.instance_cache_memory`, 512 MiB by default) by
+   (`lakehouse.range_cache_memory_kb`, 64 MiB by default) and its private
+   spill (`lakehouse.range_cache_disk_kb`). The instance cache evicts its
+   memory tier (`lakehouse.instance_cache_memory_kb`, 512 MiB by default) by
    least recently used file to checksummed disk ranges, promoted back on
    a verified read ([21a](modules/21a-instance-ranges.md)). The disk tier
    is on by default unless the default directory is memory-backed (as
    under systemd `PrivateTmp`) or inside the data directory, and it needs
-   nonzero `disk_cache_max_bytes` and `cross_execution_cache`. Those two
+   nonzero `range_cache_disk_kb` and `range_cache_memory_kb`. Those two
    settings gate the whole shared tier, memory included. The backend's
    choice (`attach_client` in `instance_cache.c`) has three outcomes:
    - **Private path** (the backend's own budget and spill): only with
-     `lakehouse.instance_cache` off, `disk_cache_max_bytes = 0`, on a
+     `lakehouse.instance_cache` off, `range_cache_disk_kb = 0`, on a
      platform other than Linux, or in a process that is not a regular
      backend or parallel worker under the postmaster.
    - **Instance tier**: with the instance cache on, it also needs
-     `lakehouse.cache_enabled`, `lakehouse.skip_file_head`,
-     `lakehouse.reuse_scope = statement`, nonzero `cross_execution_cache`
-     and `instance_cache_memory`, an eligible leader and a live owner.
+     positive `lakehouse.cache_max_bytes_kb`, `lakehouse.skip_file_head`,
+     `lakehouse.reuse_scope = statement`, nonzero `range_cache_memory_kb`
+     and `instance_cache_memory_kb`, an eligible leader and a live owner.
    - **No retention**: with the instance cache on, any failed condition in
      the previous item leaves the backend with no owner. It then retains
      no validated range, not even under its own handle, so every repeat
      refetches.
    A scan without a static storage grant (an origin-bound read) binds no
    validated-range lease at all and uses only the per-backend block cache
-   described below. Module 21a's "zero selects private memory only" for
-   `cross_execution_cache` describes the same effect: the private budget
-   is that setting, so zero retains nothing. A pass
+   described below. Zero `range_cache_memory_kb` bypasses validated
+   ranges on both paths and purges the private tiers. With positive
+   private memory, zero `range_cache_disk_kb` keeps only that memory
+   available for validated ranges. A pass
    refetches from the network only once the working set exceeds memory
    and disk together; between the two, a repeat pays disk reads and
-   verification. The per-backend block cache (`lakehouse.cache_max_bytes`,
+   verification. The per-backend block cache (`lakehouse.cache_max_bytes_kb`,
    256 MiB) holds metadata and the reads that carry no validator or use
    vended credentials, and evicts least recently used entries.
-3. **Cache disabled** (`lakehouse.cache_enabled` off). Both data tiers are
+3. **Cache disabled** (`lakehouse.cache_max_bytes_kb = 0`). Both data tiers are
    bypassed and every pass refetches.
 4. **Parallel rescans.** A Gather rescan starts new workers with new
    handles, so each pass pays condition 1 again in every worker.

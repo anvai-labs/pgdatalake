@@ -29,8 +29,8 @@ def sessions(stack, count, flag, scope):
         cur.execute("SET statement_timeout='60s'")
         cur.execute("SELECT current_setting('lakehouse.memory_budget'), "
                     "current_setting('lakehouse.instance_cache'), "
-                    "pg_size_bytes(current_setting('lakehouse.instance_cache_memory')), "
-                    "pg_size_bytes(current_setting('lakehouse.memory_total')), "
+                    "pg_size_bytes(current_setting('lakehouse.instance_cache_memory_kb')), "
+                    "pg_size_bytes(current_setting('lakehouse.memory_total_kb')), "
                     "current_setting('max_parallel_workers_per_gather')")
         if (cur.fetchone() != (flag, "on", 16 << 20, matrix.CAP_MIB << 20, "0") or
                 str(conn.get_backend_pid()) not in (scope.dir / "cgroup.procs").read_text().split()):

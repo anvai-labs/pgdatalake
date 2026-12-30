@@ -3,6 +3,7 @@
 import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event
 from unittest.mock import Mock, call, patch
 
@@ -11,6 +12,7 @@ from read_window_rollout import (
     RolloutOrigins,
     compare_native,
     compare_telemetry,
+    measure,
     planned_catalog_routes,
     summarize,
 )
@@ -18,6 +20,36 @@ from signed_scan_fixture import RecordedOrigins, disable_group_ranges
 
 
 class ReadWindowRolloutTest(unittest.TestCase):
+    @patch("read_window_rollout.admission.recorder")
+    def test_receipt_records_only_the_cache_setting_sent(self, _recorder):
+        for registered, expected in (
+            (("lakehouse.cache_enabled", "lakehouse.cache_max_bytes"), {"lakehouse.cache_enabled": "off"}),
+            (("lakehouse.cache_max_bytes_kb",), {"lakehouse.cache_max_bytes_kb": "0"}),
+        ):
+            with self.subTest(registered=registered):
+                cursor = Mock()
+                cursor.fetchall.return_value = [(name,) for name in registered]
+                cursor.fetchone.return_value = ([],)
+                db = Mock()
+                db.cursor.return_value = nullcontext(cursor)
+                report = {}
+
+                def explain():
+                    measure(Mock(), lambda: nullcontext(db), Mock(), None, {}, "off", "SELECT 1",
+                            report=report, explain=True)
+
+                explain()
+                applied = dict(c.args[1] for c in cursor.execute.call_args_list
+                               if len(c.args) == 2 and c.args[0].lower().startswith("select set_config"))
+                for settings in (applied, report["session_settings"]):
+                    cache = {k: v for k, v in settings.items() if k.startswith("lakehouse.cache_")}
+                    self.assertEqual(cache, expected)
+
+                # A shared receipt must never describe two different settings.
+                report["session_settings"] = {}
+                with self.assertRaisesRegex(ValueError, "session settings changed"):
+                    explain()
+
     def test_group_controls_only_sets_registered_gucs(self):
         gap = "lakehouse.parquet_range_gap_bytes"
         threshold = "lakehouse.parquet_whole_group_threshold_bps"

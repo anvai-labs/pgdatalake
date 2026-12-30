@@ -28,7 +28,7 @@ pub struct BlockCache {
 /// Disabling the cache leaves existing immutable entries intact.
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Runtime gate set by the `lakehouse.cache_enabled` GUC assign hook.
+/// The PostgreSQL adapter derives this gate from its block cache capacity.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
 }

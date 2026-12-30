@@ -74,9 +74,11 @@ def measure(bindir, module, directory, engine_revision):
         def run(width, query):
             # A HEAD per data file is this benchmark's request observable, so
             # the manifest-length open (on by default, spec 23 §5) is set off.
-            return sql(f"SET lakehouse.cache_enabled=off; SET lakehouse.skip_file_head=off; "
+            return sql(f"SET lakehouse.cache_max_bytes_kb=0; SET lakehouse.skip_file_head=off; "
                        f"SET lakehouse.file_open_concurrency={width}; {query}")
 
+        cache_kb = int(run(1, "SELECT setting FROM pg_settings WHERE name = 'lakehouse.cache_max_bytes_kb'"))
+        assert cache_kb == 0, cache_kb
         aggregate = "SELECT json_agg(score ORDER BY score) FROM events"
         for width in (1, 4):
             assert json.loads(run(width, aggregate)) == expected
@@ -124,7 +126,8 @@ def measure(bindir, module, directory, engine_revision):
             "materializer_sha256": digest(Path(materialize.__code__.co_filename)),
             "table_uuid": table["table_uuid"], "snapshot_id": table["snapshot_id"], "visible_rows": len(expected),
             "limit_one_files": len(limit_files), "catalog_loads_for_two_scan_loops": rescan_loads,
-            "data_path_delay_ms": DELAY_MS, "file_open_server_limit": 4, "cache_enabled": False,
+            "data_path_delay_ms": DELAY_MS, "file_open_server_limit": 4,
+            "cache_max_bytes_kb": cache_kb, "cache_enabled": cache_kb > 0,
             "samples": samples, "median_ms": {w: median(s["execution_ms"] for s in samples if s["width"] == w)
                                               for w in (1, 4)},
         }

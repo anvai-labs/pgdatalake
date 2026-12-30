@@ -12,7 +12,7 @@ SELECT lakehouse.version();
 SHOW lakehouse.write_mode;
 SHOW lakehouse.target_file_size;
 SHOW lakehouse.publish_max_lag;
-SHOW lakehouse.cache_max_bytes;
+SHOW lakehouse.cache_max_bytes_kb;
 -- The files after which a batch of a publish ends: only a superuser's tests lower it.
 SHOW lakehouse.debug_publish_batch_files;
 SET lakehouse.debug_publish_batch_files = 257;
@@ -137,27 +137,36 @@ SELECT name, boot_val, min_val, max_val, unit, context FROM pg_settings
 ALTER SYSTEM SET lakehouse.publish_max_delay = 4;
 ALTER SYSTEM SET lakehouse.publish_target_bytes = '1000kB';
 
-SET lakehouse.cache_max_bytes = '512MB';
-SHOW lakehouse.cache_max_bytes;
-RESET lakehouse.cache_max_bytes;
+SET lakehouse.cache_max_bytes_kb = '512MB';
+SHOW lakehouse.cache_max_bytes_kb;
+RESET lakehouse.cache_max_bytes_kb;
 
 -- invalid enum value rejected loudly
 SET lakehouse.write_mode = 'bogus';
 
--- invalid numeric rejected loudly (min 32MB, max 4GB — kB bounds)
+-- invalid numeric rejected loudly (target file minimum 32MB, cache 0 to 4GB)
 SET lakehouse.target_file_size = '0';
 SET lakehouse.target_file_size = '31MB';
-SET lakehouse.cache_max_bytes = '5GB';
+SET lakehouse.cache_max_bytes_kb = '5GB';
+SET lakehouse.cache_max_bytes_kb = -1;
 SET lakehouse.target_file_size = '4GB';
 SHOW lakehouse.target_file_size;
 RESET lakehouse.target_file_size;
 
--- measurement gates (spec 15 §6.3a): server default on, session off/on
-SHOW lakehouse.cache_enabled;
-SET lakehouse.cache_enabled = off;
-SHOW lakehouse.cache_enabled;
-RESET lakehouse.cache_enabled;
-SHOW lakehouse.cache_enabled;
+-- One block budget in kB, including zero for bypass.
+SELECT name, setting, unit, min_val, max_val, context FROM pg_settings
+ WHERE name IN ('lakehouse.cache_enabled', 'lakehouse.cache_max_bytes', 'lakehouse.cache_max_bytes_kb');
+SET lakehouse.cache_max_bytes_kb = 1;
+SHOW lakehouse.cache_max_bytes_kb;
+BEGIN;
+SET LOCAL lakehouse.cache_max_bytes_kb = 0;
+SHOW lakehouse.cache_max_bytes_kb;
+ROLLBACK;
+SHOW lakehouse.cache_max_bytes_kb;
+SET lakehouse.cache_max_bytes_kb = '4GB';
+SHOW lakehouse.cache_max_bytes_kb;
+RESET lakehouse.cache_max_bytes_kb;
+SHOW lakehouse.cache_max_bytes_kb;
 SHOW lakehouse.rowgroup_pruning;
 SET lakehouse.rowgroup_pruning = off;
 SHOW lakehouse.rowgroup_pruning;
@@ -216,10 +225,10 @@ SHOW lakehouse.reuse_metadata;
 
 SELECT current_setting('lakehouse.join_key_pruning') = 'on'
    AND current_setting('lakehouse.rowgroup_pruning') = 'on'
-   AND pg_size_bytes(current_setting('lakehouse.cross_execution_cache')) = 67108864
-   AND pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')) = 4294967296
-   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.cross_execution_cache') = 4194304
-   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.disk_cache_max_bytes') = 4194304 AS smart_defaults;
+   AND pg_size_bytes(current_setting('lakehouse.range_cache_memory_kb')) = 67108864
+   AND pg_size_bytes(current_setting('lakehouse.range_cache_disk_kb')) = 4294967296
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.range_cache_memory_kb') = 4194304
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.range_cache_disk_kb') = 4194304 AS smart_defaults;
 -- instance cache budgets (module 21a): 512 MiB resident by default, settable
 -- up to 1 TiB; the private per-backend budgets above keep 64 MiB, 4 GiB and a
 -- 4 GiB maximum because they multiply by the backend count. The cold tier's
@@ -227,8 +236,8 @@ SELECT current_setting('lakehouse.join_key_pruning') = 'on'
 -- $TMPDIR/lakehouse-cache under the automatic rule, and the cache worker
 -- applies a change on reload. Without a preload the setting is fixed at
 -- load, like the other instance budgets.
-SELECT pg_size_bytes(current_setting('lakehouse.instance_cache_memory')) = 536870912
-   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.instance_cache_memory') = 1073741824
+SELECT pg_size_bytes(current_setting('lakehouse.instance_cache_memory_kb')) = 536870912
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.instance_cache_memory_kb') = 1073741824
    AND current_setting('lakehouse.instance_cache_dirs') = ''
    AND NOT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'lakehouse.instance_cache_disk') AS instance_cache_defaults;
 SHOW lakehouse.instance_cache_dirs;
@@ -241,20 +250,20 @@ SET lakehouse.instance_cache_dirs = 'none';
 -- preload the three are fixed at load, like the budgets above.
 SELECT current_setting('lakehouse.memory_budget') = 'off'
    AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_budget') = 'internal'
-   AND pg_size_bytes(current_setting('lakehouse.memory_total')) = 0
+   AND pg_size_bytes(current_setting('lakehouse.memory_total_kb')) = 0
    AND current_setting('lakehouse.memory_execution_reserve') = '0.25'
-   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'internal'
+   AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_total_kb') = 'internal'
    AND (SELECT context FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = 'internal'
-   AND (SELECT unit FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'kB'
-   AND (SELECT source FROM pg_settings WHERE name = 'lakehouse.memory_total') = 'default'
-   AND (SELECT min_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total') = 0
-   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total') = 2147483647
+   AND (SELECT unit FROM pg_settings WHERE name = 'lakehouse.memory_total_kb') = 'kB'
+   AND (SELECT source FROM pg_settings WHERE name = 'lakehouse.memory_total_kb') = 'default'
+   AND (SELECT min_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total_kb') = 0
+   AND (SELECT max_val::bigint FROM pg_settings WHERE name = 'lakehouse.memory_total_kb') = 2147483647
    AND (SELECT max_val FROM pg_settings WHERE name = 'lakehouse.memory_execution_reserve') = '0.9' AS budget_defaults;
 SHOW lakehouse.memory_budget;
-SHOW lakehouse.memory_total;
+SHOW lakehouse.memory_total_kb;
 SHOW lakehouse.memory_execution_reserve;
 SET lakehouse.memory_budget = on;
-SET lakehouse.memory_total = '1GB';
+SET lakehouse.memory_total_kb = '1GB';
 SET lakehouse.memory_execution_reserve = 0.5;
 -- tracked memory of this backend's caches (memory plan M0): one jsonb
 -- document naming every component; the owner reports from its own process
@@ -266,14 +275,14 @@ SELECT current_setting('lakehouse.parquet_metadata_cache') AS mode,
 FROM lakehouse.cache_memory_stats() AS stats;
 -- the counters belong to the backend that answers: this session has not
 -- scanned, so every cache reads zero; the private spool's budget is its
--- setting (disk_cache_max_bytes), read live, and is a budget, not a use
+-- setting (range_cache_disk_kb), read live, and is a budget, not a use
 SELECT lakehouse.cache_memory_stats()->'block_cache'->>'charged' AS block,
        lakehouse.cache_memory_stats()->'metadata_store'->>'charged' AS store,
        lakehouse.cache_memory_stats()->'private_ranges'->>'charged' AS ranges,
        lakehouse.cache_memory_stats()->'private_spool' AS spool;
-SET lakehouse.disk_cache_max_bytes = '16MB';
+SET lakehouse.range_cache_disk_kb = '16MB';
 SELECT lakehouse.cache_memory_stats()->'private_spool' AS spool;
-RESET lakehouse.disk_cache_max_bytes;
+RESET lakehouse.range_cache_disk_kb;
 -- the owner's figures are shared: schema USAGE alone does not reach the
 -- document, an explicit EXECUTE grant does (as for cache_delivery_stats(true))
 CREATE ROLE memory_reader NOLOGIN;

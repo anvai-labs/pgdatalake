@@ -39,6 +39,9 @@
  * per-backend caches keep the smaller defaults and the smaller maximum
  * because they multiply by the backend count. Each budget is an int in KiB.
  */
+#define BLOCK_CACHE_DEFAULT_KB (256 * 1024)
+#define BLOCK_CACHE_MAX_KB (4 * 1024 * 1024)
+static int	cache_max_kb = BLOCK_CACHE_DEFAULT_KB;
 #define INSTANCE_MEMORY_KB (512 * 1024)
 #define INSTANCE_MAX_CACHE_KB (1024 * 1024 * 1024)
 #define PRIVATE_MEMORY_KB (64 * 1024)
@@ -180,6 +183,53 @@ assign_data_cache(int kb, void *extra)
 	pg_datalake_instance_permit(instance_cache && kb > 0 && disk_cache_kb > 0);
 }
 
+bool
+lakehouse_cache_enabled(void)
+{
+	return cache_max_kb > 0;
+}
+
+static void
+assign_cache_capacity(int kb, void *extra)
+{
+	/* Bypass also gates counters, automatic reuse and validated ranges. */
+	if (kb == 0)
+		pg_datalake_core_cache_set_enabled(false);
+	pg_datalake_core_cache_init((int64) kb * 1024);
+	if (kb > 0)
+		pg_datalake_core_cache_set_enabled(true);
+}
+
+/*
+ * Only shared preload can supply a legacy default. A late placeholder may
+ * belong to SET LOCAL or an unprivileged session. Never promote that value
+ * to a positive budget. Explicit current settings outrank this fallback.
+ */
+static void
+import_cache_kb(const char *name, const char *prior, GucContext context,
+				int max_kb, bool block)
+{
+	const char *old = GetConfigOption(prior, true, false);
+	const char *gate = block ? GetConfigOption("lakehouse.cache_enabled", true, false) : NULL;
+	bool		enabled;
+	int			kb = block ? BLOCK_CACHE_DEFAULT_KB : 0;
+	char		value[16];
+
+	if (!old && !gate)
+		return;
+	if (!process_shared_preload_libraries_in_progress || context == PGC_INTERNAL ||
+		(gate && (!parse_bool(gate, &enabled) || !enabled)) ||
+		(old && (!parse_int(old, &kb, GUC_UNIT_KB, NULL) ||
+				 kb < (block ? 32 * 1024 : 0) || kb > max_kb)))
+		kb = 0;
+
+	ereport(WARNING,
+			(errmsg("retired lakehouse setting found for \"%s\"", name),
+			 errhint("Migrate the old configuration before restart. The fallback is %d kB.", kb)));
+	snprintf(value, sizeof(value), "%d", kb);
+	SetConfigOption(name, value, context, PGC_S_DYNAMIC_DEFAULT);
+}
+
 void
 lakehouse_instance_cache_guc_init(void)
 {
@@ -190,15 +240,26 @@ lakehouse_instance_cache_guc_init(void)
 	GucContext	dir_context = process_shared_preload_libraries_in_progress ?
 		PGC_SUSET : PGC_INTERNAL;
 
+	DefineCustomIntVariable("lakehouse.cache_max_bytes_kb",
+							"Maximum immutable block cache size per backend in kilobytes.",
+							"Zero evicts blocks and bypasses the cache, automatic metadata reuse and validated ranges.",
+							&cache_max_kb,
+							BLOCK_CACHE_DEFAULT_KB, 0, BLOCK_CACHE_MAX_KB,
+							PGC_USERSET, GUC_UNIT_KB,
+							NULL, assign_cache_capacity, NULL);
+	import_cache_kb("lakehouse.cache_max_bytes_kb", "lakehouse.cache_max_bytes",
+					PGC_USERSET, BLOCK_CACHE_MAX_KB, true);
 	DefineCustomBoolVariable("lakehouse.instance_cache",
 							 "Share validated Parquet ranges across this PostgreSQL instance on Linux.",
 							 "Turn off to use the private cache in each backend.",
 							 &instance_cache, true, PGC_SUSET, 0, NULL, assign_instance_cache, NULL);
-	DefineCustomIntVariable("lakehouse.instance_cache_memory",
+	DefineCustomIntVariable("lakehouse.instance_cache_memory_kb",
 							"Memory budget for the instance's Parquet range cache.",
 							"Preload the module and restart PostgreSQL to configure this limit.",
 							&instance_memory_kb, INSTANCE_MEMORY_KB, 0, INSTANCE_MAX_CACHE_KB,
 							context, GUC_UNIT_KB, NULL, NULL, NULL);
+	import_cache_kb("lakehouse.instance_cache_memory_kb", "lakehouse.instance_cache_memory",
+					context, INSTANCE_MAX_CACHE_KB, false);
 	DefineCustomStringVariable("lakehouse.instance_cache_dirs",
 							   "Disk directories for the instance's Parquet range cache.",
 							   "Empty selects $TMPDIR/lakehouse-cache with an automatic limit; 'none' disables the disk tier; otherwise 'dir[:limit]' entries separated by commas. Reload to apply.",
@@ -223,22 +284,26 @@ lakehouse_instance_cache_guc_init(void)
 								 "Enable the tracked lakehouse memory budget.",
 								 "The owner keeps its ledger in shared memory; restart to change.",
 								 &memory_budget, false, enable_context, 0, NULL, assign_memory_budget, NULL);
-		DefineCustomIntVariable("lakehouse.memory_total",
-								"Hard cap for tracked lakehouse memory (0 admits no retention).",
-								"A reload target the owner applies as a live limit.",
+		DefineCustomIntVariable("lakehouse.memory_total_kb",
+								"Hard cap for tracked lakehouse memory in kilobytes.",
+								"With memory_budget on, zero refuses new allocations and can stop scans. Reload to adjust the limit.",
 								&memory_total_kb, 0, 0, INT_MAX,
 								budget_context, GUC_UNIT_KB, NULL, NULL, NULL);
+		import_cache_kb("lakehouse.memory_total_kb", "lakehouse.memory_total",
+						budget_context, INT_MAX, false);
 		DefineCustomRealVariable("lakehouse.memory_execution_reserve",
-								 "Share of lakehouse.memory_total that retention may never take.",
+								 "Share of lakehouse.memory_total_kb that retention may never take.",
 								 NULL,
 								 &memory_execution_reserve, 0.25, 0.0, 0.9,
 								 budget_context, 0, NULL, NULL, NULL);
 	}
-	DefineCustomIntVariable("lakehouse.cross_execution_cache",
+	DefineCustomIntVariable("lakehouse.range_cache_memory_kb",
 							"Private memory budget for validated Parquet ranges.",
 							"Zero purges private entries and bypasses all validated range retention for this backend.",
 							&data_cache_kb, PRIVATE_MEMORY_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_data_cache, NULL);
+	import_cache_kb("lakehouse.range_cache_memory_kb", "lakehouse.cross_execution_cache",
+					PGC_SUSET, PRIVATE_MAX_CACHE_KB, false);
 	DefineCustomIntVariable("lakehouse.metadata_validation_ttl_sec",
 #if LAKEHOUSE_PG_HAS_PLAN_MARK
 							"How long an earlier check of a table's stored metadata stands for a new one, in seconds.",
@@ -275,11 +340,13 @@ lakehouse_instance_cache_guc_init(void)
 							 "Use a 2 KiB conditional range to validate cached Parquet data on larger objects.",
 							 "For connections with high latency on tiny responses. Short objects retain the one-byte probe.",
 							 &range_validation_prefix, false, PGC_SUSET, 0, NULL, assign_range_validation_prefix, NULL);
-	DefineCustomIntVariable("lakehouse.disk_cache_max_bytes",
+	DefineCustomIntVariable("lakehouse.range_cache_disk_kb",
 							"Maximum private Parquet spill per backend on Linux.",
 							"Zero selects private memory only for this backend.",
 							&disk_cache_kb, PRIVATE_DISK_KB, 0, PRIVATE_MAX_CACHE_KB,
 							PGC_SUSET, GUC_UNIT_KB, NULL, assign_disk_cache, NULL);
+	import_cache_kb("lakehouse.range_cache_disk_kb", "lakehouse.disk_cache_max_bytes",
+					PGC_SUSET, PRIVATE_MAX_CACHE_KB, false);
 }
 
 #ifdef __linux__
@@ -627,7 +694,7 @@ attach_client(const LakehouseOptions *opts, const ScanSession *leader)
 		(AmRegularBackendProcess() || IsParallelWorker()))
 	{
 		address = "";
-		if (lakehouse_cache_enabled && lakehouse_skip_file_head &&
+		if (lakehouse_cache_enabled() && lakehouse_skip_file_head &&
 			lakehouse_reuse_scope == PG_DATALAKE_REUSE_SCOPE_STATEMENT &&
 			data_cache_kb > 0 && instance_memory_kb > 0 &&
 			(!leader || pg_datalake_instance_eligible(leader)) &&

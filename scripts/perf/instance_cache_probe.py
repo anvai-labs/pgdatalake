@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import psycopg2
 import parallel_window_probe as fixture
+from pinned_receipt import set_block_cache
 
 QUERY = "SELECT count(*) AS n, sum(score), count(DISTINCT label) AS labels FROM "
 
@@ -85,16 +86,16 @@ def cursor_control(cur, traffic, size, files, denied, objects, route, preconditi
         return reads()
 
     if "--no-owner" in sys.argv:
-        cur.execute("BEGIN; SET LOCAL lakehouse.cross_execution_cache=0; "
+        cur.execute("BEGIN; SET LOCAL lakehouse.range_cache_memory_kb=0; "
                     "DECLARE c CURSOR FOR SELECT * FROM events; "
-                    "RESET lakehouse.cross_execution_cache; MOVE ALL FROM c; ROLLBACK")
+                    "RESET lakehouse.range_cache_memory_kb; MOVE ALL FROM c; ROLLBACK")
         cur.execute("SET lakehouse.instance_cache=off")
         assert min(scan()) > 1
         return
-    drain("cross_execution_cache=0")
+    drain("range_cache_memory_kb=0")
     assert sum(scan()) > 1, "a disabled cursor published new data"
     assert scan() == [1]
-    for setting in ("cross_execution_cache=0", "instance_cache=off", "disk_cache_max_bytes=0"):
+    for setting in ("range_cache_memory_kb=0", "instance_cache=off", "range_cache_disk_kb=0"):
         drain(setting)
         assert scan() == [1], "session bypass purged owner data"
 
@@ -393,7 +394,7 @@ def funded_growth(db, traffic, size, files, expected, objects):
     with closing(psycopg2.connect(dbname=db)) as conn, conn.cursor() as cur:
         conn.autocommit = True
         configure(cur, False)
-        cur.execute("SET lakehouse.cache_enabled=off")
+        set_block_cache(cur, 0)
 
         def ranges(mode, short):
             cur.execute("SET lakehouse.read_window_growth=%s", (mode,))
@@ -437,7 +438,7 @@ def funded_growth(db, traffic, size, files, expected, objects):
 
 def budget_control(cur, traffic, size, files, denied, objects, route, preconditions):
     """The tracked budget (memory plan M1) on a preloaded server started with
-    lakehouse.memory_budget = on and lakehouse.memory_total: the owner reports the cap, a scan's retention is
+    lakehouse.memory_budget = on and lakehouse.memory_total_kb: the owner reports the cap, a scan's retention is
     funded from it, a backend killed mid-scan loses its grant within the
     owner's observation window, the reserve and a smaller cap apply on
     reload (a smaller cap shows debt while credit is held), a cleanly
@@ -474,7 +475,7 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
 
     # Start from the configuration file's pair, whatever an earlier run left
     # in postgresql.auto.conf; the owner applies the reset on reload.
-    for statement in ("ALTER SYSTEM RESET lakehouse.memory_total",
+    for statement in ("ALTER SYSTEM RESET lakehouse.memory_total_kb",
                       "ALTER SYSTEM RESET lakehouse.memory_execution_reserve"):
         cur.execute(statement)
     cur.execute("SELECT pg_reload_conf()")
@@ -483,8 +484,8 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     cur.execute("SELECT pg_sleep(0.5)")
     assert sql_one(cur, "SHOW lakehouse.memory_budget") == "on", \
         "start the server with lakehouse.memory_budget = on in postgresql.conf"
-    total = parse_size(sql_one(cur, "SHOW lakehouse.memory_total"))
-    assert total > 0, "start the server with lakehouse.memory_total in postgresql.conf"
+    total = parse_size(sql_one(cur, "SHOW lakehouse.memory_total_kb"))
+    assert total > 0, "start the server with lakehouse.memory_total_kb in postgresql.conf"
     # The first eligible scan starts the owner; it reports the cap.
     scan()
     document = wait_for(lambda d: d.get("total_bytes") == total, "the owner never reported the cap")
@@ -529,8 +530,8 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
                           owner_reservations=sum(h["reservations"] for h in owners))), flush=True)
 
     # The pair is no session setting.
-    for statement in ("SET lakehouse.memory_total = '1GB'", "SET lakehouse.memory_execution_reserve = 0.5",
-                      "SET LOCAL lakehouse.memory_total = '1GB'"):
+    for statement in ("SET lakehouse.memory_total_kb = '1GB'", "SET lakehouse.memory_execution_reserve = 0.5",
+                      "SET LOCAL lakehouse.memory_total_kb = '1GB'"):
         try:
             cur.execute(statement)
         except psycopg2.Error as error:
@@ -574,11 +575,11 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
         # holds only its metadata (data ranges come from the owner), so the
         # cap goes under that. The value is read back after this backend has
         # applied its own reload.
-        cur.execute("ALTER SYSTEM SET lakehouse.memory_total = '2kB'")
+        cur.execute("ALTER SYSTEM SET lakehouse.memory_total_kb = '2kB'")
         cur.execute("SELECT pg_reload_conf()")
         assert cur.fetchone() == (True,)
         cur.execute("SELECT pg_sleep(0.5)")
-        shrunk = parse_size(sql_one(cur, "SHOW lakehouse.memory_total"))
+        shrunk = parse_size(sql_one(cur, "SHOW lakehouse.memory_total_kb"))
         document = wait_for(lambda d: d["total_bytes"] == shrunk, "the smaller cap never reached the owner")
         assert document["debt_bytes"] > 0, document
         print(json.dumps(dict(step="budget_shrink", total=document["total_bytes"],
@@ -591,7 +592,7 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
                  "the killed backend's credit was never reclaimed")
         # The cap returns to the configuration file's value: the owner's own
         # retained credit is larger than the 2 kB cap by design.
-        cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
+        cur.execute("ALTER SYSTEM RESET lakehouse.memory_total_kb")
         cur.execute("SELECT pg_reload_conf()")
         assert cur.fetchone() == (True,)
         document = wait_for(lambda d: d["total_bytes"] == total and d["debt_bytes"] == 0,
@@ -668,7 +669,7 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
     # debt. Under it nothing is admitted — not even a read window — so a
     # scan fails with SQLSTATE 53400 (configuration limit exceeded) instead of
     # reading unvalidated, and the refusals are counted.
-    cur.execute("ALTER SYSTEM SET lakehouse.memory_total = 0")
+    cur.execute("ALTER SYSTEM SET lakehouse.memory_total_kb = 0")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
     document = wait_for(lambda d: d["total_bytes"] == 0, "the zero cap never reached the owner")
@@ -686,7 +687,7 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
             else:
                 raise AssertionError("a scan ran under a zero cap")
     assert memory()["refused"] > 0, "the refusals are counted"
-    cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
+    cur.execute("ALTER SYSTEM RESET lakehouse.memory_total_kb")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
     wait_for(lambda d: d["total_bytes"] == total, "the cap never returned")
@@ -694,11 +695,11 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
 
     # The minimum demand window must be booked before any Parquet body
     # read, including the footer. Pin both the error and the absence of I/O.
-    cur.execute("ALTER SYSTEM SET lakehouse.memory_total = '128kB'")
+    cur.execute("ALTER SYSTEM SET lakehouse.memory_total_kb = '128kB'")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
     cur.execute("SELECT pg_sleep(0.5)")
-    assert parse_size(sql_one(cur, "SHOW lakehouse.memory_total")) == 128 * 1024
+    assert parse_size(sql_one(cur, "SHOW lakehouse.memory_total_kb")) == 128 * 1024
     wait_for(lambda d: d["total_bytes"] == 128 * 1024, "the small cap never reached the owner")
     traffic.clear()
     with closing(psycopg2.connect(dbname=db)) as starved:
@@ -715,7 +716,7 @@ def budget_control(cur, traffic, size, files, denied, objects, route, preconditi
             else:
                 raise AssertionError("a scan ran under a cap below the minimum read window")
     assert not [path for path, _, n in traffic if n and path.endswith(".parquet")], traffic
-    cur.execute("ALTER SYSTEM RESET lakehouse.memory_total")
+    cur.execute("ALTER SYSTEM RESET lakehouse.memory_total_kb")
     cur.execute("SELECT pg_reload_conf()")
     assert cur.fetchone() == (True,)
     wait_for(lambda d: d["total_bytes"] == total, "the cap never returned")
@@ -870,7 +871,7 @@ def control(cur, traffic, size, files, denied, objects, route, preconditions):
                 raise AssertionError("warm read ignored revocation")
             finally:
                 denied.clear()
-            second.execute("SET lakehouse.cross_execution_cache=0")
+            second.execute("SET lakehouse.range_cache_memory_kb=0")
             run(second, "session_bypass", warm=False)
             run(cur, "owner_survives_bypass", parallel=True)
     cur.execute("SET max_parallel_workers_per_gather=0")

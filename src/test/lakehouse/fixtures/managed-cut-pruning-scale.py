@@ -443,14 +443,16 @@ def prepared_scale(scale, rounds, source_pin, profile_slots=False, split_files=N
             group, path = line.split("\t")
             layout.setdefault(int(group), set()).add("/" + path.removeprefix("s3://"))
         all_files = set.union(*layout.values())
+        admin.execute("SELECT lakehouse.version()")
         admin.execute("""SELECT name, setting FROM pg_settings WHERE name IN (
-            'lakehouse.cache_enabled', 'lakehouse.reuse_metadata', 'lakehouse.reuse_max_bytes',
+            'lakehouse.cache_max_bytes_kb', 'lakehouse.reuse_metadata', 'lakehouse.reuse_max_bytes',
             'lakehouse.read_window_growth',
             'lakehouse.file_open_concurrency', 'lakehouse.file_open_server_limit',
             'lakehouse.read_coalescing', 'lakehouse.skip_file_head',
             'lakehouse.transport_pool', 'lakehouse.stats_source', 'lakehouse.stats_memo_tables',
             'work_mem', 'default_statistics_target', 'enable_hashagg') ORDER BY name""")
         policy = dict(admin.fetchall())
+        assert "lakehouse.cache_max_bytes_kb" in policy, policy
         module = Path(subprocess.check_output(["pg_config", "--pkglibdir"], text=True).strip()) / "lakehouse.so"
         with module.open("rb") as binary:
             module_sha = file_digest(binary, "sha256").hexdigest()

@@ -161,6 +161,28 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · The [range and memory settings](modules/02j-settings-guide.md#range-and-memory-upgrade)
+now name their kB units. The [relative settings audit](modules/02j-settings-guide.md#relative-settings-and-absolute-limits)
+covers reserve, sampling, coverage and sizing. The existing limits
+remain independent. No change to admission or the preferences wire.
+
+2026-12-30 UTC · The [block cache limit][block06p] now controls
+bypass and capacity in kB. Zero drops backend blocks, retains the
+counters and bypasses validated ranges and automatic metadata reuse.
+The default remains 256 MiB. Update both retired names before upgrade.
+
+[block06p]: modules/02j-settings-guide.md#block-cache-upgrade
+
+2026-12-30 UTC · [Reader helpers][batch06p] reuse exact physical
+Arrow batches without an augmented schema and release private arrays
+before output waits. The [F2 fixtures][sequence06p] reject changed
+data sequences with stable tile boundaries. The same suite of Reader
+checks covers stream release on cancelled Linux directory acquisition.
+No ScanUnit executor or change to helper admission.
+
+[batch06p]: modules/06m-scan-helpers.md#transfer-the-projected-batch
+[sequence06p]: modules/06h-lake-io-frame.md#reader-vectors
+
 2026-12-30 UTC · [Reader helpers][inputs06p] share both prepared
 predicates. The private missing field tests check the Arrow field body
 and name through cursor drop. The [admission fixture][retry06p]

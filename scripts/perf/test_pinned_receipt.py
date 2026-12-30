@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 from zipfile import ZipFile
 
 from pinned_receipt import (
+    set_block_cache,
     TPCDS_IO_TABLES,
     TPCDS_TABLES,
     collect_pullup_samples,
@@ -33,6 +34,69 @@ from pinned_receipt import (
 
 import q35_delivery as delivery
 from sweep99 import query_files, summarize
+
+
+class BlockCacheTest(unittest.TestCase):
+    def test_psql_memory_pin_requires_exactly_one_registered_kb_name(self):
+        from pinned_receipt import range_memory_setting
+
+        current = "lakehouse.range_cache_memory_kb"
+        old = "lakehouse.cross_execution_cache"
+        for name in (current, old):
+            sql = Mock(return_value=f"{name}|kB")
+            self.assertEqual(range_memory_setting(sql), name)
+            self.assertIn("pg_catalog.pg_settings", sql.call_args.args[0])
+        for rows in ("", f"{old}|B", f"{current}|kB\n{old}|kB", "other|kB"):
+            with self.assertRaisesRegex(ValueError, "range cache"):
+                range_memory_setting(Mock(return_value=rows))
+
+    def test_range_cache_pins_require_registered_kb_limits_before_either_set(self):
+        from pinned_receipt import set_range_cache
+
+        current = ("lakehouse.range_cache_memory_kb", "lakehouse.range_cache_disk_kb")
+        previous = ("lakehouse.cross_execution_cache", "lakehouse.disk_cache_max_bytes")
+        for memory, disk in (current, previous):
+            cur = Mock()
+            cur.fetchall.return_value = [(memory, "kB"), (disk, "kB")]
+            set_range_cache(cur, 16384, 0)
+            calls = cur.execute.call_args_list
+            self.assertEqual(calls[0].args[0], "SELECT lakehouse.version()")
+            self.assertIn("pg_settings", calls[1].args[0])
+            self.assertEqual([c.args[1] for c in calls[2:]], [(memory, "16384"), (disk, "0")])
+            cur = Mock()
+            cur.fetchall.return_value = [(memory, "kB")]
+            set_range_cache(cur, 0)
+            self.assertEqual(cur.execute.call_args.args[1], (memory, "0"))
+        for names in ([], [(current[0], "kB")], [(current[0], "kB"), (current[1], "B")],
+                      [(current[0], "kB"), (previous[0], "kB"), (current[1], "kB")]):
+            cur = Mock()
+            cur.fetchall.return_value = names
+            with self.assertRaisesRegex(ValueError, "range cache"):
+                set_range_cache(cur, 16384, 0)
+            self.assertEqual(cur.execute.call_count, 2)
+
+    def test_selects_only_registered_controls_on_each_build(self):
+        key = "lakehouse.cache_max_bytes_kb"
+        switch, cap = "lakehouse.cache_enabled", "lakehouse.cache_max_bytes"
+        for names, size, expected in (
+            ([key], 0, [(key, "0")]),
+            ([key], 32768, [(key, "32768")]),
+            ([switch, cap], 0, [(switch, "off")]),
+            ([switch, cap], 32768, [(cap, "32768"), (switch, "on")]),
+        ):
+            cur = Mock()
+            cur.fetchall.return_value = [(name,) for name in names]
+            self.assertEqual(set_block_cache(cur, size), dict(expected))
+            calls = cur.execute.call_args_list
+            self.assertEqual(calls[0].args[0], "SELECT lakehouse.version()")
+            self.assertIn("pg_settings", calls[1].args[0])
+            self.assertEqual([call.args[1] for call in calls[2:]], expected)
+        for names in ([], [switch], [cap]):
+            cur = Mock()
+            cur.fetchall.return_value = [(name,) for name in names]
+            with self.assertRaisesRegex(ValueError, "block cache"):
+                set_block_cache(cur, 0)
+            self.assertEqual(cur.execute.call_count, 2)
 
 
 class PinnedReceiptTest(unittest.TestCase):
@@ -202,12 +266,14 @@ class PinnedReceiptTest(unittest.TestCase):
                 conn = MagicMock()
                 cur = conn.cursor.return_value.__enter__.return_value
                 cur.fetchone.side_effect = [("pg", "lakehouse", "4MB", "0", "off"), (cache_state,), (False,)]
+                controls = ({"lakehouse.cache_enabled": "off", "lakehouse.cache_max_bytes": "64MB"}
+                            if cache_state == "absent" else {"lakehouse.cache_max_bytes_kb": "256MB"})
                 cache_captured = []
 
                 def settings_rows():
                     query, (requested,) = cur.execute.call_args.args
                     self.assertIn("pg_settings", query)
-                    return [(name, value) for name, value in file_open_settings.items()
+                    return [(name, value) for name, value in (file_open_settings | controls).items()
                             if name in requested]
 
                 cur.fetchall.side_effect = settings_rows
@@ -233,6 +299,7 @@ class PinnedReceiptTest(unittest.TestCase):
                 admitted = {name: value for name, value in observed.items()
                             if name.startswith("lakehouse.file_open_")}
                 self.assertEqual(admitted, file_open_settings)
+                self.assertEqual({k: v for k, v in observed.items() if k.startswith("lakehouse.cache_")}, controls)
 
     def test_q35_records_local_statistics_coverage_including_missing_estimates(self):
         cur = Mock()

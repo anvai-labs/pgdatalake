@@ -232,6 +232,19 @@ class RunDirectory(unittest.TestCase):
                 run.run_dir(bad)
 
 
+class StartupSettings(unittest.TestCase):
+    def test_renamed_limits_must_be_registered_by_the_preloaded_build(self):
+        for name in ("lakehouse.memory_total_kb", "lakehouse.instance_cache_memory_kb",
+                     "lakehouse.memory_total", "lakehouse.instance_cache_memory"):
+            sql = mock.Mock()
+            sql.return_value = subprocess.CompletedProcess([], 0, stdout=name + "\n")
+            run.check_settings(sql, [name + "=16MB"])
+            self.assertIn("pg_catalog.pg_settings", sql.call_args.args[0])
+            sql.return_value = subprocess.CompletedProcess([], 0, stdout="")
+            with self.assertRaisesRegex(RuntimeError, "unregistered"):
+                run.check_settings(sql, [name + "=16MB"])
+
+
 class HarnessFaults(unittest.TestCase):
     """Teardown follows ownership, with or without a real cluster."""
 

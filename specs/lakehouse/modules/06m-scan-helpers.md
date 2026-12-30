@@ -1722,6 +1722,26 @@ Retain the pre-open refusal for real budgeted helpers.
 
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 
+### Transfer the projected batch
+
+After checking deletes, filters, index credit and conversion, the
+[Parquet cursor][pred-open] gives the helper the original Arrow batch
+when every physical column occurs exactly once in physical order and
+the cursor has no augmented schema. This keeps the schema and column
+vector, including the explicit row count for a zero-column batch.
+
+Otherwise use Arrow projection. This keeps repeated and reordered
+fields, omits private keys and gives the output its own schema even
+when every augmented field is requested. The cursor drops its source
+batch before an output wait. Selected arrays keep text and binary spans
+valid. The next physical position uses the saved row count.
+
+Both Rust profiles compare this operation with Arrow projection.
+Only the PostgreSQL helper consumes it today. Its queue, grants and
+funded buffer transfer retain their existing checks. The standalone
+visible stream still compacts live rows. Escaping metadata and decoder
+bounds remain open and real budgeted helpers stay disabled.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

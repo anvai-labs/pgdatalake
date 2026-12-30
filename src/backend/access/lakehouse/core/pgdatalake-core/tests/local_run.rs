@@ -5,15 +5,13 @@ use pgdatalake_core::{
     catalog::run_input::{MetadataIdentity, RunRecord, RunRequest},
     published_reader::{
         local_run::LocalRunBinding,
-        run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits},
-        ReadCancellation, VisibleReadError,
+        run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions},
+        CreditClass, ReadCancellation, ReaderAdmission, VisibleReadError,
     },
+    storage::StorageError,
 };
 
-#[test]
-fn local_directory_acquisition_follows_assignment_and_grant() {
-    let request = RunRequest::decode(include_bytes!("fixtures/run-request-v1.json")).unwrap();
-    let record = RunRecord::decode(include_bytes!("fixtures/run-input-v1.json")).unwrap();
+fn orders(record: &RunRecord) -> (RunEnrollment<'_>, &str) {
     let input = &record.inputs()["orders"];
     let Some(MetadataIdentity::Sha256(hash)) = &input.metadata_identity else {
         panic!("expected a static assignment");
@@ -27,6 +25,14 @@ fn local_directory_acquisition_follows_assignment_and_grant() {
         reference: &input.reference,
         table_uuid: input.table_uuid,
     };
+    (enrollment, hash)
+}
+
+#[test]
+fn local_directory_acquisition_follows_assignment_and_grant() {
+    let request = RunRequest::decode(include_bytes!("fixtures/run-request-v1.json")).unwrap();
+    let record = RunRecord::decode(include_bytes!("fixtures/run-input-v1.json")).unwrap();
+    let (enrollment, hash) = orders(&record);
     for (alias, generation) in [("unknown", 7), ("orders", 8)] {
         let assignment = RecordedRun {
             request: &request,
@@ -52,4 +58,59 @@ fn local_directory_acquisition_follows_assignment_and_grant() {
         );
         assert!(matches!(result, Err(VisibleReadError::BindingChanged(_))));
     }
+}
+
+#[test]
+fn cancellation_during_directory_acquisition_returns_only_the_stream_slot() {
+    let request = RunRequest::decode(include_bytes!("fixtures/run-request-v1.json")).unwrap();
+    let record = RunRecord::decode(include_bytes!("fixtures/run-input-v1.json")).unwrap();
+    let (enrollment, hash) = orders(&record);
+    let owner = ReaderAdmission::new(1, 2, 4096);
+    let other = owner.reserve(CreditClass::Output, 11).unwrap();
+    for cancel in [true, false] {
+        let token = ReadCancellation::default();
+        let options = RunReadOptions::from(RunReadLimits {
+            max_outstanding_batches: 1,
+            max_retained_bytes: 4096,
+            cancellation: token.clone(),
+        })
+        .with_admission(&owner);
+        let error = LocalRunBinding::open_with_table(
+            &enrollment,
+            RecordedRun {
+                request: &request,
+                record: &record,
+                run_id: "nightly-17",
+                alias: "orders",
+            },
+            "file:///orders/metadata/v1.json",
+            hash,
+            options,
+            || {
+                Ok(RunAccess::Direct {
+                    generation: enrollment.generation,
+                })
+            },
+            || {
+                assert_eq!(owner.active_streams(), 1);
+                if cancel {
+                    token.cancel();
+                }
+                Err(VisibleReadError::Unavailable("directory failed".into()))
+            },
+        )
+        .err()
+        .expect("the directory callback always fails");
+        assert_eq!(owner.active_streams(), 0);
+        assert_eq!((owner.retained_batches(), owner.retained_bytes()), (1, 11));
+        match (cancel, error) {
+            (true, VisibleReadError::Storage(StorageError::ReadInterrupted)) => {}
+            (false, VisibleReadError::Unavailable(message)) if message == "directory failed" => {}
+            (_, other) => {
+                panic!("unexpected directory error with cancellation={cancel}: {other:?}")
+            }
+        }
+    }
+    drop(other);
+    assert_eq!((owner.retained_batches(), owner.retained_bytes()), (0, 0));
 }

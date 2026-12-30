@@ -633,6 +633,34 @@ No change to 06l evidence, preferences, host decisions or 08d gates.
 [private06o]: 06m-scan-helpers.md#fund-private-missing-fields
 [retry06o]: 06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
+**2026-12-30 · Helper batches.** The [helper][batch06o] moves an
+unchanged physical Arrow batch and releases its source references
+after other projections. [F2 checks][grant06o] reject a changed data
+sequence with unchanged tile boundaries. Matching evidence bytes alone
+cannot make a dropped field available for pruning or projection.
+In both Linux Rust profiles a cancelled local open returns its stream
+slot while preserving a separate output reservation. These checks
+add no 06l facts or 08d qualification. Preferences, visibility,
+costing, join decisions and host scheduling are unchanged.
+
+[batch06o]: 06m-scan-helpers.md#transfer-the-projected-batch
+
+**2026-12-30 · Block cache setting.** PostgreSQL derives the existing
+Boolean scan report from a positive [block limit][cache06o]. Both
+managed and foreign adapters use the same policy. Keep capacity in
+the host settings receipt. A zero limit supplies no new scan fact,
+cost adjustment or 08d evidence. The 06l input and preferences wire
+stay unchanged.
+
+[cache06o]: 02j-settings-guide.md#block-cache-upgrade
+
+**2026-12-30 · Range and tracked capacity.** Use the [new kB names](02j-settings-guide.md#range-and-memory-upgrade)
+in PostgreSQL settings receipts. Preserve earlier receipt keys when
+reading historical evidence. The execution reserve and the total bound
+tracked retention together. The [coverage threshold](02j-settings-guide.md#relative-settings-and-absolute-limits)
+still operates on compressed ranges. Host admission, join decisions,
+visibility, costing, scheduling, 06l inputs and 08d gates stay unchanged.
+
 ## Exit from the scan experiment
 
 **2026-12-27 · Closed for files 18 and 28 on the pilot pins.** Require

@@ -221,8 +221,9 @@ class PlanShapeTests(unittest.TestCase):
 class ArmSpecTests(unittest.TestCase):
     def test_capture_complete_reader_controls_once(self):
         self.assertEqual(len(SETTINGS), len(set(SETTINGS)))
-        for key in ("memory_budget", "memory_total", "memory_execution_reserve",
-                    "cache_max_bytes", "reuse_max_bytes", "scan_helpers", "scan_helper_server_limit",
+        for key in ("memory_budget", "memory_total_kb", "memory_execution_reserve",
+                    "range_cache_memory_kb", "range_cache_disk_kb", "instance_cache_memory_kb",
+                    "cache_max_bytes_kb", "reuse_max_bytes", "scan_helpers", "scan_helper_server_limit",
                     "file_open_concurrency", "file_open_server_limit", "transport_pool",
                     "read_window_growth", "read_coalescing", "decode_batch_rows", "parallel_small_ranges",
                     "range_prefetch_concurrency", "parquet_range_gap_bytes", "parquet_whole_group_threshold_bps",
@@ -236,7 +237,7 @@ class ArmSpecTests(unittest.TestCase):
         driver = mock.Mock()
         conn = driver.connect.return_value
         cur = conn.cursor.return_value
-        cache = "lakehouse.instance_cache_memory"
+        cache = "lakehouse.instance_cache_memory_kb"
         workers = "max_worker_processes"
         gather = "max_parallel_workers_per_gather"
         spec = (f"cache|expect.{cache}=4194304|expect.{workers}=20"
@@ -260,6 +261,19 @@ class ArmSpecTests(unittest.TestCase):
                 self.assertIsNone(arm.conn)
                 self.assertEqual(arm.identity(), old)
 
+    def test_rejects_placeholder_cache_controls_on_the_wrong_server(self):
+        for name in ("lakehouse.cache_enabled", "lakehouse.cache_max_bytes", "lakehouse.cache_max_bytes_kb",
+                     "lakehouse.range_cache_memory_kb", "lakehouse.range_cache_disk_kb",
+                     "lakehouse.instance_cache_memory_kb", "lakehouse.memory_total_kb",
+                     "lakehouse.cross_execution_cache", "lakehouse.disk_cache_max_bytes",
+                     "lakehouse.instance_cache_memory", "lakehouse.memory_total"):
+            driver = mock.Mock()
+            cur = driver.connect.return_value.cursor.return_value
+            cur.fetchall.return_value = []
+            cur.fetchone.side_effect = [(100,), (False,)]
+            with mock.patch.dict("sys.modules", psycopg2=driver), self.assertRaisesRegex(ValueError, name):
+                Arm(f"cache|{name}=0").open("fixture")
+
     def test_reject_ambiguous_or_unrecorded_expectations(self):
         for spec in ("bad|expect.unknown=4", "bad|expect.work_mem=", "bad|expect.work_mem=4@",
                      "bad|expect.work_mem=4|expect.work_mem=8", "bad|expect.statement_timeout=10",
@@ -279,8 +293,8 @@ class ArmSpecTests(unittest.TestCase):
         policy["lakehouse.plan_rows_scale"] = ["1.5", "session"]
         policy["lakehouse.plan_rows_max"] = ["10000", "database"]
         policy["lakehouse.grouped_membership"] = ["auto", "default"]
-        policy["lakehouse.instance_cache_memory"] = ["524288", "default"]
-        policy["lakehouse.disk_cache_max_bytes"] = ["4194304", "default"]
+        policy["lakehouse.instance_cache_memory_kb"] = ["524288", "default"]
+        policy["lakehouse.range_cache_disk_kb"] = ["4194304", "default"]
         policy["lakehouse.instance_cache_dirs"] = ["/private/dir:32GiB", "configuration file"]
         driver = mock.Mock()
         cur = driver.connect.return_value.cursor.return_value

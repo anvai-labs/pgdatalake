@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 import duckdb
 import psycopg2
 
+from pinned_receipt import range_memory_setting
+
 FIXTURES = Path(__file__).resolve().parents[2] / "src/test/lakehouse/fixtures"
 sys.path.insert(0, str(FIXTURES))
 fixture = import_module("grouped-membership-check")
@@ -32,12 +34,18 @@ DATA = """
         (ntile(7) OVER (ORDER BY i) - 1)::bigint AS clustered_source_id FROM range(8192) t(i)
     ORDER BY i <> 512, i
 """
-SETTINGS = """
+
+
+def membership_settings(sql):
+    # Matrix cursors and fresh psql sessions must use the same 16 MiB pin.
+    memory = range_memory_setting(sql)
+    return f"""
+    SET {memory}='16MB';
     SET search_path=remote; SET lakehouse.stats_source=dynamic;
     SET max_parallel_workers_per_gather=0; SET jit=off; SET work_mem='4MB';
     SET hash_mem_multiplier=2; SET lakehouse.instance_cache=off; SET lakehouse.skip_file_head=on;
-    SET lakehouse.cross_execution_cache='16MB'; SET statement_timeout='60s'
-"""
+    SET statement_timeout='60s'
+    """
 
 
 def counters(monitor):
@@ -153,8 +161,9 @@ def run(bindir, module, output):
             return stack.enter_context(conn.cursor())
         monitor = cursor()
         readers = [cursor(), cursor()]
+        setup = membership_settings(sql)
         for cur in readers:
-            cur.execute(SETTINGS)
+            cur.execute(setup)
         readers[0].execute("SELECT count(*) FROM signals WHERE serial_id=512")
         assert readers[0].fetchone() == (1,)
         oracle.execute("BEGIN")

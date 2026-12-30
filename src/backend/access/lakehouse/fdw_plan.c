@@ -287,8 +287,6 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 #define PLAN_ROWS_METADATA 1
 
 static int	lakehouse_plan_rows_mode = PLAN_ROWS_DEFAULT;
-bool		lakehouse_cache_enabled = true;
-static int	cache_max_kb = 256 * 1024;
 static bool lakehouse_transport_pool = false;
 bool		lakehouse_read_coalescing = PG_DATALAKE_COALESCING_DEFAULT;
 bool		lakehouse_skip_file_head = true;
@@ -316,27 +314,15 @@ bool		lakehouse_read_profile_enabled = false;
 static int	lakehouse_parquet_metadata_cache;
 bool		lakehouse_rowgroup_pruning = true;
 
-static void
-assign_cache_capacity(int kb, void *extra)
-{
-	pg_datalake_core_cache_init((int64) kb * 1024);
-}
-
 void
 lakehouse_read_policy_capture(LakehouseReadPolicy *policy)
 {
 	policy->window_mode = lakehouse_read_window_growth;
 	policy->parallel_ranges = lakehouse_parallel_small_ranges;
-	policy->cache_enabled = lakehouse_cache_enabled;
+	policy->cache_enabled = lakehouse_cache_enabled();
 	policy->join_pruning = lakehouse_join_key_pruning;
 	policy->rowgroup_pruning = lakehouse_rowgroup_pruning;
 	policy->read_coalescing = lakehouse_read_coalescing;
-}
-
-static void
-assign_cache_enabled(bool enabled, void *extra)
-{
-	pg_datalake_core_cache_set_enabled(enabled);
 }
 
 static void
@@ -557,23 +543,6 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 	lakehouse_instance_cache_guc_init();
-	DefineCustomIntVariable("lakehouse.cache_max_bytes",
-							"Byte cap of the per-backend immutable-object read cache (spec 15 §6.2).",
-							NULL,
-							&cache_max_kb,
-							256 * 1024, 32 * 1024,
-							4 * 1024 * 1024,
-							PGC_USERSET,
-							GUC_UNIT_KB,
-							NULL, assign_cache_capacity, NULL);
-
-	DefineCustomBoolVariable("lakehouse.cache_enabled",
-							 "Serve immutable-path reads through the per-backend block cache (off bypasses entries and counters).",
-							 NULL,
-							 &lakehouse_cache_enabled,
-							 true,
-							 PGC_USERSET, 0,
-							 NULL, assign_cache_enabled, NULL);
 	DefineCustomBoolVariable("lakehouse.transport_pool",
 							 "Reuse direct S3 connections for scoped object reads.",
 							 NULL,
@@ -718,7 +687,7 @@ lakehouse_fdw_plan_guc_init(void)
 							 PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 	DefineCustomRealVariable("lakehouse.plan_rows_max",
-							 "Sanity clamp on metadata-derived row estimates.",
+							 "Reject raw snapshot row counts above this limit before scaling.",
 							 NULL,
 							 &lakehouse_plan_rows_max,
 							 1e12, 1, 1e15,

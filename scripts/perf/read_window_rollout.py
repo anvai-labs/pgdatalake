@@ -22,7 +22,7 @@ import psycopg2
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError
 from budgeted_window_replay import READ_OPERATIONS, ScanOrigins
-from pinned_receipt import result_digest
+from pinned_receipt import result_digest, set_block_cache
 from psycopg import sql
 from signed_scan_fixture import ROOT, admission, catalog, col_type, disable_group_ranges, set_guc
 
@@ -36,7 +36,6 @@ SESSION_SETTINGS = {
     "max_parallel_workers_per_gather": 0,
     "lakehouse.telemetry": "on",
     "lakehouse.telemetry_storage_attempts": "on",
-    "lakehouse.cache_enabled": "off",
     "lakehouse.read_coalescing": "off",
     "lakehouse.file_open_concurrency": 1,
     "lakehouse.parallel_small_ranges": "off",
@@ -383,7 +382,7 @@ def collect(cur, statement, timeout, pid):
     return result
 
 
-def measure(args, connect, admin, client, tables, mode, statement, explain=False):
+def measure(args, connect, admin, client, tables, mode, statement, *, report, explain=False):
     origins = RolloutOrigins(client, args.catalog_url, tables)
     with admission.recorder(
         origins.catalog, record_all_methods=True
@@ -403,10 +402,14 @@ def measure(args, connect, admin, client, tables, mode, statement, explain=False
         with connect() as db, db.cursor() as cur:
             cur.execute("SET search_path = pg_catalog, bench")
             group_range_settings = disable_group_ranges(cur)
-            for key, value in (
-                SESSION_SETTINGS | {"lakehouse.read_window_growth": mode}
-            ).items():
+            for key, value in SESSION_SETTINGS.items():
                 set_guc(cur, key, value)
+            # The receipt describes all arms. A legacy server disables the
+            # cache with a switch and never receives a capacity of zero.
+            settings = SESSION_SETTINGS | set_block_cache(cur, 0)
+            if report.setdefault("session_settings", settings) != settings:
+                raise ValueError("session settings changed between rollout arms")
+            set_guc(cur, "lakehouse.read_window_growth", mode)
             if explain:
                 set_guc(cur, "statement_timeout", f"{args.timeout}s")
                 try:
@@ -555,7 +558,7 @@ def run(args, client, report, module):
                 record = {"sql_sha256": digest, "reference": reference, "runs": []}
                 report["queries"][str(number)] = record
                 record["explain"] = measure(
-                    args, connect, admin, client, tables, "off", statement, explain=True
+                    args, connect, admin, client, tables, "off", statement, report=report, explain=True
                 )
                 if not record["explain"]["recorder_drained"]:
                     checkpoint(args.out, report)
@@ -572,7 +575,7 @@ def run(args, client, report, module):
                         offset = pair % len(args.modes)
                         for mode in args.modes[offset:] + args.modes[:offset]:
                             result = measure(
-                                args, connect, admin, client, tables, mode, statement
+                                args, connect, admin, client, tables, mode, statement, report=report
                             )
                             result["native_comparison"] = compare_native(
                                 result, reference, planned_routes
@@ -649,7 +652,6 @@ def main():
         "repetitions": args.repetitions,
         "timeout_seconds": args.timeout,
         "rank_source_sha256": sha256(RANKING.read_bytes()),
-        "session_settings": SESSION_SETTINGS,
         "ranked_queries": ranked,
         "selected_queries": selected,
         "selected_modes": args.modes,

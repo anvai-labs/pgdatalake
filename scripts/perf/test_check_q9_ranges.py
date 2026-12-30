@@ -76,9 +76,9 @@ class CheckQ9RangesTest(unittest.TestCase):
         self.assertTrue(all(s["range_gets"] == 9 for s in samples))
         preflight.assert_called_once_with(cur, "q9_fixture", oracle["tables"], 10)
         settings = [c.args[1] for c in cur.execute.call_args_list if len(c.args) == 2
-                    and "set_config('lakehouse.cache_enabled'" in c.args[0]]
+                    and "set_config('lakehouse.cache_max_bytes_kb'" in c.args[0]]
         self.assertEqual(settings, [(cache, *ARMS[arm])
-                                    for cache in ("off", "on") for arm in ARMS])
+                                    for cache in ("0", "262144") for arm in ARMS])
         protocol = ("SELECT lakehouse.origin_stats_reset()", QUERY.read_text(),
                     "SELECT range_gets, range_bytes FROM lakehouse.origin_stats()")
         observed = tuple(c.args[0] for c in cur.execute.call_args_list if c.args[0] in protocol)

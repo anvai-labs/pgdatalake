@@ -117,7 +117,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
         turn = ("SET ROLE batch; SELECT json_agg(score ORDER BY score) FROM age_events; "
                 "RESET ROLE; SHOW lakehouse.validation_age_stats; ")
         lines = sql("SET max_parallel_workers_per_gather=0; SET lakehouse.instance_cache=off; "
-                    "SET lakehouse.skip_file_head=on; SET lakehouse.cross_execution_cache=256000; "
+                    "SET lakehouse.skip_file_head=on; SET lakehouse.range_cache_memory_kb=256000; "
                     "SET lakehouse.file_open_concurrency=1; SET lakehouse.stats_source=dynamic; "
                     "SET lakehouse.validation_age_shadow=on; " + turn * 3 +
                     "SET lakehouse.validation_age_shadow=on; SHOW lakehouse.validation_age_stats; "
@@ -141,7 +141,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
                 SET max_parallel_workers_per_gather=0;
                 SET lakehouse.instance_cache=off;
                 SET lakehouse.skip_file_head=on;
-                SET lakehouse.cross_execution_cache=256000;
+                SET lakehouse.range_cache_memory_kb=256000;
                 SET lakehouse.file_open_concurrency=1;
                 SET lakehouse.stats_source=dynamic;
                 SET lakehouse.read_profile={profile};
@@ -176,7 +176,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
         setup = """
             SET lakehouse.parquet_metadata_cache=full;
             SET lakehouse.skip_file_head=on;
-            SET lakehouse.cross_execution_cache=256000;
+            SET lakehouse.range_cache_memory_kb=256000;
             SET lakehouse.file_open_concurrency=1;
             SET lakehouse.stats_source=dynamic;
             SET max_parallel_workers_per_gather=0;

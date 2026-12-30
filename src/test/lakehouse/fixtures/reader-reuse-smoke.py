@@ -72,7 +72,7 @@ VALIDATE = {"metadata_whole": "metadata_validate", "manifest_list": "manifest_li
 # catalog for its table. So are checks of stored metadata that stand for later
 # ones (spec 23 §6, lakehouse.metadata_validation_ttl_sec).
 SETTINGS = {
-    "lakehouse.cache_enabled": "on",
+    "lakehouse.cache_max_bytes_kb": "262144",
     "lakehouse.catalog_config_ttl_sec": "0",
     "lakehouse.catalog_table_ttl_sec": "0",
     "lakehouse.metadata_validation_ttl_sec": "0",
@@ -1266,7 +1266,7 @@ def probe_byte_cap(backend, origin, objects, relation, tag, store):
 
 
 def probe_cache_off(backend, origin, objects, relation, store):
-    """The store does not depend on `lakehouse.cache_enabled` (spec 23 §6).
+    """The store is independent of the block cache budget (spec 23 §6).
     With the statement scope on, a statement's three scans of one table
     share one observation and one handle. With the cache on the first scan's
     validated reads are kept under that handle, and the scans after it plan
@@ -1279,7 +1279,8 @@ def probe_cache_off(backend, origin, objects, relation, store):
                  "JOIN {t} c ON b.id = c.id").format(t=relation)
 
     def run(cache, probes):
-        backend.must(f"SET lakehouse.cache_enabled = '{cache}';")
+        kb = SETTINGS["lakehouse.cache_max_bytes_kb"] if cache == "on" else "0"
+        backend.must(f"SET lakehouse.cache_max_bytes_kb = {kb};")
         sample = measure_in(backend, origin, objects, store, statement, VALIDATES)
         assert sample["output"] == "200", sample["output"]
         check_ledgers(sample)
@@ -1644,6 +1645,8 @@ def main():
             try:
                 check_read_window_default(backend)
                 create_objects(backend, endpoint, tag, settings)
+                kb = backend.must("SELECT setting FROM pg_settings WHERE name = 'lakehouse.cache_max_bytes_kb'")
+                assert kb == settings["lakehouse.cache_max_bytes_kb"], kb
                 # The default arm sets none of the three reuse settings, and
                 # nothing else may have: its premise is checked before
                 # anything runs.

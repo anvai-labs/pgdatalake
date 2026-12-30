@@ -126,7 +126,7 @@ def main(shared=None):
             # catalog request in each statement: no table answers kept
             # (spec 23 §4).
             profiled = sql(name, """
-                SET lakehouse.cache_enabled = off;
+                SET lakehouse.cache_max_bytes_kb = 0;
                 SET lakehouse.skip_file_head = off;
                 SET lakehouse.catalog_table_ttl_sec = 0;
                 SELECT lakehouse.read_profile(true);

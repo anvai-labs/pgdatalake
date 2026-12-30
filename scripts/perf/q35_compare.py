@@ -25,7 +25,7 @@ def check_report(report, expected):
     require(digest(report.get("source_sha"), 40) and digest(report.get("package_sha256"))
             and all(isinstance(report.get(k), str) and report[k] for k in ("lakehouse", "postgres")),
             "missing build identity")
-    q.check_settings(report["settings"])
+    q.check_settings(report["settings"], archived=True)
     q.check_digests(report["wide_digests"])
     layouts = report["layouts"]
     q.check_pins([layouts[n]["pins"] for n in q.NAMES], writer.reference()["tables"])

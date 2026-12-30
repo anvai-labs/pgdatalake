@@ -38,8 +38,21 @@ TPCDS_PAIRED_WORKLOADS = {
     "q35-pullup": "shipped_tpcds_q35_pullup",
     "q35-reuse-defaults": "shipped_tpcds_q35_reuse_defaults",
 }
+# The enabled arm of paired cache probes uses the shipped capacity.
+DEFAULT_CACHE_KB = 256 * 1024
+BLOCK_CACHE = "lakehouse.cache_max_bytes_kb"
+LEGACY_CACHE_SETTINGS = ("lakehouse.cache_enabled", "lakehouse.cache_max_bytes")
+RANGE_MEMORY = "lakehouse.range_cache_memory_kb"
+RANGE_DISK = "lakehouse.range_cache_disk_kb"
+# Both generations expose raw pg_settings values in kB.
+LEGACY_KB_NAMES = {
+    RANGE_MEMORY: "lakehouse.cross_execution_cache",
+    RANGE_DISK: "lakehouse.disk_cache_max_bytes",
+    "lakehouse.instance_cache_memory_kb": "lakehouse.instance_cache_memory",
+    "lakehouse.memory_total_kb": "lakehouse.memory_total",
+}
 # The settings beside the planner's that shape a q35 pair's requests.
-Q35_SETTINGS = ["lakehouse.cache_enabled", "lakehouse.cache_max_bytes",
+Q35_SETTINGS = [BLOCK_CACHE,
                 "lakehouse.read_window_growth", "lakehouse.read_coalescing",
                 "lakehouse.parallel_small_ranges", "lakehouse.transport_pool",
                 "lakehouse.file_open_concurrency", "lakehouse.file_open_server_limit",
@@ -114,6 +127,53 @@ CACHE_STATS = "SELECT hits, misses, fetched_bytes FROM lakehouse.cache_stats()"
 WARMUP_TAKEN = "one warmup requested per arm or query, recorded separately if run, excluded from summaries"
 SERVER_OPTIONS = {"endpoint", "warehouse", "catalog_prefix", "expected_table_uuid",
                   "storage_root", "s3_endpoint", "s3_region"}
+
+
+def set_block_cache(cur, capacity_kb):
+    """Target registered settings even when a probe compares older builds."""
+    cur.execute("SELECT lakehouse.version()")
+    cur.execute("SELECT name FROM pg_catalog.pg_settings WHERE name = ANY(%s)",
+                ([BLOCK_CACHE, *LEGACY_CACHE_SETTINGS],))
+    names = {name for (name,) in cur.fetchall()}
+    if BLOCK_CACHE in names:
+        settings = [(BLOCK_CACHE, str(capacity_kb))]
+    elif names == set(LEGACY_CACHE_SETTINGS):
+        switch, cap = LEGACY_CACHE_SETTINGS
+        settings = [(cap, str(capacity_kb)), (switch, "on")] if capacity_kb else [(switch, "off")]
+    else:
+        raise ValueError("installed package lacks registered block cache controls")
+    for setting in settings:
+        cur.execute("SELECT set_config(%s, %s, false)", setting)
+    return dict(settings)
+
+
+def range_memory_setting(sql):
+    """Resolve the registered kB limit once for a preloaded psql fixture."""
+    old = LEGACY_KB_NAMES[RANGE_MEMORY]
+    registered = sql(f"SELECT name, unit FROM pg_catalog.pg_settings "
+                     f"WHERE name IN ('{RANGE_MEMORY}', '{old}')")
+    for name in (RANGE_MEMORY, old):
+        if registered == f"{name}|kB":
+            return name
+    raise ValueError("missing or ambiguous range cache memory limit")
+
+
+def set_range_cache(cur, memory_kb, disk_kb=None):
+    """Pin only registered private range limits on either generation."""
+    limits = {RANGE_MEMORY: memory_kb}
+    if disk_kb is not None:
+        limits[RANGE_DISK] = disk_kb
+    legacy = {LEGACY_KB_NAMES[k]: v for k, v in limits.items()}
+    cur.execute("SELECT lakehouse.version()")
+    cur.execute("SELECT name, unit FROM pg_catalog.pg_settings WHERE name = ANY(%s)",
+                ([*limits, *legacy],))
+    units = dict(cur.fetchall())
+    if units.keys() == legacy.keys():
+        limits = legacy
+    if units != dict.fromkeys(limits, "kB"):
+        raise ValueError("missing or ambiguous range cache limits")
+    for key, value in limits.items():
+        cur.execute("SELECT set_config(%s, %s, false)", (key, str(value)))
 
 
 def cache_snapshot(cur):
@@ -734,7 +794,7 @@ def write_receipt(connect, args, query_names, database_error, output):
             capture_cache = cache_state == "exposed"
             if paired_pullup or paired_reuse:
                 receipt["foreign_table_statistics"] = collect_pullup_statistics(cur, args.fixture_schema)
-                settings = list(Q35_SETTINGS) + (["lakehouse.agg_pullup"] if paired_reuse else [])
+                settings = [*Q35_SETTINGS, *LEGACY_CACHE_SETTINGS] + (["lakehouse.agg_pullup"] if paired_reuse else [])
                 cur.execute("SELECT name, current_setting(name) FROM pg_settings "
                             "WHERE name = ANY(%s) OR starts_with(name, 'enable_') "
                             "OR starts_with(name, 'geqo')", (settings,))

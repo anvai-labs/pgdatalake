@@ -24,6 +24,7 @@ from unittest.mock import patch
 import psycopg
 import psutil
 import pyarrow.parquet as pq
+from pinned_receipt import set_block_cache, set_range_cache
 
 from parquet_descriptor_summary import FULL_PAIR, LAYOUTS, MODES, order
 
@@ -151,15 +152,15 @@ def series(host, clients, mode, layout, rnd, events, query, expected, timed):
         for _ in range(clients):
             conn = stack.enter_context(psycopg.connect(host=host, port=5432, user="postgres",
                                                        dbname="postgres", autocommit=True, options=""))
+            with conn.cursor() as cur:
+                set_block_cache(cur, 32 * 1024)
+                set_range_cache(cur, 16 * 1024, 0)
             conn.execute("""
                 SET max_parallel_workers_per_gather=0;
                 SET lakehouse.instance_cache=off;
-                SET lakehouse.disk_cache_max_bytes=0;
-                SET lakehouse.cross_execution_cache='16MB';
                 SET lakehouse.skip_file_head=on;
                 SET lakehouse.file_open_concurrency=1;
                 SET lakehouse.stats_source=dynamic;
-                SET lakehouse.cache_max_bytes='32MB';
                 SET statement_timeout='30s';
             """)
             if mode != "baseline":

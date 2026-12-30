@@ -130,7 +130,7 @@ def exercise(db, directory):
 
         stock = sql(db, "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse'").endswith("-fdw")
         load = "LOAD 'anvai_lake_fdw'; " if stock else ""
-        serial = load + "SET max_parallel_workers_per_gather = 0; SET lakehouse.cache_enabled = off; "
+        serial = load + "SET max_parallel_workers_per_gather = 0; SET lakehouse.cache_max_bytes_kb = 0; "
 
         if int(sql(db, "SHOW server_version_num")) < 190000:
             # PostgreSQL 18 has no path generation strategies: the guard is

@@ -8,7 +8,7 @@ already exists is refused, and the run's own directory is removed only after
 its server has stopped.
 
     run.py --pg <tmp_install/usr/local/pgsql> --label warm --output r.json \\
-           [--set lakehouse.instance_cache_memory=512kB] [--pss-seconds 3] \\
+           [--set lakehouse.instance_cache_memory_kb=512kB] [--pss-seconds 3] \\
            -- python3 ../instance_cache_probe.py --managed
 
 The cluster lives under ~/scratch/lh-memory-<label>/ on port 5595
@@ -65,6 +65,15 @@ def run_dir(label):
     if home.exists():
         raise SystemExit(f"refusing to reuse existing {home}; choose another label")
     return home
+
+
+def check_settings(sql, options):
+    """Do not start a workload with a custom placeholder in place of a limit."""
+    requested = {opt.partition("=")[0].lower() for opt in options if opt.lower().startswith("lakehouse.")}
+    if requested:
+        result = sql("SELECT name FROM pg_catalog.pg_settings WHERE name LIKE 'lakehouse.%'")
+        if result.returncode or not requested.issubset(result.stdout.splitlines()):
+            raise RuntimeError("unregistered lakehouse startup setting")
 
 
 def main():
@@ -165,6 +174,7 @@ def main():
         else:
             raise RuntimeError("the postmaster did not accept connections in time")
         receipt["postmaster"] = postmaster
+        check_settings(sql, args.set)
         # A synchronous baseline before the workload, so the CPU delta and
         # the summary cover its whole interval.
         receipt["cg_baseline"] = cg.sample()

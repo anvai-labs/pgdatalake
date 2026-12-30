@@ -90,16 +90,20 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
         sha256: digest(&files, 4, 40),
         tasks: files.len() as u64,
     };
-    let mut ends = vec![];
-    let mut next = 0;
-    while let Some(tile) = tile_from(&files, next, limits, |f| {
-        f.size.map(|n| u64::try_from(n).unwrap())
-    }) {
-        assert_eq!(tile.tasks.start, next);
-        assert!(tile.tasks.end > next);
-        next = tile.tasks.end;
-        ends.push(next as u64);
-    }
+    let tile_ends = |files: &[InventoryFile<'_>]| {
+        let mut ends = vec![];
+        let mut next = 0;
+        while let Some(tile) = tile_from(files, next, limits, |f| {
+            f.size.map(|n| u64::try_from(n).unwrap())
+        }) {
+            assert_eq!(tile.tasks.start, next);
+            assert!(tile.tasks.end > next);
+            next = tile.tasks.end;
+            ends.push(next as u64);
+        }
+        ends
+    };
+    let ends = tile_ends(&files);
     assert_eq!(ends, case.ends);
     assert_eq!((files.len(), ends.len()), (14, 11));
     assert_eq!((claims.start, claims.end), (0, trusted.tasks));
@@ -107,12 +111,16 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
     whole.check_inventory(&trusted, &mut boundaries).unwrap();
     assert_eq!(boundaries.len(), 0);
 
-    // Change only the path, delete offset or delete length. Step 5 must
-    // reject the inventory before step 6 consumes any tile boundaries.
+    // Vary one data path, data sequence, delete offset or delete length.
+    // Step 5 must reject before step 6 consumes any tile boundaries.
     let mut replaced = files.clone();
     replaced[0].path = "s3://w/t/other.parquet";
+    let mut resequenced = files.clone();
+    resequenced[0].sequence_number = 2;
+    assert_eq!(tile_ends(&resequenced), ends);
     for sha256 in [
         digest(&replaced, 4, 40),
+        digest(&resequenced, 4, 40),
         digest(&files, 5, 40),
         digest(&files, 4, 41),
     ] {

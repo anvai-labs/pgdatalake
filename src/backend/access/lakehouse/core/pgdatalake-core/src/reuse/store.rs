@@ -48,7 +48,7 @@ thread_local! {
 }
 
 /// Set what a statement may reuse across statements. Read at each read of a
-/// metadata object, as `lakehouse.cache_enabled` is.
+/// metadata object, as the block cache gate is.
 #[cfg(feature = "host-integration")]
 pub(crate) fn set_mode(mode: ReuseMetadata) {
     MODE.with(|cell| cell.set(mode));

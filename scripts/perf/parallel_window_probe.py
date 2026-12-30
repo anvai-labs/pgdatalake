@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import psycopg2
+from pinned_receipt import DEFAULT_CACHE_KB, set_block_cache
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src/test/lakehouse/fixtures'))
 fixture = import_module("fdw-parallel-check")
@@ -27,10 +28,10 @@ def check_capacity(cur, traffic, size):
     cur.execute("SET max_parallel_workers_per_gather = 0")
     cur.execute("SET lakehouse.read_window_growth = 'bulk'")
     small, large = 32 * 1024**2, 256 * 1024**2
-    for action, limit in [("BEGIN", large), ("SET LOCAL lakehouse.cache_max_bytes='32MB'", small),
+    for action, limit in [("BEGIN", large), ("SET LOCAL lakehouse.cache_max_bytes_kb='32MB'", small),
                           ("ROLLBACK", large)]:
         cur.execute(action)
-        cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cache_max_bytes'))")
+        cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cache_max_bytes_kb'))")
         assert cur.fetchone() == (limit,)
         traffic.clear()
         cur.execute("SELECT sum(score) FROM events UNION ALL SELECT sum(score) FROM events")
@@ -80,23 +81,24 @@ def check_validated(cur, traffic, size, files, denied):
     # Each stored metadata object is checked in every step (spec 23 §6).
     cur.execute("SET lakehouse.metadata_validation_ttl_sec=0")
     cur.execute("SET max_parallel_workers_per_gather = 0")
-    cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.cross_execution_cache')), "
-                "pg_size_bytes(current_setting('lakehouse.disk_cache_max_bytes')), "
+    cur.execute("SELECT pg_size_bytes(current_setting('lakehouse.range_cache_memory_kb')), "
+                "pg_size_bytes(current_setting('lakehouse.range_cache_disk_kb')), "
                 "current_setting('lakehouse.reuse_metadata')")
     assert cur.fetchone() == (64 * 1024**2, 4 * 1024**3, "auto")
     query = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
     for step in ("cold", "warm", "bypass", "denied", "purge", "refill", "spill", "disk", "disk_off"):
         if step in ("purge", "spill"):
-            cur.execute("SET lakehouse.cross_execution_cache=0")
+            cur.execute("SET lakehouse.range_cache_memory_kb=0")
         if step == "refill":
-            cur.execute("RESET lakehouse.cross_execution_cache")
+            cur.execute("RESET lakehouse.range_cache_memory_kb")
         if step == "spill":
-            cur.execute("SET lakehouse.cross_execution_cache='512kB'")
+            cur.execute("SET lakehouse.range_cache_memory_kb='512kB'")
         if step == "disk_off":
-            cur.execute("SET lakehouse.disk_cache_max_bytes=0")
-        if step in ("bypass", "denied"):
-            cur.execute("SET lakehouse.cache_enabled = %s", ("off" if step == "bypass" else "on",))
+            cur.execute("SET lakehouse.range_cache_disk_kb=0")
+        if step == "bypass":
+            set_block_cache(cur, 0)
         if step == "denied":
+            set_block_cache(cur, DEFAULT_CACHE_KB)
             denied.add(denied_path)
             try:
                 cur.execute(query)
@@ -142,10 +144,10 @@ def check_validated(cur, traffic, size, files, denied):
             assert probes == 0 and fetched == baseline
 
     # A changed projection can overlap an earlier spilled footer.
-    cur.execute("RESET lakehouse.disk_cache_max_bytes")
+    cur.execute("RESET lakehouse.range_cache_disk_kb")
     cur.execute("SET lakehouse.read_window_growth='bulk'")
-    cur.execute("SET lakehouse.cross_execution_cache=0")
-    cur.execute("SET lakehouse.cross_execution_cache='512kB'")
+    cur.execute("SET lakehouse.range_cache_memory_kb=0")
+    cur.execute("SET lakehouse.range_cache_memory_kb='512kB'")
     for step in ("label", "project", "project_repeat"):
         traffic.clear()
         label = step == "label"
@@ -158,7 +160,7 @@ def check_validated(cur, traffic, size, files, denied):
             assert len(data) == data.count(1) == files
 
     # A single projected column overlaps the already cached footer.
-    cur.execute("SET lakehouse.cross_execution_cache=0")
+    cur.execute("SET lakehouse.range_cache_memory_kb=0")
     check_projection(cur, traffic, size, files, split_bucket=False)
 
 
@@ -166,7 +168,7 @@ def check_projection(cur, traffic, size, files, split_bucket):
     """Only data files sharing the actual statement handle can reuse ranges."""
     cur.execute("SET max_parallel_workers_per_gather = 0")
     cur.execute("SET lakehouse.read_window_growth = 'bulk'")
-    cur.execute("SET lakehouse.cross_execution_cache='16MB'")
+    cur.execute("SET lakehouse.range_cache_memory_kb='16MB'")
     control = "split" if split_bucket else "one_column"
     for attempt in ("cold", "repeat"):
         traffic.clear()
@@ -227,7 +229,7 @@ def probe(db, directory, capacity, validated, split_bucket=False, control=None, 
         if validated:
             return check_validated(cur, traffic, size, files, denied)
         # Isolate the per-handle LRU and window controls from automatic reuse.
-        cur.execute("SET lakehouse.cross_execution_cache=0")
+        cur.execute("SET lakehouse.range_cache_memory_kb=0")
         cur.execute("SET lakehouse.reuse_metadata=off")
         # every attempt asks the catalog for its config and its table (spec 23 §4)
         cur.execute("SET lakehouse.catalog_config_ttl_sec = 0")

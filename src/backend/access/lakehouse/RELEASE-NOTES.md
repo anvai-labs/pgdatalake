@@ -17,6 +17,23 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Migrate four memory and disk limits.** Use
+  `lakehouse.range_cache_memory_kb`, `lakehouse.range_cache_disk_kb`,
+  `lakehouse.instance_cache_memory_kb` and `lakehouse.memory_total_kb`.
+  [Replace the old names](../../../../specs/lakehouse/modules/02j-settings-guide.md#range-and-memory-upgrade)
+  and keep the same values and units. Defaults and setting contexts
+  stay the same. For these four names and the block cache pair below,
+  [review parameter grants](../../../../specs/lakehouse/modules/02j-settings-guide.md#parameter-grants-on-upgrade).
+  Explicit `SET` and `ALTER SYSTEM` grants stay on the old names.
+  With memory admission enabled, a zero total can stop reads.
+
+- **Set one block cache limit.** Replace `lakehouse.cache_enabled`
+  and `lakehouse.cache_max_bytes` with `lakehouse.cache_max_bytes_kb`
+  before upgrading. Use zero for bypass or copy the positive size.
+  Bare integers still count kB. The default stays 256 MiB. Zero
+  evicts backend blocks, so restoring the limit can leave a cold cache.
+  [Migrate server and session settings](../../../../specs/lakehouse/modules/02j-settings-guide.md#block-cache-upgrade).
+
 - **Use four reader TTLs in seconds** ([migration table](READER-AGES.md#upgrade-existing-server-defaults)).
   Replace the four age settings with `catalog_config_ttl_sec`,
   `catalog_table_ttl_sec`, `metadata_validation_ttl_sec` and

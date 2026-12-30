@@ -1110,8 +1110,12 @@ must carry the same object version via **If-Match**, so a query can
 never mix generations of one object. Replacement of a pinned immutable
 object is an ERROR, not a silent refresh.
 
-**Scope**: Parquet data files only. **Gate off** by default
-(`lakehouse.cross_execution_cache`).
+**Scope** covers Parquet data files only. For the current defaults and
+the `lakehouse.range_cache_memory_kb` control see
+[the SQL settings](02-sql-surface.md#server-managed-parquet-ranges--2026-12-13).
+*(Superseded 2026-12-13 by the automatic reader policy. The proposal started with
+`lakehouse.cross_execution_cache` off. The policy required actual
+body access for automatic reuse.)*
 
 ### 6.2.1 Conditional-GET reuse flow (sequence)
 
@@ -1212,8 +1216,8 @@ decoding, validation latency, uncovered ranges and evictions all affect the
 remaining time. Measure them before forecasting a speedup.
 
 **Scope and dependencies.** The candidate starts with unbound S3 Parquet
-reads using static user mappings. Keep the proposed
-`lakehouse.cross_execution_cache` setting off by default. Give the range
+reads using static user mappings. The original trial below starts
+with a zero private range limit. Give the range
 index its own hard byte cap including metadata and allocation overhead.
 Bound scans, encrypted objects and catalog-issued credentials each require
 a separate admission decision and provider receipt. Keep credentials out
@@ -1307,8 +1311,9 @@ a cold read pays no extra probe. A warm, partially covered file may pay
 one probe plus conditional fetches. Discard the candidate on failure.
 A transport error, including an unexpected full body, stops new admissions
 in this backend until the administrator resets the budget to zero. Pins
-on live handles survive that reset. Setting `lakehouse.cache_enabled` off
-bypasses reuse. Leave metadata validation unchanged.
+on live handles survive that reset. Setting `lakehouse.cache_max_bytes_kb`
+to zero evicts blocks and bypasses validated ranges and automatic metadata
+reuse. Explicit metadata validation remains available.
 
 Reproduce on a disposable preloaded fork with a private Unix socket using
 [`python scripts/perf/parallel_window_probe.py --validated`](../../scripts/perf/parallel_window_probe.py)
@@ -1876,7 +1881,7 @@ inodes, refuse memory filesystems and retain free-space headroom.
 Use an anonymous temporary file, integrity checks and a bounded directory
 of extents. Restart cold. No sharing of bytes, access decisions or files
 between workers. Disable disk independently with zero. Zeroing the data
-budget purges both data tiers. Bypass both with cache_enabled off.
+budget purges both data tiers. Bypass both with `lakehouse.cache_max_bytes_kb = 0`.
 
 Require coverage of selective projections, changed objects, denial,
 revocation, disjoint spans, cold-tier pressure, corruption, exhausted

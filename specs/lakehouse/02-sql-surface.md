@@ -332,7 +332,8 @@ caller), `served_bytes` (handed out of a shared buffer before any copy) and
 `released_bytes`, `rejected_bytes`, `pending_bytes` and `held_bytes`
 ([21a](modules/21a-instance-ranges.md#memory-budget--2026-12-15) defines
 each); and `private_spool`, whose `budget` is the backend's
-`disk_cache_max_bytes` read live and whose `charged` is what the spool holds.
+live `range_cache_disk_kb` limit converted to bytes and whose `charged`
+is what the spool holds.
 The [Parquet diagnostics](modules/21b-parquet-metadata.md#evidence-and-rollout)
 add `parquet_metadata` for profiled work and `parquet_retention` for
 descriptor memory. The latter reports `entries` and byte counts
@@ -627,22 +628,22 @@ Disk space is claimed only as data is evicted from RAM.
 |---|---|---|
 | rowgroup_pruning | on | Use sound static bounds, enable eligible runtime filters and admit [certified managed projection paths](modules/03-managed-visibility.md#column-projection-on-a-certified-cut) when planning |
 | join_key_pruning | on | Completed-build bounds for eligible inner and semi hash joins |
-| cache_enabled | on | Statement blocks and automatic cross-statement data and metadata |
-| cache_max_bytes | 256 MiB | Existing handle-scoped block LRU |
+| cache_max_bytes_kb | 256 MiB | Handle-scoped block LRU, 0 to 4194304 kB. Zero evicts blocks and bypasses validated data ranges and automatic metadata reuse. [Upgrade instructions](modules/02j-settings-guide.md#block-cache-upgrade) |
 | catalog_config_ttl_sec | 600 s | Maximum REST config age, 0 to 600 seconds. Zero bypasses retention. SET LOCAL and RESET clear retained answers when the value changes. [spec 23](23-reader-reuse.md#rest-configuration-lifetime-2026-12-20) |
 | catalog_concurrency | 8 | Table lookups one statement has in flight at once, 1 to 32. When a query level over two or more lakehouse tables is planned under `dynamic`, the lookups its statistics walks would make are sent together; each walk takes its table's answer, a refusal included. The requests are the walks' own. When the plan then runs, the checks of its tables' stored manifest lists are sent together too ([spec 23](23-reader-reuse.md#the-manifest-lists-of-one-statement--2026-12-25)). 1 sends them one after another. [spec 23](23-reader-reuse.md#concurrent-table-lookups--2026-12-22) |
 | catalog_table_ttl_sec | 300 s | How long a backend uses a table's catalog answer across statements, 0 to 600 s. Within it a statement asks the catalog nothing for that table. Any commit or table creation this instance sends to a catalog ends every kept answer at once; another engine's commit is unseen by a read for up to this long; every statement but a plain `SELECT` asks, and so do every read of a transaction after it wrote a managed table and `SELECT count(*)` alone on a managed table. Kept only while the statement shares (`reuse_scope`) and the catalog configuration is kept (`catalog_config_ttl_sec`), for the shorter age. A commit of unknown outcome holds every answer off for 600 s, or until the server restarts. Never kept: a catalog that vends storage credentials. 0 asks on every statement. Not on PostgreSQL 17 and 18, where nothing is kept ([module 06n](modules/06n-pg-compat.md)). [spec 23](23-reader-reuse.md#table-answers-across-statements--2026-12-22) |
-| cross_execution_cache | 64 MiB | Independently validated Parquet ranges, zero purges memory and spill |
+| range_cache_memory_kb | 64 MiB | Private validated Parquet ranges. Zero purges private memory and spill and bypasses shared ranges for this backend. |
 | range_validation_prefix | off | Administrator (SUSET) option to validate retained eligible S3 data objects larger than 2,048 bytes with a 2 KiB prefix. Objects up to 2,048 bytes keep one byte. Metadata has a separate policy |
-| disk_cache_max_bytes | 4 GiB | Maximum Linux backend-private spill, zero closes the file |
-| manifest_validation_concurrency | 1 | Per-open conditional manifest checks (1–8) for interruptible unbound S3 scans with statement sharing, cache enabled and auto_prefix. See [spec 23](23-reader-reuse.md#bounded-manifest-validation) |
+| range_cache_disk_kb | 4 GiB | Maximum Linux backend-private spill, zero closes the file |
+| manifest_validation_concurrency | 1 | Per-open conditional manifest checks (1–8) for interruptible unbound S3 scans with statement sharing, positive block capacity and auto_prefix. See [spec 23](23-reader-reuse.md#bounded-manifest-validation) |
 | reuse_metadata | auto | Check one byte, length and strong tag on eligible S3 reads. [auto_prefix](23-reader-reuse.md#metadata-proof) requests up to 2 KiB with If-Match. Also accepts validate and off |
 | reuse_max_bytes | 64 MiB | Metadata objects per backend |
 
 `SET LOCAL lakehouse.join_key_pruning = off` disables runtime filters.
 `SET LOCAL lakehouse.reuse_metadata = off` disables metadata validation.
-For cold data comparisons use zero for `cross_execution_cache`. Resetting
-a purged setting restores its budget and leaves the backend cold.
+For a control without validated ranges set `range_cache_memory_kb = 0`.
+Resetting the limit restores private capacity. The private cache starts
+cold, while eligible reads can still find warm ranges on the shared owner.
 [Authorization and eligibility](23-reader-reuse.md#automatic-policy-2026-12-13)
 and [local controls](modules/fixtures/automatic-reader-20261213.jsonl)
 describe which accesses can hit. The host must protect the OS temporary
@@ -708,6 +709,17 @@ All views are permission-filtered to tables the user can `SELECT`.
 
 ## Superseded
 
+**2026-12-30.** The private Parquet limits were
+`lakehouse.cross_execution_cache` and `lakehouse.disk_cache_max_bytes`.
+The first sounded like a switch and the second implied bare bytes.
+The shared limits `lakehouse.instance_cache_memory` and
+`lakehouse.memory_total` omitted the unit. All four already accepted
+bare kB. The [new names](modules/02j-settings-guide.md#range-and-memory-upgrade)
+make that unit explicit and distinguish private range storage from
+instance storage and tracked memory. Defaults, limits and setting
+contexts stay the same. [Explicit grants](modules/02j-settings-guide.md#parameter-grants-on-upgrade)
+remain attached to the old names.
+
 **2026-12-17.** `lakehouse.agg_pullup` was off by default in the stock PG19
 package. It is now on, as in the fork, because PostgreSQL has no
 decorrelated plan for a correlated aggregate on stock either
@@ -744,18 +756,21 @@ that collected the rows.
 for eligible Linux installations. A server with available worker capacity
 starts one cache owner on demand. Preload the module and restart to
 change the resident budget; the directories apply on reload. A module
-loaded later uses fixed defaults.
+loaded later has read-only instance and tracked memory limits.
+Each `_kb` setting accepts bare kilobytes or an explicit size such as
+`'64MB'`. See the [range and memory upgrade](modules/02j-settings-guide.md#range-and-memory-upgrade)
+before changing server or session settings.
 
 | Setting in lakehouse | Default | Meaning |
 |---|---|---|
 | instance_cache | on | Use the instance policy. Superusers can opt out to the private policy. |
-| instance_cache_memory | 512 MiB | Resident range ceiling for the instance, settable up to 1 TiB. Zero disables retention on the instance path. |
+| instance_cache_memory_kb | 512 MiB | Resident range ceiling for the instance, settable up to 1 TiB. Zero disables retention on the instance path. |
 | instance_cache_dirs | '' | Where the instance cache keeps its cold ranges. Empty selects `$TMPDIR/lakehouse-cache` with the automatic limit: a tenth of a mount under 4 GiB, otherwise the larger of 4 GiB and a tenth, never above 32 GiB. `none` disables the disk tier. Otherwise `dir[:limit]` entries separated by commas; a limit is a size or a percentage of the mount and an omitted one the whole volume. Applies on reload ([21a](modules/21a-instance-ranges.md#disk-tier-on-mounts--2026-12-15)). |
 | memory_budget | off | Enables the Linux tracked memory budget ([21a](modules/21a-instance-ranges.md#memory-budget--2026-12-15)): the owner keeps its ledger in shared memory. Preloaded, a restart to change; fixed at load otherwise. Never a session setting. |
-| memory_total | 0 | Hard cap in bytes for the tracked reader allocations, including funded cache entries, owner transfer buffers, and raw Parquet read buffers. A reload target the owner applies live, existing credit booked as debt; zero admits nothing. Never a session setting. |
-| memory_execution_reserve | 0.25 | Share of `memory_total` that retention may never take; execution may borrow unused retention capacity. Applied with the cap, on reload. |
-| cross_execution_cache | 64 MiB | Private policy memory. Zero purges private data and bypasses both policies for this backend. |
-| disk_cache_max_bytes | 4 GiB | Private spill ceiling. Zero selects private memory only for this backend, the instance policy included. |
+| memory_total_kb | 0 | Limit in kB for tracked cache entries, owner transfer buffers and raw Parquet read buffers. With admission enabled the owner applies changes on reload and counts outstanding credit above the limit as debt. Zero prevents new positive grants. |
+| memory_execution_reserve | 0.25 | Share of `memory_total_kb` reserved for execution. Execution may borrow unused retention capacity. Applied with the cap, on reload. |
+| range_cache_memory_kb | 64 MiB | Private policy memory. Zero purges private data and bypasses both policies for this backend. |
+| range_cache_disk_kb | 4 GiB | Private spill ceiling. Zero closes the spool and selects private memory only when the private memory limit is positive. |
 
 The ordinary handle cache and metadata limits remain per backend.
 A session bypass leaves other readers warm.

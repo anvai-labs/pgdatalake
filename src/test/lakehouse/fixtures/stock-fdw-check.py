@@ -69,7 +69,7 @@ def check_parquet_range_profile(db):
         SELECT array_agg(id ORDER BY id) FROM old_rows;
         SELECT sum(reads) = 0 AND sum(bytes) = 0 FROM pg_temp.parquet_ranges(true);
         SET lakehouse.read_profile = on;
-        SET lakehouse.cache_enabled = off;
+        SET lakehouse.cache_max_bytes_kb = 0;
         SELECT array_agg(id ORDER BY id) FROM old_rows;
         DO $check$
         DECLARE

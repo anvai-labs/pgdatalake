@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-30 UTC)* The 77 settings visible on a Linux fork that preloads the library
+*(2026-12-30 UTC)* The 76 settings visible on a Linux fork that preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -11,6 +11,22 @@ what it costs, is in the owning spec; the ones most often changed are in
 **[Choose settings by task and check interactions](02j-settings-guide.md).**
 See which controls override others, what zero means, and what to measure.
 
+**Block cache upgrade.** Before upgrading, replace `cache_enabled` and
+`cache_max_bytes` with `cache_max_bytes_kb`. An explicit new value takes
+precedence. At shared preload, an enabled or omitted switch carries
+over the valid old limit (32768 to 4194304 kB, default 262144).
+Off, invalid values and late-loaded legacy placeholders yield a zero
+fallback. The old names are retired. Restart after migrating configuration.
+[Migration instructions](02j-settings-guide.md#block-cache-upgrade)
+
+**Range and memory upgrade.** The [four renamed limits](02j-settings-guide.md#range-and-memory-upgrade)
+still take bare kB. Private range limits apply per backend. The
+instance limit applies at startup and the tracked total on reload
+when the library is preloaded on Linux. Explicit current values take
+precedence over any fallback. For both upgrades, [review grants on the
+old and new names](02j-settings-guide.md#parameter-grants-on-upgrade).
+Explicit parameter privileges stay with the name.
+
 For the four cache ages, the old millisecond setting and the 600-second
 analytics profile, see [reader ages](../../../src/backend/access/lakehouse/READER-AGES.md).
 
@@ -19,7 +35,7 @@ superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
 **In the stock package** (`anvai_lake_fdw`) on PostgreSQL 19,
-75 settings are visible. Only the fork provides `managed_rls` and `managed_rls_read_hints`. Four
+74 settings are visible. Only the fork provides `managed_rls` and `managed_rls_read_hints`. Four
 shared settings have different defaults. `cte_pivot`,
 `cte_predicate_pushdown` and `cte_stats_hook` are off there.
 `publish_database` is empty: no publisher starts until it names a database and
@@ -34,9 +50,9 @@ These are
 `scan_helpers`, `scan_stats_sample_rate`, `telemetry`, `telemetry_max_rows`,
 `telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
 
-**On PostgreSQL 18** the package has 54: `catalog_table_ttl_sec`, `nestloop_guard`,
+**On PostgreSQL 18** the package has 53 settings. `catalog_table_ttl_sec`, `nestloop_guard`,
 `join_count_capture`, `join_count_mode`, `join_count_session`
-and `reader_shadow` are absent. **On 17** it has 50.
+and `reader_shadow` are absent. **On 17** it has 49.
 `cte_pivot`, `cte_predicate_pushdown`,
 `group_estimates` and `grouped_membership` are not defined either.
 `metadata_validation_ttl_sec` and `parquet_validation_ttl_sec` exist on both, and no
@@ -46,33 +62,30 @@ check is skipped there
 **Without preloading**, in a session that ran `LOAD`, `publish_database` and
 `publisher_enabled` are not defined, and seven settings keep their default for
 good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
-`instance_cache_dirs`, `instance_cache_memory`, `memory_budget`,
-`memory_execution_reserve`, `memory_total` and `scan_helper_server_limit`.
+`instance_cache_dirs`, `instance_cache_memory_kb`, `memory_budget`,
+`memory_execution_reserve`, `memory_total_kb` and `scan_helper_server_limit`.
 
 | Setting | Default | Values | Who may set it | What it does |
 |---|---|---|---|---|
 | `agg_pullup` | on | on, off | user | Enable eligible correlated aggregate and count-existence rewrites. |
 | `analyze_budget_mb` | 64 | 1 to 1048576 | user | Target data size in MiB for sampling a lakehouse foreign table. |
-| `cache_enabled` | on | on, off | user | Serve immutable-path reads through the per-backend block cache (off bypasses entries and counters). |
-| `cache_max_bytes` | 256 MB | 32768 to 4194304 kB | user | Byte cap of the per-backend immutable-object read cache (spec 15 §6.2). |
+| `cache_max_bytes_kb` | 256 MB | 0 to 4194304 kB | user | Per-backend block cache limit. Zero evicts blocks and bypasses block reads, validated ranges and automatic metadata reuse. |
 | `catalog_concurrency` | 8 | 1 to 32 | user | Maximum table lookups one statement has in flight at once. |
 | `catalog_config_ttl_sec` | 600 s | 0 to 600 s | user | Maximum time to reuse a REST catalog configuration across statements. |
 | `catalog_table_ttl_sec` | 300 s | 0 to 600 s | user | Maximum time a backend uses a table's catalog answer across statements. |
 | `commit_retries` | 3 | 0 to 20 | user | commitTable attempts after the first for an Iceberg append commit when the catalog reports a requirement conflict. Not used for an append to a managed table with a published base. |
-| `cross_execution_cache` | 64 MB | 0 to 4194304 kB | superuser | Private memory budget for validated Parquet ranges. |
 | `cte_pivot` | on | on, off | user | Fold per-reference discriminator quals of a multiply-referenced CTE into conditional aggregation (spec 19 §5 entry 3). |
 | `cte_predicate_pushdown` | on | on, off | user | Push disjunctive single-column predicates shared across all references into a multiply-referenced CTE (spec 02). |
 | `cte_stats_hook` | on | on, off | user | Synthesize planner statistics for multiply-referenced CTE discriminator and group-key columns (planning input only — changes cost estimates, never rows). |
 | `decode_batch_rows` | 1024 | 1024 to 131072 | superuser | Target rows in a Parquet decode batch for new scans. |
 | `direct_stage_max_size` | 256 MB | 0 to 1048576 kB | user | Memory a direct append may stage in the transaction before streaming rows into the writer. |
-| `disk_cache_max_bytes` | 4096 MB | 0 to 4194304 kB | superuser | Maximum private Parquet spill per backend on Linux. |
 | `file_open_concurrency` | 1 | 1 to 32 | user | Request concurrent Parquet file opens on continued demand in a scoped Iceberg scan. |
 | `file_open_server_limit` | 4 | 1 to 1024 | postmaster | Maximum simultaneous Iceberg data-file opens across this PostgreSQL instance. |
 | `group_estimates` | off | on, off | user | Collect and use paired integer statistics for grouped distinct counts. |
 | `grouped_membership` | auto | off, auto, force | user | Group integer self-joins used only for positive key membership on pinned Iceberg tables. |
 | `instance_cache` | on | on, off | superuser | Share validated Parquet ranges across this PostgreSQL instance on Linux. |
 | `instance_cache_dirs` | (empty) | text | superuser | Disk directories for the instance's Parquet range cache. |
-| `instance_cache_memory` | 512 MB | 0 to 1073741824 kB | postmaster | Memory budget for the instance's Parquet range cache. |
+| `instance_cache_memory_kb` | 512 MB | 0 to 1073741824 kB | postmaster | Memory budget for the instance's Parquet range cache. |
 | `join_count_capture` | off | on, off | superuser | Collect join counts during complete serial foreign scans. |
 | `join_count_mode` | off | off, shadow, estimate | superuser | Observe or size eligible integer joins before grouping. |
 | `join_count_session` | off | on, off | superuser | Keep a committed join count pair for later transactions in this backend. |
@@ -82,8 +95,8 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `managed_v3_tombstone` | off | on, off | superuser | Permit one local tombstone at a certified managed v3 anchor. |
 | `manifest_validation_concurrency` | 1 | 1 to 8 | user | Maximum simultaneous retained manifest checks per interruptible auto_prefix scan. |
 | `memory_budget` | off | on, off | postmaster | Enable the tracked lakehouse memory budget. |
-| `memory_execution_reserve` | 0.25 | 0 to 0.9 | sighup | Share of lakehouse.memory_total that retention may never take. |
-| `memory_total` | 0 kB | 0 to 2147483647 kB | sighup | Hard cap for tracked lakehouse memory (0 admits no retention). |
+| `memory_execution_reserve` | 0.25 | 0 to 0.9 | sighup | Share of lakehouse.memory_total_kb that retention may never take. |
+| `memory_total_kb` | 0 kB | 0 to 2147483647 kB | sighup | Cap for tracked memory. With admission enabled zero refuses new positive grants. |
 | `metadata_validation_ttl_sec` | 300 s | 0 to 600 s | user | Maximum age of an eligible stored metadata check. |
 | `nestloop_guard` | on | on, off | user | Avoid unmaterialized Nested Loop rescans over remote lakehouse inner inputs when safer join strategies exist. |
 | `parallel_small_ranges` | off | on, off | user | Overlap bounded small Parquet ranges requested for one batch. |
@@ -102,6 +115,8 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `publish_max_lag` | 30 s | 0 to 2147483 s | superuser | Fallback scan interval of the staged-delta publisher. |
 | `publish_target_bytes` | 128 MB | -1 or 1024 to 4194304 kB | sighup | Unpublished payload size at which the publisher takes a table before its age deadline. |
 | `publisher_enabled` | on | on, off | postmaster | Run the staged-delta publisher background worker (spec 15 §4). |
+| `range_cache_disk_kb` | 4096 MB | 0 to 4194304 kB | superuser | Private Parquet spill per backend on Linux. Zero closes the spool and bypasses shared ranges. |
+| `range_cache_memory_kb` | 64 MB | 0 to 4194304 kB | superuser | Private memory for validated Parquet ranges. Zero purges private ranges and bypasses shared ranges. |
 | `range_prefetch_concurrency` | 4 | 1 to 16 | user | Maximum concurrent bounded Parquet range-window requests per open file after continuation. |
 | `range_validation_prefix` | off | on, off | superuser | Use a 2 KiB conditional range to validate cached Parquet data on larger objects. |
 | `read_coalescing` | on | on, off | user | Coalesce adjacent Parquet ranges for eligible FDW batches. |
@@ -115,7 +130,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `scan_helper_server_limit` | twice detected CPUs | 1 to 2147483647 | postmaster | Maximum simultaneous lakehouse CPU helpers across this instance. |
 | `scan_helpers` | 0 | 0 to 1024 | user | Requested CPU helpers per experimental lakehouse scan. |
 | `scan_parallelism` | 4 | 0 to 1025 | user | Maximum lakehouse scan decoders: the leader with its workers, or helpers alone. |
-| `scan_stats_sample_rate` | 0 | 0 to 1 | superuser | Fraction of eligible scans recorded in lakehouse.table_stats and column_stats. |
+| `scan_stats_sample_rate` | 0 | 0 to 1 | superuser | Probability of selecting an eligible scan for statistics, subject to transaction limits. |
 | `skip_file_head` | on | on, off | user | Open Parquet data and deletion-vector files at the length the manifest declares, without a HEAD (spec 23 §5). A length that differs is an error. |
 | `stats_memo_tables` | 64 | 0 to 65536 | user | Tables whose planner statistics this backend keeps. |
 | `stats_source` | dynamic | recorded, dynamic | user | Planner statistics of lakehouse foreign and managed tables. |
@@ -148,8 +163,8 @@ to verify the effective values when a connection opens.
 | Repeated metadata traffic | `reuse_metadata`, then `metadata_validation_ttl_sec` | Off bypasses retained metadata. A zero age keeps validation fresh. Catalog pointer freshness is separate. [Spec 23](../23-reader-reuse.md) lists the eligibility rules. |
 | Too few active readers | `scan_parallelism` | Four includes the leader. Zero leaves one CPU free and allows planner sizing. Check the worker pool, per-Gather source, relation size and workers actually launched. Helpers serve eligible serial plans. |
 | Temp files | PostgreSQL `work_mem` and `temp_file_limit` | Check sort and hash nodes. For staged scans, `work_mem` caps the per-scan Arrow prefix. Tracked scans grow on demand within shared retention credit. Only overflow uses the temporary store. More instance cache does not fund a sort. |
-| Evicted Parquet ranges | `instance_cache_memory` and `instance_cache_dirs` | Inspect owner charges and disk hits. `cross_execution_cache` and `disk_cache_max_bytes` size the private tier. Zero for either also bypasses the shared range cache. |
-| Admission failures | `memory_budget`, `memory_total`, `memory_execution_reserve` | With admission enabled, retention cannot take the execution reserve. Execution may borrow unused capacity. Verify the live limits and debt in [the owner's ledger](21a-instance-ranges.md#memory-budget--2026-12-15). A container limit alone does not enable this policy. |
+| Evicted Parquet ranges | `instance_cache_memory_kb` and `instance_cache_dirs` | Inspect owner charges and disk hits. `range_cache_memory_kb` and `range_cache_disk_kb` size the private tier. Zero for either also bypasses the shared range cache. |
+| Admission failures | `memory_budget`, `memory_total_kb`, `memory_execution_reserve` | With admission enabled, retention cannot take the execution reserve. Execution may borrow unused capacity. Verify the live limits and debt in [the owner's ledger](21a-instance-ranges.md#memory-budget--2026-12-15). A container limit alone does not enable this policy. |
 | Excess speculative I/O | `read_window_growth` | Budgeted is the ordinary read mode. It does not enable memory admission. Compare full consumption and early stop before switching to bulk. |
 
 ## PostgreSQL settings a lakehouse query depends on
@@ -165,7 +180,7 @@ Defaults and limits are PostgreSQL's own.
 | `max_parallel_workers` | 8 | 0 to 1024 | user | Parallel workers of the whole server at once |
 | `max_worker_processes` | 8 | 0 to 262143 | postmaster | Background processes of the server, parallel workers included |
 | `plan_cache_mode` | auto | auto, force_generic_plan, force_custom_plan | user | A generic plan is made once: its later runs take no answer from a planning cycle |
-| `shared_preload_libraries` | (empty) | text | postmaster | Load the extension here for the settings above marked `postmaster`, and for `instance_cache_dirs`, `memory_execution_reserve` and `memory_total` |
+| `shared_preload_libraries` | (empty) | text | postmaster | Load the extension here for the settings above marked `postmaster`, and for `instance_cache_dirs`, `memory_execution_reserve` and `memory_total_kb` |
 
 ## Refreshing this page
 

@@ -510,7 +510,7 @@ exact text in `pg_settings.setting` and `pg_settings.source`. For example,
 4 GiB is 4194304 in a kB setting. Inspect `pg_settings.unit` first.
 
 ```text
---arm 'cache|expect.lakehouse.instance_cache_memory=4194304|expect.lakehouse.memory_budget=off'
+--arm 'cache|expect.lakehouse.instance_cache_memory_kb=4194304|expect.lakehouse.memory_budget=off'
 --arm 'wide|lakehouse.scan_parallelism=0|expect.max_worker_processes=20|expect.max_parallel_workers=16|expect.max_parallel_workers_per_gather=15'
 --arm 'implicit|expect.max_parallel_workers_per_gather=2@default'
 ```

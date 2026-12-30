@@ -96,8 +96,8 @@ def run_cell(args, corpus, trial, count, arm):
         sys.executable, str(HERE / "run.py"), "--pg", str(args.pg),
         "--label", f"m2-{uuid4().hex[:12]}", "--output", str(path),
         "--cpu-cores", str(CORES), "--memory-mib", str(MEMORY_MIB),
-        "--set", "lakehouse.instance_cache_memory=16MB",
-        "--set", f"lakehouse.memory_total={CAP_MIB}MB",
+        "--set", "lakehouse.instance_cache_memory_kb=16MB",
+        "--set", f"lakehouse.memory_total_kb={CAP_MIB}MB",
         "--set", f"lakehouse.memory_budget={flag}", "--",
         sys.executable, str(HERE / "workload.py"), str(corpus), str(count),
         str(args.warm_waves), flag], env=env)

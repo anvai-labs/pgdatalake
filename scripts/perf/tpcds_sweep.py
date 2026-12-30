@@ -66,7 +66,7 @@ import time
 from pathlib import Path
 
 import aws_cost
-from pinned_receipt import result_fingerprints
+from pinned_receipt import BLOCK_CACHE, LEGACY_CACHE_SETTINGS, LEGACY_KB_NAMES, result_fingerprints
 from read_policy_preference import S3Usage, s3_cost_usd
 from sweep99 import query_files
 
@@ -89,10 +89,8 @@ REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predic
 # A container limit, a tracked reader grant and PostgreSQL spill are distinct.
 # Keep paths out of this tuple. Staged clients compare these values directly.
 MEMORY_SETTINGS = ("shared_buffers", "work_mem", "hash_mem_multiplier", "temp_file_limit",
-                   "lakehouse.memory_budget", "lakehouse.memory_total",
-                   "lakehouse.memory_execution_reserve", "lakehouse.cache_max_bytes",
-                   "lakehouse.instance_cache_memory", "lakehouse.disk_cache_max_bytes",
-                   "lakehouse.cross_execution_cache", "lakehouse.reuse_max_bytes")
+                   "lakehouse.memory_budget", "lakehouse.memory_execution_reserve",
+                   BLOCK_CACHE, *LEGACY_KB_NAMES, "lakehouse.reuse_max_bytes")
 WORKER_SETTINGS = ("max_worker_processes", "max_parallel_workers", "max_parallel_workers_per_gather",
                    "min_parallel_table_scan_size", "parallel_leader_participation",
                    "parallel_setup_cost", "parallel_tuple_cost", "lakehouse.scan_parallelism",
@@ -106,13 +104,15 @@ READ_PREFERENCES = ("lakehouse.read_window_growth", "lakehouse.read_coalescing",
 # Collect actual legacy switches when comparing an older binary. Their
 # absence on current releases is intentional, not a missing rewrite.
 LEGACY_JOIN_SETTINGS = ("lakehouse.join_count_estimates", "lakehouse.join_count_shadow")
-SETTINGS = (*REWRITES, *LEGACY_JOIN_SETTINGS, *MEMORY_SETTINGS, *WORKER_SETTINGS, *READ_PREFERENCES,
+CACHE_CONTROLS = {BLOCK_CACHE, *LEGACY_CACHE_SETTINGS, *LEGACY_KB_NAMES, *LEGACY_KB_NAMES.values()}
+SETTINGS = (*REWRITES, *LEGACY_JOIN_SETTINGS, *LEGACY_CACHE_SETTINGS, *LEGACY_KB_NAMES.values(),
+            *MEMORY_SETTINGS, *WORKER_SETTINGS, *READ_PREFERENCES,
             "jit", "enable_nestloop", "statement_timeout",
             "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale", "lakehouse.plan_rows_max",
             "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",
             "lakehouse.instance_cache", "lakehouse.instance_cache_dirs", "lakehouse.reuse_metadata",
             "lakehouse.manifest_validation_concurrency", "lakehouse.range_validation_prefix",
-            "lakehouse.cache_enabled", "lakehouse.transport_pool", "lakehouse.read_profile",
+            "lakehouse.transport_pool", "lakehouse.read_profile",
             "lakehouse.reuse_scope", "lakehouse.cache_catalog_config", "lakehouse.table_max_age",
             "lakehouse.catalog_config_max_age", "lakehouse.catalog_config_ttl",
             "lakehouse.catalog_concurrency", "lakehouse.metadata_validation_ttl_sec",
@@ -310,6 +310,7 @@ class Arm:
         parts = spec.split("|")
         self.name, self.source, self.set_statements = parts[0], None, []
         self.expected_settings = {}
+        self.cache_controls = set()
         for part in parts[1:]:
             key, _, value = part.partition("=")
             if key == "source":
@@ -322,6 +323,8 @@ class Arm:
                     raise ValueError(f"arm {self.name}: invalid or duplicate setting check for {name}")
                 self.expected_settings[name] = value
             else:
+                if key.strip().lower() in CACHE_CONTROLS:
+                    self.cache_controls.add(key.strip().lower())
                 self.set_statements.append(f"SET {key} = '{value}'")
         if self.source not in (None, "dynamic", "recorded"):
             raise ValueError(f"arm {self.name}: source must be dynamic or recorded")
@@ -349,6 +352,10 @@ class Arm:
             self.cur.execute(statement)
         self.cur.execute(SETTINGS_SQL, (list(SETTINGS),))
         settings = {name: [setting, source] for name, setting, source in self.cur.fetchall()}
+        # A SET accepted as a custom placeholder cannot configure this arm.
+        for name in self.cache_controls:
+            if name not in settings:
+                raise ValueError(f"arm {self.name}: unregistered cache control {name}")
         mounts = settings.get("lakehouse.instance_cache_dirs")
         if mounts:
             mounts[0] = disk_policy(mounts[0])

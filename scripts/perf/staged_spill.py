@@ -48,7 +48,8 @@ def verify(cur, connect):
     cur.execute("CREATE EXTENSION lakehouse")
     assert one("SHOW block_size") == "8192"
     assert one("SHOW lakehouse.memory_budget") == "on"
-    assert one("SELECT pg_size_bytes(current_setting('lakehouse.memory_total'))") == 16 << 20
+    assert one("SELECT setting::int FROM pg_catalog.pg_settings "
+               "WHERE name='lakehouse.memory_total_kb' AND unit='kB'") == 16 * 1024
     cur.execute("""CREATE FOREIGN DATA WRAPPER lh HANDLER lakehouse.lakehouse_fdw_handler;
       CREATE SERVER offline FOREIGN DATA WRAPPER lh OPTIONS
         (endpoint 'http://127.0.0.1:9',warehouse 'wh',s3_endpoint 'http://127.0.0.1:9');
