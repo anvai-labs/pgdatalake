@@ -76,24 +76,17 @@ pub(super) struct RowFilter {
 impl RowFilter {
     /// Compile each root into the same flat conjunction as a nested AND.
     pub(super) fn compile_all(predicates: super::FilePredicates<'_>, projection: &[&str]) -> Self {
-        let mut roots = predicates.iter();
-        let Some(first) = roots.next() else {
-            return Self::default();
-        };
-        let mut filter = Self::compile(first, projection);
-        for root in roots {
-            Rule::append(&mut filter.rules, root, projection);
+        Self {
+            rules: Rule::all(predicates.iter(), projection),
         }
-        filter
     }
 
-    /// Conditions on fields outside the projection stay with the host.
+    #[cfg(test)]
     pub(super) fn compile(predicate: &ScanPredicate, projection: &[&str]) -> Self {
-        let rules = match Rule::compile(predicate, projection) {
-            Some(Rule::All(rules)) => rules,
-            rule => rule.into_iter().collect(),
-        };
-        Self { rules }
+        Self::compile_all(
+            super::FilePredicates::new(Some(predicate), None),
+            projection,
+        )
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -143,10 +136,36 @@ fn all_keep(rules: &[Rule], batch: &RecordBatch, columns: &[usize]) -> Option<Bo
 }
 
 impl Rule {
+    fn all<'a>(
+        mut parts: impl Iterator<Item = &'a ScanPredicate>,
+        projection: &[&str],
+    ) -> Vec<Self> {
+        let Some(first) = parts.next() else {
+            return Vec::new();
+        };
+        // Keep the single-condition path at one slot without growing a vector.
+        let mut rest = parts.peekable();
+        if !matches!(first, ScanPredicate::And(_)) && rest.peek().is_none() {
+            return Self::compile(first, projection).into_iter().collect();
+        }
+        // An entire tree can consist of pruning-only evidence.
+        let mut rules = Vec::new();
+        for part in std::iter::once(first).chain(rest) {
+            Self::append(&mut rules, part, projection);
+        }
+        rules.shrink_to_fit();
+        rules
+    }
+
     fn append(rules: &mut Vec<Self>, part: &ScanPredicate, projection: &[&str]) {
-        match Self::compile(part, projection) {
-            Some(Self::All(more)) => rules.extend(more),
-            rule => rules.extend(rule),
+        // Nested conjunctions can emit directly into their parent's vector.
+        // An AND below an OR still needs its own group (see compile).
+        if let ScanPredicate::And(parts) = part {
+            for child in parts {
+                Self::append(rules, child, projection);
+            }
+        } else if let Some(rule) = Self::compile(part, projection) {
+            rules.push(rule);
         }
     }
 
@@ -159,10 +178,7 @@ impl Rule {
         let (field, op, value) = match predicate {
             P::PruningOnly(_) | P::IntegerIn { .. } => return None,
             P::And(parts) => {
-                let mut rules = Vec::with_capacity(parts.len());
-                for part in parts {
-                    Self::append(&mut rules, part, projection);
-                }
+                let mut rules = Self::all(parts.iter(), projection);
                 return if rules.len() > 1 {
                     Some(Self::All(rules))
                 } else {
@@ -182,6 +198,7 @@ impl Rule {
             P::Gt { field, value } => (field, Op::Gt, value),
             P::Ge { field, value } => (field, Op::Ge, value),
         };
+        let column = place(field)?;
         let literal = match value {
             serde_json::Value::Number(n) => n.as_i64().map(Literal::Integer),
             serde_json::Value::Bool(b) => Some(Literal::Boolean(*b)),
@@ -192,7 +209,7 @@ impl Rule {
                 .or_else(|| decimal_literal(value).map(Literal::Decimal)),
         }?;
         Some(Self::Compare(Condition {
-            column: place(field)?,
+            column,
             op,
             literal,
         }))
@@ -745,6 +762,45 @@ mod tests {
             &owned,
             &literals,
             |s| json!(s),
+        );
+    }
+
+    #[test]
+    fn sparse_and_keeps_slots_only_for_emitted_rules() {
+        use ScanPredicate as P;
+
+        let hint = P::PruningOnly(Box::new(leaf(Op::Eq, "a", json!(42))));
+        let mut parts = vec![hint; 128];
+        parts.push(leaf(Op::Eq, "outside", json!("unused")));
+        parts.push(P::And(vec![
+            leaf(Op::Ge, "a", json!(2)),
+            P::And(vec![leaf(Op::Lt, "a", json!(4))]),
+        ]));
+        let range = P::And(parts);
+        let projection = ["a"];
+        let filter = RowFilter::compile(&range, &projection);
+        assert_eq!(filter.rules.len(), 2);
+        assert_eq!(filter.rules.capacity(), 2);
+
+        let join = P::And(vec![leaf(Op::Ge, "a", json!(3))]);
+        let roots = super::super::FilePredicates::new(Some(&range), Some(&join));
+        let combined = RowFilter::compile_all(roots, &projection);
+        assert_eq!(combined.rules.len(), 3);
+        assert_eq!(combined.rules.capacity(), 3);
+
+        // Within OR the range must remain a single alternative.
+        let either = P::Or(vec![range, leaf(Op::Eq, "a", json!(8))]);
+        let filter = RowFilter::compile(&either, &projection);
+        let [Rule::Any(alternatives)] = filter.rules.as_slice() else {
+            panic!("expected alternatives");
+        };
+        assert!(matches!(&alternatives[0], Rule::All(rules) if rules.capacity() == 2));
+        let values = Int32Array::from(vec![Some(1), Some(2), Some(4), Some(8), None]);
+        let batch = RecordBatch::try_from_iter([("a", Arc::new(values) as ArrayRef)]).unwrap();
+        let mask = filter.keeps(&batch, &[0]).unwrap();
+        assert_eq!(
+            mask.iter().collect::<Vec<_>>(),
+            [false, true, false, true, true]
         );
     }
 

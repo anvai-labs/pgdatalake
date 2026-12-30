@@ -295,6 +295,10 @@ The host still supplies the workers.
 gather chunks in the first nonempty worker buffer. Ordering and
 coverage checks still precede delivery.
 
+2026-12-30 UTC · [Parquet filters][pred06p] grow the conjunction only
+for emitted rules. The sparse range test retains two slots for
+two comparisons in both profiles.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

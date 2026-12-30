@@ -880,6 +880,10 @@ checks idle capacity before allocating slot indices. Host scheduling,
 reuse the first nonempty result buffer. Keep host scheduling,
 06l evidence, preferences and 08d gates unchanged.
 
+**2026-12-30 · Conjunctions.** [Arrow filters][pred06o] collect
+nested AND terms together and keep each OR alternative intact.
+No change to 06l evidence, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
