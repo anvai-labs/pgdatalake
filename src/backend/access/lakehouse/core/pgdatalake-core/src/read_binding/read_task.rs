@@ -38,11 +38,12 @@ struct TaskScope {
     dropped: IcebergFields,
 }
 
-/// One admission determines the files, deletes and prepared predicates.
+/// One admission determines the files, schema, deletes and prepared predicates.
 /// Late join hints travel separately with each file open.
 /// Keep the root, credentials and cancellation state outside the shared data.
 struct ReadInventory {
     plan: ScanPlan,
+    schema: Schema,
     deletes: LoadedDeletes,
     predicate: Option<ScanPredicate>,
     guarded_row_groups: Option<ScanPredicate>,
@@ -71,7 +72,6 @@ pub(crate) struct PreparedReadPlan {
     inventory: Arc<ReadInventory>,
     #[cfg(not(feature = "host-integration"))]
     inventory: ReadInventory,
-    schema: Schema,
     scope: Option<TaskScope>,
     s3: S3Options,
     /// What the plan's files open under: a handle per object, the statement's
@@ -273,7 +273,6 @@ impl PreparedReadPlan {
         Some(Self {
             direct_managed: false,
             inventory: Arc::clone(&self.inventory),
-            schema: self.schema.clone(),
             scope,
             s3: self.s3.clone(),
             authority: self.authority.clone(),
@@ -386,7 +385,7 @@ impl PreparedReadPlan {
     pub(crate) fn to_export(&self) -> PlanExport {
         PlanExport {
             plan: self.plan().clone(),
-            schema: self.schema.clone(),
+            schema: self.schema().clone(),
             s3: self.s3.clone(),
             predicate: self.inventory.predicate.clone(),
             guarded_row_groups: self.inventory.guarded_row_groups.clone(),
@@ -506,11 +505,11 @@ impl PreparedReadPlan {
         Ok(Self {
             inventory: Arc::new(ReadInventory {
                 plan: e.plan,
+                schema: e.schema,
                 deletes: e.deletes,
                 predicate: e.predicate,
                 guarded_row_groups: e.guarded_row_groups,
             }),
-            schema: e.schema,
             scope,
             s3: e.s3,
             authority: ReadAuthority::PerOpen,
@@ -551,6 +550,7 @@ impl PreparedReadPlan {
         )?;
         let inventory = ReadInventory {
             plan,
+            schema,
             deletes,
             predicate,
             guarded_row_groups: None,
@@ -559,7 +559,6 @@ impl PreparedReadPlan {
         let inventory = Arc::new(inventory);
         Ok(Self {
             inventory,
-            schema,
             scope,
             s3,
             #[cfg(feature = "host-integration")]
@@ -601,7 +600,7 @@ impl PreparedReadPlan {
         cancellation: &crate::storage::ReadCancellation,
     ) -> Result<crate::published_reader::JoinPruningStats, StorageError> {
         let field = self
-            .schema
+            .schema()
             .fields
             .iter()
             .find(|f| f.id == field_id && f.r#type == crate::catalog::metadata::IcebergType::Long)
@@ -640,7 +639,7 @@ impl PreparedReadPlan {
                 cancellation.check()?;
             }
             let file = &plan.tasks[index].entry.data_file;
-            if plan.may_match(index, &self.schema, &hint) {
+            if plan.may_match(index, &inventory.schema, &hint) {
                 rows = rows.checked_add(file.record_count).ok_or_else(|| {
                     StorageError::Config("selected file row count overflow".into())
                 })?;
@@ -688,7 +687,7 @@ impl PreparedReadPlan {
     }
 
     pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
+        &self.inventory.schema
     }
 
     /// Require every logical field to be validated at file open before the
@@ -809,13 +808,13 @@ impl PreparedReadPlan {
         #[cfg(feature = "host-integration")]
         let _column_map_credit = if needs_columns && front::on_helper() && front::enabled() {
             let names = self
-                .schema
+                .schema()
                 .fields
                 .iter()
                 .map(|field| &field.name)
                 .chain(scope.into_iter().flat_map(|scope| scope.dropped.keys()));
             let defaults = self
-                .schema
+                .schema()
                 .fields
                 .iter()
                 .filter(|field| {
@@ -840,8 +839,8 @@ impl PreparedReadPlan {
         let schema_columns: BTreeMap<String, SchemaColumn>;
         let columns = if needs_columns {
             schema_columns = match scope {
-                Some(scope) => scoped_column_schema(&self.schema, &scope.dropped),
-                None => column_schema_map(&self.schema),
+                Some(scope) => scoped_column_schema(self.schema(), &scope.dropped),
+                None => column_schema_map(self.schema()),
             };
             Some(&schema_columns)
         } else {
@@ -857,7 +856,7 @@ impl PreparedReadPlan {
                         .as_ref()
                         .map(|predicate| GuardedRowGroups {
                             predicate,
-                            schema: &self.schema,
+                            schema: self.schema(),
                         });
                 // Speculative footers would bypass the recorded data lease.
                 // Start its pin at the first demanded read of each file.
@@ -1186,11 +1185,11 @@ mod v3_position_tests {
         PreparedReadPlan {
             inventory: Arc::new(ReadInventory {
                 plan,
+                schema,
                 deletes,
                 predicate: None,
                 guarded_row_groups: None,
             }),
-            schema,
             scope: None,
             s3: S3Options::default(),
             authority: ReadAuthority::PerOpen,
@@ -1227,7 +1226,8 @@ mod v3_position_tests {
         use crate::memory::read::ReadBudget;
 
         let mut prepared = plan();
-        prepared.schema = serde_json::from_value(serde_json::json!({
+        let inventory = Arc::get_mut(&mut prepared.inventory).unwrap();
+        inventory.schema = serde_json::from_value(serde_json::json!({
             "type": "struct", "schema-id": 0, "fields": [
                 {"id": 1, "name": "note", "type": "string", "required": false,
                  "initial-default": "été"},
@@ -1242,7 +1242,7 @@ mod v3_position_tests {
         .unwrap();
         // Bypass plan validation to stop after building the column map,
         // before opening storage. Task zero has no applicable deletes.
-        let tasks = &mut Arc::get_mut(&mut prepared.inventory).unwrap().plan.tasks;
+        let tasks = &mut inventory.plan.tasks;
         tasks[0].entry.data_file.file_format = "ORC".into();
         let read = prepared.helper_read(&ReadCancellation::default()).unwrap();
         std::thread::spawn(move || {
@@ -1282,19 +1282,20 @@ mod v3_position_tests {
 
         let mut prepared = scoped_plan(BTreeSet::new());
         prepared.direct_managed = true;
-        prepared.schema = serde_json::from_value(serde_json::json!({
+        let inventory = Arc::get_mut(&mut prepared.inventory).unwrap();
+        inventory.schema = serde_json::from_value(serde_json::json!({
             "type": "struct", "schema-id": 0, "fields": [
                 {"id": 1, "name": "id", "type": "long", "required": true}
             ]
         }))
         .unwrap();
-        let tasks = &mut Arc::get_mut(&mut prepared.inventory).unwrap().plan.tasks;
+        let tasks = &mut inventory.plan.tasks;
         tasks[0].entry.data_file.file_format = "ORC".into();
         let unchanged = prepared.helper_read(&ReadCancellation::default()).unwrap();
         let scope = prepared.scope.as_mut().unwrap();
         scope.absent.insert(3);
         scope.dropped.insert("privé".into(), (3, IcebergType::Long));
-        scope.fields = scoped_fields(&prepared.schema, &scope.dropped);
+        scope.fields = scoped_fields(&prepared.inventory.schema, &scope.dropped);
         let evolved = prepared.helper_read(&ReadCancellation::default()).unwrap();
         std::thread::spawn(move || {
             let bytes = ("id".len() + "privé".len()) as u64;
@@ -1354,7 +1355,8 @@ mod v3_position_tests {
         writer.close().unwrap();
 
         let mut prepared = plan();
-        prepared.schema = serde_json::from_value(serde_json::json!({
+        let inventory = Arc::get_mut(&mut prepared.inventory).unwrap();
+        inventory.schema = serde_json::from_value(serde_json::json!({
             "type": "struct", "schema-id": 0, "fields": [
                 {"id": 1, "name": "id", "type": "long", "required": false},
                 {"id": 2, "name": "tag", "type": "string", "required": false,
@@ -1362,7 +1364,7 @@ mod v3_position_tests {
             ]
         }))
         .unwrap();
-        let tasks = &mut Arc::get_mut(&mut prepared.inventory).unwrap().plan.tasks;
+        let tasks = &mut inventory.plan.tasks;
         tasks[0].entry.data_file.file_path = format!("file://{}", path.display());
         let read = prepared.helper_read(&ReadCancellation::default()).unwrap();
         std::thread::spawn(move || {
@@ -1501,6 +1503,54 @@ mod v3_position_tests {
         let restored =
             PreparedReadPlan::from_export(serde_json::from_value(legacy.clone()).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(restored.to_export()).unwrap(), legacy);
+    }
+
+    #[test]
+    fn helper_schemas_are_shared_only_within_one_admission() {
+        let prepare = || {
+            let schema = serde_json::from_value(serde_json::json!({
+                "type": "struct", "schema-id": 0, "fields": [
+                    {"id": 1, "name": "id", "type": "long", "required": true},
+                    {"id": 2, "name": "note", "type": "string", "required": false,
+                     "initial-default": "été"},
+                    {"id": 3, "name": "details", "required": false,
+                     "type": {"type": "struct", "fields": [
+                         {"id": 4, "name": "city", "type": "string", "required": false}
+                     ]}}
+                ]
+            }))
+            .unwrap();
+            PreparedReadPlan::legacy_under(
+                plan().plan().clone(),
+                schema,
+                S3Options::default(),
+                None,
+                ReadAuthority::PerOpen,
+            )
+            .unwrap()
+        };
+        let original = prepare();
+        let other = prepare();
+        let first = original.helper_read(&ReadCancellation::default()).unwrap();
+        let second = original.helper_read(&ReadCancellation::default()).unwrap();
+        let export = original.to_export();
+        let wire = serde_json::to_vec(&export).unwrap();
+        let imported =
+            PreparedReadPlan::from_export(serde_json::from_slice(&wire).unwrap()).unwrap();
+        for helper in [&first, &second] {
+            assert!(std::ptr::eq(original.schema(), helper.schema()));
+        }
+        for independent in [other.schema(), &export.schema, imported.schema()] {
+            assert_eq!(original.schema(), independent);
+            assert_ne!(
+                original.schema().fields.as_ptr(),
+                independent.fields.as_ptr()
+            );
+        }
+        drop(original);
+        drop(first);
+        assert_eq!(second.schema(), imported.schema());
+        assert_eq!(serde_json::to_vec(&second.to_export()).unwrap(), wire);
     }
 
     #[test]

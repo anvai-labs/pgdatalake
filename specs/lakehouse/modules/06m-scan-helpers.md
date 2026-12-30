@@ -728,6 +728,20 @@ registration, queue limits and the PostgreSQL ledger outside this operation.
   checks the queue limit before debiting the pool.
   Leave the unbudgeted queue on its existing path.
 
+Keep the input column vector for the output only when its capacity
+equals the projection width. Clear source array references before
+requesting credit. Release oversized vectors at that point and
+allocate replacement slots only after admission. Store the first
+output index of each array in the existing identity map. Allocate
+an order vector only if an identity repeats. Build each funded array
+directly in its first output slot, then share that array at later
+occurrences. Equal values in different arrays are still distinct.
+
+The tests cover compact and detached arrays, repeated columns
+interleaved with new ones, excess capacity and refusal. This does
+not charge schema metadata, column slots or planning scratch to the
+payload grant. Retained buffer and index charges remain unchanged.
+
 Run the [ownership tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/ownership_tests.rs)
 also without host integration. The Linux owner tests still exercise the
 scripted PostgreSQL adapter.
@@ -808,8 +822,8 @@ before its row filter.)*
 ### Sharing one admitted inventory with helpers (S4j)
 
 The [Reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs)
-keeps the ordered scan plan, loaded delete membership, base predicate
-and guarded row-group restriction together.
+keeps the ordered scan plan, selected Iceberg schema, loaded delete
+membership, base predicate and guarded row-group restriction together.
 A caller and its local helper pools reference one inventory for the
 lifetime of that admission. Independent admissions get separate inventories.
 The original session may close first. The last reference releases the
@@ -840,10 +854,16 @@ already share their prepared plan and keep the inventory inside it.
   cancellation. The [pruning tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/integer_filter.rs)
   cover late refusal and private in-place selection.
 
-Sharing removes the per-pool copies of tasks, loaded deletes and
-prepared predicates. Before enabling budgeted plans, charge the
-inventory through its last reference and bound remaining allocations,
-including schema, projection, compiled rules and root state. Until
+Sharing removes the per-pool copies of tasks, loaded deletes, prepared
+predicates and the selected schema, including nested fields and initial
+defaults. The schema test drops the original and one of two helpers.
+The remaining helper must still export the original bytes. An independent
+admission, worker export and import each own their schema. Scoped field
+maps and absence rules stay with each helper.
+
+Before enabling budgeted plans, charge the inventory through its last
+reference and bound remaining allocations, including scoped field maps,
+projection, compiled rules and root state. Until
 then a budgeted scan starts no helper.
 
 ### Owning projection names once (S4k)
@@ -1600,6 +1620,27 @@ columns and checks the refund before the first batch.
 Tree nodes, field names, scoped ID maps, diagnostics, plan copies
 and decoder storage still need bounds. Keep real helpers disabled
 when the memory budget is on.
+
+### Fund scoped field ID lookups
+
+When scoped name resolution uses IDs, reserve two temporary tables
+on a funded helper. One holds an ID and a borrowed name per binding
+field. The other has room for an ID and a position per physical root.
+Check both array layouts and their sum before allocating either.
+Sort in place. The credit overlaps the logical names and returns
+after both tables drop, before building the read set. Unscoped reads
+and accepted ID-less legacy files skip this work.
+
+Report duplicate binding IDs in name order of the second occurrence.
+Check physical roots in file order, including unknown IDs. An earlier
+type error must win over a later duplicate. For evolved reads, report
+the lowest missing required ID after checking physical roots. An
+optional absence still needs the table's admission.
+
+Tests withhold one byte, restore exact credit and check the refund
+after success and error. This funds the two lookup vectors only.
+Scoped maps on the prepared plan, decoder allocations and escaping
+metadata still need bounds. Keep real budgeted helpers disabled.
 
 ### Fund absent Parquet fields on a helper
 

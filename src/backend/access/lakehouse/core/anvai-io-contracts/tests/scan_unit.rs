@@ -556,6 +556,41 @@ fn the_trusted_inventory_must_be_the_one_the_unit_names() {
     );
 }
 
+#[test]
+fn reject_the_first_impossible_tile_without_reading_a_suffix() {
+    let input = input();
+    let trusted = TrustedInventory {
+        table_uuid: input.table_uuid,
+        snapshot_id: 9_007_199_254_740_993,
+        schema_id: 2,
+        metadata_identity: input.metadata_identity.as_ref().unwrap(),
+        sha256: digest("inventory_sha256"),
+        tasks: 6,
+    };
+    let checked = unit(|c| (c.tasks, c.start, c.end) = (6, 2, 5));
+    assert_eq!(checked.claims().max_files, 2);
+    for (ends, consumed) in [
+        (vec![0, 2, 4, 5], 1), // empty first tile
+        (vec![2, 2, 4, 5], 2), // no progress
+        (vec![2, 1, 3, 5], 2), // reversed
+        (vec![2, 5], 2),       // too many files in one tile
+        (vec![1, 3, 5], 2),    // skipped start
+        (vec![2, 4, 6], 3),    // skipped end
+        (vec![2, 4], 2),       // incomplete
+    ] {
+        let mut boundaries = ends.iter().copied();
+        assert_eq!(
+            checked.check_inventory(&trusted, &mut boundaries),
+            Err(Refusal::MisalignedInterval),
+            "{ends:?}"
+        );
+        assert_eq!(ends.len() - boundaries.len(), consumed, "{ends:?}");
+    }
+    let mut valid = [2, 4, 5, 6].into_iter();
+    checked.check_inventory(&trusted, &mut valid).unwrap();
+    assert_eq!(valid.as_slice(), [6]);
+}
+
 /// Every interval over every way to cut six tasks into tiles.
 #[test]
 fn an_interval_must_begin_and_end_on_a_tile_boundary() {
@@ -575,15 +610,25 @@ fn an_interval_must_begin_and_end_on_a_tile_boundary() {
             .collect();
         for start in 0..tasks {
             for end in start + 1..=tasks {
-                let unit = unit(|c| (c.tasks, c.start, c.end) = (tasks, start, end));
                 let aligned = (start == 0 || ends.contains(&start)) && ends.contains(&end);
-                let wanted = if aligned {
-                    Ok(())
-                } else {
-                    Err(Refusal::MisalignedInterval)
-                };
-                let said = unit.check_inventory(&trusted, ends.iter().copied());
-                assert_eq!(said, wanted, "[{start},{end}) over {ends:?}");
+                for max_files in [1, 2, tasks] {
+                    let unit = unit(|c| {
+                        (c.tasks, c.start, c.end, c.max_files) = (tasks, start, end, max_files);
+                    });
+                    // Each task in the checked prefix must reach a boundary
+                    // within the next max_files tasks, including itself.
+                    let fits = (0..end).all(|i| (i + 1..=i + max_files).any(|n| ends.contains(&n)));
+                    let wanted = if aligned && fits {
+                        Ok(())
+                    } else {
+                        Err(Refusal::MisalignedInterval)
+                    };
+                    let said = unit.check_inventory(&trusted, ends.iter().copied());
+                    assert_eq!(
+                        said, wanted,
+                        "[{start},{end}) over {ends:?}, cap {max_files}"
+                    );
+                }
             }
         }
     }

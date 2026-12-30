@@ -183,3 +183,83 @@ fn nested_output_declines_before_reservation_and_grant_errors_propagate() {
         })
     ));
 }
+
+#[test]
+fn funding_reuses_exact_column_slots_and_repeats_only_the_same_array() {
+    use arrow::datatypes::{DataType, Field, Schema};
+    let order = [0, 1, 0, 0, 2, 1, 2];
+    for detached in [false, true] {
+        for capacity in [order.len(), 128] {
+            let arrays = [1, 2, 1].map(|v| Arc::new(Int64Array::from(vec![v])) as ArrayRef);
+            let mut columns = Vec::with_capacity(capacity);
+            columns.extend(order.map(|i| arrays[i].clone()));
+            let source = Arc::downgrade(&arrays[0]);
+            let bytes: usize = arrays
+                .iter()
+                .map(|a| a.to_data().buffers()[0].capacity())
+                .sum();
+            drop(arrays);
+            let slots = columns.as_ptr();
+            let field = Arc::new(Field::new("key", DataType::Int64, false));
+            let schema = Arc::new(Schema::new(vec![field; order.len()]));
+            let batch = RecordBatch::try_new(schema, columns).unwrap();
+            let budget = RetainedBatchBudget::new(1, bytes);
+            let output = if detached {
+                retain_indexed(batch, vec![0], |charge| {
+                    assert!(source.upgrade().is_none());
+                    assert_eq!(charge, 3 * size_of::<i64>() + size_of::<u32>());
+                    Ok::<_, Error>(())
+                })
+                .unwrap()
+                .batch
+            } else {
+                let output = budget.retain(batch).unwrap();
+                assert_eq!(budget.stats().retained_bytes, bytes);
+                assert_eq!(budget.stats().delivered_buffer_bytes, 24);
+                output.batch
+            };
+            assert!(source.upgrade().is_none());
+            let (_, columns, _) = output.into_parts();
+            assert_eq!(columns.capacity(), order.len());
+            if capacity == order.len() {
+                assert_eq!(
+                    slots,
+                    columns.as_ptr(),
+                    "funding replaced exact column slots"
+                );
+            }
+            for (i, column) in columns.iter().enumerate() {
+                for (j, other) in columns.iter().enumerate() {
+                    assert_eq!(Arc::ptr_eq(column, other), order[i] == order[j]);
+                }
+                let values = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(values.value(0), [1, 2, 1][order[i]]);
+            }
+            drop(columns);
+            assert_eq!(budget.stats().retained_bytes, 0);
+        }
+    }
+}
+
+#[test]
+fn refusal_after_repeats_leaves_no_source_or_grant() {
+    let values = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
+    let source = Arc::downgrade(&values);
+    let batch = RecordBatch::try_from_iter([("a", values.clone()), ("again", values)]).unwrap();
+    let result = retain_indexed(batch, vec![0], |charge| {
+        assert!(source.upgrade().is_none());
+        assert_eq!(charge, 12);
+        Err::<(), _>(Error::HostUnavailable)
+    });
+    assert!(matches!(result, Err(Error::HostUnavailable)));
+
+    let values = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
+    let nested = Arc::new(StructArray::new_empty_fields(1, None)) as ArrayRef;
+    let batch =
+        RecordBatch::try_from_iter([("a", values.clone()), ("again", values), ("nested", nested)])
+            .unwrap();
+    let result = retain_indexed(batch, vec![0], |_| -> Result<(), Error> {
+        panic!("reserved nested output")
+    });
+    assert!(matches!(result, Err(Error::UnsupportedType(_))));
+}

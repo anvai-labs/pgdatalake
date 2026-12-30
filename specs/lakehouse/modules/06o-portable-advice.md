@@ -733,6 +733,30 @@ keep four integer chunks together and preserve an earlier hint
 during narrowing. PostgreSQL decides when to offer a restriction.
 The 06l facts, preferences wire and 08d gates are unchanged.
 
+**2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
+impossible boundaries before inspecting the rest of an assignment.
+The host still supplies the plan. No new 06l evidence, preference
+change or 08d qualification.
+
+**2026-12-30 · Prepared schema.** [Helpers][inventory06o] share
+the selected Iceberg schema within one admission. Independent plans
+and worker exports own their schemas. No change to visibility,
+06l evidence, preferences or 08d gates.
+
+**2026-12-30 · Retained output.** [Ownership tests][slots06o]
+check vector reuse and repeated array identity under both funding
+paths. No change to payload charging, 06l facts, preferences or
+08d gates.
+
+[slots06o]: 06m-scan-helpers.md#sharing-retained-arrow-storage-with-the-reader-s4f
+
+**2026-12-30 · Scoped IDs.** The [helper checks][scopedIds06o]
+cover temporary field-ID scratch, original error order and refund
+on scoped reads. No change to 06l evidence, preferences, scheduling
+or 08d gates.
+
+[scopedIds06o]: 06m-scan-helpers.md#fund-scoped-field-id-lookups
+
 **2026-12-30 · Block cache setting.** PostgreSQL derives the existing
 Boolean scan report from a positive [block limit][cache06o]. Both
 managed and foreign adapters use the same policy. Keep capacity in
