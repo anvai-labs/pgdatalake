@@ -1,7 +1,7 @@
 //! Optional evidence for flat membership of signed integers and of texts. A missing or
 //! unsupported section leaves coverage intact. An actual read failure is fatal.
 use super::{ParquetMetaData, ParquetRangePath, RangeBatch, RangedReader, StorageError};
-use anvai_io_contracts::predicate::ScanPredicate;
+use anvai_io_contracts::predicate::{ScanPredicate, JOIN_BUILD_MAX};
 use anvai_io_plan::parquet::{bloom_filter_pays, BLOOM_FILTER_MIN_PAYLOAD};
 use arrow::datatypes::{DataType, Schema};
 use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData};
@@ -76,7 +76,7 @@ fn memberships<'a>(pred: &'a ScanPredicate, found: &mut Vec<(&'a str, Keys<'a>)>
         ScanPredicate::IntegerIn { field, keys } => {
             found.push((field, Keys::Integers(keys.values().to_vec())));
         }
-        ScanPredicate::Or(parts) => found.extend(texts(parts)),
+        ScanPredicate::Or(parts) => found.extend(integer_chunks(parts).or_else(|| texts(parts))),
         ScanPredicate::IsNull { .. }
         | ScanPredicate::NotNull { .. }
         | ScanPredicate::Lt { .. }
@@ -84,6 +84,25 @@ fn memberships<'a>(pred: &'a ScanPredicate, found: &mut Vec<(&'a str, Keys<'a>)>
         | ScanPredicate::Gt { .. }
         | ScanPredicate::Ge { .. } => {}
     }
+}
+
+/// An OR is one necessary condition. Treating its lists as independent
+/// conditions could discard a group whose only match is in the last list.
+fn integer_chunks(parts: &[ScanPredicate]) -> Option<(&str, Keys<'_>)> {
+    let ScanPredicate::IntegerIn { field: column, .. } = parts.first()? else {
+        return None;
+    };
+    let mut values = Vec::new();
+    for part in parts {
+        let ScanPredicate::IntegerIn { field, keys } = part else {
+            return None;
+        };
+        if field != column || values.len() + keys.values().len() > JOIN_BUILD_MAX {
+            return None;
+        }
+        values.extend_from_slice(keys.values());
+    }
+    Some((column, Keys::Integers(values)))
 }
 
 /// A list of texts, which comes as an OR of equalities on one column. Any
@@ -347,6 +366,40 @@ mod tests {
     use parquet::file::statistics::Statistics;
     use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
     use std::sync::Arc;
+
+    #[test]
+    fn integer_chunks_are_one_bloom_probe_or_no_probe() {
+        use anvai_io_contracts::predicate::IntegerSet;
+        let chunk = |field: &str, start: i64| ScanPredicate::IntegerIn {
+            field: field.into(),
+            keys: IntegerSet::try_from((start..start + 64).collect::<Vec<_>>()).unwrap(),
+        };
+        let first = chunk("k", 0);
+        let last = chunk("k", 200);
+        let predicate = ScanPredicate::Or(vec![first.clone(), last.clone()]);
+        let mut found = Vec::new();
+        memberships(&predicate, &mut found);
+        let [("k", Keys::Integers(keys))] = &found[..] else {
+            panic!("one membership must cover both alternatives");
+        };
+        assert_eq!(keys.len(), 128);
+        assert_eq!(keys.last(), Some(&263));
+        let mut bloom = Sbbf::new_with_num_of_bytes(4096);
+        assert!(!found[0].1.may_be_in(&bloom, Type::INT64));
+        bloom.insert(&263_i64);
+        assert!(found[0].1.may_be_in(&bloom, Type::INT64));
+        for parts in [
+            vec![],
+            vec![first.clone(), chunk("other", 200)],
+            vec![first.clone(), ScanPredicate::IsNull { field: "k".into() }],
+            vec![first; 5],
+        ] {
+            let invalid = ScanPredicate::Or(parts);
+            let mut found = Vec::new();
+            memberships(&invalid, &mut found);
+            assert!(found.is_empty());
+        }
+    }
 
     /// Groups of one text column of `payload` bytes each, whose filters of
     /// `length` bytes lie one behind the other from byte 1,000 on.

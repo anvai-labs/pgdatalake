@@ -216,6 +216,20 @@ pg_datalake_rows_decode_rows_skipped(const RowsHandle *rows)
 }
 
 uint64_t
+pg_datalake_rows_mask_examined(const RowsHandle *rows)
+{
+	assert(rows == NULL || rows->open);
+	return rows == NULL ? 0 : 10 * rows->pulls;
+}
+
+uint64_t
+pg_datalake_rows_mask_rejected(const RowsHandle *rows)
+{
+	assert(rows == NULL || rows->open);
+	return rows == NULL ? 0 : rows->task * rows->pulls;
+}
+
+uint64_t
 pg_datalake_rows_row_groups_total(const RowsHandle *rows)
 {
 	assert(rows->open && rows->pulls == 0);
@@ -402,6 +416,14 @@ expect(const char *wanted)
 	}
 }
 
+static void
+expect_mask(const LakehouseBatchSource *source, uint64 examined, uint64 rejected)
+{
+	LakehouseMaskCounts counts = lakehouse_batch_source_mask(source);
+
+	assert(counts.examined == examined && counts.rejected == rejected);
+}
+
 int
 main(void)
 {
@@ -444,6 +466,20 @@ main(void)
 	calls[0] = '\0';
 	assert(!lakehouse_batch_source_next(&source));
 	expect("");
+
+	/* A LIMIT can leave a file open. Observing it never consumes its totals. */
+	source = start();
+	expect_mask(&source, 0, 0);
+	assert(lakehouse_batch_source_next(&source));
+	expect_mask(&source, 10, 0);
+	assert(lakehouse_batch_source_next(&source));
+	expect_mask(&source, 20, 1);
+	expect_mask(&source, 20, 1);
+	lakehouse_batch_source_rewind(&source);
+	expect_mask(&source, 20, 1);
+	drain(&source);
+	lakehouse_batch_source_close(&source);
+	expect_mask(&source, 60, 7);
 
 	/* A rewind during a file closes it once and starts over. */
 	source = start();

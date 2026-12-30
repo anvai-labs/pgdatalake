@@ -127,6 +127,49 @@ def scans(run, query, *, execute=True):
     return found
 
 
+def mask_evidence():
+    """One group, no possible whole-group exclusion. Isolate final masks."""
+    ids = list(range(1000))
+    columns = [("id", "long", pa.int64(), ids), ("pad", "int", pa.int32(), ids),
+               ("extra", "long", pa.int64(), ids)]
+    objects = {}
+    with enrolled(foreign_peer=True, columns=columns, object_store=objects) as (db, role, run, _):
+        objects["/v1/config?warehouse=smoke"] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
+        sql(db, f"""
+            CREATE TABLE base (id bigint, pad int, extra bigint) USING lakehouse WITH (write_mode='cow');
+            SELECT lakehouse.attach_table('base','{db}.events','managed_catalog');
+            GRANT SELECT ON base TO {role};
+            CREATE USER MAPPING FOR {role} SERVER managed_catalog OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+        """)
+        run("SET max_parallel_workers_per_gather=0")
+        examined = "Iceberg Arrow mask rows examined"
+        rejected = "Iceberg Arrow mask rows rejected"
+        for face in ("published", "base", "managed", "mixed"):
+            if face == "mixed":
+                sql(db, "INSERT INTO managed VALUES (20,20,20),(25,25,25)")
+            table = "managed" if face == "mixed" else face
+            for mode in ("off", "on"):
+                run("SET lakehouse.rowgroup_pruning=" + mode)
+                masks = mode == "on" and face in ("published", "base")
+                query = f"SELECT extra FROM {table} WHERE id=20"
+                assert run(query) == (["20", "20"] if face == "mixed" else ["20"])
+                explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
+                plan = json.loads("\n".join(run(explain + query)))[0]["Plan"]
+                if face == "published":
+                    label = "static predicate candidate" if masks else "no static predicate"
+                    assert plan["Lakehouse Pushdown"] == label + "; PostgreSQL recheck", plan
+                if masks:
+                    assert (plan[examined], plan[rejected], plan["Rows Removed by Filter"]) == (1000, 999, 0)
+                    # LIMIT stops before the open file's counters reach the closed totals.
+                    limited = json.loads("\n".join(run(explain + query + " LIMIT 1")))[0]["Plan"]["Plans"][0]
+                    assert (limited[examined], limited[rejected]) == (1000, 999), limited
+                else:
+                    assert examined not in plan and rejected not in plan, plan
+                    assert plan["Rows Removed by Filter"] == 999 + (face == "mixed"), plan
+        print("passed Arrow mask accounting, open handle and cut controls", flush=True)
+
+
 def projection_only():
     with enrolled() as (db, role, run, calls):
         nulls = "SELECT pad FROM managed WHERE pad IS NULL"
@@ -463,6 +506,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cohort", action="store_true", help="also run the psycopg2 cohort smoke test")
     args = parser.parse_args()
+    mask_evidence()
     v3_conversion()
     projection_only()
     inner_join_projection()

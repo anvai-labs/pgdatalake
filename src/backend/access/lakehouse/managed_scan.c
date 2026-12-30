@@ -1050,7 +1050,15 @@ lakehouse_managed_begin_custom_scan(CustomScanState *node,
 	state->row_slot = state->row_out != NULL ? node->ss.ps.ps_ResultTupleSlot :
 		node->ss.ss_ScanTupleSlot;
 	lakehouse_read_policy_capture(&state->policy);
-	if (!state->explain_only && !state->cut_candidate)
+
+	/*
+	 * An ordinary scan takes the switch at executor start, like the FDW. Keep
+	 * the cached plan intact for later executions. A bound scan checks the
+	 * switch when it opens its cut.
+	 */
+	if (!state->cut_candidate && !state->policy.rowgroup_pruning)
+		state->pred_json = NULL;
+	else if (!state->explain_only && !state->cut_candidate)
 	{
 		char	   *started = lakehouse_start_predicate_json(&node->ss.ps,
 															 RelationGetDescr(node->ss.ss_currentRelation));

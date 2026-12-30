@@ -3358,6 +3358,9 @@ pub struct ParquetRows {
     /// Rows whose other columns were not decoded, since no filter column
     /// admits them. Grows while the file is read.
     decode_rows_skipped: Arc<std::sync::atomic::AtomicU64>,
+    /// Physical bits examined and cleared by final batch masks, before deletes.
+    pub(crate) mask_examined: u64,
+    pub(crate) mask_rejected: u64,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
     /// The file gave a row, whether or not a condition or a delete drops it.
@@ -3512,6 +3515,8 @@ impl ParquetRows {
             row_groups_total: 0,
             page_rows_skipped: 0,
             decode_rows_skipped: Arc::default(),
+            mask_examined: 0,
+            mask_rejected: 0,
             row_filter: None,
             num_rows_in_current: 0,
             read_rows: false,
@@ -4547,6 +4552,8 @@ impl ParquetRows {
             row_groups_total,
             page_rows_skipped,
             decode_rows_skipped,
+            mask_examined: 0,
+            mask_rejected: 0,
             row_filter,
             null_columns,
             null_schema,
@@ -4621,6 +4628,8 @@ impl ParquetRows {
             row_groups_total: 0,
             page_rows_skipped: 0,
             decode_rows_skipped: Arc::default(),
+            mask_examined: 0,
+            mask_rejected: 0,
             row_filter: None,
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
@@ -4806,11 +4815,27 @@ impl ParquetRows {
 
     /// Rows of `mask`, or of the whole batch, that no delete covers. Room is
     /// always reserved for every physical row, as it was paid for.
-    fn live_indices(&self, mask: Option<&arrow::buffer::BooleanBuffer>) -> Vec<u32> {
+    fn live_indices(&mut self, mask: Option<&arrow::buffer::BooleanBuffer>) -> Vec<u32> {
         let mut indices = Vec::with_capacity(self.num_rows_in_current);
+        let no_deletes = self.deletes.positions.is_empty()
+            && self.deletes.deletion_vector.is_none()
+            && self.deletes.equality.is_empty();
         let live = |row: &usize| !self.row_deleted_at(*row);
         if let Some(mask) = mask {
-            indices.extend(mask.set_indices().filter(live).map(|row| row as u32));
+            // Only the final mask counts. Without deletes the output length
+            // already gives its population, avoiding another bitmap pass.
+            let kept = if no_deletes {
+                indices.extend(mask.set_indices().map(|row| row as u32));
+                indices.len()
+            } else {
+                let kept = mask.count_set_bits();
+                indices.extend(mask.set_indices().filter(live).map(|row| row as u32));
+                kept
+            };
+            self.mask_examined += mask.len() as u64;
+            self.mask_rejected += (mask.len() - kept) as u64;
+        } else if no_deletes {
+            indices.extend((0..self.num_rows_in_current).map(|row| row as u32));
         } else {
             let rows = 0..self.num_rows_in_current;
             indices.extend(rows.filter(live).map(|row| row as u32));
@@ -6022,6 +6047,60 @@ mod tests {
             (view.cols[1].spans[8].len, view.cols[2].spans[8].len),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn final_mask_counts_only_executed_batches_before_deletes() {
+        use arrow::array::Int32Array;
+        for deleted in [false, true] {
+            let batches = [Some(1), Some(2), None].map(|value| {
+                let ids = Arc::new(Int32Array::from(vec![value; 65])) as ArrayRef;
+                Ok(RecordBatch::try_from_iter([("id", ids)]).unwrap())
+            });
+            let mut rows = ParquetRows::from_test_batches(batches.into_iter());
+            rows.projection_len = 1;
+            rows.column_indices = vec![0];
+            rows.column_names = vec!["id".into()];
+            if deleted {
+                rows.deletes.positions.extend([0, 65, 130]);
+            }
+            let predicate = ScanPredicate::Eq {
+                field: "id".into(),
+                value: 1.into(),
+            };
+            rows.row_filter = Some(RowFilter::compile(&predicate, &["id"]));
+            assert_eq!((rows.mask_examined, rows.mask_rejected), (0, 0));
+            let expected = (u32::from(deleted)..65).collect::<Vec<_>>();
+            assert_eq!(rows.next_batch().unwrap().unwrap().live_idx, expected);
+            assert_eq!((rows.mask_examined, rows.mask_rejected), (65, 0));
+            assert_eq!(
+                rows.next_batch().unwrap().unwrap().live_idx,
+                Vec::<u32>::new()
+            );
+            assert_eq!((rows.mask_examined, rows.mask_rejected), (130, 65));
+            // Comparison NULLs survive for the host's recheck.
+            assert_eq!(rows.next_batch().unwrap().unwrap().live_idx, expected);
+            assert!(rows.next_batch().unwrap().is_none());
+            assert_eq!((rows.mask_examined, rows.mask_rejected), (195, 65));
+        }
+    }
+
+    #[test]
+    fn final_mask_absent_for_an_incompatible_comparison() {
+        use arrow::array::Int32Array;
+        let ids = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+        let mut rows = ParquetRows::from_test_batches(std::iter::once(Ok(batch)));
+        rows.projection_len = 1;
+        rows.column_indices = vec![0];
+        rows.column_names = vec!["id".into()];
+        let predicate = ScanPredicate::Eq {
+            field: "id".into(),
+            value: "text".into(),
+        };
+        rows.row_filter = Some(RowFilter::compile(&predicate, &["id"]));
+        assert_eq!(rows.next_batch().unwrap().unwrap().live_idx, [0, 1]);
+        assert_eq!((rows.mask_examined, rows.mask_rejected), (0, 0));
     }
 
     #[test]
@@ -12368,7 +12447,13 @@ mod pos_delete_applicability_tests {
                     field: "t".into(),
                     value: format!("{:016x}", mixed(n)).into(),
                 };
-                for predicate in [number, text] {
+                // The first list misses. Only the final alternative can keep the group.
+                let chunk = |key| ScanPredicate::IntegerIn {
+                    field: "n".into(),
+                    keys: vec![mixed(key)].try_into().unwrap(),
+                };
+                let chunks = ScanPredicate::Or(vec![chunk(ROWS + 5), chunk(n)]);
+                for predicate in [number, text, chunks] {
                     let mut rows = ParquetRows::open_internal(
                         &fixture.io,
                         "data",
@@ -12385,7 +12470,13 @@ mod pos_delete_applicability_tests {
                     }
                     let skipped = if asked && !present { 3 } else { skipped };
                     assert_eq!(rows.row_groups_pruned, skipped, "{predicate:?}");
-                    assert_eq!(found, usize::from(present), "{predicate:?}");
+                    if matches!(predicate, ScanPredicate::Or(_)) {
+                        // The join lists only prune. Every surviving row reaches the host.
+                        assert_eq!(found, (3 - skipped) * 160_000);
+                        assert_eq!(rows.mask_examined, 0);
+                    } else {
+                        assert_eq!(found, usize::from(present), "{predicate:?}");
+                    }
                 }
             }
         }

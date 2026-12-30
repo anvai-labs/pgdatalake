@@ -1,5 +1,11 @@
 # 12 — Roadmap (M0 → M5)
 
+Track reader optimization in the [predicate ledger](modules/06o-portable-advice.md#predicate-delivery).
+Require [observed mask evidence](modules/06r-scan-predicates.md#shared-arrow-filtering-and-evidence)
+on each adapter before attributing a reduction to Arrow filtering.
+Cut filtering and batch aggregation have separate acceptance gates.
+
+
 Follow the [predicate delivery ledger](modules/06o-portable-advice.md#predicate-delivery)
 for shared scan work. Qualify each adapter separately before enabling it.
 

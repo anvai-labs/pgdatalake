@@ -527,9 +527,12 @@ Three keys need care when the faces are compared:
   executor start. A managed scan takes them when it opens, except
   `join_key_pruning` and, on a table without a capture binding,
   `rowgroup_pruning`: the custom scan takes those two at executor start, where
-  the join filter is attached. `lakehouse.rowgroup_pruning = off` does not stop
-  a managed table without a binding from pruning by a pushed predicate, so such
-  a scan records `true`.
+  the join filter is attached. With `lakehouse.rowgroup_pruning = off`, both
+  the foreign scan and the ordinary managed custom scan withhold the static
+  predicate from the reader. PostgreSQL still evaluates the quals. Each
+  execution of a prepared plan reads the switch again. For a cursor, the
+  setting at `DECLARE` holds through `FETCH`. A bound scan checks the switch
+  when it opens its cut, including protected reads.
 - `file_open` in a parallel plan: a foreign participant opens one file at a
   time outside this accounting, so its `peak_grant` is 0. A managed participant
   records its grants.

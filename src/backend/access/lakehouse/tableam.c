@@ -4073,9 +4073,6 @@ lakehouse_managed_scan_report(TableScanDesc bscan, const LakehouseReadPolicy *at
 			report->policy.rowgroup_pruning = at_start->rowgroup_pruning;
 	}
 
-	/* A pushed predicate prunes an ordinary scan whatever the setting says. */
-	if (!scan->capture_bound && scan->opts.predicate_json != NULL)
-		report->policy.rowgroup_pruning = true;
 	report->counts_rescans = true;
 	report->rescan_calls = scan->rescan_calls;
 	report->counts_row_groups = true;

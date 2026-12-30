@@ -19,6 +19,13 @@
 
 typedef struct LakehouseBatchSource LakehouseBatchSource;
 
+/* Final Arrow masks on decoded rows, before positional and equality deletes. */
+typedef struct LakehouseMaskCounts
+{
+	uint64		examined;
+	uint64		rejected;
+} LakehouseMaskCounts;
+
 /* What a provider's pull returned. */
 typedef enum LakehouseBatchPull
 {
@@ -98,6 +105,7 @@ struct LakehouseBatchSource
 
 	/* Totals over every pass. A rewind or a new session keeps them. */
 	LakehouseBatchOpens opens;
+	LakehouseMaskCounts closed_mask;	/* only files read by this participant */
 	uint64		decode_rows_skipped;	/* of files read and closed, or a
 										 * provider's */
 	bool		retried;		/* a pass began again without the join bounds */
@@ -105,6 +113,9 @@ struct LakehouseBatchSource
 
 /* Read this session from its first task. No file may be open. */
 extern void lakehouse_batch_source_bind(LakehouseBatchSource *source, ScanSession *session);
+
+/* Include the current file, even when a LIMIT stopped the scan. */
+extern LakehouseMaskCounts lakehouse_batch_source_mask(const LakehouseBatchSource *source);
 
 /* The next batch with live rows, or false once no task is left. */
 extern bool lakehouse_batch_source_next(LakehouseBatchSource *source);

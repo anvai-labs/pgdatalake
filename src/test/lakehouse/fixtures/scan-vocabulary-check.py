@@ -20,8 +20,8 @@ on each face, that:
   5. telemetry records each scan of either face under the same keys, and the
      values of the two faces agree but for the probe tuple named in 1;
   6. a record says what applied to its scan: each setting, the columns' widths
-     and nullability, a predicate that pruned although
-     the setting is off, and the join settings of executor start in a cursor.
+     and nullability, no static pruning when the switch is off,
+     and the join settings captured at executor start in a cursor.
      A scan that opened no published files has none, a heap table beside the
      scans is none, and the list ends at 32 scans of either face.
 
@@ -106,10 +106,12 @@ def named_table(root, db, objects, name, columns):
     }).encode()
 
 
-def recorded(db, statement):
+def recorded(db, statement, expected=None):
     """The scan records telemetry keeps for one statement."""
     sql(db, "TRUNCATE lakehouse.query_stats")
-    sql(db, "SET lakehouse.telemetry = on; " + statement)
+    result = sql(db, "SET lakehouse.telemetry = on; " + statement)
+    if expected is not None:
+        assert result == expected, (statement, result)
     events = sql(db, "SELECT reader_event FROM lakehouse.query_stats").splitlines()
     assert len(events) == 1, events
     return json.loads(events[0])
@@ -151,12 +153,19 @@ def check_record_facts(db, serial):
     strict = recorded(db, serial + "SELECT * FROM f_strict")["scans"][0]
     assert strict["projection"]["nullable_fields"] == 4, strict
 
-    # The setting stops a foreign scan from pruning by a predicate, not a
-    # managed one: each record says what its scan did.
-    between = "SET lakehouse.rowgroup_pruning = off; SELECT sum(amt) FROM {} WHERE d_date_sk BETWEEN 210 AND 220"
-    managed, foreign = (recorded(db, serial + between.format(t))["scans"][0] for t in ("fact", "f_fact"))
-    assert (managed["policy"]["rowgroup_pruning"], managed["files"]["tasks"]) == (True, 2), managed
-    assert (foreign["policy"]["rowgroup_pruning"], foreign["files"]["tasks"]) == (False, 13), foreign
+    # Reuse the same plan across a switch, and change the setting between
+    # DECLARE and FETCH. Both faces take it at executor start.
+    for table in ("fact", "f_fact"):
+        query = f"SELECT sum(amt) FROM {table} WHERE d_date_sk BETWEEN 210 AND 220"
+        for first, then, tasks in (("off", "on", 13), ("on", "off", 2)):
+            start = f"SET lakehouse.rowgroup_pruning = {first}; "
+            other = f"SET lakehouse.rowgroup_pruning = {then}; "
+            cursor = start + f"BEGIN; DECLARE c CURSOR FOR {query}; " + other + "FETCH ALL FROM c; CLOSE c; COMMIT"
+            prepared = (other + f"PREPARE p AS {query}; SET lakehouse.telemetry = off; EXECUTE p; "
+                        + start + "SET lakehouse.telemetry = on; EXECUTE p")
+            for statement, expected in ((start + query, "45430"), (cursor, "45430"), (prepared, "45430\n45430")):
+                record = recorded(db, serial + statement, expected)["scans"][0]
+                assert (record["policy"]["rowgroup_pruning"], record["files"]["tasks"]) == (first == "on", tasks), record
 
     # The foreign totals hold what was pruned, and the generated columns too.
     pruned = recorded(db, serial + "SELECT sum(amt) FROM f_fact WHERE d_date_sk BETWEEN 210 AND 220")
@@ -373,7 +382,7 @@ def exercise(db, directory):
         whole = plan_of(db, serial, "SELECT * FROM f_fact")
         node = scan(whole, FOREIGN, "f_fact")
         assert node["Lakehouse Projection"] == '["d_date_sk","item_sk","sale_date","amt","pad"] (5 columns)', node
-        assert node["Lakehouse Pushdown"] == "projection only; quals evaluated locally (M1)", node
+        assert node["Lakehouse Pushdown"] == "no static predicate; PostgreSQL recheck", node
         assert node["Iceberg files examined"] == 13 and node["Iceberg scan tasks"] == 13, node
         assert "Projection" not in node and "Pushdown" not in node, node
         # A plan that names no column of the table.
