@@ -30,7 +30,8 @@ pub enum ScanUnitRefusal {
     ProjectionMismatch,
     /// Snapshot, schema or metadata witness differ.
     PinMismatch,
-    /// A size, offset or length is negative.
+    /// A size, offset or length is negative, or a list count does not
+    /// fit a signed 64-bit integer or match the entries supplied.
     InvalidInventory,
     InventoryMismatch,
     MisalignedInterval,

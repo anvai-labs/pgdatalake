@@ -1153,6 +1153,14 @@ The cursor keeps an optional boxed slice header. Its lookup holds
 no arrays and remains outside retained payload credit. Test empty,
 reordered and repeated projections and consecutive batches.
 
+**2026-12-30 · F2 inventory counts.** For data tasks and delete
+files, check that the reported count fits a signed 64-bit integer
+before writing that count. Require exactly that many entries.
+Refuse a short list or the first excess item as `InvalidInventory`.
+Never emit that excess item. Stop before reading the next list.
+Discard the streamed prefix on any refusal. Exercise both errors
+on each list and keep the v1 byte vectors unchanged.
+
 ### Where the work stopped (2026-12-22)
 
 The owner stopped this work after its first wave, so that the

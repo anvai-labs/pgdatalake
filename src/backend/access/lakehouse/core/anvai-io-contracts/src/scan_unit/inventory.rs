@@ -41,15 +41,29 @@ where
     sink(table_uuid.as_bytes());
     number(snapshot_id, &mut sink);
     number(schema_id.into(), &mut sink);
-    number(data.len() as i64, &mut sink);
-    for task in data {
-        file(task, &mut sink)?;
+    write_list(data, &mut sink, file)?;
+    write_list(deletes, &mut sink, |delete, sink| {
+        file(delete.file, sink)?;
+        optional(delete.content_offset, sink)?;
+        optional(delete.content_length, sink)
+    })
+}
+
+/// The count precedes the entries. Check exhaustion even though the
+/// iterator promises an exact length, and never emit an excess entry.
+fn write_list<I: ExactSizeIterator, S: FnMut(&[u8])>(
+    mut items: I,
+    sink: &mut S,
+    mut emit: impl FnMut(I::Item, &mut S) -> Result<(), ScanUnitRefusal>,
+) -> Result<(), ScanUnitRefusal> {
+    let count = i64::try_from(items.len()).map_err(|_| ScanUnitRefusal::InvalidInventory)?;
+    number(count, sink);
+    for _ in 0..count {
+        let item = items.next().ok_or(ScanUnitRefusal::InvalidInventory)?;
+        emit(item, sink)?;
     }
-    number(deletes.len() as i64, &mut sink);
-    for delete in deletes {
-        file(delete.file, &mut sink)?;
-        optional(delete.content_offset, &mut sink)?;
-        optional(delete.content_length, &mut sink)?;
+    if items.next().is_some() {
+        return Err(ScanUnitRefusal::InvalidInventory);
     }
     Ok(())
 }

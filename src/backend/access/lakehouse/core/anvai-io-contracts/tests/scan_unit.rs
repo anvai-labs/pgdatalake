@@ -908,6 +908,68 @@ fn the_inventory_bytes_follow_the_specification() {
     );
 }
 
+/// Deliberately break `ExactSizeIterator`'s promise in either direction.
+struct Advertised<I>(I, usize);
+
+impl<I: Iterator> Iterator for Advertised<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.1 = self.1.saturating_sub(1);
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.1, Some(self.1))
+    }
+}
+
+impl<I: Iterator> ExactSizeIterator for Advertised<I> {}
+
+#[test]
+fn inventory_counts_match_the_entries_streamed() {
+    let (files, deletes) = inventory_files();
+    let write = |tasks, removals| {
+        let mut data = files.into_iter();
+        let mut drop_files = deletes.into_iter();
+        let mut bytes = Vec::new();
+        let result = write_inventory(
+            input().table_uuid,
+            9_007_199_254_740_993,
+            2,
+            Advertised(&mut data, tasks),
+            Advertised(&mut drop_files, removals),
+            |part| bytes.extend_from_slice(part),
+        );
+        assert_eq!(
+            result,
+            Err(Refusal::InvalidInventory),
+            "{tasks}, {removals}"
+        );
+        (bytes, data.len(), drop_files.len())
+    };
+    // Pull the first unexpected item without emitting it or reading further.
+    let mut prefix = inventory(&files[..1], &[]).unwrap();
+    prefix.truncate(prefix.len() - 8); // omit the delete count
+    assert_eq!(write(1, 2), (prefix, 1, 2));
+    let data_only = inventory(&files, &[]).unwrap();
+    assert_eq!(write(3, 0), (data_only.clone(), 0, 1));
+
+    // A short data list must not consume any delete entries.
+    assert_eq!(write(4, 2).2, 2);
+    assert_eq!(write(3, 3).2, 0);
+
+    // An unrepresentable count must not reach the sink or start its list.
+    if let Ok(overflow) = usize::try_from(1_u64 << 63) {
+        let mut header = inventory(&[], &[]).unwrap();
+        header.truncate(header.len() - 16);
+        assert_eq!(write(overflow, 2), (header, 3, 2));
+        let mut prefix = data_only;
+        prefix.truncate(prefix.len() - 8);
+        assert_eq!(write(3, overflow), (prefix, 0, 2));
+    }
+}
+
 /// A real negative number must not read as the -1 of an absent one.
 #[test]
 fn a_negative_size_offset_or_length_is_refused() {
