@@ -125,13 +125,54 @@ ordinary static SELECT + certified base-only pin + pruning enabled
 | Use the published reader's mask | Preserve physical positions and NULL candidates without another evaluator | Compare equality, ranges, OR, LIMIT and pruning off |
 | Recheck pin and overlay on every open | A prepared plan can acquire staged duplicates | Reuse a plan across an append and check both copies |
 
-Apply no new mask to protected hints, mixed inputs, count shortcuts,
+Apply no new mask to protected hints, local overlay rows, count shortcuts,
 dynamic domains or v3. Keep membership leaves coverage-only. An OR needs
 a usable rule on every arm. Schema mismatches, deletes, absent fields
 and name mappings still fail the full projection proof or fall back.
 A failure to validate the pin or mandatory input remains an error.
 The [security matrix](03c-managed-rls.md#typed-scan-hints) and
 [aggregate contract](06q-postgres-batch-aggregates.md) remain independent.
+
+## Mixed v2 masks
+
+*(Superseded 2026-12-30: SP10a admitted only integer fields without
+an overlay. A verified overlay is a separate input and Boolean fields
+have total conversion. The following rules extend the published path.)*
+
+```text
+ original statement snapshot + certified pin
+                 |
+    complete overlay IDs and verified payloads
+                 |
+    +------------+-------------------+
+    |                                |
+ all published tasks           every staged row
+ validate schema                     |
+ shared Parquet and Arrow rules      |
+    +------------+-------------------+
+                 |
+         PostgreSQL recheck
+```
+
+| Strategy | Admission | Work allowed |
+| --- | --- | --- |
+| Published only | Existing base-only proof | Existing file pruning, shared reader filters |
+| Mixed | Same stable unpartitioned v2, full descriptor and field proof, complete selection and verified ledger | Attach the static predicate to published tasks without removing or renumbering files. Keep full projection and every local row |
+| Guarded | Separate protected entry point | Existing metadata guard only, even with the same descriptor |
+
+Allow row masks on ordinary scans only when **every** field is int,
+long or Boolean. Test true, false, negation, NULL and disjunction against
+the pruning-off control. Keep coverage-only lists out of masks. An
+unsupported mixed schema retains the original read. Decimal payloads
+outside the declared precision could otherwise disappear before an
+unrelated SQL conversion error. No new dynamic, v3 or count path.
+
+Keep the original snapshot and verified inputs across cursor rescans.
+Check the [visibility proof](03-managed-visibility.md) before issuing
+tasks. An overlay-only match must survive empty published results.
+A missing published input must still fail a full scan. Reuse only
+[physical metadata](21b-parquet-metadata.md), never the selection
+or mask from a previous query.
 
 ## Interface and alternatives
 
