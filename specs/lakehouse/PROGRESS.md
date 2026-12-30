@@ -244,6 +244,22 @@ tests check slot reuse on both transfer and detached copy.
 and range permits on cancellation while a retained text slice
 keeps its batch charged in the Rust fixture.
 
+2026-12-30 UTC · The [packaged graph](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+checks actual direct package names for contracts and the planner.
+The independent Reader graph remains open.
+
+2026-12-30 UTC · The [F2 coverage checks][sequence06p] skip the
+reference vector and both sorts for increasing task starts and
+partition IDs. The host keeps its dispatch order.
+
+2026-12-30 UTC · [Retained Arrow output](modules/06m-scan-helpers.md)
+skips order entries before the first repeated column. Planning
+scratch remains outside the buffer grant.
+
+2026-12-30 UTC · [Delivery checks][ftile06p] reject a pending batch
+after grant loss on direct and REST reads. An earlier slice
+keeps its charge. This covers the Rust test host.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

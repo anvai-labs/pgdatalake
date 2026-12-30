@@ -819,6 +819,25 @@ to host admission, 06l facts, preferences or 08d gates.
 worker and range release while a text slice survives. Host
 scheduling, 06l evidence, preferences and 08d gates are unchanged.
 
+**2026-12-30 · Direct packages.** The [kit check][kit06o] compares
+the direct lock edges of the contracts and planning crates with
+their declared boundaries. No change to 06l evidence, preferences
+or 08d gates.
+
+**2026-12-30 · Ordered dispatch.** The [F2 checks][grant06o]
+skip both sorts for strictly increasing IDs and task starts.
+Host scheduling, 06l evidence, preferences and 08d gates stay
+unchanged.
+
+**2026-12-30 · Late repeats.** The [F5 plans][slots06o] retain
+order indices only from the first repeated column. Buffer funding,
+06l evidence, preferences and 08d gates stay unchanged.
+
+**2026-12-30 · Grant loss.** The [recorded Rust tests][hold06o]
+revoke access or change its generation during a held range.
+A refused batch cannot escape. Keep host authority, 06l facts,
+preferences and 08d gates unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

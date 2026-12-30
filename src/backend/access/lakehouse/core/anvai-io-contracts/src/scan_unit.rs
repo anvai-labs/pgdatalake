@@ -239,7 +239,7 @@ impl ScanUnit {
 /// and expiry may differ. An empty inventory has no units. This sees one scan:
 /// a host whose statement has several keeps partition IDs distinct across them.
 pub fn check_coverage(tasks: u64, units: &[ScanUnit]) -> Result<(), ScanUnitRefusal> {
-    in_task_order(tasks, units).map(drop)
+    check_dispatch(tasks, units).map(drop)
 }
 
 /// Check a whole dispatch against the trusted inventory and the planner's
@@ -251,13 +251,13 @@ pub fn check_tiled_coverage(
     units: &[ScanUnit],
     tile_ends: impl IntoIterator<Item = u64>,
 ) -> Result<(), ScanUnitRefusal> {
-    let ordered = in_task_order(trusted.tasks, units)?;
+    let ordered = check_dispatch(trusted.tasks, units)?;
     // All units have the same binding, digest, task count and limits.
-    if let Some(first) = ordered.first() {
+    if let Some(first) = units.first() {
         first.check_binding(trusted)?;
     }
     let mut ends = tile_ends.into_iter();
-    for unit in ordered {
+    for unit in task_order(units, &ordered) {
         // Coverage makes this start zero or the preceding checked end.
         unit.check_tiles_from(unit.0.start, &mut ends)?;
     }
@@ -267,27 +267,48 @@ pub fn check_tiled_coverage(
     Ok(())
 }
 
-fn in_task_order(tasks: u64, units: &[ScanUnit]) -> Result<Vec<&ScanUnit>, ScanUnitRefusal> {
-    if let Some(ScanUnit(first)) = units.first() {
-        if !units.iter().all(|ScanUnit(unit)| same_scan(first, unit)) {
-            return Err(ScanUnitRefusal::MixedUnits);
+// Empty scratch means the dispatch is already in task order.
+fn task_order<'a>(
+    units: &'a [ScanUnit],
+    sorted: &'a [&'a ScanUnit],
+) -> impl Iterator<Item = &'a ScanUnit> {
+    let direct = if sorted.is_empty() { units } else { &[] };
+    direct.iter().chain(sorted.iter().copied())
+}
+
+fn check_dispatch(tasks: u64, units: &[ScanUnit]) -> Result<Vec<&ScanUnit>, ScanUnitRefusal> {
+    let mut direct = true;
+    if let Some((ScanUnit(first), rest)) = units.split_first() {
+        let mut previous = first;
+        for ScanUnit(unit) in rest {
+            if !same_scan(first, unit) {
+                return Err(ScanUnitRefusal::MixedUnits);
+            }
+            // Strictly increasing partition IDs prove uniqueness even with gaps.
+            direct &= previous.partition < unit.partition && previous.start < unit.start;
+            previous = unit;
         }
         if first.tasks != tasks {
             return Err(ScanUnitRefusal::InventoryMismatch);
         }
     }
-    // Reuse one vector of references for both checks.
-    let mut ordered: Vec<_> = units.iter().collect();
-    ordered.sort_unstable_by_key(|unit| unit.0.partition);
-    if ordered
-        .windows(2)
-        .any(|w| w[0].claims().partition == w[1].claims().partition)
-    {
-        return Err(ScanUnitRefusal::DuplicatePartition);
-    }
-    ordered.sort_unstable_by_key(|unit| (unit.0.start, unit.0.end));
+    let ordered = if direct {
+        Vec::new()
+    } else {
+        // Reuse one vector of references for both sorts.
+        let mut ordered: Vec<_> = units.iter().collect();
+        ordered.sort_unstable_by_key(|unit| unit.0.partition);
+        if ordered
+            .windows(2)
+            .any(|w| w[0].claims().partition == w[1].claims().partition)
+        {
+            return Err(ScanUnitRefusal::DuplicatePartition);
+        }
+        ordered.sort_unstable_by_key(|unit| (unit.0.start, unit.0.end));
+        ordered
+    };
     let mut covered = 0;
-    for ScanUnit(unit) in &ordered {
+    for ScanUnit(unit) in task_order(units, &ordered) {
         if unit.start < covered {
             return Err(ScanUnitRefusal::CoverageOverlap);
         }
@@ -311,4 +332,27 @@ fn same_scan(a: &ScanUnitClaims, b: &ScanUnitClaims) -> bool {
         && a.tasks == b.tasks
         && a.max_files == b.max_files
         && a.target_file_bytes == b.target_file_bytes
+}
+
+#[test]
+fn ordered_dispatch_needs_no_sort_scratch() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/scan-unit-v1.json")).unwrap();
+    let claims = wire::decode(fixture["unit"].as_str().unwrap().as_bytes()).unwrap();
+    let mut units: Vec<_> = [0, 7, u64::MAX]
+        .into_iter()
+        .zip(0..)
+        .map(|(partition, start)| {
+            ScanUnit::new(ScanUnitClaims {
+                partition,
+                start,
+                end: start + 1,
+                ..claims.clone()
+            })
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(check_dispatch(3, &units).unwrap().capacity(), 0);
+    units.reverse();
+    assert_eq!(check_dispatch(3, &units).unwrap().len(), 3);
 }

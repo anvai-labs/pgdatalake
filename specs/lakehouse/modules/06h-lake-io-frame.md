@@ -569,6 +569,15 @@ version. A disconnected registry copy of that crate contributes no
 edges. Check both `arrow` and individual `arrow-*` packages. Even
 `arrow-schema` alone would tie the contracts to an Arrow version.
 
+**2026-12-30 · Direct package names.** Check the keys in the
+contracts manifest and the resolved names on its direct lock
+edges. A manifest can alias another package as `uuid`. Require
+one edge each for `serde`, `serde_json` and `uuid`, in any order.
+A second version of the same dependency counts as another edge.
+At the local `anvai-io-plan` root require no edges. Resolve each
+root at its own declared or inherited version. This checks names
+and graph shape. It does not authenticate a source.
+
 Follow dependencies and Cargo replacement edges, including their
 version and source qualifiers. Keep packages with the same name
 and version from different sources distinct.
@@ -1114,8 +1123,10 @@ file limit even though the digest and final end match. This exercises
 the record checks only. ScanUnit execution remains open.
 
 **2026-12-30 · F2 dispatch cuts.** A minting host can use
-`check_tiled_coverage` for one scan. Reuse one vector of references
-to check partition uniqueness and exact coverage in task order.
+`check_tiled_coverage` for one scan. If both partition IDs and
+task starts strictly increase, check coverage in place. IDs may
+have gaps. Otherwise reuse one vector of references to sort by
+partition for uniqueness and then by task interval for coverage.
 Check the common binding against the trusted inventory before
 reading any tile ends. Consume the complete planner output once.
 Each unit must finish on a boundary and the last boundary must
@@ -1127,6 +1138,13 @@ fixture in both Rust profiles. Even with exact task coverage the
 three interior tile cuts must fail. The host supplies the planner
 output for these limits and enforces statement-wide uniqueness.
 This adds no dispatch, authority check or executor.
+
+**2026-12-30 · Ordered assignments.** Test IDs 0, 7 and the
+unsigned 64-bit maximum in task order. Require no reference
+vector allocation, and still refuse an interior cut. Reverse
+the units to exercise sorting. Keep the tasks ordered and repeat
+the first partition ID at the end. Reject it before reading any
+tile end.
 
 **2026-12-30 · Manifest byte targets.** Stop consulting file sizes
 as soon as the tile reaches the target or an oversized first file
@@ -1332,6 +1350,20 @@ tile. Before the reply require both workers and all range permits
 back. The surviving label `0:3` must retain the original batch's
 whole charge. Require full refund on release, then retry the plan
 and check its rows. This exercises the Rust test host only.
+
+**2026-12-30 · A grant changes during a range read.** Retain a
+slice of the first file and hold a conditional range reply on the
+second. On direct and REST bindings revoke access or advance its
+generation before releasing the reply. The delivery check sees both
+batch slots charged. Require `PermissionDenied` or `BindingChanged`
+respectively. Release stream and range capacity and discard the
+pending batch. Keep the first slice readable and charged until drop.
+
+Restore access and pull again. Require the same refusal with no
+new grant check, request or completion observation. A fresh attempt
+must return all five keys. This tests delivery after the reply.
+It does not require transport to interrupt a pending request on
+grant loss.
 
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.
