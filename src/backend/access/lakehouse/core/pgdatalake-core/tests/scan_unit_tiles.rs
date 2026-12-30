@@ -60,7 +60,7 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
         })
         .collect();
     let table = "ea230505-d856-4ebe-9f70-09f007f68e4c".parse().unwrap();
-    let digest = |files: &[InventoryFile<'_>], offset| {
+    let digest = |files: &[InventoryFile<'_>], offset, length| {
         let delete = InventoryDelete {
             file: InventoryFile {
                 path: "s3://w/t/d.puffin",
@@ -68,7 +68,7 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
                 sequence_number: 3,
             },
             content_offset: Some(offset),
-            content_length: Some(40),
+            content_length: Some(length),
         };
         let mut hash = Context::new(&SHA256);
         write_inventory(
@@ -87,7 +87,7 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
         snapshot_id: SNAPSHOT,
         schema_id: 2,
         metadata_identity: &MetadataIdentity::Sha256("d2ea".repeat(16)),
-        sha256: digest(&files, 4),
+        sha256: digest(&files, 4, 40),
         tasks: files.len() as u64,
     };
     let mut ends = vec![];
@@ -103,21 +103,25 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
     assert_eq!(ends, case.ends);
     assert_eq!((files.len(), ends.len()), (14, 11));
     assert_eq!((claims.start, claims.end), (0, trusted.tasks));
-    whole
-        .check_inventory(&trusted, ends.iter().copied())
-        .unwrap();
+    let mut boundaries = ends.iter().copied();
+    whole.check_inventory(&trusted, &mut boundaries).unwrap();
+    assert_eq!(boundaries.len(), 0);
 
-    // A count-preserving replacement or a moved delete cannot reuse this unit.
+    // Change only the path, delete offset or delete length. Step 5 must
+    // reject the inventory before step 6 consumes any tile boundaries.
     let mut replaced = files.clone();
     replaced[0].path = "s3://w/t/other.parquet";
-    for sha256 in [digest(&replaced, 4), digest(&files, 5)] {
+    for sha256 in [
+        digest(&replaced, 4, 40),
+        digest(&files, 5, 40),
+        digest(&files, 4, 41),
+    ] {
+        let mut boundaries = ends.iter().copied();
         assert_eq!(
-            whole.check_inventory(
-                &TrustedInventory { sha256, ..trusted },
-                ends.iter().copied()
-            ),
+            whole.check_inventory(&TrustedInventory { sha256, ..trusted }, &mut boundaries),
             Err(ScanUnitRefusal::InventoryMismatch)
         );
+        assert_eq!(boundaries.len(), ends.len());
     }
 
     // Every split covers the same ordinals exactly once, in reverse dispatch

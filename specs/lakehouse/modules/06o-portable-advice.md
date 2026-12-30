@@ -322,6 +322,12 @@ loading deletes. A stale Arrow projection now stops at that boundary.
 Cancellation during a delete read releases the stream permit. No new
 scan facts, preferences or 08d decisions follow.
 
+**2026-12-30 · F2 delete ranges.** The [inventory checks][grant06o]
+distinguish delete offset and length changes while 06l row and
+file bounds stay fixed. An inventory mismatch leaves all tile ends
+unread. The tests change no preferences, host decisions or 08d
+gates.
+
 **2026-12-29 · Reader helper lifetime.** The Rust host test checks
 [statement handle cleanup][scope06o] in both shutdown orders with
 idle helpers. It leaves the 21a and 06m gates open. No change to
