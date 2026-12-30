@@ -11,7 +11,7 @@ the tested revision and the evidence before closing a phase.
 | P0 Contract | Managed visibility and capture binding | Reviewed | Review scope, controls, alternatives and heap oracle. |
 | P1 Fork opt-in | P0 | Merged, fixture passed | Verify default refusal, both controls, native executor enforcement and counts on the fork. |
 | P2 Visibility | P1 | Passed for tested fork shapes | Restricted-role results match heap across staged, mixed and published data and changes of authorization. |
-| P3 Operations | P2 | Pending | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
+| P3 Operations | P2 | Recovery drill in progress | Verify rollback, restart, restore, cost and memory budgets and review deployment boundaries. |
 | P4 Optimization | P3 and measured need | Deferred | Decide whether to qualify pruning separately with the same policy and visibility checks. |
 
 [PR #789](https://github.com/anvai-labs/pgdatalake/pull/789) landed as
@@ -60,9 +60,13 @@ including a duplicated value. Cached execution followed policy and
 privilege changes. Publication transitions, concurrent snapshots, restore,
 performance and stock packages receive no credit from this run.
 
-P3 preparation includes a [fixture sampler](modules/03c-managed-rls.md#resource-observations)
-for isolated Linux workloads. The synthetic checks exercise accounting
-and failure handling. They grant no performance or operations credit.
+P3 starts with [clean restart and physical restore](modules/03c-managed-rls.md#restart-and-physical-restore)
+against a retained loopback object origin. Require closed admission
+during policy reconciliation. Keep P3 open for reviewed recovery evidence,
+object loss and rebuild, declared budgets and deployment review.
+Use the [sampler](modules/03c-managed-rls.md#resource-observations)
+for the PostgreSQL workload. Trino remains an independent verification
+fixture. Recovery checks and synthetic byte counts grant no capacity credit.
 
 ## Stock package provenance
 

@@ -33,7 +33,7 @@ def disposable():
 
 
 @contextmanager
-def fixture(columns, *, bands=None):
+def fixture(columns, *, bands=None, responses=None):
     with disposable() as (db, role), ExitStack() as stack:
         location = f"s3://warehouse/{db}"
         table_uuid = uuid4()
@@ -60,7 +60,8 @@ def fixture(columns, *, bands=None):
         objects[f"/warehouse/{db}/metadata/snap.avro"] = objects.pop(f"/warehouse/{db}/snap.avro")
         objects[f"/warehouse/{db}/metadata/metadata.json"] = json.dumps(md).encode()
         route = f"/v1/enrolled/namespaces/{db}/tables/events"
-        origin, calls = stack.enter_context(guard.origins(objects, route, location + "/metadata/metadata.json"))
+        origin, calls = stack.enter_context(guard.origins(
+            objects, route, location + "/metadata/metadata.json", responses=responses))
         yield db, role, origin, md, fields, calls
 
 
@@ -70,7 +71,7 @@ EXTRA = ("extra", "long", pa.int64(), [11, 12, 13])
 
 
 @contextmanager
-def enrolled(*, foreign_peer=False, **options):
+def enrolled_database(*, foreign_peer=False, **options):
     with fixture([ID, PAD, EXTRA], **options) as (db, role, origin, md, _, calls):
         sql(db, "CREATE EXTENSION lakehouse")
         binding = {"catalog_endpoint": origin, "object_endpoint": origin, "catalog_prefix": "enrolled",
@@ -90,6 +91,12 @@ def enrolled(*, foreign_peer=False, **options):
                 GRANT USAGE ON FOREIGN SERVER peer TO {role};
                 GRANT SELECT ON published TO {role};
             """)
+        yield db, role, calls
+
+
+@contextmanager
+def enrolled(**options):
+    with enrolled_database(**options) as (db, role, calls):
         with import_module("scoped-read-check").login(db, sql(db, "SELECT current_user")) as run:
             run("SET lakehouse.stats_source=recorded")
             run("SET lakehouse.rowgroup_pruning=on")

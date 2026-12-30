@@ -13,6 +13,12 @@ import time
 
 @contextmanager
 def cluster():
+    with controlled_cluster() as (reload_gate, _, _):
+        yield reload_gate
+
+
+@contextmanager
+def controlled_cluster():
     # No inherited service, host, credentials or connection options.
     for name in list(os.environ):
         if name.startswith("PG") or name == "PSQL":
@@ -21,7 +27,7 @@ def cluster():
         root = Path(directory)
         data = root / "data"
         os.environ.update(PGHOST=directory, PGPORT="52594", PGUSER="postgres",
-                          PGDATABASE="postgres", PGPASSFILE=os.devnull)
+                          PGDATABASE="postgres", PGPASSFILE=str(root / "no-password-file"))
         subprocess.run(["initdb", "-D", data, "-A", "trust", "-U", "postgres",
                         "--no-locale", "-E", "UTF8"], check=True, stdout=subprocess.DEVNULL)
         with (data / "postgresql.conf").open("a") as config:
@@ -33,26 +39,46 @@ shared_preload_libraries = 'lakehouse'
 lakehouse.publisher_enabled = off
 include = 'gate.conf'
 """)
-        gate = data / "gate.conf"
-        gate.touch()
-        ctl = ["pg_ctl", "-D", data, "-w"]
-        subprocess.run([*ctl, "-l", root / "server.log", "start"], check=True)
+        (data / "gate.conf").touch()
+        backup = root / "backup"
+
+        def ctl(*args):
+            subprocess.run(["pg_ctl", "-D", data, "-w", *args], check=True)
+
+        def reload_gate(run, value):
+            (data / "gate.conf").write_text(f"lakehouse.managed_rls = {value}\n")
+            ctl("reload")
+            for _ in range(100):
+                if run("SHOW lakehouse.managed_rls") == [value]:
+                    return
+                time.sleep(.05)
+            raise AssertionError("setting reload timed out")
+
+        def save():
+            subprocess.run(["pg_basebackup", "-D", backup, "-X", "stream",
+                            "--checkpoint=fast"], check=True)
+            subprocess.run(["pg_verifybackup", backup], check=True)
+
+        def restart(*, restore=False):
+            nonlocal data
+            ctl("-m", "fast", "stop")
+            if restore:
+                data = backup
+                # The saved policy may now be stale. Close admission before startup.
+                (data / "gate.conf").write_text("lakehouse.managed_rls = off\n")
+            ctl("-l", root / "server.log", "start")
+
+        ctl("-l", root / "server.log", "start")
         try:
-            def reload_gate(run, value):
-                gate.write_text(f"lakehouse.managed_rls = {value}\n")
-                subprocess.run([*ctl, "reload"], check=True)
-                for _ in range(100):
-                    if run("SHOW lakehouse.managed_rls") == [value]:
-                        return
-                    time.sleep(.05)
-                raise AssertionError("setting reload timed out")
-            yield reload_gate
+            yield reload_gate, save, restart
         finally:
-            subprocess.run([*ctl, "-m", "fast", "stop"], check=True)
+            ctl("-m", "fast", "stop")
 
 
 def current_cut(run):
-    return json.loads(run("SELECT lakehouse.managed_read_cut_evidence()")[0])
+    evidence, = run("SELECT lakehouse.managed_read_cut_evidence()")
+    assert evidence, "missing managed cut evidence"
+    return json.loads(evidence)
 
 
 def check_plan(run, statement, table, visible, hidden, policy, phase, *, count=False, cut=None):
@@ -211,5 +237,95 @@ def check():
     print("capture-bound RLS: controls, policy changes and heap parity passed")
 
 
+def check_recovery():
+    """Keep the object origin alive while replacing the disposable postmaster."""
+    if not __debug__:
+        raise RuntimeError("the recovery fixture requires Python assertions")
+    with controlled_cluster() as (reload_gate, save, restart):
+        fixture = import_module("managed-projection-check")
+        login = import_module("scoped-read-check").login
+        responses = []
+        with fixture.enrolled_database(responses=responses) as (db, role, calls):
+            sql = fixture.sql
+            sql(db, f"""
+                ALTER ROLE {role} LOGIN;
+                CREATE TABLE reference_rows(id bigint, pad integer, extra bigint);
+                INSERT INTO reference_rows VALUES (1,7,11), (1,NULL,12), (2,-2,13);
+                GRANT SELECT ON reference_rows TO {role};
+                GRANT EXECUTE ON FUNCTION lakehouse.managed_read_cut_evidence() TO {role};
+                ALTER TABLE managed SET (managed_rls=on);
+            """)
+            for table in ("managed", "reference_rows"):
+                sql(db, f"""
+                    INSERT INTO {table} VALUES (1,NULL,14), (2,NULL,15);
+                    ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
+                    ALTER TABLE {table} FORCE ROW LEVEL SECURITY;
+                    CREATE POLICY visible ON {table} FOR SELECT USING (id=1);
+                """)
+
+            def apply_current_policy():
+                sql(db, """
+                    BEGIN;
+                    ALTER POLICY visible ON managed USING (id=2);
+                    ALTER POLICY visible ON reference_rows USING (id=2);
+                    COMMIT;
+                """)
+
+            def observe(query, expected, phase):
+                # The backend remembers its last installed cut. Start each
+                # statement in a fresh backend so it cannot inherit evidence.
+                with login(db, role) as reader:
+                    assert reader("SHOW lakehouse.managed_rls") == ["on"]
+                    assert reader("SELECT lakehouse.managed_read_cut_evidence() IS NULL") == ["t"]
+                    calls.clear()
+                    responses.clear()
+                    assert sorted(reader(f"SELECT {query} FROM managed")) == expected
+                    cut = current_cut(reader)
+                    assert cut["pin"] == fixture.analyze.HEAD and len(cut["overlay"]) == 1
+                    parquet = sum(n for _, path, n in responses if path.endswith(".parquet"))
+                    assert parquet > 0 and len(calls) == len(responses)
+                    print(json.dumps({"case": "protected-object-reads", "phase": phase,
+                                      "query": query, "requests": len(calls),
+                                      "parquet_bytes": parquet, "cut": cut,
+                                      "response_bytes": sum(n for _, _, n in responses)}), flush=True)
+                    return cut
+
+            def compare(run, rows, phase):
+                assert sorted(run("SELECT extra FROM reference_rows")) == rows
+                count = [str(len(rows))]
+                assert run("SELECT count(*) FROM reference_rows") == count
+                cut = observe("extra", rows, phase)
+                assert observe("count(*)", count, phase) == cut
+                return cut
+
+            with login(db, role) as run:
+                reload_gate(run, "on")
+                original = compare(run, ["11", "12", "14"], "before")
+            save()
+            apply_current_policy()
+            restart()
+            with login(db, role) as run:
+                assert compare(run, ["13", "15"], "restart") == original
+            restart(restore=True)
+            with login(db, role) as run:
+                assert run("SHOW lakehouse.managed_rls") == ["off"]
+                # Verify that this really is the earlier backup.
+                assert sorted(run("SELECT extra FROM reference_rows")) == ["11", "12", "14"]
+                calls.clear()
+                run("SELECT extra FROM managed", "0A000")
+                run("SELECT count(*) FROM managed", "0A000")
+                assert not any(path.endswith(".parquet") for _, path in calls)
+                apply_current_policy()
+                assert sorted(run("SELECT extra FROM reference_rows")) == ["13", "15"]
+                reload_gate(run, "on")
+                assert compare(run, ["13", "15"], "reconciled") == original
+                reload_gate(run, "off")
+                run("SELECT extra FROM managed", "0A000")
+            print(json.dumps({"case": "protected-recovery", "before": 3,
+                              "restart": 2, "restore_closed": True, "reconciled": 2,
+                              "cut": original}), flush=True)
+
+
 if __name__ == "__main__":
     check()
+    check_recovery()
