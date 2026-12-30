@@ -431,10 +431,10 @@ impl Drop for FakeProviders {
 fn refuses_wrong_claim_and_provider_identity_before_object_io() {
     let remote = FakeProviders::start();
     let publisher = publisher(target(&remote.endpoint())).unwrap();
-    let mut stale = claim();
-    stale.binding.as_mut().unwrap().binding_generation -= 1;
+    let mut stale_claim = claim();
+    stale_claim.binding.as_mut().unwrap().binding_generation -= 1;
     assert!(matches!(
-        publisher.prepare(&stale, &[member()]),
+        publisher.prepare(&stale_claim, &[member()]),
         Err(StorageError::Conflict(_))
     ));
     let mut stale_authority = claim();
@@ -515,11 +515,13 @@ fn preparation_refuses_stale_owner_wrong_scope_oversize_expiry_and_cancellation(
     let lookup = publisher_for(approved_target, PublicationPurpose::Lookup).unwrap();
     let cancelled = AtomicBool::new(false);
     let (hint, mut claim) = acquired_send();
-    let stale = PublicationDispatchHint {
+    let stale_hint = PublicationDispatchHint {
         owner_generation: hint.owner_generation - 1,
         ..hint
     };
-    assert!(prepare_publication_send(&publisher, stale, &claim, &[member()], &cancelled).is_err());
+    assert!(
+        prepare_publication_send(&publisher, stale_hint, &claim, &[member()], &cancelled).is_err()
+    );
     assert!(prepare_publication_send(&lookup, hint, &claim, &[member()], &cancelled).is_err());
 
     claim.binding.as_mut().unwrap().binding_generation += 1;
@@ -931,11 +933,11 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     credentials.target = target_bytes.as_ptr();
     credentials.target_len = target_bytes.len();
 
-    let mut stale = request.clone();
-    stale["observation"]["owner_generation"] = json!(hint.owner_generation - 1);
-    let stale = serde_json::to_vec(&stale).unwrap();
-    input.request = stale.as_ptr();
-    input.request_len = stale.len();
+    let mut stale_request = request.clone();
+    stale_request["observation"]["owner_generation"] = json!(hint.owner_generation - 1);
+    let stale_request = serde_json::to_vec(&stale_request).unwrap();
+    input.request = stale_request.as_ptr();
+    input.request_len = stale_request.len();
     assert!(prepare(&input, &credentials).0.is_null());
     input.request = request_bytes.as_ptr();
     input.request_len = request_bytes.len();
@@ -1217,9 +1219,9 @@ fn one_pinned_post_and_read_only_exact_recovery() {
         }
     );
 
-    let mut stale = claim;
-    stale.binding.as_mut().unwrap().binding_generation += 1;
-    assert!(verifier.lookup(&stale, intent).is_err());
+    let mut stale_claim = claim;
+    stale_claim.binding.as_mut().unwrap().binding_generation += 1;
+    assert!(verifier.lookup(&stale_claim, intent).is_err());
 
     let state = remote.state.lock().unwrap();
     assert_eq!(state.reads, vec![ROUTE; 3]);

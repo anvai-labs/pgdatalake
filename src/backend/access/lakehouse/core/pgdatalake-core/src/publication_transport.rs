@@ -472,17 +472,17 @@ fn carrier_on_main(
         let Some(stamps) = stamps else {
             return refused();
         };
-        let Some(carrier) = BoundMemberStamps::parse(summary) else {
+        let Some(carrier_stamps) = BoundMemberStamps::parse(summary) else {
             return refused();
         };
-        if carrier.ledger_id != stamps.ledger_id {
+        if carrier_stamps.ledger_id != stamps.ledger_id {
             return refused();
         }
         let carried: Vec<i64> = stamps
             .segment_ids
             .iter()
             .zip(&stamps.segment_digests)
-            .filter(|(member, stamp)| carrier.carries(**member, stamp))
+            .filter(|(member, stamp)| carrier_stamps.carries(**member, stamp))
             .map(|(member, _)| *member)
             .collect();
         if carried.is_empty() {

@@ -610,16 +610,16 @@ fn other_kinds_of_manifests_are_not_merged() {
         .unwrap();
     assert_eq!(merged.replaced, 2);
     assert_eq!(carried[..6], list[..6]);
-    let last = &carried[6];
+    let final_entry = &carried[6];
     assert_eq!(
         (
             carried.len(),
-            last.existing_files_count,
-            last.existing_rows_count
+            final_entry.existing_files_count,
+            final_entry.existing_rows_count
         ),
         (7, Some(2), Some(2))
     );
-    assert_eq!(last.manifest_length, merged.bytes.len() as i64);
+    assert_eq!(final_entry.manifest_length, merged.bytes.len() as i64);
     // Other engines need the table's schema and spec in it.
     let avro = apache_avro::Reader::new(&merged.bytes[..]).unwrap();
     assert_eq!(avro.user_metadata()["partition-spec-id"], b"0");
