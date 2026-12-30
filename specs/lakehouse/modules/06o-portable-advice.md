@@ -50,6 +50,12 @@ retain an enabled and disabled control.
   stock runs passed with and without preloading. Fork protected mixed
   overlay controls passed separately.
   Keep stock 17/18, protected stock support and evolved v3 integration separate.
+- SP3. The fork [protected v3 fixture](../../../src/test/lakehouse/fixtures/managed-rls-projection.py)
+  compares a parent and its deletion-vector child against forced-RLS heap
+  controls with hints off and on. Both retain duplicate 20s. Only the
+  parent returns 30. Payload and count reads cover both columns of every
+  group at each pin. Losing the policy-disjoint file raises `LD001`.
+  Removing the child vector raises `55000`. This qualifies fallback only.
 - SP4–SP5. The [physical evidence](03c-managed-rls.md#reading-predicate-evidence)
   isolates indexed pages, groups, Bloom reads above and below the cost threshold, projection, exact SQL and conversion
   failures. Keep regex, unsafe float comparisons and error-sensitive

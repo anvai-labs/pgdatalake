@@ -3,6 +3,8 @@
 from importlib import import_module
 from itertools import product
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -250,6 +252,95 @@ def scalar_cases(fixture, login, reload_gate):
                 assert (sizes[1] < full if narrower else sizes[1] == full), (expression, sizes, full)
 
 
+def parquet_chunks(meta):
+    for group in range(meta.num_row_groups):
+        rg = meta.row_group(group)
+        for i in range(rg.num_columns):
+            col = rg.column(i)
+            start = col.dictionary_page_offset if col.has_dictionary_page else col.data_page_offset
+            yield group, col.path_in_schema, start, start + col.total_compressed_size
+
+
+def v3_fallback(fixture, login, reload_gate):
+    """A protected v3 cut retains all chunks, including the deleted row's group."""
+    guard = fixture.guard
+    for pin in (guard.V3_PARENT, guard.V3_CHILD):
+        child = pin == guard.V3_CHILD
+        with fixture.disposable() as (db, role), TemporaryDirectory() as tmp:
+            root = f"s3://warehouse/{db}"
+            route = f"/v1/enrolled/namespaces/{db}/tables/events"
+            objects, pointer, _, _ = guard.anchor_objects(Path(tmp), root, pin, side=("int", 40000))
+            files = {}
+            for path in objects:
+                if path.endswith(".parquet"):
+                    files[path] = objects[path] = TracedFile(objects[path])
+                    files[path].ranges = []
+            assert len(files) == 2
+            responses = []
+            with guard.origins(objects, route, pointer, responses=responses) as (origin, calls):
+                fixture.sql(db, "CREATE EXTENSION lakehouse")
+                binding = {"catalog_endpoint": origin, "object_endpoint": origin, "catalog_prefix": "enrolled",
+                           "storage_root": root, "table_uuid": guard.V3_UUID}
+                fixture.reader.enroll_managed_reader(db, role, binding, "score bigint, side integer", 0, 0, pin)
+                fixture.sql(db, f"""
+                    ALTER ROLE {role} LOGIN;
+                    ALTER TABLE managed SET (managed_rls=on);
+                    GRANT EXECUTE ON FUNCTION lakehouse.managed_read_cut_evidence() TO {role};
+                    CREATE TABLE reference_rows(score bigint);
+                    INSERT INTO reference_rows VALUES (10),(20),(20),(30);
+                    GRANT SELECT ON reference_rows TO {role};
+                """)
+                if child:
+                    fixture.sql(db, "DELETE FROM reference_rows WHERE score=30")
+                for table in ("managed", "reference_rows"):
+                    fixture.sql(db, f"""
+                        ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
+                        ALTER TABLE {table} FORCE ROW LEVEL SECURITY;
+                        CREATE POLICY visible ON {table} FOR SELECT USING (score=20);
+                    """)
+                with login(db, role) as reader:
+                    reader("SET lakehouse.rowgroup_pruning=on")
+                    for hints in ("off", "on"):
+                        reload_gate(reader, "on", hints=hints)
+                        for score, rows in ((20, ["20", "20"]), (30, [] if child else ["30"])):
+                            for table in ("managed", "reference_rows"):
+                                fixture.sql(db, f"ALTER POLICY visible ON {table} USING (score={score})")
+                            for target, expected in (("score", rows), ("count(*)", [str(len(rows))])):
+                                query = f"SELECT {target} FROM managed"
+                                assert reader(f"SELECT {target} FROM reference_rows") == expected
+                                calls.clear()
+                                responses.clear()
+                                for data in files.values():
+                                    data.ranges.clear()
+                                assert reader(query) == expected
+                                assert any(m == "GET" and p.endswith(".puffin") for m, p in calls) == child
+                                assert import_module("managed-rls-check").current_cut(reader)["pin"] == pin
+                                for path, data in files.items():
+                                    total = sum(n for _, key, n in responses if key == path)
+                                    assert total == sum(hi - lo for lo, hi in data.ranges) > 0
+                                    meta = pq.read_metadata(pa.BufferReader(data))
+                                    for group, name, start, end in parquet_chunks(meta):
+                                        assert any(lo <= start and hi >= end for lo, hi in data.ranges), (
+                                            pin, hints, score, target, group, name, data.ranges)
+                        plan = reader("EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) SELECT count(*) FROM managed")
+                        aggregate = json.loads("\n".join(plan))[0]["Plan"]
+                        assert aggregate["Node Type"] == "Aggregate"
+                        scan, = aggregate["Plans"]
+                        assert scan["Node Type"] == "Seq Scan" and scan["Filter"] == "(score = 30)"
+                        # File a contains only scores 10 and 20. It still must be opened.
+                        missing, = (p for p in files if p.endswith("/a.parquet"))
+                        del objects[missing]
+                        reader("SELECT count(*) FROM managed", "LD001")
+                        objects[missing] = files[missing]
+                        if child:
+                            vector, = (p for p in objects if p.endswith(".puffin"))
+                            with patch.dict(objects):
+                                del objects[vector]
+                                reader("SELECT count(*) FROM managed", "55000")
+                            assert reader("SELECT count(*) FROM managed") == ["0"]
+            print("protected v3 fallback passed", pin, flush=True)
+
+
 def check():
     if not __debug__:
         raise RuntimeError("protected projection checks require assertions")
@@ -259,6 +350,7 @@ def check():
         preflight = import_module("managed-rls-preflight")
         login = import_module("scoped-read-check").login
         scalar_cases(fixture, login, reload_gate)
+        v3_fallback(fixture, login, reload_gate)
         truth_table(fixture, login, reload_gate)
         multiple_files(fixture, login, reload_gate)
         indexed_pages(fixture, login, reload_gate)
@@ -282,15 +374,11 @@ def check():
             data.ranges = []
             meta = pq.read_metadata(pa.BufferReader(data))
             assert meta.num_row_groups == 10
-            chunks = []
+            chunks = list(parquet_chunks(meta))
             for group in range(meta.num_row_groups):
                 rg = meta.row_group(group)
                 stats = rg.column(0).statistics
                 assert (stats.min, stats.max) == (group * 10, group * 10 + 9)
-                for i in range(rg.num_columns):
-                    col = rg.column(i)
-                    start = col.dictionary_page_offset if col.has_dictionary_page else col.data_page_offset
-                    chunks.append((group, col.path_in_schema, start, start + col.total_compressed_size))
 
             def policy(expression):
                 fixture.sql(db, f"ALTER POLICY visible ON managed USING ({expression})")
