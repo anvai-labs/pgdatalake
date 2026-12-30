@@ -78,7 +78,8 @@ passed.
 
 P3 adds a [published file loss and rebuild drill](modules/03c-managed-rls.md#loss-of-a-published-data-file)
 and an immediate shutdown with an open writer transaction. Require
-reviewed evidence for both. Keep remote recovery, catalog loss,
+reviewed evidence for both. Run the [selectivity preflight](modules/03c-managed-rls.md#untimed-selectivity-preflight)
+before timing the protected workload. Keep remote recovery, catalog loss,
 declared budgets and deployment review open. Use the
 [sampler](modules/03c-managed-rls.md#resource-observations) for the
 PostgreSQL workload. Trino remains an independent verification fixture.

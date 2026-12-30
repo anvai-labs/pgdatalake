@@ -160,6 +160,27 @@ is a same-writer synthetic replay. A different encoding requires
 separate publication and verification. Catalog loss, remote provider
 recovery, durable source custody and recovery time remain open.
 
+## Untimed selectivity preflight
+
+Run `python3 src/test/lakehouse/fixtures/managed-rls-preflight.py`
+on a disposable fork. Publish 10,000 synthetic rows in a single file
+and duplicate the first 100 in one staged segment. Distribute keys
+uniformly across 100 buckets. Match a forced-policy heap control with
+the same multiset. Use direct restricted logins and disable parallel
+query workers. For both a payload projection and a plain count require
+exact agreement with an independently enumerated result.
+
+| Policy | Published | Staged | Authorized |
+| --- | ---: | ---: | ---: |
+| `id < 1` | 100 | 1 | 101 |
+| `id < 90` | 9,000 | 90 | 9,090 |
+
+Keep the pin and overlay fixed. Check zero origin requests from the
+heap. Record origin requests, Parquet response body bytes and original
+file bytes for each managed query. Compare the totals without treating
+the fraction of visible rows as an estimate of bytes fetched.
+No timing, pruning or capacity conclusion follows from this fixture.
+
 ## Resource observations
 
 P3 measures the PostgreSQL client path through pgdatalake and Arrow

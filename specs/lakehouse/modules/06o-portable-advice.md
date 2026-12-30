@@ -95,6 +95,8 @@ consumer pin or preferences field. The planning work remains in shadow.
 keeps the snapshot and staged membership fixed. A missing file must
 fail the protected read even when a local segment can provide a partial
 answer. PostgreSQL owns recovery checks and policy decisions.
+The [selectivity preflight](03c-managed-rls.md#untimed-selectivity-preflight)
+records authorized rows separately from physical response bytes.
 
 ## 2026-12-29 · Protected recovery checks
 
