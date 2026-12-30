@@ -284,7 +284,7 @@ class HarnessFaults(unittest.TestCase):
             self.assertIn("another run holds", receipt["harness_error"])
             self.assertNotIn("stopped", receipt)
             self.assertEqual((home / "data" / "postmaster.pid").read_text(), "4242\n")
-            self.assertEqual(calls, [[str(root / "pgsql" / "bin" / "pg_config"), "--libdir"]])
+            self.assertEqual(calls, [[str((root / "pgsql").resolve() / "bin" / "pg_config"), "--libdir"]])
 
     def test_a_failed_initdb_keeps_its_words_and_cleans_its_own_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
