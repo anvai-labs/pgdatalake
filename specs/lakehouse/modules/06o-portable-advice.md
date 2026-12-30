@@ -54,6 +54,11 @@ retain an enabled and disabled control.
   isolates indexed pages, groups, Bloom reads above and below the cost threshold, projection, exact SQL and conversion
   failures. Keep regex, unsafe float comparisons and error-sensitive
   conversions local. A passing fallback does not qualify acceleration.
+- SP4. [Arrow text comparisons](06r-scan-predicates.md#arrow-text-comparisons)
+  initially returned no mask for UTF-8 views in two tests (ordinary
+  comparison and text membership). All five row-filter tests now pass
+  locally, including non-byte-aligned slices and a binary refusal.
+  This qualifies the kernel only. Protected hints still bypass masks.
 - SP6. The [finite key contract](02d-embedded-published-reader.md#finite-semi-join-keys)
   distinguishes scalar runtime limits from tuple equivalence experiments.
   No extra correlated execution or increase to the memory budget.

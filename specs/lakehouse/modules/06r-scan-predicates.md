@@ -74,6 +74,16 @@ nearest rejected representation. Include malformed tags, nested and
 unknown types. For AND a single impossible child suffices to skip. For OR
 all children must be impossible. Never negate a may-match result.
 
+### Arrow text comparisons
+
+For ordinary masks under a byte-compatible host contract, use the same
+comparison operators for UTF-8, large UTF-8 and UTF-8 views. Compare
+in the original array representation. Group equality alternatives on a
+column into one membership lookup. Keep NULLs for the host. Slices,
+inline and out-of-line text, embedded zero bytes and Unicode must agree
+with byte comparison. Unsupported types and pruning-only hints cannot
+discard rows. This adds no SQL regex or collation translation.
+
 ## Adapter boundaries
 
 | Face | Allowed optimization after proof | Required control |
