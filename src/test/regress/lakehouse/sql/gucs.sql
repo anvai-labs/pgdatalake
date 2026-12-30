@@ -259,6 +259,11 @@ SET lakehouse.memory_execution_reserve = 0.5;
 -- tracked memory of this backend's caches (memory plan M0): one jsonb
 -- document naming every component; the owner reports from its own process
 SELECT array_agg(k ORDER BY k) FROM (SELECT jsonb_object_keys(lakehouse.cache_memory_stats()) k) s;
+-- A new backend has neither an opt-in mode nor any retained or pinned descriptors.
+SELECT current_setting('lakehouse.parquet_metadata_cache') AS mode,
+       stats->'parquet_metadata'->>'opens' AS opens,
+       stats->'parquet_retention' AS retention
+FROM lakehouse.cache_memory_stats() AS stats;
 -- the counters belong to the backend that answers: this session has not
 -- scanned, so every cache reads zero; the private spool's budget is its
 -- setting (disk_cache_max_bytes), read live, and is a budget, not a use

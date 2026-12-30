@@ -325,7 +325,7 @@ Extension 1.48 (fork only) adds the diagnostic
 PUBLIC when the script runs, as for the owner figures of
 `cache_delivery_stats(true)`: a role needs an explicit grant. The document
 reports the calling backend's tracked cache memory: `block_cache`,
-`metadata_store` and `private_ranges`, each with `charged_bytes` and
+`metadata_store` and `private_ranges`, each with `charged` (bytes) and
 `entries` now and the cumulative `copied_bytes` (private copies made for a
 caller), `served_bytes` (handed out of a shared buffer before any copy) and
 `served_disk_bytes` (the same from the cold tier), `evicted_bytes`,
@@ -333,7 +333,12 @@ caller), `served_bytes` (handed out of a shared buffer before any copy) and
 ([21a](modules/21a-instance-ranges.md#memory-budget--2026-12-15) defines
 each); and `private_spool`, whose `budget` is the backend's
 `disk_cache_max_bytes` read live and whose `charged` is what the spool holds.
-The counters belong to the backend that answers: a connection that has not
+The [Parquet diagnostics](modules/21b-parquet-metadata.md#evidence-and-rollout)
+add `parquet_metadata` for profiled work and `parquet_retention` for
+descriptor memory. The latter reports `entries` and byte counts
+`charged`, `resident` and `pinned`. The descriptor and raw block charges
+share one capacity. Pinned descriptors may also be resident.
+The counters belong to the backend that answers. A connection that has not
 scanned reads zero charged and zero counters in every cache (the spool budget
 is a setting, so it reads its value). `owner` carries the owner's own
 document (resident and cold-tier bytes, served by tier, retired, pending) as
