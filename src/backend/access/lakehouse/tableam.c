@@ -6021,10 +6021,14 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	/* ---- 6. plan the selected pin exactly (consumes the observation) ---- */
 	lakehouse_memory_configure();
 	errbuf[0] = '\0';
-	/* Protected hints may never remove catalog tasks or change v3 cuts. */
+
+	/*
+	 * All selected overlay payloads have now been verified and loaded. Mixed
+	 * and protected reads must retain the full task inventory.
+	 */
 	cut_hint = lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL;
 	if (cut_hint && !v3_anchor && !scan->for_count &&
-		(n_overlay == 0 || scan->protected_hints) && lakehouse_v2_can_prune(tupdesc))
+		lakehouse_v2_can_prune(tupdesc))
 		v2_descriptor = schema_json;
 	if (scan->protected_hints)
 		scan->session = pg_datalake_managed_read_plan_guarded(&scan->read_observation,

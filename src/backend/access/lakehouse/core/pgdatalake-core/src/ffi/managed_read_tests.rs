@@ -238,6 +238,73 @@ fn request(endpoint: &CStr) -> PgDatalakeManagedReadRequest {
 }
 
 #[test]
+fn short_overlay_buffer_cannot_publish_a_partial_cut() {
+    let (endpoint, worker) = provider(Case::StableV2, false);
+    let request = request(&endpoint);
+    let mut status = PgDatalakeReadStatus::ReadUnavailable;
+    let mut owner = unsafe {
+        pg_datalake_managed_read_observe(
+            &raw const request,
+            &raw mut status,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+    let candidate = PgDatalakeManagedCutCandidate {
+        pin: ANCHOR,
+        membership: 1,
+        members: std::ptr::null(),
+        member_count: 0,
+    };
+    for cap in [2, 1, 0] {
+        let mut pin = -1;
+        let mut ids = [-1; 2];
+        let count = unsafe {
+            pg_datalake_managed_read_select_cut(
+                owner,
+                &raw const candidate,
+                1,
+                [3, 7].as_ptr(),
+                [1, 1].as_ptr(),
+                2,
+                &raw mut pin,
+                ids.as_mut_ptr(),
+                cap,
+                &raw mut status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if cap == 2 {
+            assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+            assert_eq!((count, pin, ids), (2, ANCHOR, [3, 7]));
+        } else {
+            assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);
+            assert_eq!((count, pin, ids), (0, -1, [-1; 2]));
+        }
+    }
+    // The failed re-selection must also invalidate the previous proof.
+    let mut applied = true;
+    let session = unsafe {
+        pg_datalake_managed_read_plan_cut(
+            &raw mut owner,
+            ANCHOR,
+            cr#"{"and":[{"op":"eq","field":"id","type":"long","value":42}]}"#.as_ptr(),
+            cr#"[{"name":"id","type":"long"}]"#.as_ptr(),
+            &raw mut applied,
+            &raw mut status,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+    unsafe { pg_datalake_scan_free(session) };
+    assert!(!applied);
+    worker.join().unwrap();
+}
+
+#[test]
 fn v2_pruning_requires_the_selected_pin_and_matching_full_descriptor() {
     check_v2_pruning(false);
     check_v2_pruning(true);

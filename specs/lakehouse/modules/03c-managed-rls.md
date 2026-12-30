@@ -256,7 +256,7 @@ The following controls distinguish these stages.
 | Protected regex, conversion-sensitive schema | No | No exclusion | No | Pattern, collation and error handling |
 | Protected staged records | No | No Parquet | No | Check all local rows |
 | Ordinary FDW or plain managed CustomScan with a translatable integer comparison | Eligible | Eligible | Yes on supported decoded arrays | Recheck exact SQL, including retained NULLs |
-| Ordinary managed v2 cut with integer ranges and OR | Verified by file GETs | Eligible | [Published integer schemas only](06r-scan-predicates.md#published-v2-masks) | Exact condition |
+| Ordinary managed v2 cut with integer ranges and OR | Base only. Mixed retains every file | Eligible | [Published batches of integer and Boolean schemas](06r-scan-predicates.md#mixed-v2-masks) | Exact condition |
 | [Eligible runtime semi join](02d-embedded-published-reader.md#finite-semi-join-keys) | Verified on FDW | Eligible | No, membership is a hint | Exact join |
 | [General Arrow row filter](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/row_filter.rs) | Separate decision | Separate decision | Supported expressions only | Recheck remaining SQL |
 

@@ -128,11 +128,7 @@ impl ManagedReadObservation {
         let metadata = self.observed.metadata();
         let stable_v2 = !hint.is_empty()
             && !descriptor.is_empty()
-            && (if groups_only {
-                self.selected_pin
-            } else {
-                self.base_only_pin
-            }) == Some(pin)
+            && self.selected_pin == Some(pin)
             && metadata.format_version == FormatVersion::V2
             && metadata.default_partition_spec_id == Some(self.enrolled_spec_id)
             && matches!(metadata.partition_specs.as_slice(), [spec]
@@ -143,18 +139,26 @@ impl ManagedReadObservation {
             .prepare_managed()?;
         let mut applied = predicate.is_some();
         if stable_v2 && descriptor_matches(read.schema(), descriptor) {
-            if let Some(filter) = bind_v2_predicate(read.schema(), hint, groups_only) {
+            let scope = if groups_only {
+                V2PredicateScope::Guarded
+            } else if self.base_only_pin == Some(pin) {
+                V2PredicateScope::BaseOnly
+            } else {
+                V2PredicateScope::Mixed
+            };
+            if let Some(filter) = scope.bind(read.schema(), hint) {
                 // Require the same full field proof as a projected cut. This
                 // also declines deletes, absent fields and name mappings.
                 if read.enable_full_schema_projection() {
-                    if groups_only {
-                        // Never remove tasks or apply this guard to local staged rows.
-                        read = read.with_guarded_row_groups(Some(filter));
-                    } else {
-                        read.restrict_coverage(
+                    match scope {
+                        V2PredicateScope::Guarded => {
+                            read = read.with_guarded_row_groups(Some(filter));
+                        }
+                        V2PredicateScope::BaseOnly => read.restrict_coverage(
                             filter,
                             &crate::storage::ReadCancellation::default(),
-                        )?;
+                        )?,
+                        V2PredicateScope::Mixed => read.add_task_predicate(filter),
                     }
                     applied = true;
                 }
@@ -164,26 +168,39 @@ impl ManagedReadObservation {
     }
 }
 
-/// Select row authority at the host boundary. A matching descriptor
-/// alone proves neither permission to filter protected rows nor conversion
-/// safety for wider schemas. The caller still checks full projection.
-fn bind_v2_predicate(
-    schema: &Schema,
-    hint: &str,
-    groups_only: bool,
-) -> Option<anvai_io_contracts::predicate::ScanPredicate> {
-    use anvai_io_contracts::metadata::IcebergType;
-    use anvai_io_contracts::predicate::{bind_typed_filter, bind_typed_pruning};
+/// Only a base-only cut can drop files. Guarded reads cannot drop
+/// individual rows. Local overlay rows never enter this reader.
+#[derive(Clone, Copy)]
+enum V2PredicateScope {
+    Guarded,
+    BaseOnly,
+    Mixed,
+}
 
-    if !groups_only
-        && schema
-            .fields
-            .iter()
-            .all(|field| matches!(field.r#type, IcebergType::Int | IcebergType::Long))
-    {
-        bind_typed_filter(schema, hint)
-    } else {
-        bind_typed_pruning(schema, hint)
+impl V2PredicateScope {
+    fn bind(
+        self,
+        schema: &Schema,
+        hint: &str,
+    ) -> Option<anvai_io_contracts::predicate::ScanPredicate> {
+        use anvai_io_contracts::metadata::IcebergType;
+        use anvai_io_contracts::predicate::{bind_typed_filter, bind_typed_pruning};
+
+        if matches!(self, Self::Guarded) {
+            return bind_typed_pruning(schema, hint);
+        }
+        if schema.fields.iter().all(|field| {
+            matches!(
+                field.r#type,
+                IcebergType::Int | IcebergType::Long | IcebergType::Boolean
+            )
+        }) {
+            return bind_typed_filter(schema, hint);
+        }
+        match self {
+            Self::BaseOnly => bind_typed_pruning(schema, hint),
+            Self::Mixed | Self::Guarded => None,
+        }
     }
 }
 
@@ -360,7 +377,9 @@ pub unsafe extern "C" fn pg_datalake_managed_read_pin_at(
 
 /// Plan a selected managed cut. For v2 only, the caller may attest that
 /// skipping nonmatching rows cannot hide a host conversion error by passing
-/// its entire row descriptor. Pass NULL whenever this is not proven.
+/// its entire row descriptor. For mixed cuts first verify and load every
+/// selected overlay segment under the statement snapshot. Pass NULL
+/// whenever these conditions are not proven.
 ///
 /// # Safety
 /// A non-null owner is a writable slot with the sole live process-local
@@ -675,7 +694,8 @@ unsafe fn input_slice<'a, T>(data: *const T, count: usize) -> &'a [T] {
 /// Select the managed cut from the certified candidates and the statement's
 /// visible segments. Pure computation: no catalog or object contact.
 /// Writes the selected pin into `pin_out` and the overlay segment IDs into
-/// `overlay_out` (capped at `overlay_cap`); returns the overlay count.
+/// `overlay_out` and returns the overlay count. Insufficient capacity
+/// fails selection without writing either output or retaining a proof.
 /// `NoCompatiblePin` is reported as an error — the caller must fail with a
 /// consistency error before emitting any row.
 ///
@@ -739,6 +759,11 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
                     format!("managed read cut selection refused: {error:?}"),
                 )
             })?;
+        if cut.overlay_segment_ids.len() > overlay_cap {
+            return Err(ReadError::unsupported(
+                "managed read overlay exceeds output capacity",
+            ));
+        }
         observed.selected_pin = Some(cut.pin);
         observed.base_only_pin = cut.overlay_segment_ids.is_empty().then_some(cut.pin);
         Ok(cut)
@@ -749,11 +774,10 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
                 status_out.write(PgDatalakeReadStatus::ReadOk);
             }
             unsafe { pin_out.write(cut.pin) };
-            let written = cut.overlay_segment_ids.len().min(overlay_cap);
-            for (i, id) in cut.overlay_segment_ids.iter().take(written).enumerate() {
+            for (i, id) in cut.overlay_segment_ids.iter().enumerate() {
                 unsafe { overlay_out.add(i).write(*id) };
             }
-            written
+            cut.overlay_segment_ids.len()
         }
         Ok(Err(error)) => {
             return_read_handle(Err::<(), _>(error), status_out, err_buf, err_len);
@@ -773,11 +797,11 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_v2_predicate, Schema};
+    use super::{Schema, V2PredicateScope};
     use serde_json::json;
 
     #[test]
-    fn v2_static_masks_require_ordinary_reads_and_integer_descriptors() {
+    fn v2_static_masks_require_ordinary_reads_and_total_conversions() {
         let comparison = r#"{"and":[{"field":"id","op":"eq","type":"long","value":42}]}"#;
         let membership = r#"{"and":[{"field":"id","op":"in","type":"long","value":[1,2]}]}"#;
         for ty in ["int", "long", "float", "boolean", "string"] {
@@ -787,16 +811,24 @@ mod tests {
                     {"id":2,"name":"other","type":ty,"required":false}]
             }))
             .unwrap();
-            for guarded in [false, true] {
-                let filter = bind_v2_predicate(&schema, comparison, guarded).unwrap();
-                assert_eq!(
-                    filter.is_pruning_only(),
-                    guarded || !matches!(ty, "int" | "long")
-                );
-                assert!(bind_v2_predicate(&schema, membership, guarded)
-                    .unwrap()
-                    .is_pruning_only());
-                assert!(bind_v2_predicate(&schema, "{}", guarded).is_none());
+            let safe = matches!(ty, "int" | "long" | "boolean");
+            for scope in [
+                V2PredicateScope::BaseOnly,
+                V2PredicateScope::Guarded,
+                V2PredicateScope::Mixed,
+            ] {
+                assert!(scope.bind(&schema, "{}").is_none());
+                let filter = scope.bind(&schema, comparison);
+                let list = scope.bind(&schema, membership);
+                if !safe && matches!(scope, V2PredicateScope::Mixed) {
+                    assert!(filter.is_none() && list.is_none());
+                } else {
+                    assert_eq!(
+                        filter.unwrap().is_pruning_only(),
+                        !safe || matches!(scope, V2PredicateScope::Guarded)
+                    );
+                    assert!(list.unwrap().is_pruning_only());
+                }
             }
         }
     }

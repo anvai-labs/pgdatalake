@@ -631,11 +631,17 @@ impl PreparedReadPlan {
         plan.data_files = selected;
         plan.total_rows = rows;
         plan.files_after_pruning -= before - plan.data_files;
+        self.add_task_predicate(hint);
+        Ok(())
+    }
+
+    /// Attach a reader predicate before issuing tasks. Keep every task and
+    /// its original file index, including files with disjoint manifest bounds.
+    pub(crate) fn add_task_predicate(&mut self, hint: ScanPredicate) {
         self.predicate = Some(match self.predicate.take() {
             Some(existing) => ScanPredicate::And(vec![existing, hint]),
             None => hint,
         });
-        Ok(())
     }
 
     pub(crate) fn plan(&self) -> &ScanPlan {

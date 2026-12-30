@@ -1184,9 +1184,16 @@ covering every file at both SF1 and SF10. Use the all-file control when costing
 a bound, since a valid candidate can leave physical coverage unchanged.
 [Managed cut scale qualification](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10)
 
-**Next admission gate.** A visible-overlay implementation requires the ledger
-owner's membership proof under the original PostgreSQL snapshot. Exercise a
-local duplicate, concurrent commit and rescan before widening that admission.
+*(Superseded 2026-12-30: native selection previously returned a capped
+prefix of the overlay IDs. That prefix cannot prove complete membership.)*
+
+**Mixed reads.** [SP10b](06r-scan-predicates.md#mixed-v2-masks) requires
+the ledger owner's membership proof under the original PostgreSQL snapshot.
+Require a complete overlay before using its selection. A short output
+buffer must fail before publishing a pin or any IDs. Verify payloads before
+planning. Keep every published task and staged row. Exercise duplicates,
+an overlay-only match, concurrent commit, rescan and missing input.
+File pruning remains restricted to the base-only proof.
 [Published host contract](02d-embedded-published-reader.md)
 
 #### Published file scheduling after cut selection

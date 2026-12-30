@@ -109,7 +109,7 @@ of a cached plan. Never strip a pruning-only wrapper from a received hint.
 ordinary static SELECT + certified base-only pin + pruning enabled
                  |
     v2 single unpartitioned spec, exact descriptor
-    and complete schema proof, all fields int or long
+    and full proof, fields int, long or Boolean
                  |
       bind_typed_filter (whole tree)
                  |
@@ -120,18 +120,61 @@ ordinary static SELECT + certified base-only pin + pruning enabled
 
 | Decision | Reason | Control |
 | --- | --- | --- |
-| Require the whole integer schema initially | Selected or residual columns can require conversions too | Other schemas keep the existing coverage contract |
+| Require an eligible type for every field | Selected or residual columns can require conversions too | Other schemas keep the existing coverage contract |
 | Keep both binder entry points | A guarded read can supply an identical descriptor | Compare the same typed expression under both contracts |
 | Use the published reader's mask | Preserve physical positions and NULL candidates without another evaluator | Compare equality, ranges, OR, LIMIT and pruning off |
 | Recheck pin and overlay on every open | A prepared plan can acquire staged duplicates | Reuse a plan across an append and check both copies |
 
-Apply no new mask to protected hints, mixed inputs, count shortcuts,
+Apply no new mask to protected hints, local overlay rows, count shortcuts,
 dynamic domains or v3. Keep membership leaves coverage-only. An OR needs
 a usable rule on every arm. Schema mismatches, deletes, absent fields
 and name mappings still fail the full projection proof or fall back.
 A failure to validate the pin or mandatory input remains an error.
 The [security matrix](03c-managed-rls.md#typed-scan-hints) and
 [aggregate contract](06q-postgres-batch-aggregates.md) remain independent.
+
+## Mixed v2 masks
+
+*(Superseded 2026-12-30: SP10a admitted only integer fields without
+an overlay. A verified overlay is a separate input and Boolean fields
+have total conversion. The following rules extend the published path.)*
+
+```text
+ original statement snapshot + certified pin
+                 |
+    complete overlay IDs and verified payloads
+                 |
+    +------------+-------------------+
+    |                                |
+ all published tasks           every staged row
+ validate schema                     |
+ shared Parquet and Arrow rules      |
+    +------------+-------------------+
+                 |
+         PostgreSQL recheck
+```
+
+| Strategy | Admission | Work allowed |
+| --- | --- | --- |
+| Published only | Existing base-only proof | Existing file pruning, shared reader filters |
+| Mixed | Same stable unpartitioned v2, full descriptor and field proof, complete selection and verified ledger | Attach the static predicate to published tasks without removing or renumbering files. Keep full projection and every local row |
+| Guarded | Separate protected entry point | Existing metadata guard only, even with the same descriptor |
+
+Allow row masks on ordinary scans only when **every** field is int,
+long or Boolean. Test true, false, negation, NULL and disjunction against
+the pruning-off control. Keep coverage-only lists out of masks. An
+unsupported mixed schema retains the original read. Decimal payloads
+outside the declared precision could otherwise disappear before an
+unrelated SQL conversion error. No new dynamic, v3 or count path.
+
+`Lakehouse Cut Pruning Applied` records admission. File counts and
+observed mask counters independently establish work at each stage.
+Keep the original snapshot and verified inputs across cursor rescans.
+Check the [visibility proof](03-managed-visibility.md) before issuing
+tasks. An overlay-only match must survive empty published results.
+A missing published input must still fail a full scan. Reuse only
+[physical metadata](21b-parquet-metadata.md), never the selection
+or mask from a previous query.
 
 ## Interface and alternatives
 
@@ -176,7 +219,7 @@ discard rows. This adds no SQL regex or collation translation.
 | --- | --- | --- |
 | Stock and fork FDW | Ordinary predicates and eligible dynamic coverage | Compare both builds with hints disabled, inspect files and exact results |
 | Managed published | Only the selected snapshot and supported schema | Disjoint bounds, schema drift, absent metrics and error-producing siblings |
-| Managed cut | Eligible bounds and [published v2 masks](#published-v2-masks) | Validate all retained inputs and compare mixed and published-only results |
+| Managed cut | Eligible bounds and [published v2 masks](#published-v2-masks), [mixed](#mixed-v2-masks) keeps all files | Validate all retained inputs and compare mixed and published-only results |
 | Protected managed | Opt-in safe projection and group coverage on eligible v2 reads | Keep every required footer and exact policy. No Arrow row mask or metadata count. Preserve v3 fallback |
 
 For count(*) retain all policy, filter and conversion dependencies. With
