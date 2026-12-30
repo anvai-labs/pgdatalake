@@ -630,6 +630,15 @@ impl RunStream<'_> {
         })
     }
 
+    /// The next nonempty batch, or `None` at the end. The current grant is
+    /// checked before and after each pull.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the grant check or of
+    /// [`VisibleBatchStream::next_batch`], and `VisibleReadError::Unsupported`
+    /// when called inside an entered Tokio runtime. The stream then ends, and
+    /// every later call returns the same error.
     pub fn next_batch(&mut self) -> Result<Option<RetainedBatch>, VisibleReadError> {
         let Some(stream) = &mut self.stream else {
             return self.error.clone().map_or(Ok(None), Err);

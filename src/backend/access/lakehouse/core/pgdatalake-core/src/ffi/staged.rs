@@ -217,6 +217,10 @@ pub unsafe extern "C" fn pg_datalake_delta_batch(
 /// # Safety
 /// A live decoder with a current batch. Consume the result before any
 /// subsequent call on the handle. The error buffer is writable.
+///
+/// # Panics
+/// Does not panic across the boundary: a formatted date or time holds no NUL
+/// byte, so each `expect` holds, and the body runs under `guarded`.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_delta_cell_text(
     decoder: *mut DeltaDecoder,

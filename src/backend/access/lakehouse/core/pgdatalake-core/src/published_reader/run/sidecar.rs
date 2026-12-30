@@ -31,6 +31,12 @@ impl S3DataValidators {
     /// Encode an already trusted publication. Commit the returned SHA-256
     /// independently with the winning assignment and its enrollment after
     /// persisting the bytes. This codec does not attest the publisher.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when the validators exceed
+    /// `limits`, and `VisibleReadError::Unavailable` when the buffer cannot be
+    /// allocated.
     pub fn encode_sidecar(
         &self,
         limits: S3DataValidatorLimits,
@@ -64,6 +70,14 @@ impl S3DataValidators {
     /// Check a bounded v1 sidecar against the independently authenticated
     /// winning digest. Always require evidence again at open, where grant,
     /// publication, tag and inventory checks belong. Never downgrade on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when `bytes` or the file count
+    /// exceed `limits`. Returns `VisibleReadError::BindingChanged` when the
+    /// SHA-256 of `bytes` is not `trusted_sha256`, or when they are not a v1
+    /// sidecar: a wrong prefix, a truncated or oversized field, file URIs that
+    /// do not strictly ascend, or trailing bytes.
     pub fn recover_sidecar(
         bytes: &[u8],
         trusted_sha256: [u8; 32],

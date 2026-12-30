@@ -3025,6 +3025,10 @@ pub const PG_DATALAKE_WRITE_ERR_UNSUPPORTED: i32 = 1;
 /// # Safety
 /// All `CStrings` must be valid NUL-terminated pointers; `err_kind` is NULL
 /// or writable.
+///
+/// # Panics
+/// Does not panic: the `unwrap` parses a constant `file://` location, which
+/// always parses, and the body runs under `guarded`.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_write_new(
     endpoint: *const c_char,

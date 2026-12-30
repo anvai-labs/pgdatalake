@@ -18,6 +18,14 @@ pub struct S3PublishedTable {
 }
 
 impl S3PublishedTable {
+    /// A table under `published_root`, an `s3://` URI, read through `endpoint`
+    /// and signed for `region`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when `region` is empty, when
+    /// `published_root` is not a canonical `s3://` table root, or when
+    /// `endpoint` is not one the bound read profile accepts.
     pub fn new(
         published_root: String,
         endpoint: &str,
@@ -47,6 +55,11 @@ impl S3PublishedTable {
     /// Partition cached data by the host's enrolled native catalog path
     /// (for example, endpoint, catalog ID, database and table). Without
     /// a resolver identity, native reads bypass cross-open range retention.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic: the `unwrap` converts a SHA-256 digest, always 32 bytes
+    /// long, to a 32-byte array.
     #[must_use]
     pub fn with_catalog_identity(mut self, components: &[&str]) -> Self {
         if components.is_empty() || components.iter().any(|field| field.is_empty()) {
@@ -75,6 +88,15 @@ impl S3PublishedTable {
     }
 
     /// Validate the unresolved intent before contacting a direct catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when this table has no catalog
+    /// identity, when the enrollment is not on `main`, when the request does
+    /// not select exactly one current or exact input, or when that input is not
+    /// a nonempty catalog input with a compatible witness. Returns
+    /// `VisibleReadError::BindingChanged` when `alias` is not in the request or
+    /// its input differs from the enrollment.
     pub fn check_single_request(
         &self,
         enrollment: &RunEnrollment<'_>,
@@ -114,6 +136,16 @@ impl S3PublishedTable {
 
     /// Offline preflight for a host committing a single direct catalog selection.
     /// The host authenticates the proof. Only open verifies live grant and inventory.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::check_single_request`] does. Returns
+    /// `VisibleReadError::BindingChanged` when the record is not the assignment
+    /// of this request, run and enrollment, when `proof` belongs to another
+    /// publication or route, or when one of its validators is not a valid S3
+    /// validator. Returns `VisibleReadError::Unsupported` when the record
+    /// carries no manifest list digest, and `VisibleReadError::Storage` when a
+    /// file of `proof` lies outside the published root.
     pub fn check_single_candidate(
         &self,
         enrollment: &RunEnrollment<'_>,
@@ -141,6 +173,20 @@ impl S3PublishedTable {
 
     /// Verify a committed run first, then call the host's enrolled resolver
     /// once. Each read remains scoped to the original storage authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when called inside an entered
+    /// Tokio runtime, when the record carries no manifest list digest or is not
+    /// a retained `main` snapshot with its schema, when the grant requires
+    /// governed execution, or when required data validators come without a
+    /// catalog identity. Returns `VisibleReadError::BindingChanged` when the
+    /// record is not the assignment of this request, run and enrollment, when
+    /// the current grant has another generation, or when the metadata that
+    /// `resolve_metadata` names is of another table or publication. Returns the
+    /// error of `authorize` or `resolve_metadata` unchanged, and
+    /// `VisibleReadError::Storage` when the metadata or a manifest cannot be
+    /// read or decoded.
     pub fn open<'a>(
         &self,
         enrollment: &RunEnrollment<'_>,

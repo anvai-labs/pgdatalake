@@ -11,6 +11,13 @@ pub struct LocalPublishedTable {
 }
 
 impl LocalPublishedTable {
+    /// Bind `published_root`, a canonical `file:///` URI, to the directory the
+    /// host opened for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when `published_root` is not a
+    /// canonical file URI or `directory` is not a directory handle.
     pub fn new(directory: std::fs::File, published_root: String) -> Result<Self, VisibleReadError> {
         Ok(Self {
             root: ScopedReadRoot::local(published_root, directory)?,
@@ -28,6 +35,12 @@ pub struct LocalRunBinding<'a> {
 }
 
 impl LocalRunBinding<'_> {
+    /// Open the recorded run on the bound directory. `authorize` gives the
+    /// principal's current grant and is asked again during the read.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::open_with_table`] does.
     pub fn open<'a>(
         &'a self,
         run: RecordedRun<'_>,
@@ -51,6 +64,20 @@ impl LocalRunBinding<'_> {
 
     /// A path-based host must defer directory acquisition until the assignment
     /// and current direct grant have passed the same checks as a bound handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when called inside an entered
+    /// Tokio runtime, when the input was not resolved from static metadata with
+    /// its SHA-256, when it is not a retained `main` snapshot with its schema,
+    /// or when the grant requires governed execution. Returns
+    /// `VisibleReadError::BindingChanged` when the record is not the assignment
+    /// of this request, run and enrollment, when its digest is not
+    /// `metadata_sha256`, when the stored metadata, its table UUID or its root
+    /// differs, or when the current grant has another generation. Returns the
+    /// error of `authorize` or `acquire` unchanged, and
+    /// `VisibleReadError::Storage` when the metadata or a manifest cannot be
+    /// read or decoded.
     pub fn open_with_table<'a>(
         enrollment: &RunEnrollment<'_>,
         run: RecordedRun<'_>,

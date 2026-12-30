@@ -453,6 +453,11 @@ impl<'a> Host<'a> {
     ///
     /// # Errors
     /// The table is unreadable, already fenced, or held by a newer epoch.
+    ///
+    /// # Panics
+    /// Does not panic: a process ID is never zero, and a funded record always
+    /// has the generation of its backend and, once checked here, a size that
+    /// is not zero.
     pub fn attach_with(
         bytes: &'a mut [u8],
         epoch: u64,
@@ -611,6 +616,11 @@ impl<'a> Host<'a> {
         self.ledger.debt()
     }
 
+    /// The limits the table holds, or zero limits when the stored pair is
+    /// not a valid one.
+    ///
+    /// # Panics
+    /// Does not panic: zero limits are always valid.
     #[must_use]
     pub fn limits(&self) -> Limits {
         Limits::new(
@@ -884,6 +894,10 @@ impl<'a> Host<'a> {
     ///
     /// # Errors
     /// A stale epoch, a fenced table, a receipt from another holder, or the fault.
+    ///
+    /// # Panics
+    /// Does not panic: only funded records are indexed by ID, and each has the
+    /// generation of its backend.
     pub fn release_at_epoch(
         &mut self,
         epoch: u64,

@@ -200,6 +200,18 @@ impl PublishedTable {
 
     /// Construct a binding from host-approved configuration. The catalog response cannot
     /// override these endpoints or vend broader storage credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when the storage endpoint or the
+    /// catalog endpoint is not one the bound read profile accepts (HTTPS, or
+    /// HTTP on loopback), or when the table UUID, the catalog prefix or the
+    /// signing region is not valid.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic: the `unwrap` converts a SHA-256 digest, always 32 bytes
+    /// long, to a 32-byte array.
     pub fn new(
         config: PublishedTableConfig,
         catalog_token: String,
@@ -276,6 +288,11 @@ impl PublishedTable {
     }
 
     /// Resolve the exact pin and prepare delete membership. Data objects open on demand.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::prepare`] does, and returns `VisibleReadError::Storage`
+    /// when the read is cancelled before the stream opens.
     pub fn open(
         &self,
         namespace: &[&str],
@@ -292,6 +309,11 @@ impl PublishedTable {
     /// every authorized, post-filter build batch for this join edge and still
     /// executes the exact join. An iterator error aborts the scan. Supply ordinary
     /// `prepare` when the build is incomplete or its domain cannot be shared.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::prepare_partitioned_integer_join`] does; an error of
+    /// `build` is returned unchanged.
     pub fn prepare_integer_join(
         &self,
         namespace: &[&str],
@@ -322,6 +344,15 @@ impl PublishedTable {
     /// Prepare one pinned probe using a complete set of authorized partitions.
     /// Only a successful end of the entire event stream can admit a bound.
     /// The host still evaluates the exact join and owns the producer queues.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::prepare_pruned`] does. Also returns
+    /// `VisibleReadError::Unsupported` when the join key is not in the
+    /// projection, or when a build event names an unknown partition or follows
+    /// the completion of its partition, `VisibleReadError::Unavailable` when
+    /// the events end before every partition completed, and an error of the
+    /// events unchanged.
     pub fn prepare_partitioned_integer_join(
         &self,
         namespace: &[&str],
@@ -365,6 +396,10 @@ impl PublishedTable {
 
     /// Resolve the pin, validate the transport schema and load delete state once.
     /// The plan can issue independent tiles over its data-file inventory.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::prepare_pruned`] does.
     pub fn prepare(
         &self,
         namespace: &[&str],
@@ -378,6 +413,22 @@ impl PublishedTable {
     /// Prepare one admitted scan with optional conjunctive coverage hints.
     /// Keep every referenced field in the transport projection. The host
     /// must recheck the full original predicate on every returned batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when called inside an entered
+    /// Tokio runtime, when the request has no batch slot, or when the table or
+    /// the projection is outside the bound read profile. Returns
+    /// `VisibleReadError::PermissionDenied` when the catalog or the store
+    /// refuses the credentials, `VisibleReadError::CatalogNotFound` when the
+    /// catalog has no such table, `VisibleReadError::BindingChanged` when the
+    /// table's UUID or location is not the enrolled one, and
+    /// `VisibleReadError::PinUnavailable` when the requested snapshot is absent
+    /// from the table. Returns `VisibleReadError::Unavailable` when the catalog
+    /// cannot be observed, `VisibleReadError::Storage` when a metadata,
+    /// manifest or delete object cannot be read or decoded or the read is
+    /// cancelled, and `VisibleReadError::Resource` when the retention budget
+    /// refuses the plan.
     pub fn prepare_pruned(
         &self,
         namespace: &[&str],
@@ -607,6 +658,12 @@ impl PublishedReadTile {
 
     /// Consume this assignment and use the supplied token for its data reads.
     /// Other tiles use their own tokens or a shared token chosen by the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when called inside an entered
+    /// Tokio runtime, and `VisibleReadError::Storage` when `cancellation` is
+    /// already set.
     pub fn open(
         self,
         cancellation: ReadCancellation,
@@ -993,6 +1050,15 @@ impl VisibleBatchStream {
     }
 
     /// Return the next nonempty visible batch. A retention failure ends this stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VisibleReadError::Unsupported` when called inside an entered
+    /// Tokio runtime, `VisibleReadError::Storage` when a data file cannot be
+    /// opened, read or decoded or the read is cancelled, and
+    /// `VisibleReadError::Resource` or `VisibleReadError::Unavailable` when no
+    /// batch slot is free or the batch cannot be retained. The stream then
+    /// ends, and every later call returns the same error.
     pub fn next_batch(&mut self) -> Result<Option<RetainedBatch>, VisibleReadError> {
         let Some(scan) = &mut self.scan else {
             return match &self.terminal_error {

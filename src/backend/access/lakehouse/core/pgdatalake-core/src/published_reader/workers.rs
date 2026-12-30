@@ -69,6 +69,12 @@ impl ReaderWorkers {
 
     /// Register the current thread and serve jobs until shutdown. Use a
     /// dedicated, clean Rust thread. No PostgreSQL or Python callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerError::WrongThread` when called inside an entered Tokio
+    /// runtime or on a memory helper thread, and `WorkerError::Closed` when the
+    /// pool was already shut down. A shutdown while serving is `Ok`.
     pub fn serve(&self) -> Result<(), WorkerError> {
         super::require_blocking_thread().map_err(|_| WorkerError::WrongThread)?;
         #[cfg(feature = "host-integration")]
@@ -131,6 +137,12 @@ impl ReaderWorkers {
     }
 
     /// Reserve all simultaneously live inputs together or change nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerError::InvalidWidth` when `count` is zero,
+    /// `WorkerError::Closed` after shutdown, and `WorkerError::Busy` when fewer
+    /// than `count` workers are idle.
     pub fn try_reserve(&self, count: usize) -> Result<WorkerReservation, WorkerError> {
         if count == 0 {
             return Err(WorkerError::InvalidWidth);
@@ -194,6 +206,11 @@ impl WorkerReservation {
     /// Open and drop the borrowed stream within the job. Keep the returned
     /// completion alive until the job ends or cancellation is intended.
     /// The job's captures are dropped before its result is available.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerError::Closed` after shutdown, and `WorkerError::Busy`
+    /// when every worker of this reservation already has a job.
     pub fn spawn<T: Send + 'static>(
         &mut self,
         token: ReadCancellation,
@@ -251,6 +268,12 @@ impl<T> ReaderCompletion<T> {
     }
 
     /// Wait for the job outcome. A read's own Result is returned inside Ok.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerError::Cancelled` when the token was cancelled before or
+    /// during the job, and `WorkerError::Panicked` when the job panicked or its
+    /// worker went away without a result.
     pub async fn finish(mut self) -> Result<T, WorkerError> {
         (&mut self.result)
             .await
