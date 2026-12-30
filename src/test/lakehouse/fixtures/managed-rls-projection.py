@@ -97,6 +97,66 @@ def indexed_pages(fixture, login, reload_gate):
                     assert touched == (mode == "off" or not indexed), data.ranges[:8]
 
 
+def bloom_membership(fixture, login, reload_gate):
+    """A hole inside min/max can be skipped only with trustworthy membership evidence."""
+    write = pq.write_table
+    # A lone filter requires at least 1 MiB of column payload to be worth a request.
+    for count, filtered in ((131072, False), (65536, True), (131072, True)):
+        values = [2 * (i % 512) for i in range(count)]
+        objects, responses = {}, []
+
+        def one_group(table, path, **kwargs):
+            if filtered:
+                kwargs["bloom_filter_options"] = {"id": {"ndv": 512, "fpp": 0.0001}}
+            write(table, path, row_group_size=count, use_dictionary=False,
+                  compression="NONE", write_page_index=False, **kwargs)
+
+        with (patch.object(pq, "write_table", one_group),
+              fixture.enrolled_database(columns=[("id", "long", pa.int64(), values)],
+                                        descriptor="id bigint", responses=responses,
+                                        object_store=objects) as (db, role, calls)):
+            path, = (key for key in objects if key.endswith(".parquet"))
+            data = objects[path] = TracedFile(objects[path])
+            data.ranges = []
+            meta = pq.read_metadata(pa.BufferReader(data))
+            assert meta.num_row_groups == 1
+            column = meta.row_group(0).column(0)
+            assert not column.has_column_index and not column.has_offset_index
+            assert column.statistics.min < 256 < 257 < column.statistics.max
+            start = column.data_page_offset
+            end = start + column.total_compressed_size
+            footer = len(data) - meta.serialized_size - 8
+            assert (footer > end) == filtered
+            assert (column.total_compressed_size >= 1024 * 1024) == (count == 131072)
+            fixture.sql(db, f"""
+                ALTER ROLE {role} LOGIN;
+                ALTER TABLE managed SET (managed_rls=on);
+                ALTER TABLE managed ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE managed FORCE ROW LEVEL SECURITY;
+                CREATE POLICY visible ON managed FOR SELECT USING (id = 257);
+            """)
+            with login(db, role) as reader:
+                reload_gate(reader, "on", hints="on")
+                reader("SET max_parallel_workers_per_gather=0")
+                for key in (257, 256):
+                    if key == 256:
+                        fixture.sql(db, "ALTER POLICY visible ON managed USING (id = 256)")
+                    for mode in ("off", "on"):
+                        reader(f"SET lakehouse.rowgroup_pruning={mode}")
+                        data.ranges.clear()
+                        responses.clear()
+                        assert reader("SELECT count(*) FROM managed") == [str(values.count(key))]
+                        touched = any(a < end and b > start for a, b in data.ranges)
+                        size = sum(n for _, name, n in responses if name == path)
+                        fetched = filtered and any(a < footer and b > end for a, b in data.ranges)
+                        print(json.dumps(dict(case="protected-bloom", bloom=filtered, rows=count,
+                                              fetched=fetched, mode=mode, present=key == 256,
+                                              bytes=size, payload=touched)))
+                        assert size > 0 and data.ranges
+                        assert fetched == (filtered and count == 131072 and mode == "on"), data.ranges[:8]
+                        assert touched == (not fetched or key == 256), data.ranges[:8]
+
+
 def truth_table(fixture, login, reload_gate):
     # Exhaust the three-valued Boolean domain for two operands. Compare
     # row identities, since equal counts could conceal a swapped row.
@@ -202,6 +262,7 @@ def check():
         truth_table(fixture, login, reload_gate)
         multiple_files(fixture, login, reload_gate)
         indexed_pages(fixture, login, reload_gate)
+        bloom_membership(fixture, login, reload_gate)
         objects, responses = {}, []
         published = list(range(10_000))
         write = pq.write_table

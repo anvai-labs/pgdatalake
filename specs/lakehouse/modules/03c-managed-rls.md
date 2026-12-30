@@ -270,7 +270,22 @@ of the column is absent from the second read. Removing page indexes
 forces a middle read in both modes (1,058,633 bytes each). These local
 observations isolate page selection from column and group pruning.
 Assert byte-range coverage and row identities, since writer versions
-can change exact byte totals. Bloom savings remain unmeasured.
+can change exact byte totals. The Bloom fixture isolates membership with a single signed column, one
+group and no page index. Both keys lie within the same min/max bounds.
+The fixture covers two keys, two switch states and three file layouts.
+Check returned counts and actual byte ranges independently.
+
+| Local layout | Lookup | Bytes off | Bytes on | Payload with hints |
+| --- | --- | ---: | ---: | --- |
+| No Bloom filter | Missing or present | 1,049,336 | 1,049,336 | Read |
+| Bloom below the single-filter cost threshold | Missing or present | 524,808 | 524,808 | Read |
+| Eligible Bloom | Missing (257) | 1,049,344 | 2,272 | Skipped |
+| Eligible Bloom | Present (256) | 1,049,344 | 1,051,408 | Read |
+
+The 65,536-row probe initially contradicted the expected saving because
+the payload was below 1 MiB. Retain it as a cost control. A possible
+match adds 2,064 bytes in this layout. False positives must also keep
+the payload. The synthetic missing-key result predicts no general speedup.
 
 For six files
 with one group each, verify all six footers and the one matching payload

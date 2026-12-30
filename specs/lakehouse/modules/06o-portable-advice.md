@@ -28,7 +28,7 @@ retain an enabled and disabled control.
 | SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests | Local, ordinary and pinned contracts |
 | SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
-| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local indexed page and group controls, Bloom and protected masks unqualified |
+| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
 | SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Local scalar checks, tuple collector open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Open |
 
@@ -51,7 +51,7 @@ retain an enabled and disabled control.
   overlay controls passed separately.
   Keep stock 17/18, protected stock support and v3 integration separate.
 - SP4–SP5. The [physical evidence](03c-managed-rls.md#reading-predicate-evidence)
-  isolates indexed pages, groups, projection, exact SQL and conversion
+  isolates indexed pages, groups, Bloom reads above and below the cost threshold, projection, exact SQL and conversion
   failures. Keep regex, unsafe float comparisons and error-sensitive
   conversions local. A passing fallback does not qualify acceleration.
 - SP6. The [finite key contract](02d-embedded-published-reader.md#finite-semi-join-keys)
