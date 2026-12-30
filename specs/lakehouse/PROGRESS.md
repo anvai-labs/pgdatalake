@@ -154,6 +154,14 @@ changes. Check the current branch, landed changes and receipts.
 Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
+2026-12-30 UTC · [Reader column maps][map06p] now charge funded
+helpers for copied names and eligible string defaults together.
+Tests include dropped keys, empty output and overlapping Parquet
+scratch. Map nodes and escaping fields still need bounds. Real
+budgeted helpers remain disabled.
+
+[map06p]: modules/06m-scan-helpers.md#fund-column-map-names
+
 2026-12-30 UTC · [Reader helper tests][abs06p] cover absent field
 names, copied defaults and shared delete indices in Parquet.
 [Schema checks][refs06p] cover temporary and retained reference
