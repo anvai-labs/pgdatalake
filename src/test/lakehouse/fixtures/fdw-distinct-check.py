@@ -182,7 +182,7 @@ def check_join_counts(sql, calls):
     if int(sql("SHOW server_version_num")) < 190000:
         # PostgreSQL 18 and older have no planner extension state: the estimates and
         # their capture are not built, and none of their settings exists.
-        for name in ("join_count_estimates", "join_count_capture", "join_count_session",
+        for name in ("join_count_mode", "join_count_estimates", "join_count_capture", "join_count_session",
                      "join_count_shadow", "reader_shadow"):
             try:
                 sql(f"SHOW lakehouse.{name}")
@@ -191,15 +191,22 @@ def check_join_counts(sql, calls):
             else:
                 raise AssertionError(f"lakehouse.{name} exists before PostgreSQL 19")
         return
-    assert sql("SHOW lakehouse.join_count_estimates") == "off"
-    assert sql("SHOW lakehouse.join_count_shadow") == "off"
+    assert sql("SHOW lakehouse.join_count_mode") == "off"
+    assert sql("SELECT count(*) FROM pg_settings WHERE name IN "
+               "('lakehouse.join_count_shadow','lakehouse.join_count_estimates')") == "0"
+    sql("SET lakehouse.join_count_mode=on", error="22023")
+    sql("SET ROLE reader; SET lakehouse.join_count_mode=estimate", error="42501")
+    assert sql("SET lakehouse.join_count_mode=estimate; BEGIN; "
+               "SET LOCAL lakehouse.join_count_mode=shadow; SHOW lakehouse.join_count_mode; "
+               "ROLLBACK; SHOW lakehouse.join_count_mode; RESET lakehouse.join_count_mode; "
+               "SHOW lakehouse.join_count_mode").splitlines() == ["shadow", "estimate", "off"]
     assert sql("SHOW lakehouse.reader_shadow") == "off"
     sql("ALTER ROLE reader SET lakehouse.reader_shadow=on", error="22023")
     setup = """BEGIN;
         SET LOCAL max_parallel_workers_per_gather=0;
         SET LOCAL lakehouse.stats_source=recorded;
         SET LOCAL lakehouse.join_key_pruning=off;
-        SET LOCAL lakehouse.join_count_estimates=on;
+        SET LOCAL lakehouse.join_count_mode=estimate;
         SELECT * FROM lakehouse.refresh_distinct('sale_keys', ARRAY['sensor'], 64);
         SELECT * FROM lakehouse.refresh_distinct('calendar_keys', ARRAY['at_limit','block_id'], 8);
     """
@@ -251,7 +258,7 @@ def check_join_counts(sql, calls):
 
     control = [query + " AND f.sensor=1", query.replace(" JOIN ", " LEFT JOIN ").replace(
         " WHERE d.block_id=0", " AND d.block_id=0"), query.replace("block_id", "changing")]
-    native = plans(setup + "SET LOCAL lakehouse.join_count_estimates=off;", [query, *control])
+    native = plans(setup + "SET LOCAL lakehouse.join_count_mode=off;", [query, *control])
     assert native[0] != actual, (native, actual)
     start = len(calls)
     plans(setup, [])
@@ -266,8 +273,8 @@ def check_join_counts(sql, calls):
 
     # Gate 2 observes complete counts without changing sizing or fetching
     # statistics. Check both orientations and zero before the host floor.
-    disabled = "SET LOCAL lakehouse.join_count_estimates=off; SET LOCAL client_min_messages=debug1;"
-    observe = "SET LOCAL lakehouse.join_count_shadow=on;"
+    disabled = "SET LOCAL lakehouse.join_count_mode=off; SET LOCAL client_min_messages=debug1;"
+    observe = "SET LOCAL lakehouse.join_count_mode=shadow;"
     empty = query.replace("block_id=0", "block_id=100")
     cases = [query, opposite, empty, *control, query.replace("f.sensor=d", "f.bucket=d")]
 
@@ -287,6 +294,28 @@ def check_join_counts(sql, calls):
     assert normal == shadow and not hidden and work == requests == refresh
     assert reported == [(str(doc[0]["Plan"]["Plan Rows"]), str(n), str(n))
                         for doc, n in zip(normal, [actual, actual, 0])], reported
+    # Collect both inputs without ever enabling live estimates. Discard
+    # shadow evidence at commit, even with session retention enabled.
+    probe = plain.replace("=estimate;", "=shadow;") + (
+        "SET LOCAL client_min_messages=debug1; SET LOCAL lakehouse.join_count_capture=on;")
+    shadow_queries = [query, opposite, empty]
+    for scans in [sales + dates, dates + sales]:
+        ref, silent, cost = observe_plans(plain + disabled + scans, shadow_queries)
+        seen, diagnostics, work = observe_plans(probe + scans, shadow_queries)
+        assert seen == ref and not silent and work == cost > 0
+        assert diagnostics == reported, diagnostics
+        assert plans(probe + scans + "SET LOCAL lakehouse.join_count_mode=estimate;",
+                     [query]) == baseline
+    assert not observe_plans(probe + dates + partial, [query])[1]
+    # Invalidate either side even when the OID and column names survive.
+    for rel in ["sale_keys", "calendar_keys"]:
+        ddl = (f"ALTER FOREIGN TABLE {rel} RENAME TO changed; "
+               f"ALTER FOREIGN TABLE changed RENAME TO {rel};")
+        assert not observe_plans(probe + dates + sales + ddl, [query])[1], rel
+    # Off -> shadow must not complete a half capture with a retained pair.
+    assert not observe_plans(committed + "COMMIT;" + probe + sales, [query])[1]
+    assert not observe_plans("SET lakehouse.join_count_session=on;" + probe + dates + sales +
+                             "COMMIT;" + probe, [query])[1]
     # Two bindings to the same position-deleted pin. Each live block
     # contains four copies per parity on both sides.
     left = "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['block_id','constant_per_key'],8);"
@@ -310,7 +339,7 @@ def check_join_counts(sql, calls):
                       for doc in original[:2]], bounds
     assert not observe_plans(base + observe + left, [joint])[1]
     assert observe_plans(base + observe + right + left, [joint])[1] == bounds[:1]
-    for change in ["SET LOCAL lakehouse.join_count_estimates=on;", "SAVEPOINT nested;",
+    for change in ["SET LOCAL lakehouse.join_count_mode=estimate;", "SAVEPOINT nested;",
                    "ALTER FOREIGN TABLE edges OPTIONS (SET snapshot_id '503');",
                    "COMMIT;" + base + observe]:
         assert not observe_plans(both + change, [joint])[1], change
@@ -374,13 +403,16 @@ def check_join_counts(sql, calls):
               "ON f.bucket=d.block_id AND f.sensor=d.changing WHERE f.serial_id=20000 AND d.at_limit=0")
     assert not observe_plans(base + observe + large + selected, [narrow])[1]
 
-    # Existing sizing takes precedence if both switches are on.
-    sized, hidden, _ = observe_plans(setup + observe, [query])
+    # Only the current mode applies, in either transition direction.
+    switched, diagnostics, _ = observe_plans(setup + observe + "SET LOCAL client_min_messages=debug1;", [query])
+    assert diagnostics == reported[:1] and switched == normal[:1]
+    sized, hidden, _ = observe_plans(setup + observe + "SET LOCAL lakehouse.join_count_mode=estimate; "
+                                      "SET LOCAL client_min_messages=debug1;", [query])
     assert not hidden and sized[0][0]["Plan"]["Plan Rows"] == actual
     # A flag alone cannot populate either side. No reading on demand.
     _, absent, work = observe_plans(plain + disabled + observe, [query])
     assert not absent and not work
-    assert not observe_plans(setup.replace("estimates=on", "estimates=off") + disabled + observe,
+    assert not observe_plans(setup.replace("mode=estimate", "mode=off") + disabled + observe,
                              [query])[1]
     assert sql(setup + disabled + observe + "SELECT count(*) FROM (" + query +
                ") shadow_join").splitlines()[-1] == str(actual)
@@ -405,25 +437,25 @@ def check_join_counts(sql, calls):
     # dimension itself fits. Compare with the same refreshed statistics.
     wide = setup.replace("'block_id'", "'changing'")
     assert plans(wide, [control[2]]) == plans(
-        wide + "SET LOCAL lakehouse.join_count_estimates=off;", [control[2]])
+        wide + "SET LOCAL lakehouse.join_count_mode=off;", [control[2]])
     for mode in ["force_generic_plan", "force_custom_plan"]:
         prepared = (f"SET LOCAL plan_cache_mode={mode}; PREPARE measured(bigint) AS "
                     + query.replace("block_id=0", "block_id=$1") + ";")
         assert plans(setup + prepared, ["EXECUTE measured(0)"]) == plans(
-            setup + "SET LOCAL lakehouse.join_count_estimates=off;" + prepared, ["EXECUTE measured(0)"])
+            setup + "SET LOCAL lakehouse.join_count_mode=off;" + prepared, ["EXECUTE measured(0)"])
     # Sizing must preserve pruning and cached plans must respect role changes.
     pruning = setup + "SET LOCAL lakehouse.join_key_pruning=on;"
     clustered = pruning.replace("'sale_keys', ARRAY['sensor']", "'edges', ARRAY['block_id']")
     clustered_query = query.replace("sale_keys", "edges").replace("sensor", "block_id")
-    for enabled in ("off", "on"):
-        text = sql(clustered + f"SET LOCAL lakehouse.join_count_estimates={enabled};"
+    for mode in ("off", "estimate"):
+        text = sql(clustered + f"SET LOCAL lakehouse.join_count_mode={mode};"
                    f"PREPARE clustered AS {clustered_query};"
                    "SELECT 'plan-start'; EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE clustered")
         plan = json.loads(text.split("plan-start\n")[1])[0]["Plan"]
-        assert plan["Node Type"] == "Hash Join" and plan["Actual Rows"] == 64, enabled
+        assert plan["Node Type"] == "Hash Join" and plan["Actual Rows"] == 64, mode
         probe = plan["Plans"][0]
-        assert probe.get("Iceberg completed join bound") and probe["Actual Rows"] < 32768, enabled
-        if enabled == "on":
+        assert probe.get("Iceberg completed join bound") and probe["Actual Rows"] < 32768, mode
+        if mode == "estimate":
             assert plan["Plan Rows"] == 64, plan["Plan Rows"]
     # RELOID callbacks for unrelated pg_class updates must leave
     # completed summaries intact. Either input must still fence the pair.
@@ -437,9 +469,9 @@ def check_join_counts(sql, calls):
     grouped = query + " GROUP BY f.sensor"
     rollup = query + " GROUP BY ROLLUP(f.sensor)"
 
-    def grouped_rows(enabled):
+    def grouped_rows(mode):
         statements = [grouped, grouped.replace("block_id=0", "block_id=100"), rollup]
-        text = sql(pruning + f"SET LOCAL lakehouse.join_count_estimates={enabled};" + "".join(
+        text = sql(pruning + f"SET LOCAL lakehouse.join_count_mode={mode};" + "".join(
             "SELECT 'plan-start'; EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + q + ";"
             for q in statements))
         rows = []
@@ -452,7 +484,7 @@ def check_join_counts(sql, calls):
 
     ordinary = grouped_rows("off")
     assert ordinary[0][0] != actual and ordinary[2][0] != actual, ordinary
-    sized_groups = grouped_rows("on")
+    sized_groups = grouped_rows("estimate")
     assert sized_groups == [(actual, actual), (1, 0), ordinary[2]], sized_groups
 
     sized = plans(pruning, [query])
@@ -470,7 +502,7 @@ def check_join_counts(sql, calls):
     assert plans(local + "COMMIT; SET lakehouse.join_count_session=on;" + second,
                  [query]) == native[:1]
     sql("ALTER ROLE reader SET lakehouse.join_count_session=on", error="22023")
-    sql("ALTER ROLE reader SET lakehouse.join_count_shadow=on", error="22023")
+    sql("ALTER ROLE reader SET lakehouse.join_count_mode=shadow", error="22023")
     committed = retain + "COMMIT;" + second
     start = len(calls)
     plans(committed, [])
@@ -496,7 +528,7 @@ def check_join_counts(sql, calls):
             "ALTER FOREIGN TABLE calendar_keys OPTIONS (SET snapshot_id '503');",
             "ALTER SERVER edge_srv OPTIONS (SET warehouse 'changed');",
             "SELECT * FROM lakehouse.refresh_distinct('sale_keys', ARRAY['sensor'], 64);",
-            "SET LOCAL lakehouse.join_count_estimates=off;"]:
+            "SET LOCAL lakehouse.join_count_mode=off;"]:
         assert plans(committed + change, [query]) == native[:1], change
     assert plans(committed + "ROLLBACK;" + second, [query]) == native[:1]
 
@@ -797,7 +829,7 @@ def check(sql, endpoint, identity, calls, objects):
             assert "0A000" in str(error) and "requires PostgreSQL 18 or later" in str(error), error
         else:
             raise AssertionError("refresh_distinct ran on PostgreSQL 17")
-        for name in ("group_estimates", "join_count_estimates", "join_count_capture", "join_count_session",
+        for name in ("group_estimates", "join_count_mode", "join_count_estimates", "join_count_capture", "join_count_session",
                      "join_count_shadow", "reader_shadow"):
             try:
                 sql(f"SHOW lakehouse.{name}")

@@ -62,6 +62,7 @@ struct LakehouseJoinCounts
 	uint32		relhash;
 	bool		reusable;
 	bool		composite;
+	bool		shadow_capture;
 	char	   *uuid;
 	char	   *pin;
 	AttrNumber	key;
@@ -79,7 +80,14 @@ struct LakehouseJoinCounts
 	char	   *prefix;
 };
 
-static bool enabled;
+enum
+{
+	JOIN_COUNTS_OFF,
+	JOIN_COUNTS_SHADOW,
+	JOIN_COUNTS_ESTIMATE
+};
+
+static int	count_mode = JOIN_COUNTS_OFF;
 static bool session_counts;
 static bool capture;
 static LakehouseJoinCounts *pending;
@@ -87,16 +95,56 @@ static bool retained;
 static LakehouseJoinCounts *fact;
 static LakehouseJoinCounts *dimension;
 
+/* The two transient scalar captures can never supply a live estimate. */
+static LakehouseJoinCounts *observed_fact;
+static LakehouseJoinCounts *observed_dimension;
+
 /* Only explicit shadow refreshes use these transaction-local slots. */
 static LakehouseJoinCounts *joint[2];
 static uint64 collecting_generation;
 static uint64 generation;
 #if LAKEHOUSE_PG_HAS_PATH_STRATEGY
-static bool shadow;
+static const struct config_enum_entry count_modes[] = {
+	{"off", JOIN_COUNTS_OFF, false},
+	{"shadow", JOIN_COUNTS_SHADOW, false},
+	{"estimate", JOIN_COUNTS_ESTIMATE, false},
+	{NULL, 0, false}
+};
 static bool reader_shadow;
 static joinrel_setup_hook_type previous_hook;
 static planner_shutdown_hook_type previous_shutdown;
 static int	counts_id;
+
+/* Never inherit diagnostics from configuration files, roles or databases. */
+static bool
+check_count_mode(int *value, void **extra, GucSource source)
+{
+	if (*value == JOIN_COUNTS_SHADOW && source != PGC_S_SESSION)
+	{
+		GUC_check_errdetail("Shadow observation requires an explicit session setting.");
+		return false;
+	}
+	return true;
+}
+
+/* Only the old sizing switch was legal in a server configuration. */
+static void
+import_count_mode(void)
+{
+	const char *legacy;
+	bool		estimate;
+
+	legacy = GetConfigOption("lakehouse.join_count_estimates", true, false);
+	if (!legacy)
+		return;
+	if (!parse_bool(legacy, &estimate))
+		estimate = false;
+	ereport(WARNING,
+			(errmsg("lakehouse.join_count_estimates has been removed"),
+			 errhint("Replace it with lakehouse.join_count_mode = %s.", estimate ? "estimate" : "off")));
+	SetConfigOption("lakehouse.join_count_mode", estimate ? "estimate" : "off",
+					PGC_SUSET, PGC_S_DYNAMIC_DEFAULT);
+}
 #endif
 
 /*
@@ -116,6 +164,14 @@ binding_changed(Datum arg, int cacheid, uint32 hashvalue)
 	for (int i = 0; i < 2; i++)
 		if (joint[i] && cacheid == RELOID && joint[i]->relhash == hashvalue)
 			joint[i]->overflow = true;
+	/* Keep diagnostic-only invalidation out of the live estimate cache. */
+	if (cacheid == RELOID && hashvalue != 0)
+	{
+		if (observed_fact && observed_fact->relhash == hashvalue)
+			observed_fact->overflow = true;
+		if (observed_dimension && observed_dimension->relhash == hashvalue)
+			observed_dimension->overflow = true;
+	}
 	if (cacheid == RELOID && hashvalue != 0 &&
 		(!fact || fact->relhash != hashvalue) &&
 		(!dimension || dimension->relhash != hashvalue))
@@ -129,6 +185,10 @@ forget_counts(void *ptr)
 	for (int i = 0; i < 2; i++)
 		if (joint[i] == ptr)
 			joint[i] = NULL;
+	if (observed_fact == ptr)
+		observed_fact = NULL;
+	if (observed_dimension == ptr)
+		observed_dimension = NULL;
 	if (pending == ptr)
 		pending = NULL;
 	if (fact == ptr)
@@ -206,7 +266,7 @@ counts_context(void)
 static bool
 counts_allowed(void)
 {
-	return enabled && counts_context();
+	return count_mode != JOIN_COUNTS_OFF && counts_context();
 }
 
 static LakehouseJoinCounts *
@@ -253,7 +313,7 @@ LakehouseJoinCounts *
 lakehouse_counts_start(Relation rel, int ncols)
 {
 #if LAKEHOUSE_PG_HAS_PATH_STRATEGY
-	if ((ncols == 2 || ncols == 3) && shadow && !enabled && counts_context())
+	if ((ncols == 2 || ncols == 3) && count_mode == JOIN_COUNTS_SHADOW && counts_context())
 	{
 		/*
 		 * Replace before binding. Failed or oversized refreshes must not
@@ -270,7 +330,7 @@ lakehouse_counts_start(Relation rel, int ncols)
 		return counts_create(rel, ncols, true);
 	}
 #endif
-	if (ncols > 2 || !counts_allowed())
+	if (ncols > 2 || count_mode != JOIN_COUNTS_ESTIMATE || !counts_context())
 		return NULL;
 	drop_retained();
 	return counts_create(rel, ncols, false);
@@ -328,6 +388,9 @@ lakehouse_capture_begin(ForeignScanState *node, LakehouseExecState *state, uint6
 		return;
 	old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
 	c = counts_create(rel, n, false);
+	c->shadow_capture = count_mode == JOIN_COUNTS_SHADOW;
+	if (c->shadow_capture)
+		c->reusable = false;
 	MemoryContextSwitchTo(old);
 	if (lakehouse_counts_bind(c, state->session, attrs[0], attrs[1], NULL))
 		pending = state->capture = c;
@@ -379,9 +442,11 @@ lakehouse_capture_end(LakehouseExecState *state)
 		state->source.opens.files != state->source.tasks || state->source.opens.groups_pruned ||
 		state->source.opens.page_rows_skipped ||
 		!capture || !counts_allowed() || c->role != GetUserId() ||
+		c->shadow_capture != (count_mode == JOIN_COUNTS_SHADOW) ||
 		!counts_complete(c))
 		return;
-	drop_retained();
+	if (!c->shadow_capture)
+		drop_retained();
 	lakehouse_counts_finish(c, c->live, state->opts.read_binding.expected_table_uuid,
 							state->opts.snapshot_id);
 }
@@ -533,7 +598,9 @@ lakehouse_counts_finish(LakehouseJoinCounts *c, int64 live, const char *uuid, co
 	LakehouseJoinCounts **slot = c->groups ? &fact : &dimension;
 	MemoryContext old;
 
-	if (c->composite)
+	if (c->shadow_capture)
+		slot = c->groups ? &observed_fact : &observed_dimension;
+	else if (c->composite)
 	{
 		c->reusable = false;
 		slot = joint[0] ? &joint[1] : &joint[0];
@@ -596,8 +663,8 @@ matches_input(PlannerInfo *root, RelOptInfo *rel, LakehouseJoinCounts *c)
 		return false;
 	if (lakehouse_rte_snapshot(rte) != NULL)
 		return false;
-	return GetUserId() == c->role && c->generation == generation &&
-		(c->composite || !retained || matches_pin(c));
+	return !c->overflow && GetUserId() == c->role && c->generation == generation &&
+		(c->composite || c->shadow_capture || !retained || matches_pin(c));
 }
 
 static bool
@@ -773,15 +840,29 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 	if (previous_hook)
 		previous_hook(root, join, outer, inner, sjinfo, clauses);
 
-	composite = shadow && !enabled && list_length(clauses) == 2;
-	lhs = composite ? joint[0] : fact;
-	rhs = composite ? joint[1] : dimension;
+	composite = count_mode == JOIN_COUNTS_SHADOW && list_length(clauses) == 2;
+	if (composite)
+	{
+		lhs = joint[0];
+		rhs = joint[1];
+	}
+	else if (count_mode == JOIN_COUNTS_SHADOW && (observed_fact || observed_dimension))
+	{
+		/* Never fill a missing side from a previously retained pair. */
+		lhs = observed_fact;
+		rhs = observed_dimension;
+	}
+	else
+	{
+		lhs = fact;
+		rhs = dimension;
+	}
 
 	/*
 	 * Decline if another plugin has taken over our finalization hook. An anti
 	 * join has its own outer-join relid in all_query_rels.
 	 */
-	if ((!enabled && !shadow) || planner_shutdown_hook != finish_counts ||
+	if (count_mode == JOIN_COUNTS_OFF || planner_shutdown_hook != finish_counts ||
 		!lhs || !rhs || !counts_context() ||
 		join->reloptkind != RELOPT_JOINREL ||
 		(sjinfo->jointype != JOIN_INNER && !(membership && composite)) ||
@@ -817,8 +898,7 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 						   !bms_equal(outer->relids, sjinfo->min_lefthand) ||
 						   !bms_equal(inner->relids, sjinfo->min_righthand)))
 			return;
-		if (lhs->overflow || rhs->overflow ||
-			!matches_pair(clauses, f->relid, d->relid))
+		if (!matches_pair(clauses, f->relid, d->relid))
 			return;
 		if (lhs->triples || rhs->triples)
 		{
@@ -851,16 +931,16 @@ size_join(PlannerInfo *root, RelOptInfo *join, RelOptInfo *outer, RelOptInfo *in
 		goto estimate_pairs;
 	}
 	if (f->baserestrictinfo || list_length(clauses) != 1 ||
-		!matches_equality(linitial_node(RestrictInfo, clauses), f->relid, fact->key,
-						  d->relid, dimension->key) ||
-		!filter_value(d, dimension->filter, &value))
+		!matches_equality(linitial_node(RestrictInfo, clauses), f->relid, lhs->key,
+						  d->relid, rhs->key) ||
+		!filter_value(d, rhs->filter, &value))
 		return;
 
 	initStringInfo(&input);
-	appendStringInfoString(&input, fact->prefix);
-	for (int i = 0; i < dimension->used; i++)
+	appendStringInfoString(&input, lhs->prefix);
+	for (int i = 0; i < rhs->used; i++)
 	{
-		DimensionRow *row = &dimension->rows[i];
+		DimensionRow *row = &rhs->rows[i];
 
 		if (row->value != value)
 			continue;
@@ -885,7 +965,7 @@ report:
 		 * estimate and the role-dependent plan state untouched. An integer
 		 * rounding to 2^53 or above need not have survived float8 exactly.
 		 */
-		if (composite || !enabled)
+		if (count_mode != JOIN_COUNTS_ESTIMATE)
 		{
 			if (estimate < 9007199254740992.0)
 				elog(DEBUG1, "join shadow host=%.17g lower=%.0f upper=%.0f",
@@ -927,18 +1007,21 @@ lakehouse_join_counts_init(void)
 	(void) counts_xact;
 	(void) binding_changed;
 #else
-	DefineCustomBoolVariable("lakehouse.join_count_estimates",
-							 "Size eligible integer joins before grouping using complete frequencies.",
-							 "Compatible with runtime join-key pruning. Refresh both summaries after input relation changes.", &enabled, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	/* Never turn an explicit but rejected mode into a live estimate. */
+	bool		migrate = process_shared_preload_libraries_in_progress &&
+		GetConfigOption("lakehouse.join_count_mode", true, false) == NULL;
+
+	DefineCustomEnumVariable("lakehouse.join_count_mode",
+							 "Observe or size eligible integer joins before grouping.",
+							 "Shadow only logs at DEBUG1. Estimate is compatible with runtime join-key pruning. Refresh both summaries after input relation changes.",
+							 &count_mode, JOIN_COUNTS_OFF, count_modes, PGC_SUSET,
+							 GUC_NOT_WHILE_SEC_REST, check_count_mode, NULL, NULL);
+	if (migrate)
+		import_count_mode();
 	DefineCustomBoolVariable("lakehouse.reader_shadow",
 							 "Report eligible Arrow scan and CTE work at DEBUG1.",
 							 "Observation only. Requires an explicit session setting.",
 							 &reader_shadow, false, PGC_SUSET, GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST,
-							 check_session_counts, NULL, NULL);
-	DefineCustomBoolVariable("lakehouse.join_count_shadow",
-							 "Log counts at DEBUG1.",
-							 "Report eligible join counts without applying them when join_count_estimates is off.",
-							 &shadow, false, PGC_SUSET, GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST,
 							 check_session_counts, NULL, NULL);
 	DefineCustomBoolVariable("lakehouse.join_count_session",
 							 "Keep a committed join count pair for later transactions in this backend.",

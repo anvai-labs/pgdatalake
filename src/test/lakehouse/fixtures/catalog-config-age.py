@@ -1,4 +1,4 @@
-"""Exercise the old-to-new catalog setting across real fork restarts."""
+"""Exercise removed catalog and join settings across real fork restarts."""
 import os
 from pathlib import Path
 import subprocess
@@ -27,13 +27,25 @@ unix_socket_directories = '{root}'
 shared_preload_libraries = 'lakehouse'
 lakehouse.publisher_enabled = off
 """
-    for old, new, expected in (
+    # Exercise both independent migrations across the same restarts.
+    join_cases = [
+        (None, None, "off"), ("on", None, "estimate"), ("off", None, "off"),
+        ("true", "off", "off"), ("off", "estimate", "estimate"),
+        ("invalid", None, "off"), ("on", "shadow", "off"),
+        (None, "shadow", "off"), ("on", "invalid", "off"),
+    ]
+    for index, (old, new, expected) in enumerate((
         (None, None, 600), ("0", None, 0), ("499", None, 0),
         ("500ms", None, 1), ("1499ms", None, 1), ("1500", None, 2),
         ("15s", None, 15), ("599999", None, 600), ("10min", None, 600),
         ("600001", None, 0), ("invalid", None, 0), ("1500", 12, 12),
-    ):
+    )):
         text = base
+        legacy, mode, effective = join_cases[index % len(join_cases)]
+        if legacy is not None:
+            text += f"lakehouse.join_count_estimates = '{legacy}'\n"
+        if mode is not None:
+            text += f"lakehouse.join_count_mode = '{mode}'\n"
         if old is not None:
             text += f"{OLD} = '{old}'\n"
         if new is not None:
@@ -45,6 +57,11 @@ lakehouse.publisher_enabled = off
                 ["psql", "-XqAt", "-h", root, "-p", "5432", "-U", "postgres",
                  "-d", "postgres", "-v", "ON_ERROR_STOP=1"], text=True, env=env,
                 input=f"""
+                SHOW lakehouse.join_count_mode;
+                SET lakehouse.join_count_mode = shadow;
+                SHOW lakehouse.join_count_mode;
+                RESET lakehouse.join_count_mode;
+                SHOW lakehouse.join_count_mode;
                 SHOW lakehouse.data_validation_max_age;
                 {profile}
                 SHOW lakehouse.data_validation_max_age;
@@ -61,9 +78,9 @@ lakehouse.publisher_enabled = off
                 SELECT setting FROM pg_settings WHERE name = '{AGE}';
                 """)
             assert result.splitlines() == [
-                "0", "10min", "0", f"{AGE}|{expected}|s", "3",
+                effective, "shadow", effective, "0", "10min", "0", f"{AGE}|{expected}|s", "3",
                 str(expected), str(expected),
-            ], (old, new, result)
+            ], (old, new, legacy, mode, result)
             print(old, new, expected)
         finally:
             run("pg_ctl", "-w", "-m", "fast", "stop")

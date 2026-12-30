@@ -163,10 +163,10 @@ describes the last fully initialized connection. If a reconnect fails,
 the affected query has no connection identity.
 `unavailable_rewrites` lists tracked planner switches absent from that view.
 This separates an unavailable hook from a registered switch set to off.
-Include `lakehouse.join_count_shadow` alongside the other join count
-switches. It controls observation only. Its value cannot establish
-whether a count was available. If an older receipt omits it from
-both `settings` and `unavailable_rewrites`, its state is unknown.
+Record `lakehouse.join_count_mode` with its source. For older binaries
+retain the values of any registered `join_count_estimates` and
+`join_count_shadow` switches. Missing historical settings are unknown.
+A selected mode alone cannot establish that evidence was available.
 The plan must still show that a rewrite fired. Check lazy first use separately.
 
 For paired and diagnostic runs, `attempts` records each sample, warm-up and

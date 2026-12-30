@@ -14,6 +14,24 @@
     authorized batches  --------->  join, filter, spool and schedule
 ```
 
+## 2026-12-30 UTC · Join mode and SF10 preflight
+
+[Gate 2](08d-join-cardinality.md#gate-2-shadow) now separates observation
+from applied estimates with [one PostgreSQL mode](../08-maintenance.md#43-join-counts).
+Scalar shadow capture can consume complete scans within a transaction.
+The adapter owns their lifetime and eligibility. No additional reads,
+06l evidence fields, preference changes or consumer pins are required.
+
+The [preflight](../../../scripts/perf/sf10_shadow.py) checks the archived
+SQL hashes, table bindings and statistics inventory. Run it with standard
+PG connection variables against a disposable preloaded fork with the
+pinned SF10 schema and recorded statistics restored. All 103 off/shadow
+EXPLAIN plan pairs matched locally with zero measured planning GETs
+and origin bytes. Query 99 emitted a CTE cost diagnostic. Query 9 met
+a necessary scan shape only. There was no join diagnostic with capture
+off and no refreshed counts. These checks establish neither execution
+coverage nor permission to serve a different plan.
+
 ## 2026-12-30 UTC · PostgreSQL shadow checks
 
 The owner reopened observation for six candidates. Stock 19 and the

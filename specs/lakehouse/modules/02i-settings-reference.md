@@ -1,6 +1,6 @@
 # 02i: every setting of the extension
 
-*(2026-12-30 UTC)* The 77 settings the fork defines when it preloads the library
+*(2026-12-30 UTC)* The 76 settings the fork defines when it preloads the library
 (`shared_preload_libraries`), with their defaults and limits, as `pg_settings`
 reports them. One more, `debug_publish_batch_files`, is for tests only and is
 hidden from that view. What a setting is for, and
@@ -16,7 +16,7 @@ superuser or a role granted `SET` on it, `sighup` the server's configuration on
 reload, `postmaster` the server's configuration at start, `internal` nobody.
 
 **In the stock package** (`anvai_lake_fdw`) on PostgreSQL 19,
-76 settings are visible. Only the fork provides `managed_rls`. Four
+75 settings are visible. Only the fork provides `managed_rls`. Four
 shared settings have different defaults. `cte_pivot`,
 `cte_predicate_pushdown` and `cte_stats_hook` are off there.
 `publish_database` is empty: no publisher starts until it names a database and
@@ -32,8 +32,8 @@ These are
 `telemetry_plan_rows`, `telemetry_storage_attempts` and `write_mode`.
 
 **On PostgreSQL 18** the package has 54: `table_max_age`, `nestloop_guard`,
-`join_count_capture`, `join_count_estimates`, `join_count_session`,
-`join_count_shadow` and `reader_shadow` are absent. **On 17** it has 50.
+`join_count_capture`, `join_count_mode`, `join_count_session`
+and `reader_shadow` are absent. **On 17** it has 50.
 `cte_pivot`, `cte_predicate_pushdown`,
 `group_estimates` and `grouped_membership` are not defined either.
 `validation_max_age` and `data_validation_max_age` exist on both, and no
@@ -76,9 +76,8 @@ metadata, which is ten minutes at most
 | `instance_cache_dirs` | (empty) | text | superuser | Disk directories for the instance's Parquet range cache. |
 | `instance_cache_memory` | 512 MB | 0 to 1073741824 kB | postmaster | Memory budget for the instance's Parquet range cache. |
 | `join_count_capture` | off | on, off | superuser | Collect join counts during complete serial foreign scans. |
-| `join_count_estimates` | off | on, off | superuser | Size eligible integer joins before grouping using complete frequencies. |
+| `join_count_mode` | off | off, shadow, estimate | superuser | Observe or size eligible integer joins before grouping. |
 | `join_count_session` | off | on, off | superuser | Keep a committed join count pair for later transactions in this backend. |
-| `join_count_shadow` | off | on, off | superuser | Observe eligible inner, semi and anti counts at DEBUG1. |
 | `join_key_pruning` | on | on, off | superuser | Use completed hash build keys or their range to skip files and row groups of an Iceberg probe scan. |
 | `managed_rls` | off | on, off | sighup | Fork only. Permit [capture-bound scans under row security](03c-managed-rls.md) on tables that also opt in. |
 | `managed_v3_tombstone` | off | on, off | superuser | Permit one local tombstone at a certified managed v3 anchor. |
@@ -130,8 +129,9 @@ metadata, which is ten minutes at most
 | `validation_max_age` | 300 s | 0 to 2147483647 s | user | How long an earlier check of a table's stored metadata stands for a new one, in seconds. |
 | `write_mode` | cow | cow, staged | user | Managed write mode: cow (copy-on-write, default) or staged (deferred publish, spec 15). A table's option of the same name, and then its row of `lakehouse.managed_tables` (extension 0.13), win over it (spec 15 §3.7). |
 
-With `join_count_estimates` off, [join count observation][js]
-reports eligible counts without applying them to planner rows.
+[Join count observation][js] requires an explicit session SET or SET LOCAL
+of `join_count_mode = shadow`. Only `estimate` can change planner rows.
+See the same section for migration from the two previous switches.
 
 [js]: ../08-maintenance.md#43-join-counts
 

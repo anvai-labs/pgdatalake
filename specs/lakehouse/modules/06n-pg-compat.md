@@ -126,8 +126,8 @@ Each needs a planner interface that PostgreSQL 19 added: the first two
 
 Join counts need planner extension state, `joinrel_setup_hook`
 and `planner_shutdown_hook`. On 17 and 18 the planner half is absent.
-Capture is compiled but cannot run. None of `join_count_estimates`,
-`join_count_session`, `join_count_capture` or `join_count_shadow`
+Capture is compiled but cannot run. None of `join_count_mode`,
+`join_count_session` or `join_count_capture`
 is defined there.
 
 The package does not reserve the `lakehouse.` prefix. On 18, PostgreSQL

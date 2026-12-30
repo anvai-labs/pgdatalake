@@ -470,9 +470,14 @@ See [refresh instructions][counts] for both modes.
 **Scalar control.** Observe the existing complete
 integer count estimator at PostgreSQL join setup. Use the normal
 build. Keep the [sizing experiment][counts] and its defaults.
-The new session switch `lakehouse.join_count_shadow` is off by
-default. Observation runs only with sizing off. It consumes
-counts collected earlier with sizing on.
+Set `lakehouse.join_count_mode = shadow` explicitly in the session.
+The default is `off`. Only `estimate` applies counts. A scalar shadow
+can reuse a complete sizing pair or collect its own pair from two
+eligible scans with `join_count_capture` enabled. The latter pair
+expires at transaction end. Once a shadow side is installed, decline
+until both shadow sides match. Never substitute a retained side or
+feed a shadow scan into sizing. Explicit two- and three-column
+refreshes in shadow still populate only the composite slots.
 
 - One Rust calculation supplies strict equality pairs with
   multiplicity. The PostgreSQL adapter recognizes eligible

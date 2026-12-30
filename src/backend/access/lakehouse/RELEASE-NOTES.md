@@ -17,6 +17,14 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Choose one join count mode** ([#807](https://github.com/anvai-labs/pgdatalake/pull/807)).
+  On PostgreSQL 19 and the fork, `lakehouse.join_count_mode` replaces
+  `join_count_estimates` and `join_count_shadow`. Choose `off` (default),
+  `shadow` (explicit session only) or `estimate`. Only shared preload
+  imports an old server sizing default when the new key is absent.
+  [Update configuration, scripts and grants](../../../../specs/lakehouse/08-maintenance.md#43-join-counts).
+  Shadow can now collect scalar counts without enabling live estimates.
+
 - **Observe reader candidates on PostgreSQL 19 and the fork**
   ([#803](https://github.com/anvai-labs/pgdatalake/pull/803)).
   The session setting `lakehouse.reader_shadow` reports eligible scan

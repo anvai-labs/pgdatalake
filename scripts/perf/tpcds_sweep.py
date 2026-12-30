@@ -83,9 +83,9 @@ SETTINGS_SQL = ("SELECT name, setting, source FROM pg_settings WHERE name = ANY(
 # Missing from pg_settings after loading the module is distinct from off.
 REWRITES = ("lakehouse.agg_pullup", "lakehouse.cte_pivot", "lakehouse.cte_predicate_pushdown",
             "lakehouse.cte_stats_hook", "lakehouse.group_estimates", "lakehouse.grouped_membership",
-            "lakehouse.nestloop_guard", "lakehouse.join_count_estimates",
+            "lakehouse.nestloop_guard", "lakehouse.join_count_mode",
             "lakehouse.join_count_session", "lakehouse.join_count_capture",
-            "lakehouse.join_count_shadow", "lakehouse.reader_shadow")
+            "lakehouse.reader_shadow")
 # A container limit, a tracked reader grant and PostgreSQL spill are distinct.
 # Keep paths out of this tuple. Staged clients compare these values directly.
 MEMORY_SETTINGS = ("shared_buffers", "work_mem", "hash_mem_multiplier", "temp_file_limit",
@@ -103,7 +103,10 @@ READ_PREFERENCES = ("lakehouse.read_window_growth", "lakehouse.read_coalescing",
                     "lakehouse.range_prefetch_concurrency", "lakehouse.parquet_range_gap_bytes",
                     "lakehouse.parquet_whole_group_threshold_bps")
 # One pg_settings read per connection. A missing setting is not an off value.
-SETTINGS = (*REWRITES, *MEMORY_SETTINGS, *WORKER_SETTINGS, *READ_PREFERENCES,
+# Collect actual legacy switches when comparing an older binary. Their
+# absence on current releases is intentional, not a missing rewrite.
+LEGACY_JOIN_SETTINGS = ("lakehouse.join_count_estimates", "lakehouse.join_count_shadow")
+SETTINGS = (*REWRITES, *LEGACY_JOIN_SETTINGS, *MEMORY_SETTINGS, *WORKER_SETTINGS, *READ_PREFERENCES,
             "jit", "enable_nestloop", "statement_timeout",
             "lakehouse.plan_rows_mode", "lakehouse.plan_rows_scale", "lakehouse.plan_rows_max",
             "lakehouse.join_key_pruning", "lakehouse.rowgroup_pruning",

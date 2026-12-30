@@ -271,8 +271,8 @@ class ArmSpecTests(unittest.TestCase):
         policy = {"lakehouse.reuse_metadata": ["auto_prefix", "database"],
                   "lakehouse.manifest_validation_concurrency": ["4", "session"]}
         for name in ("cte_pivot", "cte_predicate_pushdown", "group_estimates", "agg_pullup",
-                     "join_count_estimates", "join_count_session", "join_count_capture",
-                     "join_count_shadow", "reader_shadow", "nestloop_guard"):
+                     "join_count_mode", "join_count_session", "join_count_capture",
+                     "reader_shadow", "nestloop_guard"):
             policy["lakehouse." + name] = ["off", "default"]
         policy["lakehouse.plan_rows_mode"] = ["default", "default"]
         policy["lakehouse.plan_rows_scale"] = ["1.5", "session"]
@@ -296,20 +296,23 @@ class ArmSpecTests(unittest.TestCase):
         self.assertEqual(arm.identity()["settings"]["lakehouse.cte_pivot"], ["off", "default"])
         self.assertEqual(arm.identity()["before_planning"], "lakehouse.version()")
 
-    def test_join_count_shadow_is_distinct_from_an_unavailable_hook(self):
-        name = "lakehouse.join_count_shadow"
+    def test_join_count_mode_is_distinct_from_an_unavailable_hook(self):
+        name = "lakehouse.join_count_mode"
         driver = mock.Mock()
         cur = driver.connect.return_value.cursor.return_value
-        cur.fetchone.side_effect = [(101,), (True,), (102,), (True,), (103,), (True,)]
+        cur.fetchone.side_effect = [(101,), (True,), (102,), (True,), (103,), (True,), (104,), (True,)]
         arm = Arm("probe")
         available = {}
         cur.fetchall.side_effect = lambda: [
             (key, *available[key]) for key in cur.execute.call_args.args[1][0] if key in available]
-        for state in (["off", "default"], ["on", "session"], None):
+        for state in (["off", "default"], ["shadow", "session"], ["estimate", "configuration file"], None):
             with self.subTest(state=state), mock.patch.dict("sys.modules", psycopg2=driver):
                 available.clear()
                 if state:
                     available[name] = state
+                else:
+                    available["lakehouse.join_count_estimates"] = ["off", "default"]
+                    available["lakehouse.join_count_shadow"] = ["on", "session"]
                 arm.open("fixture")
                 identity = arm.identity()
                 self.assertEqual(identity["settings"], available)

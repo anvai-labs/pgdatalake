@@ -33,8 +33,12 @@ rewrite already compares two eligible producers. The extra costs model
 full rereads at the current `work_mem`. They use planner cost units.
 Neither diagnostic changes the chosen plan or schedule.
 
-For filtered membership, use the separate `lakehouse.join_count_shadow`
-with `lakehouse.join_count_estimates` off and the two explicit pinned
+For join counts choose one `lakehouse.join_count_mode`. The default
+`off` skips collection. Only `estimate` can change planner rows.
+Use `SET LOCAL lakehouse.join_count_mode = shadow` in a superuser
+transaction for diagnostics. [Migration and scalar scan capture](../../../../specs/lakehouse/08-maintenance.md#43-join-counts)
+describe the two retired switches and how to observe without sizing.
+For filtered membership use shadow mode and the two explicit pinned
 refreshes in the [join fixture](../../../test/lakehouse/fixtures/fdw-distinct-check.py).
 Refreshes read data. The planner uses their transaction-local counts.
 See [eligibility and limits](../../../../specs/lakehouse/modules/08d-join-cardinality.md#membership-observation).
