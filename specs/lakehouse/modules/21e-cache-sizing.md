@@ -417,11 +417,63 @@ comparison allowance, the logical book must first cover 4,108 bytes
 and seven records, plus a slot for execution. No admission can spend
 the four bytes saved.
 
-The harness bounds copy count with separate synthetic units. It
-neither prices real buffers nor applies the host drain reserve. Live
-index, allocator and transfer costs could outweigh the four bytes.
-Use this as a lifetime check only. The evidence does not choose a
-new fixed ceiling, demand fraction or resize rule.
+The [test owner](21c-range-payloads.md#expiry-and-copy-ownership)
+now separates three kinds of capacity. These are independent controls
+for comparison, not additive operator settings.
+
+| Charge | Basis | Resize |
+|---|---|---|
+| Fixed control allowance | Inline owner including 256 synthetic grant slots, fence mutex and contents, up to 256 LRU bytes, one binding and one copy header per configured slot | Check the byte floor at construction. Keep this allowance fixed during the trace |
+| Retention | Full scoped debit and a separate physical ledger of retained bodies and modeled metadata | Both follow the fixture target. Shrink preserves debt |
+| Active copies | One simultaneous slot plus the destination length and one payload reference and range per intersected extent | A separate execution book follows the fixture target. A test may narrow it independently. Refuse extra work until sufficient credit returns |
+
+On a 64-bit build with a 24-byte part, a four-byte copy across two
+extents requires 52 dynamic bytes. Two such copies require 104 even
+when all source bytes alias. The test derives the size from the compiled
+type and verifies both vector capacities. The fixed floor counts the
+layout of selected objects, including a conservative header allowance
+for every possible copy. It excludes allocator rounding, reference
+counts, tree nodes, ledger internals and caller buffers after handoff.
+The books model separate limits. Satisfying each individually cannot
+establish that one process or host has room for their sum.
+
+### Combined admission control
+
+In a second [copy trace](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/copies.rs),
+use one total T and the same reservation count in each of two views.
+The logical ledger preserves the per-scope cost of independent retention.
+The physical ledger tracks actual backing lifetimes with modeled metadata.
+A copy must fit as execution in **both** views before allocating either
+vector. These are parallel checks on one demand. Never sum their totals.
+During [delayed physical batches](21d-payload-tests.md#delayed-physical-batches)
+include held scoped debits in the logical totals through explicit
+reconciliation. The separate copy book is absent in this trace. The independent slot
+limit and fixed control allowance still apply.
+
+```text
+                 read n bytes from k extents
+                            |
+               n + k * size_of(part) bytes
+                            |
+            +---------------+---------------+
+            |                               |
+   logical T - scoped R - E       physical T - backing R - E
+            |                               |
+       require credit in both, including free records
+                            |
+                 allocate, pin and copy
+```
+
+Both views apply the [existing debt rules](#where-headroom-stops-today)
+with a synthetic percentage. Resize recomputes the reserve as
+`floor(T * percent / 100)` with a widened product. For example,
+at 25% a target of 5,472 bytes allows 4,104 in retention. Shrinking
+to 5,468 lowers that ceiling to 4,101. The three-byte debt stops
+even a one-byte read requiring a new copy, despite idle bytes.
+A previously funded copy may still complete with valid authority.
+The test values illustrate rounding and debt. They propose no new
+defaults. Real host drain and execution slot policy must still be
+applied before allocation, alongside measured non-payload costs.
 
 ## Delivery gates
 

@@ -392,8 +392,10 @@ aggregate prerequisite.
 [Reader experiment](modules/21c-range-payloads.md#isolated-ram-ownership)
 exercises the multi-extent oracle, independent grants and exact matches.
 Continue [C2 qualification](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)
-before PostgreSQL shadow work. Host replay, authority, capacity,
-privacy and separate approval still gate adoption.
+before PostgreSQL shadow work. [C2d](modules/21d-payload-tests.md#host-table-replay)
+replays a checkpoint through the host table after a simulated restart.
+Concurrent recovery, trusted authority, aggregate capacity, privacy
+and separate approval still gate adoption.
 
 **2026-12-30 · Scoped cache accounting.** [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
 uses the existing Reader owner and independent scope boundaries.

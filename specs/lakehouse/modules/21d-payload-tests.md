@@ -69,6 +69,21 @@ fit. Also constrain physical slots after logical funding. During
 replacement, model spill as a held copy and require a new file
 reservation on retry. There is no disk write, backend or IPC here.
 
+### Delayed release controls
+
+The [receipt book](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding.rs)
+keeps settlement state in each funded slot. Delay the acknowledgement
+after freeing its allocation. The same bytes and slot must stay charged
+through shrink, a refused admission and a failed retry. Settle one pending
+message at a time out of order, then retry the rest. Repeat a reply lost
+after settlement. Only the original book, epoch and ID can release the
+grant, even when another book holds an identical ID and size.
+
+A drained book can start a fresh ID sequence in a new epoch. A live
+allocation or unacknowledged release prevents that reset. This checks
+the bookkeeping side of R2 and R5. A host with committed reservations
+must restore its authoritative table instead of starting empty.
+
 ### Linked RAM controls
 
 **2026-12-30 · C2c test build.** The
@@ -96,6 +111,82 @@ It cannot measure provider requests, prove concurrent host recovery or
 validate allocation sizes. Keep failures of real allocation, transfer,
 ledger replay and persisted spill under their separate gates.
 
+
+### Expiry and allocation controls
+
+Run these cases in both profiles with the [range suites](#c2a-partitioned-owner-cases).
+They extend A3, A6 and R2–R5 for an isolated owner.
+
+| Injection | Required result |
+|---|---|
+| [Grant expiry](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/grants.rs) before publication or after assembly | Reject at the deadline even if the clock retreats. Reissuing the same deadline cannot revive a file, plan or pin. A live peer keeps its own copy |
+| Donor expires after comparison | Reject the stale plan. Require fresh funding before publishing independently |
+| [Control storage](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/capacity.rs) one byte short, overflow or no slots | Decline initialization. Exact fit can initialize with zero payload credit |
+| Fail the first, middle or final gap allocation | Discard every staged extent. Preserve both existing islands and a peer's complete response. Retry with fresh funding |
+| [Fragmented copy](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/copies.rs) one byte short or refused at either allocation | Acquire no usable handle. Return pins, slot and bytes through the release path |
+| Two concurrent prepared copies, then discard both files | Fund both outputs, even for a linked backing. Release the final payload after the last handoff. Shrink to zero separately and refuse new buffers |
+| Interrupt simulated spill while a peer tries to fill | Keep the scoped debit after unlink and through delayed release. Both profiles admit the peer after settlement with the same victim order |
+
+These failures are injected at the allocation boundary. There is no
+OS memory exhaustion test, persisted spill or actual provider time.
+
+### Combined budget cases
+
+Repeat the same two fills with a [single target per view](21e-cache-sizing.md#combined-admission-control).
+One byte short of the logical total plus one copy, both arms must
+decline. Exact fit permits one copy. Shrinking the reserve-adjusted
+retention ceiling below the scoped balance blocks new execution.
+Check the rounding boundary with four slots and the final record
+reserved for execution. Delay just the physical copy acknowledgement.
+A failed physical grant must roll back its logical counterpart.
+
+### Delayed physical batches
+
+Two paired cases originally gave opposite answers for a four-byte
+copy under the same permissions. In both, supply identical bytes
+independently under two scopes. Let C be the dynamic cost of one
+copy. Set the fanout to zero in the control and two in the linked arm.
+
+| Physical release delay | Before the fix | Required in both arms |
+|---|---|---|
+| After both fills, unlink the first scope at a target of 4,100 + C | Only the linked arm had room | Keep 4,104 scoped bytes charged. Refuse the copy until settlement |
+| During the second fill, then stop delaying without retry. Unlink the first scope and shrink to 2,052 + C | Only the independent arm had room | Keep the four-byte comparison allowance until settlement even if no physical message was sent. Retry then admits the copy |
+
+The [paired tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/copies.rs)
+also compare 16 combinations of delayed comparison, publication, unlink
+and last-pin release across two slot limits and six byte targets.
+Check admission of a copy and a competing fill, plus logical receipts
+before and after retry. Exercise individual acknowledgements and
+overlapping logical delay in the [book tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding.rs).
+The fixture switches faults between operations. Concurrent channel
+failure inside one release still needs host qualification.
+
+### Host table replay
+
+The [checkpoint test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/recovery.rs)
+uses the same eight-record [host table](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
+layout in memory in both profiles. Snapshot two independent four-byte
+fills and one prepared copy. Keep the execution reserve, total bytes
+and record limit identical with and without links. Replay physical and
+copy receipts under distinct keys. Exclude the logical control from
+physical totals. Observe each check in both arms.
+
+1. Interrupt the first reservation before commit and reattach. Require
+   an empty book. Retry subsequent committed requests and keep one ID
+   per key. Use the reserved drain record for one byte and release it.
+2. Delay acknowledgements, clear RAM and refuse the prepared delivery.
+   Interrupt release before commit. Reattach at a higher epoch and
+   shrink to 4,100 bytes. Require the original charges and exact debt.
+3. Reject stale-epoch release, extra drain credit and same-key retries
+   with different sizes. A matching retry must still find its receipt.
+4. Release in reverse order and repeat each acknowledgement. Compare
+   totals after each settlement. Reattach a third time and require
+   zero records. A delayed reply must fail after a drained book reset.
+
+This is a checkpoint replay with one process, a synthetic unknown
+liveness result and ordinary stores. It tests portions of R5 and R6.
+It cannot prove atomic stores on process death, IPC, backend identity,
+or admission before allocation in a live combined budget.
 
 ### C2a partitioned owner cases
 
