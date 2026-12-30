@@ -757,6 +757,24 @@ keep four integer chunks together and preserve an earlier hint
 during narrowing. PostgreSQL decides when to offer a restriction.
 The 06l facts, preferences wire and 08d gates are unchanged.
 
+**2026-12-30 · Visible projection.** [Rust admission][grant06o]
+limits temporary field lookups by both input widths. Retain the
+same error order, 06l facts, preferences and 08d gates.
+
+**2026-12-30 · Dispatch cuts.** The [F2 checks][grant06o] compare
+one complete assignment to planner boundaries in one pass. The
+host still plans and schedules. No new 06l evidence, preferences
+or 08d qualification.
+
+**2026-12-30 · Parquet text.** [Row-group comparisons][pred06o]
+borrow text from the predicate and footer. Pruning policy, 06l
+evidence, preferences and 08d gates are unchanged.
+
+**2026-12-30 · Scoped fields.** [Local helper fixtures][inventory06o]
+share immutable field maps within one admission. Worker imports
+rebuild their own. No change to 06l evidence, preferences or 08d
+gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

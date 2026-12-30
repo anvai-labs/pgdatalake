@@ -4,8 +4,8 @@
 
 use anvai_io_contracts::run_input::MetadataIdentity;
 use anvai_io_contracts::scan_unit::{
-    check_coverage, write_inventory, InventoryDelete, InventoryFile, ScanUnit, ScanUnitClaims,
-    ScanUnitRefusal, SealedScanUnit, TrustedInventory,
+    check_coverage, check_tiled_coverage, write_inventory, InventoryDelete, InventoryFile,
+    ScanUnit, ScanUnitClaims, ScanUnitRefusal, SealedScanUnit, TrustedInventory,
 };
 use anvai_io_plan::{tile_from, ReadTileLimits};
 use ring::digest::{Context, SHA256};
@@ -160,6 +160,11 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
         } else {
             Err(ScanUnitRefusal::MisalignedInterval)
         };
+        assert_eq!(
+            check_tiled_coverage(&trusted, &pair, ends.iter().copied()),
+            expected,
+            "dispatch cut at {cut}"
+        );
         for unit in pair {
             assert_eq!(
                 unit.check_inventory(&trusted, ends.iter().copied()),

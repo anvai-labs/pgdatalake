@@ -16,7 +16,6 @@ pub use inventory::{write_inventory, InventoryDelete, InventoryFile};
 pub use refusal::ScanUnitRefusal;
 
 use crate::run_input::{nonblank, MetadataIdentity, RunInput, SnapshotPin};
-use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// The only version this crate mints and reads.
@@ -187,6 +186,11 @@ impl ScanUnit {
         trusted: &TrustedInventory<'_>,
         tile_ends: impl IntoIterator<Item = u64>,
     ) -> Result<(), ScanUnitRefusal> {
+        self.check_binding(trusted)?;
+        self.check_tiles_from(0, &mut tile_ends.into_iter())
+    }
+
+    fn check_binding(&self, trusted: &TrustedInventory<'_>) -> Result<(), ScanUnitRefusal> {
         let Self(claims) = self;
         let input = &claims.input;
         if input.table_uuid != trusted.table_uuid {
@@ -201,7 +205,15 @@ impl ScanUnit {
         if claims.inventory != trusted.sha256 || claims.tasks != trusted.tasks {
             return Err(ScanUnitRefusal::InventoryMismatch);
         }
-        let mut previous = 0;
+        Ok(())
+    }
+
+    fn check_tiles_from(
+        &self,
+        mut previous: u64,
+        tile_ends: &mut impl Iterator<Item = u64>,
+    ) -> Result<(), ScanUnitRefusal> {
+        let Self(claims) = self;
         for end in tile_ends {
             if end <= previous || end - previous > claims.max_files {
                 break;
@@ -227,6 +239,35 @@ impl ScanUnit {
 /// and expiry may differ. An empty inventory has no units. This sees one scan:
 /// a host whose statement has several keeps partition IDs distinct across them.
 pub fn check_coverage(tasks: u64, units: &[ScanUnit]) -> Result<(), ScanUnitRefusal> {
+    in_task_order(tasks, units).map(drop)
+}
+
+/// Check a whole dispatch against the trusted inventory and the planner's
+/// complete tile ends. Supply the same limits as the units, including the
+/// byte target. This checks the cuts in one pass without reordering dispatch.
+/// Like [`check_coverage`], it sees only one scan. No authority check is implied.
+pub fn check_tiled_coverage(
+    trusted: &TrustedInventory<'_>,
+    units: &[ScanUnit],
+    tile_ends: impl IntoIterator<Item = u64>,
+) -> Result<(), ScanUnitRefusal> {
+    let ordered = in_task_order(trusted.tasks, units)?;
+    // All units have the same binding, digest, task count and limits.
+    if let Some(first) = ordered.first() {
+        first.check_binding(trusted)?;
+    }
+    let mut ends = tile_ends.into_iter();
+    for unit in ordered {
+        // Coverage makes this start zero or the preceding checked end.
+        unit.check_tiles_from(unit.0.start, &mut ends)?;
+    }
+    if ends.next().is_some() {
+        return Err(ScanUnitRefusal::MisalignedInterval);
+    }
+    Ok(())
+}
+
+fn in_task_order(tasks: u64, units: &[ScanUnit]) -> Result<Vec<&ScanUnit>, ScanUnitRefusal> {
     if let Some(ScanUnit(first)) = units.first() {
         if !units.iter().all(|ScanUnit(unit)| same_scan(first, unit)) {
             return Err(ScanUnitRefusal::MixedUnits);
@@ -235,29 +276,30 @@ pub fn check_coverage(tasks: u64, units: &[ScanUnit]) -> Result<(), ScanUnitRefu
             return Err(ScanUnitRefusal::InventoryMismatch);
         }
     }
-    let mut partitions = BTreeSet::new();
-    let mut intervals = Vec::with_capacity(units.len());
-    for ScanUnit(unit) in units {
-        if !partitions.insert(unit.partition) {
-            return Err(ScanUnitRefusal::DuplicatePartition);
-        }
-        intervals.push((unit.start, unit.end));
+    // Reuse one vector of references for both checks.
+    let mut ordered: Vec<_> = units.iter().collect();
+    ordered.sort_unstable_by_key(|unit| unit.0.partition);
+    if ordered
+        .windows(2)
+        .any(|w| w[0].claims().partition == w[1].claims().partition)
+    {
+        return Err(ScanUnitRefusal::DuplicatePartition);
     }
-    intervals.sort_unstable();
+    ordered.sort_unstable_by_key(|unit| (unit.0.start, unit.0.end));
     let mut covered = 0;
-    for (start, end) in intervals {
-        if start < covered {
+    for ScanUnit(unit) in &ordered {
+        if unit.start < covered {
             return Err(ScanUnitRefusal::CoverageOverlap);
         }
-        if start > covered {
+        if unit.start > covered {
             return Err(ScanUnitRefusal::CoverageGap);
         }
-        covered = end;
+        covered = unit.end;
     }
     if covered < tasks {
         return Err(ScanUnitRefusal::CoverageGap);
     }
-    Ok(())
+    Ok(ordered)
 }
 
 fn same_scan(a: &ScanUnitClaims, b: &ScanUnitClaims) -> bool {

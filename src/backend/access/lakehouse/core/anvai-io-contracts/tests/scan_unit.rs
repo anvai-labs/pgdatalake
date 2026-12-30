@@ -3,8 +3,9 @@
 //! the expected bytes from the specification, without this crate.
 use anvai_io_contracts::run_input::{MetadataIdentity, RunInput, SnapshotPin};
 use anvai_io_contracts::scan_unit::{
-    check_coverage, write_inventory, InventoryDelete, InventoryFile, ScanUnit, ScanUnitClaims,
-    ScanUnitRefusal as Refusal, SealedScanUnit, TrustedInventory, MAX_TAG_BYTES, MAX_UNIT_BYTES,
+    check_coverage, check_tiled_coverage, write_inventory, InventoryDelete, InventoryFile,
+    ScanUnit, ScanUnitClaims, ScanUnitRefusal as Refusal, SealedScanUnit, TrustedInventory,
+    MAX_TAG_BYTES, MAX_UNIT_BYTES,
 };
 use serde_json::Value;
 use std::cell::Cell;
@@ -685,6 +686,67 @@ fn coverage_agrees_with_counting_every_task() {
     // One whole, three cuts in two orders, three double cuts in six orders.
     assert_eq!(good, 1 + 3 * 2 + 3 * 6);
     assert!(gaps > 0 && overlaps > 0);
+}
+
+#[test]
+fn tiled_coverage_checks_the_complete_dispatch_in_one_pass() {
+    let witness = input().metadata_identity.unwrap();
+    let trusted = TrustedInventory {
+        table_uuid: input().table_uuid,
+        snapshot_id: 9_007_199_254_740_993,
+        schema_id: 2,
+        metadata_identity: &witness,
+        sha256: digest("inventory_sha256"),
+        tasks: 3,
+    };
+    let mut units = [
+        unit(|c| {
+            (c.partition, c.start, c.end) = (1, 2, 3);
+            c.audience = "reader-b".into();
+        }),
+        unit(|_| ()),
+    ];
+    let check = |ends: &[u64]| check_tiled_coverage(&trusted, &units, ends.iter().copied());
+    check(&[1, 2, 3]).unwrap();
+    check(&[2, 3]).unwrap();
+    for invalid in [&[1, 3][..], &[2], &[2, 2, 3], &[2, 3, 4], &[3]] {
+        assert_eq!(check(invalid), Err(Refusal::MisalignedInterval));
+    }
+    assert_eq!(units[0].claims().partition, 1);
+    let empty = TrustedInventory {
+        tasks: 0,
+        ..trusted
+    };
+    check_tiled_coverage(&empty, &[], []).unwrap();
+    assert_eq!(
+        check_tiled_coverage(&empty, &[], [1]),
+        Err(Refusal::MisalignedInterval)
+    );
+
+    // Coverage and binding failures must precede any access to tiles.
+    let unread = || std::iter::from_fn(|| panic!("read a tile"));
+    let changed = TrustedInventory {
+        schema_id: 3,
+        ..trusted
+    };
+    assert_eq!(
+        check_tiled_coverage(&changed, &units, unread()),
+        Err(Refusal::PinMismatch)
+    );
+    assert_eq!(
+        check_tiled_coverage(&trusted, &units[..1], unread()),
+        Err(Refusal::CoverageGap)
+    );
+    units[0] = unit(|_| ());
+    assert_eq!(
+        check_tiled_coverage(&trusted, &units, unread()),
+        Err(Refusal::DuplicatePartition)
+    );
+    units[0] = unit(|c| c.epoch -= 1);
+    assert_eq!(
+        check_tiled_coverage(&trusted, &units, unread()),
+        Err(Refusal::MixedUnits)
+    );
 }
 
 #[test]

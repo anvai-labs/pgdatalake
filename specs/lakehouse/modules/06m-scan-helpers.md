@@ -858,8 +858,19 @@ Sharing removes the per-pool copies of tasks, loaded deletes, prepared
 predicates and the selected schema, including nested fields and initial
 defaults. The schema test drops the original and one of two helpers.
 The remaining helper must still export the original bytes. An independent
-admission, worker export and import each own their schema. Scoped field
-maps and absence rules stay with each helper.
+admission, worker export and import each own their schema.
+
+Keep the field names, IDs, types, allowed absences and private
+delete keys with that schema. Only the maps move into the inventory.
+Roots, field mode and cancellation stay local. Legacy inventories
+have empty map headers. Worker exports own the absence and private
+key lists. Import rebuilds the maps for a complete scope, refuses a
+partial scope and ignores stray lists on an unscoped plan.
+
+Scoped helper fixtures check sharing, independent admissions and
+worker imports. After the caller exits, the surviving helper exports
+the same bytes and still refuses private keys in the projection.
+These tests grant no new helper eligibility.
 
 Before enabling budgeted plans, charge the inventory through its last
 reference and bound remaining allocations, including scoped field maps,
@@ -1769,6 +1780,13 @@ a successful restriction, invalid offers and an injected panic at
 entry. Shared replacements, prepared plans, compiled rules, map nodes,
 escaping metadata and decoder storage still need bounds. Retain the
 pre-open refusal for real budgeted helpers.
+
+The shared Parquet reader borrows a text literal from the predicate
+and both exact text bounds from the footer during a row-group
+comparison. Tests check the original three pointers and compare
+multibyte strings with common prefixes. An inexact upper bound
+still yields an unknown result in this case. This adds no new
+page pruning or text type support.
 
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 
