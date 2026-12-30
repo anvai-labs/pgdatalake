@@ -974,6 +974,21 @@ and warm manifests. Cancel while the stream permit is held. Require
 interruption, no data requests and release of the permit before the
 reply. A fresh open must still read the expected rows.
 
+**2026-12-30 · F5 field and buffer lifetimes.** In both Rust
+profiles retain a field reference and a column slice from funded
+output. Drop the batch. The slice still holds the full buffer
+capacity and blocks a second plan. Drop the slice on another
+thread. The host grant, bytes and batch slot must all return.
+Retry while the isolated field remains readable, then verify its
+final release.
+
+In the host build, project a repeated absent field through the
+Parquet helper and detach its arrays. The cursor's augmented schema
+and private delete field expire with the cursor. Both outputs share
+one field, which can survive the projected schema and buffer grant.
+This test exercises Rust components. Funding escaping field metadata
+and qualifying the PostgreSQL host remain open.
+
 **2026-12-30 · F2 delete ranges.** In both Rust profiles change
 only the Puffin delete length in the tile fixture. As with a path
 or offset change, require an inventory mismatch before the check

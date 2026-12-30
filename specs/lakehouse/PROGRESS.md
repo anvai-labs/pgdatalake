@@ -143,9 +143,13 @@ Distinguish pending work from merged evidence. Update only stale
 entries. A check with no drift needs no commit.
 
 2026-12-30 UTC · [Reader helper tests][abs06p] cover absent field
-names, copied defaults and shared delete indices in Parquet. The
-augmented schema, plans and decoder still need bounds before real
-budgeted helpers can run.
+names, copied defaults and shared delete indices in Parquet.
+[Schema checks][refs06p] cover temporary and retained reference
+slots. A field can outlive the buffer grant. Escaping metadata,
+plans and decoder storage still need bounds before real budgeted
+helpers can run.
+
+[refs06p]: modules/06m-scan-helpers.md#fund-augmented-schema-references
 
 [abs06p]: modules/06m-scan-helpers.md#fund-absent-parquet-fields-on-a-helper
 

@@ -73,6 +73,7 @@ fn more_absent_names_than_roots_preserve_projection_and_deletes() {
     for schema in [Arc::new(projected), Arc::new(Schema::empty())] {
         let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         let mut owned = open(&names);
+        let augmented = Arc::downgrade(owned.null_schema.as_ref().unwrap());
         let batch = owned.next_visible_batch(&schema).unwrap().unwrap();
         assert_eq!(batch.num_rows(), 2);
         assert_eq!(batch.num_columns(), names.len());
@@ -99,6 +100,51 @@ fn more_absent_names_than_roots_preserve_projection_and_deletes() {
             }
         }
         assert!(owned.next_visible_batch(&schema).unwrap().is_none());
+        drop(owned);
+        assert!(augmented.upgrade().is_none());
+        assert!(Arc::ptr_eq(&batch.schema(), &schema));
         assert!(adapter.next_batch().unwrap().is_none());
     }
+
+    #[cfg(feature = "host-integration")]
+    check_projected_fields(open(&["label", "label"]));
+}
+
+#[cfg(feature = "host-integration")]
+fn check_projected_fields(mut rows: ParquetRows) {
+    use crate::retained_batch::{retain_indexed, RetainedBatchError};
+
+    let schema = rows.null_schema.as_ref().unwrap();
+    let augmented = Arc::downgrade(schema);
+    let output = Arc::downgrade(&schema.fields()[schema.index_of("label").unwrap()]);
+    let private = Arc::downgrade(&schema.fields()[schema.index_of("dropped").unwrap()]);
+    let parts = rows.next_batch_parts(|_| Ok(())).unwrap().unwrap();
+    assert_eq!(parts.live_idx, [0, 2]);
+    let projected = Arc::downgrade(&parts.data.schema());
+    drop(parts.cols);
+    drop(rows);
+    assert!(augmented.upgrade().is_none());
+    assert!(private.upgrade().is_none());
+
+    // The helper detaches the arrays and keeps the projected schema.
+    let grant = Arc::new(());
+    let buffers = Arc::downgrade(&grant);
+    let held = retain_indexed(parts.data, parts.live_idx, |_| {
+        Ok::<_, RetainedBatchError>(grant)
+    })
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        &projected.upgrade().unwrap(),
+        &held.batch.schema()
+    ));
+    let field = held.batch.schema().fields()[0].clone();
+    assert!(Arc::ptr_eq(&field, &held.batch.schema().fields()[1]));
+    assert!(Arc::ptr_eq(&field, &output.upgrade().unwrap()));
+    assert!(buffers.upgrade().is_some());
+    drop(held);
+    assert!(buffers.upgrade().is_none());
+    assert!(projected.upgrade().is_none());
+    assert_eq!(output.upgrade().unwrap().name(), "label");
+    drop(field);
+    assert!(output.upgrade().is_none());
 }
