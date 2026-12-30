@@ -37,7 +37,7 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | Transfer | C0, A1–A9, H5 | Separate serving design, authenticated witness, provider and policy review. Repeat applicable resource, recovery and adapter gates | Deferred |
 
 C2 owns the common Reader implementation. C3 qualifies FDW, managed
-reads, both cursor lifetimes and protected-path exclusions separately.
+reads, portal snapshots, scan opening and protected-path exclusions separately.
 No helper admission, distribution or consumer change. Keep Python and
 ProximaDB behind separate restarts and pins.
 

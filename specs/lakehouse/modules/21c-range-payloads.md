@@ -355,11 +355,26 @@ sharing policy when upgrading a library.
 |---|---|---|
 | [FDW](../../../src/backend/access/lakehouse/fdw_exec.c) | Eligible static published reads through the task opener | Compare fork and stock builds with identical rows, errors and requests. Exercise check-as roles, workers, prepared plans and a changed mapping |
 | [Managed](../../../src/backend/access/lakehouse/tableam.c) | Same eligible published extents as FDW at a matching identity and cut | Keep host snapshot, staged rows, tombstones and private state out of shared storage. Compare staged-only, mixed and published scans with an independent row oracle |
-| [Cursors](../23-reader-reuse.md) on both paths | Reuse the bound reader for the admitted scan | Preserve FDW declaration and managed first-fetch snapshot boundaries. Pause across an external commit, reload, eviction and owner loss. Test close, cancellation, rescan and complete credit release |
+| [Cursors](../23-reader-reuse.md) on both paths | Reuse the bound reader for the admitted scan | Keep the portal snapshot, planned pointer and scan opening distinct. Pause across an external commit, reload, eviction and owner loss. Test close, cancellation, rescan and complete credit release |
 | [Protected managed reads](03c-managed-rls.md) | Common I/O and decoding only where already permitted | Keep cross-grant links off. Keep mandatory opens and PostgreSQL policy evaluation. Compare a protected heap including hidden columns, zero visible rows and policy change. Preserve unsupported-path refusals |
 | [Recorded Rust reads](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/run.rs) | `RunReadOptions::with_reader_cache` supplies a process handle for an eligible domain. Retain required validator checks even without retention | Reauthorize each open and batch as required. Test thread clones, absent identity, revoked grants, cancellation, EOF and held batches. Direct whole files retain the independent contract above |
 | [Python](../../../src/backend/access/lakehouse/core/pgdatalake-python/src/lib.rs) | The Glue binding can pass that Rust cache through its options | Require a separate consumer restart and pinned installed wheel. Verify callback failures, Arrow ownership, revocation and release after the last retained batch. No PostgreSQL socket |
 | [ProximaDB](21a-instance-ranges.md) | An independently pinned operator can pass a Rust handle to its admitted scan threads | Require a separate consumer restart and pin. Verify native catalog identity, worker grants, cancellation, EOF and retained buffers against the same vectors. No deployment inferred from an API |
+
+**Cursor timing.** [DECLARE](../../../src/backend/commands/portalcmds.c)
+starts the portal with the active PostgreSQL snapshot. A staged managed
+read uses one registered snapshot for the base pointer and local delta.
+Separately, [statement scope](../../../src/backend/access/lakehouse/reader_scope.c)
+can adopt the planning cycle's table answer. An ordinary FDW row scan
+and parallel-aware managed leader open at executor start. A serial
+managed scan opens at first fetch and can still consume the pointer
+planned at DECLARE or Bind. The dedicated foreign whole-table count
+can load at first fetch without a planned answer. Preserve each
+route's existing resolution and failure rules. A cache hit cannot move
+any of these boundaries. Replay the [paused portal case](../../../src/test/lakehouse/fixtures/managed-parallel-check.py)
+with a commit between Bind and first Execute, with and without a
+retained range. Compare adopted and fresh lookups with their own
+uncached controls, recording the exact pointer and load count in each.
 
 For each eligible route replay the same [21d](21d-payload-tests.md)
 traces with disabled, partitioned and candidate retention. Compare
