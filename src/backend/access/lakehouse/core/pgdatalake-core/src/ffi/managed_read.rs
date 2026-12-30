@@ -143,9 +143,7 @@ impl ManagedReadObservation {
             .prepare_managed()?;
         let mut applied = predicate.is_some();
         if stable_v2 && descriptor_matches(read.schema(), descriptor) {
-            if let Some(filter) =
-                anvai_io_contracts::predicate::bind_typed_pruning(read.schema(), hint)
-            {
+            if let Some(filter) = bind_v2_predicate(read.schema(), hint, groups_only) {
                 // Require the same full field proof as a projected cut. This
                 // also declines deletes, absent fields and name mappings.
                 if read.enable_full_schema_projection() {
@@ -163,6 +161,29 @@ impl ManagedReadObservation {
             }
         }
         Ok((ScanSession::from_read_plan(read), applied))
+    }
+}
+
+/// Select row authority at the host boundary. A matching descriptor
+/// alone proves neither permission to filter protected rows nor conversion
+/// safety for wider schemas. The caller still checks full projection.
+fn bind_v2_predicate(
+    schema: &Schema,
+    hint: &str,
+    groups_only: bool,
+) -> Option<anvai_io_contracts::predicate::ScanPredicate> {
+    use anvai_io_contracts::metadata::IcebergType;
+    use anvai_io_contracts::predicate::{bind_typed_filter, bind_typed_pruning};
+
+    if !groups_only
+        && schema
+            .fields
+            .iter()
+            .all(|field| matches!(field.r#type, IcebergType::Int | IcebergType::Long))
+    {
+        bind_typed_filter(schema, hint)
+    } else {
+        bind_typed_pruning(schema, hint)
     }
 }
 
@@ -746,6 +767,37 @@ pub unsafe extern "C" fn pg_datalake_managed_read_select_cut(
                 err_len,
             );
             0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bind_v2_predicate, Schema};
+    use serde_json::json;
+
+    #[test]
+    fn v2_static_masks_require_ordinary_reads_and_integer_descriptors() {
+        let comparison = r#"{"and":[{"field":"id","op":"eq","type":"long","value":42}]}"#;
+        let membership = r#"{"and":[{"field":"id","op":"in","type":"long","value":[1,2]}]}"#;
+        for ty in ["int", "long", "float", "boolean", "string"] {
+            let schema: Schema = serde_json::from_value(json!({
+                "type":"struct", "schema-id":3, "fields":[
+                    {"id":1,"name":"id","type":"long","required":false},
+                    {"id":2,"name":"other","type":ty,"required":false}]
+            }))
+            .unwrap();
+            for guarded in [false, true] {
+                let filter = bind_v2_predicate(&schema, comparison, guarded).unwrap();
+                assert_eq!(
+                    filter.is_pruning_only(),
+                    guarded || !matches!(ty, "int" | "long")
+                );
+                assert!(bind_v2_predicate(&schema, membership, guarded)
+                    .unwrap()
+                    .is_pruning_only());
+                assert!(bind_v2_predicate(&schema, "{}", guarded).is_none());
+            }
         }
     }
 }

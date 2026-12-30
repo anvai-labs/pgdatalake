@@ -656,10 +656,7 @@ fn bind_hint(schema: &Schema, hint: &str, integers_only: bool) -> Option<ScanPre
         integers_only,
         remaining: MAX_HINT_LEAVES,
     };
-    let parts = binder.group(and, MAX_HINT_DEPTH)?;
-    Some(ScanPredicate::PruningOnly(Box::new(ScanPredicate::And(
-        parts,
-    ))))
+    Some(ScanPredicate::And(binder.group(and, MAX_HINT_DEPTH)?))
 }
 
 /// Bind a host's integer hint to the selected schema. Allow up to 16 nested
@@ -668,7 +665,7 @@ fn bind_hint(schema: &Schema, hint: &str, integers_only: bool) -> Option<ScanPre
 /// expression in the host, including membership and null semantics.
 #[must_use]
 pub fn bind_integer_pruning(schema: &Schema, hint: &str) -> Option<ScanPredicate> {
-    bind_hint(schema, hint, true)
+    bind_hint(schema, hint, true).map(|p| ScanPredicate::PruningOnly(Box::new(p)))
 }
 
 /// Bind the same tree as [`bind_integer_pruning`] with additional scalar
@@ -678,6 +675,15 @@ pub fn bind_integer_pruning(schema: &Schema, hint: &str) -> Option<ScanPredicate
 /// subject to the host's exact recheck.
 #[must_use]
 pub fn bind_typed_pruning(schema: &Schema, hint: &str) -> Option<ScanPredicate> {
+    bind_typed_filter(schema, hint).map(|p| ScanPredicate::PruningOnly(Box::new(p)))
+}
+
+/// Bind a complete static predicate for coverage and candidate row filtering.
+/// Use only after proving both the scalar semantics of [`bind_typed_pruning`]
+/// and permission to omit nonmatching rows before host conversion. Membership
+/// leaves remain coverage-only. The host must recheck every surviving row.
+#[must_use]
+pub fn bind_typed_filter(schema: &Schema, hint: &str) -> Option<ScanPredicate> {
     bind_hint(schema, hint, false)
 }
 
@@ -882,6 +888,31 @@ mod tests {
                     bind_integer_pruning(&schema, &json!({"and":[leaf]}).to_string()).is_none()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn typed_filter_and_coverage_share_validation_not_row_authority() {
+        use super::{bind_typed_filter, bind_typed_pruning, ScanPredicate as P};
+        let schema = typed_field(&json!("int"));
+        let leaf = json!({"field":"key","type":"int","op":"eq","value":7});
+        let null_test = json!({"field":"key","type":"int","op":"is_null","value":null});
+        let hint = json!({"and":[{"or":[leaf,null_test]}]}).to_string();
+        let rows = bind_typed_filter(&schema, &hint).unwrap();
+        assert!(!rows.is_pruning_only());
+        assert_eq!(
+            bind_typed_pruning(&schema, &hint),
+            Some(P::PruningOnly(Box::new(rows)))
+        );
+        for bad in [
+            hint.replace("eq", "regex"),
+            hint.replace("int", "long"),
+            hint.replace('7', "2147483648"),
+            hint.replace("is_null", "missing"),
+            hint.replace(r#""and":"#, r#""and":[],"and":"#),
+        ] {
+            assert!(bind_typed_filter(&schema, &bad).is_none());
+            assert!(bind_typed_pruning(&schema, &bad).is_none());
         }
     }
 

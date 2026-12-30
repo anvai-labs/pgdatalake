@@ -98,7 +98,9 @@ The old fixed FDW projection-only label cannot describe actual delivery.
 
 ## Published v2 masks
 
-SP10a supersedes the blanket coverage-only rule for one static scan.
+*(Superseded 2026-12-30: all cut predicates were coverage-only. SP10a
+allows one static scan to omit rows after the host proves the full
+integer descriptor, certified pin and absence of overlays.)*
 Use the same typed binder and Arrow compiler as the other adapters.
 The host chooses the permitted operation at each open, including execution
 of a cached plan. Never strip a pruning-only wrapper from a received hint.
