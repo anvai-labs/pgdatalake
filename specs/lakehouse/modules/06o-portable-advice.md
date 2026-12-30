@@ -796,6 +796,10 @@ preferences or 08d gates.
 declared counts against streamed entries. No extra 06l fact,
 preference change or 08d qualification.
 
+**2026-12-30 · Buffer ownership.** [Arrow tests][slots06o]
+check slot reuse and independent validity offsets. No change
+to host admission, 06l facts, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

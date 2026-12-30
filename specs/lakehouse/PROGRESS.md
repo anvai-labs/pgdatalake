@@ -218,6 +218,10 @@ positions for repeated columns. Scratch funding remains open.
 2026-12-30 UTC · [F2 inventory checks][sequence06p] reject a
 count mismatch on either list. Valid v1 bytes are unchanged.
 
+2026-12-30 UTC · [Retained buffers](modules/06m-scan-helpers.md)
+keep one grant through the last bitmap reference. The pinned Rust
+tests check slot reuse on both transfer and detached copy.
+
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
 tile prefixes before reading more boundaries. Local helpers share a
 selected schema within one admission and reserve [scoped ID scratch](modules/06m-scan-helpers.md#fund-scoped-field-id-lookups)

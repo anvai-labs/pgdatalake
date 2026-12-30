@@ -746,6 +746,18 @@ Run the [ownership tests](../../../src/backend/access/lakehouse/core/pgdatalake-
 also without host integration. The Linux owner tests still exercise the
 scripted PostgreSQL adapter.
 
+Move the compact array's buffers into their grant owners. For a
+detached array, install each aligned copy in its original vector
+slot. Rebuild through Arrow validation. Keep the data offset and
+the validity bitmap's own bit offset. The visible and helper paths
+retain the same whole-batch charging and release rules.
+
+On the pinned Rust build check that both paths reuse the vector
+slots. Exercise a UTF-8 array with a data offset of one and a
+validity offset of three. Check the values, NULL and release of
+the last validity reference. Reusing slots does not eliminate
+the detached payload copy.
+
 ### Backend-issued execution credit (S4h)
 
 The [06h threading contract](06h-lake-io-frame.md#decision) applies to

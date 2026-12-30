@@ -135,7 +135,7 @@ impl Projection {
         // First occurrences arrive in output order. Fill any following
         // repeats from the same funded array before taking the next one.
         for data in self.arrays {
-            columns.push(retain_array(data, self.backing, &grant)?);
+            columns.push(make_array(retain_data(data, self.backing, &grant)?));
             while let Some(&first) = self.order.get(columns.len()) {
                 if first == columns.len() {
                     break;
@@ -184,43 +184,53 @@ where
     })
 }
 
-fn retain_array<T: Send + Sync + 'static>(
+fn retain_data<T: Send + Sync + 'static>(
     data: ArrayData,
     backing: Backing,
     reservation: &Arc<T>,
-) -> Result<ArrayRef, RetainedBatchError> {
+) -> Result<ArrayData, RetainedBatchError> {
+    let (ty, len, nulls, offset, buffers, children) = data.into_parts();
     let buffers = match backing {
-        Backing::Compact => data
-            .buffers()
-            .iter()
-            .map(|buffer| retain_buffer(buffer.clone(), reservation))
+        // Mapping owned buffers to buffers lets Vec reuse its slots and
+        // transfers the original allocation handles into the grant owners.
+        Backing::Compact => buffers
+            .into_iter()
+            .map(|buffer| retain_buffer(buffer, reservation))
             .collect(),
         Backing::Detached => {
-            let spec = layout(data.data_type());
-            let mut buffers = Vec::with_capacity(data.buffers().len());
-            for (index, source) in data.buffers().iter().enumerate() {
+            let spec = layout(&ty);
+            let mut buffers = buffers;
+            for (index, source) in buffers.iter_mut().enumerate() {
                 let alignment = match spec.buffers.get(index) {
                     Some(BufferSpec::FixedWidth { alignment, .. }) => *alignment,
                     _ => 1,
                 };
-                buffers.push(retain_buffer(copy_aligned(source, alignment)?, reservation));
+                *source = retain_buffer(copy_aligned(source, alignment)?, reservation);
             }
             buffers
         }
     };
-    let nulls = data.nulls().map(|bits| {
+    let nulls = nulls.map(|bits| {
+        // A sliced validity bitmap has its own offset, independent of the array.
+        let (bit_offset, bit_len) = (bits.offset(), bits.len());
         let buffer = match backing {
-            Backing::Compact => bits.buffer().clone(),
+            Backing::Compact => bits.into_inner().into_inner(),
             Backing::Detached => Buffer::from_vec(bits.buffer().as_slice().to_vec()),
         };
         NullBuffer::new(BooleanBuffer::new(
             retain_buffer(buffer, reservation),
-            bits.offset(),
-            bits.len(),
+            bit_offset,
+            bit_len,
         ))
     });
-    let retained = data.into_builder().buffers(buffers).nulls(nulls).build()?;
-    Ok(make_array(retained))
+    ArrayData::builder(ty)
+        .len(len)
+        .offset(offset)
+        .buffers(buffers)
+        .child_data(children)
+        .nulls(nulls)
+        .build()
+        .map_err(RetainedBatchError::from)
 }
 
 // Typed copies preserve numeric alignment without adding Arrow padding.
@@ -261,6 +271,53 @@ pub(crate) fn retain_buffer<T: Send + Sync + 'static>(
         buffer,
         _reservation: reservation.clone(),
     }))
+}
+
+#[test]
+fn both_backings_reuse_buffer_slots_and_preserve_independent_offsets() {
+    use arrow::array::{Array, StringArray};
+
+    let source = StringArray::from(vec!["prefix", "hidden", "été"])
+        .to_data()
+        .into_builder()
+        .offset(1)
+        .len(2)
+        .nulls(Some(
+            NullBuffer::from(vec![true, false, true, false, true]).slice(3, 2),
+        ))
+        .build()
+        .unwrap();
+    for backing in [Backing::Compact, Backing::Detached] {
+        let data = source.clone();
+        let slots = data.buffers().as_ptr();
+        let grant = Arc::new(());
+        let weak = Arc::downgrade(&grant);
+        let funded = retain_data(data, backing, &grant).unwrap();
+        assert_eq!(funded.buffers().as_ptr(), slots, "replaced buffer slots");
+        assert_eq!(funded.offset(), 1);
+        let validity = funded.nulls().unwrap();
+        assert_eq!(validity.offset(), 3);
+        let before = source
+            .buffers()
+            .iter()
+            .chain([source.nulls().unwrap().buffer()]);
+        let after = funded.buffers().iter().chain([validity.buffer()]);
+        for (input, output) in before.zip(after) {
+            assert_eq!(
+                input.as_ptr() == output.as_ptr(),
+                matches!(backing, Backing::Compact)
+            );
+        }
+        let held = validity.buffer().clone();
+        let values = StringArray::from(funded);
+        assert!(values.is_null(0));
+        assert_eq!(values.value(1), "été");
+        drop(grant);
+        drop(values);
+        assert!(weak.upgrade().is_some());
+        drop(held);
+        assert!(weak.upgrade().is_none());
+    }
 }
 
 #[test]
