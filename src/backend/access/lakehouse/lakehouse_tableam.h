@@ -334,6 +334,7 @@ extern void lakehouse_scan_set_join_filter(TableScanDesc scan,
  */
 extern void lakehouse_scan_set_row(TableScanDesc scan, const int *out, int nout);
 extern ScanSession *lakehouse_scan_session(TableScanDesc scan);
+extern bool lakehouse_managed_scan_projection_exact(TableScanDesc scan, TupleDesc desc);
 extern TableScanDesc lakehouse_begin_managed_custom_scan(Relation rel,
 														 Snapshot snapshot,
 														 const char *pred_json,

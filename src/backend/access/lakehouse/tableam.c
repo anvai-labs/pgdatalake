@@ -109,6 +109,7 @@
 #include "read_planning.h"
 #include "remote_commits.h"
 #include "scan_helper_admission.h"
+#include "type_matrix.h"
 
 /*
  * Only the extension-owned, permanent heap tables can supply capture policy
@@ -3992,6 +3993,18 @@ lakehouse_scan_session(TableScanDesc bscan)
 	return bscan == NULL ? NULL : ((LakehouseTableScanDesc) bscan)->session;
 }
 
+/* Use the open base scan's column map, even if it widened a cached plan. */
+bool
+lakehouse_managed_scan_projection_exact(TableScanDesc bscan, TupleDesc desc)
+{
+	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
+
+	return scan != NULL && !scan->staged_lazy &&
+		lakehouse_scan_parallel_capable(bscan) &&
+		lakehouse_session_projection_exact(scan->session, desc,
+										   scan->row.attnos, scan->row.ncolumns);
+}
+
 /* The command at which this scan read its attach row, for its workers. */
 CommandId
 lakehouse_scan_attach_cid(TableScanDesc bscan)
@@ -4072,7 +4085,11 @@ lakehouse_managed_scan_report(TableScanDesc bscan, const LakehouseReadPolicy *at
 		lakehouse_scan_report_columns(report, RelationGetDescr(scan->rs_base.rs_rd),
 									  scan->row.slot_index);
 	if (scan->join != NULL)
+	{
+		report->counts_join_projection_checks = true;
+		report->join_projection_checks = scan->join->join_projection_checks;
 		lakehouse_scan_report_join(report, scan->join, scan->join->join_retried_unpruned);
+	}
 	return scan->session != NULL;
 }
 

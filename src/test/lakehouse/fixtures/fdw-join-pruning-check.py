@@ -648,13 +648,18 @@ def exercise(db, directory):
 
         # Pin physical fallback for a direct build above the observation cap.
         # At 999 the scalar ranges overlap file 2, but no pair matches yet.
-        for size, expected in [(999, "0"), (1000, "2"), (1001, "4")]:
+        for size, expected in [(64, "0"), (65, "0"), (256, "0"), (257, "0"),
+                               (999, "0"), (1000, "2"), (1001, "4")]:
             q = ("SELECT count(*) FROM fact f WHERE EXISTS (SELECT 1 FROM dim_wide d "
                  f"WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND d.pos BETWEEN 1 AND {size})")
             assert sql(db, direct + off + q) == expected
             calls.clear()
             assert sql(db, direct + on + q) == expected
-            assert ("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls
+            # File 3 lies outside the second scalar range even on overflow.
+            assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") not in calls
+            for part in ("02", "04"):
+                fetched = ("GET", f"/warehouse/{db}/fact/part-{part}.parquet") in calls
+                assert fetched == (size > 256), (size, part, fetched)
             plan = json.loads(sql(db, direct + on + ex + q))[0]["Plan"]
             assert any(n.get("Join Type") == "Semi" and n["Node Type"] == "Hash Join"
                        for n in iter_plans(plan)), plan

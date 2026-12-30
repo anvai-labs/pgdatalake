@@ -163,15 +163,31 @@ fn a_build_domain_names_keys_only_when_it_kept_them_all() {
         shape(&[i64::MAX, i64::MIN]),
         sparse("-9223372036854775808,9223372036854775807")
     );
-    // Past the cap a prefix of the keys is no proof of membership.
+    // Larger sets travel as a disjunction of existing bounded lists.
     let spread = |count: i64| (0..count).map(|n| n * 2).collect::<Vec<_>>();
     assert!(shape(&spread(64)).unwrap().starts_with(r#"{"IntegerIn""#));
-    assert_eq!(shape(&spread(65)), range(0, 128));
+    for count in [65, 256] {
+        let keys = spread(count);
+        let wire = shape(&keys).unwrap();
+        let ScanPredicate::Or(parts) = serde_json::from_str(&wire).unwrap() else {
+            panic!("expected chunked membership for {count} keys");
+        };
+        let mut recovered = Vec::new();
+        for part in parts {
+            let ScanPredicate::IntegerIn { field, keys } = part else {
+                panic!("expected membership");
+            };
+            assert_eq!(field, "c");
+            recovered.extend_from_slice(keys.values());
+        }
+        assert_eq!(recovered, keys);
+    }
+    assert_eq!(shape(&spread(257)), range(0, 512));
     // Duplicates count towards the cap as well.
-    let mut repeated = vec![1; 64];
+    let mut repeated = vec![1; 256];
     repeated.push(9);
     let full = domain(&repeated);
-    assert_eq!((full.keys, full.bounds), (65, Some((1, 9))));
+    assert_eq!((full.keys, full.bounds), (257, Some((1, 9))));
     assert_eq!(shape(&repeated), range(1, 9));
     let given = IntegerBuildDomain::range(2, 8);
     assert_eq!((given.keys, given.bounds), (0, Some((2, 8))));

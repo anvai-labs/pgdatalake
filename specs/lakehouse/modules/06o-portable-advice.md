@@ -29,10 +29,19 @@ retain an enabled and disabled control.
 | SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
 | SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
-| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | Serial FDW pair checks through 64 observations, larger collector open |
+| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe locally tested, 1,000 pairs and managed-cut proof open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
 
 ### Adapter checks
+
+- SP6. The 16 KiB candidate initially fetched file 02 at 65 observations
+  on the FDW and file 03 on a plain managed probe. On the fork and stock
+  19, both skip those files through 256 observations and reopen them at
+  257. The paired case keeps file 03 excluded by its second scalar range,
+  even on overflow. Files 02 and 04 distinguish paired coverage from
+  ranges. The fork cut controls retain all rows and install no join
+  bound before or after an overlay append. The older
+  controls below describe the preceding 64-observation implementation.
 
 - SP7. [Paired protected hints](03c-managed-rls.md#paired-protected-hints)
   compares the same sorted mixed cut with hints off and on. The local

@@ -107,6 +107,11 @@ static ExecutorStart_hook_type previous_start;
 static LakehouseJoinFilterFace join_faces[LAKEHOUSE_JOIN_FACES_MAX];
 static int	n_join_faces;
 
+/* Per probe, only serial integer slots allocate retained observation values. */
+#define LAKEHOUSE_JOIN_KEY_BYTES (16 * 1024)
+StaticAssertDecl(LAKEHOUSE_JOIN_FILTERS_MAX * PG_DATALAKE_JOIN_BUILD_MAX * sizeof(int64)
+				 <= LAKEHOUSE_JOIN_KEY_BYTES, "join key buffers exceed the probe budget");
+
 /* One eligible hash clause of one join, as seen from the probe. */
 typedef struct LakehouseJoinKey
 {
@@ -514,7 +519,7 @@ observe_build(PlanState *node)
 				k->lo = key;
 			if (k->keys == 0 || key > k->hi)
 				k->hi = key;
-			if (k->values && k->keys < PG_DATALAKE_INTEGER_SET_MAX)
+			if (k->values && k->keys < PG_DATALAKE_JOIN_BUILD_MAX)
 				k->values[k->keys] = key;
 			k->keys++;
 		}
@@ -615,7 +620,7 @@ attach_hash_join(HashJoinState *join)
 	if (!parallel_hash)
 		for (int i = 0; i < build->nkeys; i++)
 			if (!build->keys[i].is_date)
-				build->keys[i].values = palloc_array(int64, PG_DATALAKE_INTEGER_SET_MAX);
+				build->keys[i].values = palloc_array(int64, PG_DATALAKE_JOIN_BUILD_MAX);
 	probe->join_deps = lappend(probe->join_deps, build);
 	MemoryContextSwitchTo(oldcxt);
 	build->probe = probe;
@@ -901,7 +906,7 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 			/* Never offer a prefix, or one participant's subset of a build. */
 			complete_set = filter->face->projection_exact != NULL &&
 				k->values && keys == k->keys &&
-				keys <= PG_DATALAKE_INTEGER_SET_MAX && lo < hi;
+				keys <= PG_DATALAKE_JOIN_BUILD_MAX && lo < hi;
 
 			/*
 			 * A gap can contain a conversion error that the range would
@@ -963,6 +968,9 @@ lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task)
 
 /* One ask of the core covers at most this many tasks of a serial scan. */
 #define LAKEHOUSE_JOIN_TASK_WINDOW 128
+#define LAKEHOUSE_JOIN_PAIR_VISITS 8192
+StaticAssertDecl(PG_DATALAKE_JOIN_BUILD_MAX <= LAKEHOUSE_JOIN_PAIR_VISITS,
+				 "a paired task must fit one interrupt window");
 
 /*
  * Borrow only the intact build of one direct serial semi join.
@@ -982,7 +990,7 @@ complete_pair_keys(LakehouseJoinFilter *filter)
 		return NULL;
 	keys = build->keys;
 	if (keys[0].keys != keys[1].keys || keys[0].keys == 0 ||
-		keys[0].keys > PG_DATALAKE_INTEGER_SET_MAX)
+		keys[0].keys > PG_DATALAKE_JOIN_BUILD_MAX)
 		return NULL;
 	return keys;
 }
@@ -994,11 +1002,15 @@ lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *sessi
 	LakehouseJoinKey *keys;
 	uint64		end;
 	uint64		next;
+	uint64		window = LAKEHOUSE_JOIN_TASK_WINDOW;
 
 	if (filter == NULL || !filter->join_bound_active)
 		return true;
-	end = *task + Min(task_count - *task, LAKEHOUSE_JOIN_TASK_WINDOW);
 	keys = complete_pair_keys(filter);
+	/* The scoped lookahead checks only later tasks inside the same window. */
+	if (keys)
+		window = Min(window, LAKEHOUSE_JOIN_PAIR_VISITS / keys[0].keys);
+	end = *task + Min(task_count - *task, window);
 	if (keys)
 		next = pg_datalake_join_next_paired_task_before(session, *task, end,
 														keys[0].probe_column, keys[0].values,

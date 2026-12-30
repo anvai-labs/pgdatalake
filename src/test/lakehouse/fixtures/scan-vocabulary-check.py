@@ -9,15 +9,14 @@ on each face, that:
   1. the shared facts carry the same names and the same values on both
      faces: the files examined, the task count, where the table's catalog
      answer came from, and the join filter's lines
-     (the files skipped by the join are 8 or 9 on each face: a serial hash
+     (the files skipped by the join are 9 or 10 on each face: a serial hash
      join may pull one probe tuple before its build);
   2. the plan-side line is one line, `Lakehouse Projection`, with the same
      text on both faces, and the foreign face's `Projection` and `Pushdown`
      are gone;
   3. the managed face's own three names and its column count are gone;
-  4. a fact a face does not count prints no line: the managed face prints
-     no set-admission count, and a scan nothing was pruned from prints no
-     pruned line on either face;
+  4. only probes report the sparse projection check count. Both faces
+     omit the pruned line when static pruning excludes no files;
   5. telemetry records each scan of either face under the same keys, and the
      values of the two faces agree but for the probe tuple named in 1;
   6. a record says what applied to its scan: each setting, the columns' widths
@@ -60,7 +59,8 @@ COLUMNS = {
 SHARED = ("Iceberg files examined", "Iceberg scan tasks", "Iceberg rescan calls",
           "Iceberg table answer")
 JOIN = ("Iceberg observed join keys", "Iceberg completed join bound",
-        "Iceberg retried empty bound probe", "Iceberg files skipped by join")
+        "Iceberg retried empty bound probe", "Iceberg files skipped by join",
+        "Iceberg sparse projection checks")
 MANAGED_OLD = ("Lakehouse Scan Tasks", "Lakehouse Files Examined", "Lakehouse Files Pruned",
                "Lakehouse Projected Columns")
 FOREIGN_OLD = ("Projection", "Pushdown")
@@ -228,7 +228,7 @@ def check_telemetry(db, serial, faces):
             # Which files the probe opened, and how it queued for them,
             # follow from the one tuple it may pull before the build.
             if role == "probe":
-                assert files.pop("join_skipped") in (8, 9), (face, record)
+                assert files.pop("join_skipped") in (9, 10), (face, record)
                 for key in ("opened", "opened_manifest_bytes"):
                     files.pop(key)
                 for key in ("groups", "file_open_queue", "file_open"):
@@ -342,10 +342,6 @@ def exercise(db, directory):
                         face_report[role, key] = node[key]
                 # the two row-group counts are not mixed up
                 assert node["Iceberg row groups examined"] > node["Iceberg row groups pruned"], (face, node)
-                # 4.: the managed face does not count the set's proof; its
-                # line needs a join filter, so only the foreign probe has it
-                assert ("Iceberg sparse projection checks" in node) == (face == "foreign" and role == "probe"), \
-                    (face, role)
             report[face] = face_report
 
         managed, foreign = report["managed"], report["foreign"]
@@ -362,12 +358,13 @@ def exercise(db, directory):
             if key != "Iceberg files skipped by join":
                 assert managed["probe", key] == foreign["probe", key], (key, managed, foreign)
         assert managed["probe", "Iceberg observed join keys"] == 2, managed
+        assert managed["probe", "Iceberg sparse projection checks"] == 1, managed
         assert managed["probe", "Iceberg completed join bound"] is True, managed
         assert managed["probe", "Iceberg retried empty bound probe"] is False, managed
         # A serial hash join may pull one probe tuple before its build, and
-        # the file that pull opens is read: 8 or 9, per face.
-        assert managed["probe", "Iceberg files skipped by join"] in (8, 9), managed
-        assert foreign["probe", "Iceberg files skipped by join"] in (8, 9), foreign
+        # the file that pull opens is read: 9 or 10, per face.
+        assert managed["probe", "Iceberg files skipped by join"] in (9, 10), managed
+        assert foreign["probe", "Iceberg files skipped by join"] in (9, 10), foreign
 
         check_telemetry(db, serial, faces)
         check_record_facts(db, serial)

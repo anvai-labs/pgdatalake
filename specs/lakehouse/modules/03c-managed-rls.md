@@ -189,7 +189,7 @@ The history column describes the named check only.
 | Disjoint file with concurrent opens | Failure reproduced before fix | Pass | Six footers, one payload at both concurrency settings |
 | Throwing sibling in ordinary scan | Failure reproduced before fix | Pass | PostgreSQL still raises division by zero (22012) with hints on and off |
 | Invalid regex | Order unknown | Pass | PostgreSQL raises 2201B. No regex pushdown claimed |
-| FDW semi join | Plan fixture corrected | Pass | Sparse gap skipped at 64 observations and read at 65 |
+| FDW semi join | Plan fixture corrected | Pass | Historical 64/65 control. See [current 256/257 boundary](02d-embedded-published-reader.md#finite-semi-join-keys) |
 | Composite key ceiling | SQL feasibility only | Pass for equivalence | Runtime collection of 1,000 pairs remains unimplemented |
 | Protected page skipping | Added coverage | Pass | Indexed single group omitted middle payload. Unindexed control fetched it |
 

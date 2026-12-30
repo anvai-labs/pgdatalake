@@ -910,6 +910,14 @@ managed_columns_native(PlanState *node)
 	return true;
 }
 
+static bool
+managed_projection_exact(PlanState *node, TupleDesc desc)
+{
+	LakehouseManagedScanState *state = (LakehouseManagedScanState *) node;
+
+	return lakehouse_managed_scan_projection_exact(state->scan, desc);
+}
+
 /* The session of the open scan; NULL before the open. */
 static ScanSession *
 managed_session_of(PlanState *node)
@@ -944,6 +952,7 @@ static const LakehouseJoinFilterFace managed_join_face = {
 	.relation_of = managed_relation_of,
 	.scanrelid_of = managed_scanrelid_of,
 	.columns_native = managed_columns_native,
+	.projection_exact = managed_projection_exact,
 	.session_of = managed_session_of,
 	.shared_of = managed_shared_of,
 	.stop_bound_probe = managed_stop_bound_probe,

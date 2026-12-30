@@ -19,13 +19,11 @@ Pins (the numbers are those of the comments in exercise()):
       prune, and the leader's EXPLAIN shows their totals.
   1c. Three participants each read one delayed build file: only the merged
       range keeps all nine files of the probe.
-  2.  A serial hash join over INT4, both cross-width integer equalities and
-      DATE prunes by range, whatever type the other projected columns have.
-      A DATE range keeps the files of its lowest and its highest day.
-      The managed face offers no integer set: a file inside the range that
-      holds neither key is read, where the foreign face skips it. Two hash
-      clauses prune by both ranges, and turning static row-group pruning off
-      opts out.
+  2.  Serial integer sets skip gaps through 256 observations when the
+      projected columns convert exactly. At 257 observations, with a
+      text projection or for DATE keys, range coverage keeps the gap.
+      Two hash clauses prune by both ranges, and turning static row-group
+      pruning off opts out.
   2b. A managed twin whose column order differs from its file's: the read
       and the bounds both go by column name, so it is pruned as the twin in
       the file's order is.
@@ -88,7 +86,7 @@ COLUMNS = {
     "dim_throw": "k int, pad text",
     "dim_keep": "k int, pad text",
     "fact_wide": "k int, v int, w int",
-    "dim_wide": "k int, pad text",
+    "dim_window": "k int, pad text",
     "fact_day": "day date, v int, w int",
     "dim_day": "day date, v int, w int",
 }
@@ -129,7 +127,7 @@ def extra_tables(root, db, objects):
                          pa.array(["x"], type=pa.string())], None),
     ])
     # fact_wide: three hundred files of one key each (file f holds key f), so a
-    # serial scan meets a second window of the task step; dim_wide holds two keys.
+    # serial scan meets a second window of the task step; dim_window holds two keys.
     wide_files = [(f"part-{f:03d}.parquet",
                    [pa.array([f, f], type=pa.int32()),
                     pa.array([f * 10, f * 10 + 1], type=pa.int32()),
@@ -140,7 +138,7 @@ def extra_tables(root, db, objects):
                            [{"id": 1, "name": "k", "required": False, "type": "int"},
                             {"id": 2, "name": "v", "required": False, "type": "int"},
                             {"id": 3, "name": "w", "required": False, "type": "int"}], wide_files)
-    tables["dim_wide"] = ([pruning.fid("k", pa.int32(), 1), pruning.fid("pad", pa.string(), 2)],
+    tables["dim_window"] = ([pruning.fid("k", pa.int32(), 1), pruning.fid("pad", pa.string(), 2)],
                           [{"id": 1, "name": "k", "required": False, "type": "int"},
                            {"id": 2, "name": "pad", "required": False, "type": "string"}],
                           [("dw-0.parquet", [pa.array([200, 250], type=pa.int32()),
@@ -226,7 +224,7 @@ def exercise(db, directory, *, stock=False):
         """)
         for name, columns in COLUMNS.items():
             sql(db, attach(name, columns, name))
-        for name in ("fact", "dim_date", "fact_wide", "dim_wide", "fact_day", "dim_day"):
+        for name in ("fact", "dim_date", "fact_wide", "dim_window", "fact_day", "dim_day"):
             sql(db, f"CREATE FOREIGN TABLE f_{name} ({COLUMNS[name]}) SERVER catalog "
                     f"OPTIONS (table '{db}.{name}');")
         sql(db, "ANALYZE")
@@ -258,6 +256,23 @@ def exercise(db, directory, *, stock=False):
         dd = {f"/warehouse/{db}/dim_date/dd-0.parquet": 0.25,
               f"/warehouse/{db}/dim_date/dd-1.parquet": 0.60}
 
+        # The managed probe must skip a gap even beyond 64 observations.
+        # Both matching keys precede the negative, nonmatching keys.
+        sql(db, attach("dim_wide", "k int, v bigint, pos int", "dim_wide"))
+        gap = ("GET", f"/warehouse/{db}/fact/part-03.parquet")
+        for size in (65, 256, 257):
+            sparse = ("SELECT count(*), sum(f.amt) FROM fact f JOIN dim_wide d "
+                      f"ON f.d_date_sk = d.k WHERE d.pos BETWEEN 1 AND {size}")
+            calls.clear()
+            assert sql(db, serial + off + sparse) == "6|1566403"
+            assert gap in calls, size
+            calls.clear()
+            assert sql(db, serial + sparse) == "6|1566403"
+            node = one(json.loads(sql(db, serial + ex + sparse))[0]["Plan"], MANAGED, "fact")
+            assert node.get("Iceberg observed join keys") == size, node
+            assert node.get("Iceberg sparse projection checks") == int(size <= 256), node
+            assert (gap in calls) == (size > 256), (size, node)
+
         # 1. Parallel Hash Join over INT4.  Each dim_date file is read by one
         #    participant and the 450 file is the late producer: files 0, 1 and
         #    5..11 lie outside the union [250, 450]; file 3 lies inside it.
@@ -274,7 +289,7 @@ def exercise(db, directory, *, stock=False):
         node = one(par_plan, MANAGED, "fact")
         assert node.get("Iceberg completed join bound") is True, node
         assert node.get("Iceberg files skipped by join") == 9, node
-        assert "Iceberg sparse projection checks" not in node, node
+        assert node.get("Iceberg sparse projection checks") == 0, node
         calls.clear()
         assert sql(db, parallel + on + q_par) == want_par
         gets_on = pruning.count_data_gets(calls, db, "fact")
@@ -317,13 +332,8 @@ def exercise(db, directory, *, stock=False):
         assert node.get("Iceberg completed join bound") is True, node
         assert node.get("Iceberg files skipped by join") == 3, node
 
-        # 2. Serial Hash Join: integer and DATE ranges.
-        #    A range keeps every file it overlaps: 9 of the 12 bounded files
-        #    of fact lie outside it, and file 3, inside it and holding
-        #    neither key, is read.  A serial hash join may pull the probe's
-        #    first row before its build ends.  That pull cannot use this
-        #    join's bound, and the query has no other, so the file it opens
-        #    is read unpruned: 8 or 9 are skipped.
+        # 2. The integer set skips file 3 inside [250, 450]. Projecting
+        # text keeps the range. A serial probe can open file 0 before EOF.
         for label, q, want in [
             ("serial_int4", q_par, "6|1566403|250|450"),
             ("serial_int4_eq_int8",
@@ -348,12 +358,13 @@ def exercise(db, directory, *, stock=False):
             assert sql(db, serial + off + q) == want, label
             calls.clear()
             assert sql(db, serial + on + q) == want, label
-            if label in ("serial_int4", "serial_int4_eq_int8"):
-                assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") in calls, (
-                    label, "a range keeps the file inside it")
+            sparse_date_key = label in ("serial_int4", "serial_int4_eq_int8")
+            if sparse_date_key or label == "serial_text":
+                assert (gap in calls) == (label == "serial_text"), label
             node = one(json.loads(sql(db, serial + on + ex + q))[0]["Plan"], MANAGED, "fact")
             assert node.get("Iceberg completed join bound") is True, (label, node)
-            assert node.get("Iceberg files skipped by join") in (8, 9), (label, node)
+            expected = (9, 10) if sparse_date_key else (8, 9)
+            assert node.get("Iceberg files skipped by join") in expected, (label, node)
             if label == "serial_int4":
                 serial_skipped = node["Iceberg files skipped by join"]
 
@@ -391,7 +402,7 @@ def exercise(db, directory, *, stock=False):
         assert sql(db, serial + off + q_ord) == sql(db, serial + q_ord) == want_par
         node = one(json.loads(sql(db, serial + ex + q_ord))[0]["Plan"], MANAGED, "fact_ord")
         assert node.get("Iceberg completed join bound") is True, node
-        assert node.get("Iceberg files skipped by join") in (8, 9), node
+        assert node.get("Iceberg files skipped by join") in (9, 10), node
 
         # 3. A two-level star join: the upper key reaches fact through one
         #    intermediate hash join, and the two ranges AND on one probe.
@@ -668,33 +679,29 @@ def exercise(db, directory, *, stock=False):
         #     A serial hash join may pull the probe's first
         #     row before its build ends.  That pull cannot use the join's
         #     own bound, so the file it opens (part-000) is read unpruned.
-        #     The managed face prunes by range: 249 files
-        #     lie outside [200, 250], and with file 0 opened early 248 are
-        #     skipped.  The foreign face admits the two-key build as a set and
-        #     skips every file but the two that hold a key: 297.
+        #     Both faces skip every other file except the two matching keys.
         wide_opened = {}
-        wide_skipped = {"managed": (248, 249), "foreign": (297, 298)}
         wide_settings = (preload + "SET lakehouse.stats_source=dynamic; "
                          "SET enable_nestloop = off; SET enable_mergejoin = off; "
                          "SET max_parallel_workers_per_gather = 0; ")
         for label, node_type, relation, wide in (
                 ("managed", MANAGED, "fact_wide",
-                 "SELECT count(*), sum(f.v) FROM fact_wide f JOIN dim_wide d ON f.k = d.k"),
+                 "SELECT count(*), sum(f.v) FROM fact_wide f JOIN dim_window d ON f.k = d.k"),
                 ("foreign", FOREIGN, "f_fact_wide",
-                 "SELECT count(*), sum(f.v) FROM f_fact_wide f JOIN f_dim_wide d ON f.k = d.k")):
+                 "SELECT count(*), sum(f.v) FROM f_fact_wide f JOIN f_dim_window d ON f.k = d.k")):
             want_wide = sql(db, wide_settings + off + wide)
             assert want_wide == "4|9002", (label, want_wide)
             calls.clear()
             assert sql(db, wide_settings + wide) == want_wide, label
             opened = sorted(set(int(m.group(1)) for (mth, path) in calls if mth == "GET"
                                 for m in [re.search(r"/fact_wide/part-(\d+)\.parquet$", path)] if m))
-            assert opened == [f for f in opened if f == 0 or 200 <= f <= 250], (
+            assert opened == [f for f in opened if f in (0, 200, 250)], (
                 label, "a task the bounds drop was opened", opened[:6])
             assert 128 not in opened, (label, "the task after an empty window was opened without a decision",
                                        opened[:6])
             wide_node = one(json.loads(sql(db, wide_settings + ex + wide))[0]["Plan"], node_type, relation)
             assert wide_node.get("Iceberg completed join bound") is True, (label, wide_node)
-            assert wide_node.get("Iceberg files skipped by join") in wide_skipped[label], (label, wide_node)
+            assert wide_node.get("Iceberg files skipped by join") in (297, 298), (label, wide_node)
             wide_opened[label] = len(opened)
 
         print(json.dumps({

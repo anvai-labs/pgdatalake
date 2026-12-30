@@ -1078,7 +1078,7 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
             || right_name.is_null()
             || left.is_null()
             || right.is_null()
-            || !(1..=anvai_io_contracts::predicate::INTEGER_SET_MAX).contains(&count)
+            || !(1..=anvai_io_contracts::predicate::JOIN_BUILD_MAX).contains(&count)
         {
             return start;
         }
@@ -1176,7 +1176,7 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
     };
     if field.is_null()
         || keys.is_null()
-        || !(1..=crate::published_reader::pruning::PG_DATALAKE_INTEGER_SET_MAX).contains(&count)
+        || !(1..=crate::published_reader::pruning::PG_DATALAKE_JOIN_BUILD_MAX).contains(&count)
     {
         return false;
     }

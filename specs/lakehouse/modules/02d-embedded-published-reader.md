@@ -483,8 +483,8 @@ sample, extra build scan, plan change or event capture.
 | Complete input | Coverage offered |
 |---|---|
 | Empty or all NULL | Ordinary scan |
-| Up to 64 integer observations with a gap after sorting and deduplicating | Existing integer membership predicate |
-| Consecutive keys, one distinct key, or more than 64 observations | Inclusive minimum and maximum |
+| Up to 256 integer observations with a gap after sorting and deduplicating | Existing integer membership predicate |
+| Consecutive keys, one distinct key, or more than 256 observations | Inclusive minimum and maximum |
 | PostgreSQL parallel hash or finite date keys | Existing merged range |
 
 For the PostgreSQL set path, require a unique field match and
@@ -513,12 +513,11 @@ narrow it. They are deleted: the C interface is private,
 [01](../01-architecture.md), decision D2.)*
 `EXPLAIN ANALYZE` reports `Iceberg sparse projection checks` per scan.
 
-The cap counts duplicates before deduplication. Retain up to 512 bytes of
-key values per eligible serial PostgreSQL integer slot, at most 4 KiB across
-eight slots on a probe. The reader also holds a bounded temporary summary
-and the installed predicate. Keep updating extrema even after the cap.
-A 65th observation discards the set option for that edge, even if the
-new key lies inside the range. Never send a partial list to the reader.
+The cap counts duplicates before deduplication. Keep updating extrema
+after the 256th observation. Never send a partial list. For a complete
+sparse build, sort and deduplicate once, then combine up to four
+64-value membership predicates with OR. A match in any chunk keeps
+the candidate. Literal and serialized lists retain their 64-value limit.
 
 The set follows the same physical checks as positive integer membership,
 including identity partitions, file bounds, Parquet group bounds and
@@ -621,7 +620,7 @@ same-type integer key. The host proves operator semantics and supplies keys
 from the build after its visibility rules, security barriers and applicable
 filters. Tap the build already required by the join where possible. If the
 host must materialize, replay or spill build rows for the exact join, charge
-that work to the candidate. The kernel tracks extrema and retains up to 64 non-NULL keys
+that work to the candidate. The kernel tracks extrema and retains up to 256 non-NULL keys
 across all batches and partitions. Seal the reduction after every expected
 partition reaches successful EOF, including empty partitions. A cancelled,
 failed or partial producer cannot seal a domain. Propagate demanded failures
@@ -1129,28 +1128,28 @@ target before expanding eligibility. See the
 ### Finite semi join keys
 
 These bounds are [dynamic and conditional](03c-managed-rls.md#static-and-dynamic-bounds).
-The eligible serial FDW path counts non-NULL observations before deduplication.
-Observation 65 switches to range coverage even if keys repeat. The exact
-join still runs. The observation rule differs from counting literal values in static IN.
-Both paths currently use the shared integer set ceiling. Changing that
-constant would also affect other consumers.
+For serial FDW and plain managed probes, retain at most 256 non-NULL
+observations per eligible integer column. Check the actual open scan
+projection, including any widening. Keep ranges if a conversion could
+fail. Capture-bound cuts, staged state and protected reads remain
+ineligible for runtime join pruning. Extending it to a cut requires a
+separate proof of pin, overlay, locator, authorization and error parity.
 
-The 64-observation boundary comes from the existing sparse integer
-collector (#397). It bounds work and storage. No measurement establishes
-it as optimal. The [serial adapter](../../../src/backend/access/lakehouse/join_filter.c)
-allocates 512 bytes of values per eligible key. Two keys use 1 KiB,
-with at most 4 KiB of values across eight slots per probe. The paired
-file check borrows the same arrays. With a 128-task window, a linear
-check can visit up to 8,192 pairs in one pass. Simply raising the cap
-to 1,000 would allow 128,000 visits before accounting for lookahead.
-Budget those visits independently of memory and retain cancellation
-points when testing a wider collector.
+| Resource | Limit and rationale |
+| --- | --- |
+| Retained C values | 256 × 8 bytes per integer slot, at most eight slots per probe. Two keys use 4 KiB. The 16 KiB maximum excludes allocator overhead, Rust summaries, installed predicates and PostgreSQL hash state. |
+| Paired file checks | Borrow the same arrays. Limit a task window to the lesser of 128 tasks and 8,192 divided by pair count, rounded down. At 256 pairs this gives 32 tasks. Scoped lookahead consumes only the remaining tasks within that window. |
+| Larger builds | Observation 257 restores range coverage even for duplicates. The exact join still runs. No timing optimum is implied. |
+
+Superseded 2026-12-30. The previous 64-observation limit from #397
+used 512 bytes per slot and at most 4 KiB per probe. The new budget
+increases the observation count independently of the static list limit.
 
 Use an existing completed hash build. Do not execute a correlated inner
 query a second time or turn an arbitrary EXISTS into a literal IN list.
 The [join fixture](../../../src/test/lakehouse/fixtures/fdw-join-pruning-check.py)
 checks one build loop on a direct semi join, duplicate and NULL keys,
-and the transition from sparse coverage to ranges at 64/65 observations.
+and the transition from sparse coverage to ranges at 256/257 observations.
 A plan with a separate uniqueness step may forgo the hint.
 
 For a positive filter with strict equality on two keys, an exact
@@ -1175,18 +1174,19 @@ on two signed integer columns. Borrow the two existing observation arrays
 only after successful build EOF. If either key was NULL anywhere, even
 equal array lengths cannot establish row alignment. Decline pairing for
 that build. Require the exact projection proof, both complete arrays,
-a single eligible join and no rescan. Compare at most 64 observations
+a single eligible join and no rescan. Compare at most 256 observations
 per candidate file in the existing cancellation window. Keep files
-with incomplete or invalid bounds. Avoid new retained arrays, expanded
-Boolean trees and extra executions of the inner query. Leave parallel,
-managed and scalar pruning unchanged.
+with incomplete or invalid bounds. Avoid pair expansion into a Boolean tree and extra executions of
+the inner query. Keep paired pruning exclusive to direct serial FDW joins.
 
 A future tuple collector must use complete build rows, discard tuples
 with any NULL under strict equality, and bound work as well as retained
 bytes. Cap distinct tuples at the lesser of 1,000 and the remaining
 byte budget divided by accounted bytes per tuple. Two 64-bit values
-alone need 16,000 bytes at 1,000 pairs before any bookkeeping. That
-exceeds the current 4 KiB maximum for key values. On overflow or incomplete input discard
+alone need 16,000 bytes at 1,000 pairs before any bookkeeping. This
+exceeds the 4 KiB share of two slots. Do not borrow other slots
+without a grant covering all participating keys. On overflow or
+incomplete input discard
 the exact set, retain only independently proved ranges or a full scan,
 and recheck every match. Do not widen the live cap without cost evidence.
 

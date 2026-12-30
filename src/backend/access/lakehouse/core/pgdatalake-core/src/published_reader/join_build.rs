@@ -84,7 +84,7 @@ mod tests {
             ));
         }
         let mut domain = IntegerBuildDomain::default();
-        for _ in 0..63 {
+        for _ in 0..255 {
             domain.include(i64::MAX);
         }
         domain.include(i64::MIN);
@@ -97,6 +97,6 @@ mod tests {
             domain.pruning_predicate("k"),
             Some(ScanPredicate::PruningOnly(_))
         ));
-        assert_eq!(domain.keys, 65);
+        assert_eq!(domain.keys, 257);
     }
 }
