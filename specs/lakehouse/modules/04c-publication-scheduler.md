@@ -751,6 +751,8 @@ is the script of the R2 gate's 24-hour item, a mixed append, publish and
 rewrite run on staged tables. Its unit tests,
 [test_mixed_run.py](../../../scripts/qualification/test_mixed_run.py), run
 in the `docs-sentinel` workflow. No 24-hour run has been made on any build.
+*(Superseded 2026-12-30: one has, on the stock package, and it fails two
+of its eight judged verdicts; see [below](#the-24-hour-run-of-28-and-29-december-2026-12-30).)*
 The one-hour trial of 2026-12-27 was made by an earlier version of the
 script, whose receipt is not in the tree; the script in the tree also starts
 on the stock package, reads the lake with the store's own keys and judges
@@ -795,8 +797,14 @@ the verdict was made. An insert that has not answered in 300 seconds, or a
 rewrite in 1800, is an error.
 
 **Running it.** The script reserves nothing. It loads a machine for its
-whole duration, so the machine is reserved first (RULES section 10.2) and
-the reservation is given to the receipt with `--reservation-start`,
+whole duration, so the machine is reserved first (RULES section 10.2),
+and the request says whether the run needs quiet. By this module's
+judgement a run of this kind should ask for quiet: its verdict on a
+failed publish rests on the publisher and the catalog getting the
+machine, and its verdict on a publication's age may. The run below was
+reserved as one that could be shared, and failed `errors` in the
+minutes of the machine's highest load; see its account below. The
+reservation is given to the receipt with `--reservation-start`,
 `--reservation-end` and `--also-ran`. On the stock package the server
 preloads the library and names the database in
 `lakehouse.publish_database`; the script refuses a database that has the
@@ -814,6 +822,105 @@ neither; the script has no option for it, and the server is given it
 through psql's input. A last read or a count that gives no answer is made
 again, three times in all. One that never came fails the run, and the tries
 are counted in the receipt.
+
+### The 24-hour run of 28 and 29 December (2026-12-30)
+
+One run has been made, and it fails: six of its eight judged verdicts
+pass, and `publication_age` and `errors` do not. The receipt is
+[mixed-run-stock19-2026-12-28-receipt.json](fixtures/mixed-run-stock19-2026-12-28-receipt.json),
+local-runtime evidence
+([RULES §10](../RULES.md#10-cloud-and-runtime-evidence)). Whether it meets
+this gate's sentence, or another run is owed, is the owner's decision and
+is not made here ([roadmap](../12-roadmap.md#release-trains)).
+
+**What ran.** The installed stock package for PostgreSQL 19, the
+`stock-package-pg19` artifact of CI's stock-package run 52360210603, built
+from `3ba41c06280`: it includes #747 and #753 and none of #742, #758 and
+#759. A release build without assertions, with `lakehouse` 0.1-fdw and
+`lakehouse_managed` 0.16, on PostgreSQL 19.0. The script was at
+`281b3920e2a`, the head of #757 when the run started, with the load drill
+module of #759. Two tables with one writer each at 2.5 single-row
+transactions a second; a delay of 60 s and a sleep of 30 s, so a bound of
+90 s; a rewrite every 900 s; a row check every 300 s and a sample every
+5 s. From 23:48:49 UTC on 28 December to 23:49:36 UTC on 29 December:
+432,000 rows inserted of 432,000 planned, and a drain of 26.8 s.
+
+| Verdict | Result | What the receipt holds |
+|---|---|---|
+| rows | pass | 216,000 rows for each table; at the end the table and the lake, the lake read by PyIceberg, hold exactly those keys at the last read; 576 row checks were made before it |
+| publication_age | fail | on one table a publication started 177.83 s after the oldest segment it took, on the other 148.55 s, over the bound of 90 s; the median age was 31.21 s on both tables, and the 99th percentile 59.64 s and 59.63 s |
+| rewrite | pass | 96 rewrites of one table and 95 of the other, each replacing 8 to 16 files by one, with the row count and the checksum equal before and after |
+| errors | fail | 11 of 17,286 samples showed a failed publish, with state 40003; no insert and no rewrite failed |
+| ledger | pass | at most 420 and 399 segments pending, under the ceiling of 950 |
+| manifests | pass | in 289 counts for each table, at most 13 and 16 manifests, under the bound of 100 |
+| threads | pass | no thread ended early or was alive at the verdict |
+| declared load | pass | the declared rate was kept, and at least 95% of the expected samples were taken |
+
+Memory is reported and judges nothing: the backends' resident size was
+93 MB at the first sample and 541 MB at the last, at most 724 MB; the
+publisher's was 27 MB and 124 MB.
+
+**The two failures.** The server's log, which is not in the tree, holds
+one failed publication in the 24 hours, at 21:08:29 UTC on 29 December:
+"lakehouse publisher: publish of 16943 failed, retrying after its
+backoff", with the detail "The publish raised 40003: lakehouse: publisher
+commit failed: lakehouse commit: catalog commit outcome unknown: error
+sending request". The publisher could not send the catalog its commit,
+did not know whether the commit had landed, and tried again after its
+backoff. The status view showed that failure in 11 samples. By the
+coordinating session's readings of the run's progress file every ten
+minutes, which are not in the tree, no publish had failed in the file
+written at 21:08:55 UTC, 11 samples had in the one written at 21:18:55
+UTC, and no more to the end. The receipt does not time its ages, and
+nothing places the two publications that went over the bound in time:
+that they followed the failed one is consistent with these times and is
+not shown. Every segment was published by the end, and no row was lost
+or doubled.
+
+**What else ran on the machine.** The reservation ran from 23:48:34 UTC
+on 28 December, with an expected end of 00:48:34 UTC on 30 December
+([RULES §10.2](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)),
+and it was made as one that needs no quiet. That was wrong for this run,
+by this module's judgement: its verdict on a failed publish rests on the
+publisher and the catalog getting the machine, its verdict on a
+publication's age may, and the reservation should have been asked for as
+one that holds the machine alone, with the other work on it put to the
+owner before the run began. The receipt names what else it saw at the
+start: the platform's containers, and two builds of another project, each
+in a container allowed 12 CPUs. By the receipt's own samples, `cargo` ran
+in 3,170 of the 17,286, `rustc` in 2,820, `cc1` in 27 and a CI runner's
+worker in 43. The launcher's side log, which is not in the tree because
+it lists command lines with local paths, sampled the machine every 10 s;
+by UTC minute, its largest one-minute load and its count of build
+processes are in
+[mixed-run-stock19-2026-12-28-load.json](fixtures/mixed-run-stock19-2026-12-28-load.json),
+a record the coordinating session derived from that log. That record
+does not say which process caused a load. Its highest one-minute load
+was 35.26 at 21:08:48 UTC, in a sample that counted 11 build processes
+of another project; the load was 16 or more from 20:52 to 21:21 UTC and
+from 21:35 to 21:43, and 8 or more in 491 of the log's 8,427 samples,
+about 1.4 hours of the 24. Before 20:00 UTC sixteen windows were at 8 or
+more and four at 16 or more, the two highest at 25.2 and 19.9, one of
+them with 44 build processes counted; the server's log holds no failed
+publish in them.
+
+**Not shown by the receipt.** Why the request to the catalog could not be
+sent; the catalog's own log was not read. Whether the catalog had
+committed the first attempt. How long a publication ran: the gate sets no
+bound on it. When the two late publications started. What caused a load.
+A load at which a publish fails, or one at which it never does. A machine
+held alone.
+
+**Reported and not judged.** A publication took a median of 0.62 s in the
+first quarter of the run and 2.46 s in the last, on one table, and a
+rewrite 1.28 s and 3.72 s. The catalog's reply to a load of the table,
+read at each rewrite, grew from 34,476 bytes to 6,104,115 on that table.
+Each table had about 1,517 snapshots at the end, since no snapshot
+expires in this run.
+
+No cost is claimed
+([RULES §10.1](../RULES.md#101-benchmark-cost-reporting-2026-12-15)): the
+store requests were not counted, and the machine has no priced shape.
 
 ## Acceptance cases
 

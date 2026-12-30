@@ -1,0 +1,5119 @@
+{
+  "run": "mixed append, publish and rewrite run (R2 gate)",
+  "evidence": "local runtime against the emulator fixture stack (RULES section 10)",
+  "commit": "3ba41c06280; package of CI run 52360210603, a dispatch on the branch commit (it includes #747 and #753 and none of #742, #758, #759); scripts 281b3920e2acbcbfd44862292974de34fce99647, the head of pull request 757 when the run started; its load drill module is the one of #759",
+  "build": "stock package for PostgreSQL 19, a CI artifact of the branch commit 3ba41c06280",
+  "assertions": "off",
+  "server_version": "19.0 (Debian 19.0-2.pgdg13+1)",
+  "extensions": {
+    "lakehouse": "0.1-fdw",
+    "lakehouse_managed": "0.16"
+  },
+  "fixtures": [],
+  "started_utc": "2026-12-28T23:48:49Z",
+  "ended_utc": "2026-12-29T23:49:36Z",
+  "reservation": {
+    "start_utc": "2026-12-28T23:48:34Z",
+    "end_utc": "2026-12-30T00:48:34Z",
+    "also_ran": [
+      "the anvaiops platform's containers; two builds of another project in containers, 12 CPUs each, at the start"
+    ]
+  },
+  "settings": {
+    "duration_s": 86400,
+    "tables": 2,
+    "writers": 2,
+    "rate": 2.5,
+    "bound_s": 90,
+    "sleep_s": 30,
+    "rewrite_interval_s": 900,
+    "sample_interval_s": 5,
+    "check_interval_s": 300,
+    "publish_database": "postgres",
+    "table_settings_set_by": "lakehouse.set_table_option",
+    "publish_max_delay_s": 60,
+    "publish_max_delay_source": "table",
+    "instance_publish_max_delay_s": 3600,
+    "publish_max_lag_s": 30,
+    "waited_before_first_insert_s": 0,
+    "lock_timeout_ms": "0",
+    "statement_timeout_ms": "0",
+    "maintenance": "lakehouse.rewrite_data_files, binpack, with dry_run => false and otherwise the call's defaults; no expiry, no orphan removal"
+  },
+  "bound_rule": "delay + max(1, min(publish_max_lag, delay, instance delay if on))",
+  "ledger_ceiling_segments": {
+    "t0": 950,
+    "t1": 950
+  },
+  "ledger_ceiling_rule": "2 * ceil(2 * a table's rate * (bound + sample interval))",
+  "load": {
+    "rows_inserted": 432000,
+    "rows_planned": 432000,
+    "insert_seconds": 86400.2,
+    "drain_seconds": 26.8
+  },
+  "errors_counted": {
+    "insert": {},
+    "rewrite": {},
+    "after_a_rewrite_state": {
+      "55P03": "pause",
+      "40003": "same",
+      "40001": "repin",
+      "55000": "drain"
+    },
+    "rewrites_not_tried_for_want_of_a_base": [],
+    "rewrite_states_the_specs_name": {
+      "55P03": "a busy local writer or publisher",
+      "55000": "a pending staged segment",
+      "40001": "a changed main",
+      "40003": "a commit whose outcome could not be verified; retried with the same inputs"
+    },
+    "insert_states_the_specs_name": "none"
+  },
+  "tables": {
+    "t0": {
+      "age_at_publish_start": {
+        "count": 216000,
+        "p50_s": 31.21,
+        "p95_s": 57.6,
+        "p99_s": 59.64,
+        "max_s": 177.83
+      },
+      "age_at_publish_start_within_bound": false,
+      "ledger_lag": {
+        "count": 216000,
+        "p50_s": 32.75,
+        "p95_s": 59.06,
+        "p99_s": 61.47,
+        "max_s": 181.89
+      },
+      "publish_duration": {
+        "count": 1420,
+        "p50_s": 1.53,
+        "p95_s": 2.71,
+        "p99_s": 3.87,
+        "max_s": 5.83
+      },
+      "publish_duration_over_time": {
+        "count": 1420,
+        "first_quarter_median_s": 0.622,
+        "last_quarter_median_s": 2.462,
+        "last_over_first": 3.96
+      },
+      "publishes": 1420,
+      "segments_per_publish": {
+        "publishes": 1420,
+        "min": 2,
+        "median": 151.0,
+        "max": 401
+      },
+      "commits_per_minute": 150.0,
+      "rewrite_duration_over_time": {
+        "count": 96,
+        "first_quarter_median_s": 1.281,
+        "last_quarter_median_s": 3.718,
+        "last_over_first": 2.9
+      },
+      "age_at_publish_start_while_another_table_is_rewritten": {
+        "windows": 95,
+        "in_windows": {
+          "count": 1501,
+          "max_s": 60.01
+        },
+        "outside": {
+          "count": 214499,
+          "max_s": 177.83
+        },
+        "rise_s": -117.82
+      },
+      "at_the_end": {
+        "snapshots": 1517,
+        "manifests_of_the_current_snapshot": 8
+      },
+      "pending_segments_max": 420,
+      "pending_bytes_max": 9660,
+      "pending_segments_drift": {
+        "first_quarter_max": 304,
+        "last_quarter_max": 420
+      },
+      "rows_inserted": 216000,
+      "rewrites": [
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 8,
+          "files_out": 1,
+          "new_snapshot": 1885866255739042132,
+          "before": [
+            1126,
+            665058737334367452864,
+            8
+          ],
+          "after": [
+            1126,
+            665058737334367452864,
+            1
+          ],
+          "small_files_before": 8,
+          "seconds": 0.548,
+          "began_s": 1798502211.9367769,
+          "retried_after": [],
+          "snapshots": 9,
+          "load_table_reply_bytes": 34476,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-28T23:56:52Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885867207929992490,
+          "before": [
+            3376,
+            1946154542685357677950,
+            16
+          ],
+          "after": [
+            3376,
+            1946154542685357677950,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 0.866,
+          "began_s": 1798503119.800392,
+          "retried_after": [],
+          "snapshots": 25,
+          "load_table_reply_bytes": 99471,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T00:12:01Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885868161556291056,
+          "before": [
+            5626,
+            3252312979899277425600,
+            16
+          ],
+          "after": [
+            5626,
+            3252312979899277425600,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 0.965,
+          "began_s": 1798504029.1609764,
+          "retried_after": [],
+          "snapshots": 41,
+          "load_table_reply_bytes": 165091,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T00:27:10Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885869113574171951,
+          "before": [
+            7876,
+            4564363002039936455875,
+            16
+          ],
+          "after": [
+            7876,
+            4564363002039936455875,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.003,
+          "began_s": 1798504937.1347187,
+          "retried_after": [],
+          "snapshots": 57,
+          "load_table_reply_bytes": 226816,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T00:42:18Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885870005519213222,
+          "before": [
+            10126,
+            5810886879689082184421,
+            15
+          ],
+          "after": [
+            10126,
+            5810886879689082184421,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.319,
+          "began_s": 1798505787.3873796,
+          "retried_after": [],
+          "snapshots": 72,
+          "load_table_reply_bytes": 287159,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T00:56:29Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885870957887276714,
+          "before": [
+            12376,
+            7098306821438492713427,
+            16
+          ],
+          "after": [
+            12376,
+            7098306821438492713427,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 0.995,
+          "began_s": 1798506695.969219,
+          "retried_after": [],
+          "snapshots": 88,
+          "load_table_reply_bytes": 354422,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T01:11:37Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885871911220074457,
+          "before": [
+            14626,
+            8383125097357139221111,
+            16
+          ],
+          "after": [
+            14626,
+            8383125097357139221111,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.08,
+          "began_s": 1798507605.0840127,
+          "retried_after": [],
+          "snapshots": 104,
+          "load_table_reply_bytes": 421010,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T01:26:46Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885872863789459032,
+          "before": [
+            16876,
+            9705505313605271625086,
+            16
+          ],
+          "after": [
+            16876,
+            9705505313605271625086,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.202,
+          "began_s": 1798508513.4757133,
+          "retried_after": [],
+          "snapshots": 120,
+          "load_table_reply_bytes": 485569,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T01:41:55Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885873817887781168,
+          "before": [
+            19126,
+            10986093700674056061063,
+            16
+          ],
+          "after": [
+            19126,
+            10986093700674056061063,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.223,
+          "began_s": 1798509423.3730404,
+          "retried_after": [],
+          "snapshots": 136,
+          "load_table_reply_bytes": 550129,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T01:57:05Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885874769351938731,
+          "before": [
+            21376,
+            12280613240338075236086,
+            16
+          ],
+          "after": [
+            21376,
+            12280613240338075236086,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.183,
+          "began_s": 1798510330.7667308,
+          "retried_after": [],
+          "snapshots": 152,
+          "load_table_reply_bytes": 609439,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T02:12:12Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885875722447884531,
+          "before": [
+            23626,
+            13571097262548480511599,
+            16
+          ],
+          "after": [
+            23626,
+            13571097262548480511599,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.276,
+          "began_s": 1798511239.6599808,
+          "retried_after": [],
+          "snapshots": 168,
+          "load_table_reply_bytes": 668392,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T02:27:21Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885876612520148886,
+          "before": [
+            25876,
+            14843190460434474481342,
+            15
+          ],
+          "after": [
+            25876,
+            14843190460434474481342,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.194,
+          "began_s": 1798512088.5178208,
+          "retried_after": [],
+          "snapshots": 183,
+          "load_table_reply_bytes": 726175,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T02:41:30Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885877565435494685,
+          "before": [
+            28126,
+            16145349722696992672915,
+            16
+          ],
+          "after": [
+            28126,
+            16145349722696992672915,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.242,
+          "began_s": 1798512997.2514017,
+          "retried_after": [],
+          "snapshots": 199,
+          "load_table_reply_bytes": 790736,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T02:56:39Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885878519574747113,
+          "before": [
+            30376,
+            17421870355682405994385,
+            16
+          ],
+          "after": [
+            30376,
+            17421870355682405994385,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.339,
+          "began_s": 1798513907.0995321,
+          "retried_after": [],
+          "snapshots": 215,
+          "load_table_reply_bytes": 855296,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T03:11:49Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885879474629320797,
+          "before": [
+            32626,
+            18718223745659641462231,
+            16
+          ],
+          "after": [
+            32626,
+            18718223745659641462231,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.287,
+          "began_s": 1798514817.9718199,
+          "retried_after": [],
+          "snapshots": 231,
+          "load_table_reply_bytes": 919856,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T03:27:00Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885880427491339654,
+          "before": [
+            34876,
+            19993970326933101039741,
+            16
+          ],
+          "after": [
+            34876,
+            19993970326933101039741,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.329,
+          "began_s": 1798515726.6681008,
+          "retried_after": [],
+          "snapshots": 247,
+          "load_table_reply_bytes": 984416,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T03:42:08Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885881381539282407,
+          "before": [
+            37126,
+            21264833975534020638021,
+            16
+          ],
+          "after": [
+            37126,
+            21264833975534020638021,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.403,
+          "began_s": 1798516636.466173,
+          "retried_after": [],
+          "snapshots": 263,
+          "load_table_reply_bytes": 1043555,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T03:57:18Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885882272966139601,
+          "before": [
+            39376,
+            22560784213572275938495,
+            15
+          ],
+          "after": [
+            39376,
+            22560784213572275938495,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.449,
+          "began_s": 1798517486.5658393,
+          "retried_after": [],
+          "snapshots": 278,
+          "load_table_reply_bytes": 1101399,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T04:11:28Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885883228144438526,
+          "before": [
+            41626,
+            23859521985675237694877,
+            16
+          ],
+          "after": [
+            41626,
+            23859521985675237694877,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.484,
+          "began_s": 1798518397.5191464,
+          "retried_after": [],
+          "snapshots": 294,
+          "load_table_reply_bytes": 1165960,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T04:26:40Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885884180983366929,
+          "before": [
+            43876,
+            25142688793694431529240,
+            16
+          ],
+          "after": [
+            43876,
+            25142688793694431529240,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.522,
+          "began_s": 1798519306.1721618,
+          "retried_after": [],
+          "snapshots": 310,
+          "load_table_reply_bytes": 1230520,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T04:41:48Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885885133337807440,
+          "before": [
+            46126,
+            26425840189265036014238,
+            16
+          ],
+          "after": [
+            46126,
+            26425840189265036014238,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.952,
+          "began_s": 1798520214.1453168,
+          "retried_after": [],
+          "snapshots": 326,
+          "load_table_reply_bytes": 1295080,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T04:56:57Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885886086797418999,
+          "before": [
+            48376,
+            27739693820568083264668,
+            16
+          ],
+          "after": [
+            48376,
+            27739693820568083264668,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.617,
+          "began_s": 1798521123.622335,
+          "retried_after": [],
+          "snapshots": 342,
+          "load_table_reply_bytes": 1359640,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T05:12:06Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885887038533286529,
+          "before": [
+            50626,
+            29043988007501408555977,
+            16
+          ],
+          "after": [
+            50626,
+            29043988007501408555977,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.593,
+          "began_s": 1798522031.2784064,
+          "retried_after": [],
+          "snapshots": 358,
+          "load_table_reply_bytes": 1419538,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T05:27:13Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885887992683022432,
+          "before": [
+            52876,
+            30319983688561233217009,
+            16
+          ],
+          "after": [
+            52876,
+            30319983688561233217009,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.646,
+          "began_s": 1798522941.2146764,
+          "retried_after": [],
+          "snapshots": 374,
+          "load_table_reply_bytes": 1480395,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T05:42:23Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885888882687890936,
+          "before": [
+            55126,
+            31622965878632474687503,
+            15
+          ],
+          "after": [
+            55126,
+            31622965878632474687503,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.609,
+          "began_s": 1798523789.9878387,
+          "retried_after": [],
+          "snapshots": 389,
+          "load_table_reply_bytes": 1540150,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T05:56:32Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885889836769417036,
+          "before": [
+            57376,
+            32914489278680324707235,
+            16
+          ],
+          "after": [
+            57376,
+            32914489278680324707235,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.685,
+          "began_s": 1798524699.8214798,
+          "retried_after": [],
+          "snapshots": 405,
+          "load_table_reply_bytes": 1606961,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T06:11:42Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885890790797566511,
+          "before": [
+            59626,
+            34224645810522419200326,
+            16
+          ],
+          "after": [
+            59626,
+            34224645810522419200326,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.762,
+          "began_s": 1798525609.6129487,
+          "retried_after": [],
+          "snapshots": 421,
+          "load_table_reply_bytes": 1673771,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T06:26:52Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885891744865394190,
+          "before": [
+            61876,
+            35497926570106935116954,
+            16
+          ],
+          "after": [
+            61876,
+            35497926570106935116954,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.734,
+          "began_s": 1798526519.518833,
+          "retried_after": [],
+          "snapshots": 437,
+          "load_table_reply_bytes": 1740581,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T06:42:02Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885892700034119439,
+          "before": [
+            64126,
+            36791550419750460340043,
+            16
+          ],
+          "after": [
+            64126,
+            36791550419750460340043,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.848,
+          "began_s": 1798527430.3403108,
+          "retried_after": [],
+          "snapshots": 453,
+          "load_table_reply_bytes": 1807391,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T06:57:13Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885893652873013507,
+          "before": [
+            66376,
+            38101116589624194158631,
+            16
+          ],
+          "after": [
+            66376,
+            38101116589624194158631,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.793,
+          "began_s": 1798528339.085231,
+          "retried_after": [],
+          "snapshots": 469,
+          "load_table_reply_bytes": 1868270,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T07:12:22Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885894542992350056,
+          "before": [
+            68626,
+            39415653874827115681375,
+            15
+          ],
+          "after": [
+            68626,
+            39415653874827115681375,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.878,
+          "began_s": 1798529187.9232388,
+          "retried_after": [],
+          "snapshots": 484,
+          "load_table_reply_bytes": 1928047,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T07:26:31Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885895496993193460,
+          "before": [
+            70876,
+            40703244480119854669667,
+            16
+          ],
+          "after": [
+            70876,
+            40703244480119854669667,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.842,
+          "began_s": 1798530097.7411184,
+          "retried_after": [],
+          "snapshots": 500,
+          "load_table_reply_bytes": 1994858,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T07:41:40Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885896451071410495,
+          "before": [
+            73126,
+            42021545375257257043836,
+            16
+          ],
+          "after": [
+            73126,
+            42021545375257257043836,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.931,
+          "began_s": 1798531007.5843832,
+          "retried_after": [],
+          "snapshots": 516,
+          "load_table_reply_bytes": 2061668,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T07:56:50Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885897403870602115,
+          "before": [
+            75376,
+            43302773555129923794682,
+            16
+          ],
+          "after": [
+            75376,
+            43302773555129923794682,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.9,
+          "began_s": 1798531916.2133012,
+          "retried_after": [],
+          "snapshots": 532,
+          "load_table_reply_bytes": 2128478,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T08:11:59Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885898360170872653,
+          "before": [
+            77626,
+            44585624418582074243776,
+            16
+          ],
+          "after": [
+            77626,
+            44585624418582074243776,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.951,
+          "began_s": 1798532828.228496,
+          "retried_after": [],
+          "snapshots": 548,
+          "load_table_reply_bytes": 2195288,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T08:27:11Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885899314180001674,
+          "before": [
+            79876,
+            45898444763366098099716,
+            16
+          ],
+          "after": [
+            79876,
+            45898444763366098099716,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.96,
+          "began_s": 1798533738.0329525,
+          "retried_after": [],
+          "snapshots": 564,
+          "load_table_reply_bytes": 2256271,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T08:42:21Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885900206580044047,
+          "before": [
+            82126,
+            47140826600959888024874,
+            15
+          ],
+          "after": [
+            82126,
+            47140826600959888024874,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.022,
+          "began_s": 1798534589.071314,
+          "retried_after": [],
+          "snapshots": 579,
+          "load_table_reply_bytes": 2316026,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T08:56:32Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885901160629013828,
+          "before": [
+            84376,
+            48436183436270038101442,
+            16
+          ],
+          "after": [
+            84376,
+            48436183436270038101442,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.067,
+          "began_s": 1798535498.9015422,
+          "retried_after": [],
+          "snapshots": 595,
+          "load_table_reply_bytes": 2382837,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T09:11:42Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885902114674917237,
+          "before": [
+            86626,
+            49707487748214164665001,
+            16
+          ],
+          "after": [
+            86626,
+            49707487748214164665001,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.09,
+          "began_s": 1798536408.67676,
+          "retried_after": [],
+          "snapshots": 611,
+          "load_table_reply_bytes": 2449647,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T09:26:52Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885903068655771716,
+          "before": [
+            88876,
+            51017635361541743534710,
+            16
+          ],
+          "after": [
+            88876,
+            51017635361541743534710,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.15,
+          "began_s": 1798537318.4763436,
+          "retried_after": [],
+          "snapshots": 627,
+          "load_table_reply_bytes": 2516457,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T09:42:02Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885904022694161193,
+          "before": [
+            91126,
+            52319404830325744386593,
+            16
+          ],
+          "after": [
+            91126,
+            52319404830325744386593,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.199,
+          "began_s": 1798538228.239361,
+          "retried_after": [],
+          "snapshots": 643,
+          "load_table_reply_bytes": 2583267,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T09:57:11Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885904976630885088,
+          "before": [
+            93376,
+            53607417669719639151253,
+            16
+          ],
+          "after": [
+            93376,
+            53607417669719639151253,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.189,
+          "began_s": 1798539138.0019464,
+          "retried_after": [],
+          "snapshots": 659,
+          "load_table_reply_bytes": 2644230,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T10:12:21Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885905867977023317,
+          "before": [
+            95626,
+            54911506671629796466409,
+            15
+          ],
+          "after": [
+            95626,
+            54911506671629796466409,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.166,
+          "began_s": 1798539988.073266,
+          "retried_after": [],
+          "snapshots": 674,
+          "load_table_reply_bytes": 2703985,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T10:26:31Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885906822006098334,
+          "before": [
+            97876,
+            56231201472640606994588,
+            16
+          ],
+          "after": [
+            97876,
+            56231201472640606994588,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.237,
+          "began_s": 1798540897.8493636,
+          "retried_after": [],
+          "snapshots": 690,
+          "load_table_reply_bytes": 2770796,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T10:41:41Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885907777150987126,
+          "before": [
+            100126,
+            57531495336299273155474,
+            16
+          ],
+          "after": [
+            100126,
+            57531495336299273155474,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.284,
+          "began_s": 1798541808.7667289,
+          "retried_after": [],
+          "snapshots": 706,
+          "load_table_reply_bytes": 2837611,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T10:56:52Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885908732348167196,
+          "before": [
+            102376,
+            58809046687184951423502,
+            16
+          ],
+          "after": [
+            102376,
+            58809046687184951423502,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.4,
+          "began_s": 1798542719.626025,
+          "retried_after": [],
+          "snapshots": 722,
+          "load_table_reply_bytes": 2904439,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T11:12:03Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885909687508432087,
+          "before": [
+            104626,
+            60101221530835246273365,
+            16
+          ],
+          "after": [
+            104626,
+            60101221530835246273365,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.336,
+          "began_s": 1798543630.5878582,
+          "retried_after": [],
+          "snapshots": 738,
+          "load_table_reply_bytes": 2965867,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T11:27:14Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885910641626638612,
+          "before": [
+            106876,
+            61416534974073228161224,
+            16
+          ],
+          "after": [
+            106876,
+            61416534974073228161224,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.449,
+          "began_s": 1798544540.3653507,
+          "retried_after": [],
+          "snapshots": 754,
+          "load_table_reply_bytes": 3026707,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T11:42:24Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885911531774413326,
+          "before": [
+            109126,
+            62710507944247891035440,
+            15
+          ],
+          "after": [
+            109126,
+            62710507944247891035440,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.433,
+          "began_s": 1798545389.309386,
+          "retried_after": [],
+          "snapshots": 769,
+          "load_table_reply_bytes": 3086479,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T11:56:33Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885912486938126062,
+          "before": [
+            111376,
+            63973963586936616327879,
+            16
+          ],
+          "after": [
+            111376,
+            63973963586936616327879,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.581,
+          "began_s": 1798546300.2175097,
+          "retried_after": [],
+          "snapshots": 785,
+          "load_table_reply_bytes": 3153308,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T12:11:44Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885913442135200979,
+          "before": [
+            113626,
+            65249425837099499767634,
+            16
+          ],
+          "after": [
+            113626,
+            65249425837099499767634,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.436,
+          "began_s": 1798547211.1788335,
+          "retried_after": [],
+          "snapshots": 801,
+          "load_table_reply_bytes": 3220136,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T12:26:55Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885914398348281404,
+          "before": [
+            115876,
+            66520353596850953085028,
+            16
+          ],
+          "after": [
+            115876,
+            66520353596850953085028,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.507,
+          "began_s": 1798548123.0498984,
+          "retried_after": [],
+          "snapshots": 817,
+          "load_table_reply_bytes": 3286964,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T12:42:07Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885915352591343912,
+          "before": [
+            118126,
+            67815465039312964949431,
+            16
+          ],
+          "after": [
+            118126,
+            67815465039312964949431,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.579,
+          "began_s": 1798549033.0253043,
+          "retried_after": [],
+          "snapshots": 833,
+          "load_table_reply_bytes": 3348198,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T12:57:17Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885916307348081768,
+          "before": [
+            120376,
+            69133456314266296395126,
+            16
+          ],
+          "after": [
+            120376,
+            69133456314266296395126,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.678,
+          "began_s": 1798549943.5241547,
+          "retried_after": [],
+          "snapshots": 849,
+          "load_table_reply_bytes": 3408914,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T13:12:27Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885917198780389714,
+          "before": [
+            122626,
+            70434711568802016520904,
+            15
+          ],
+          "after": [
+            122626,
+            70434711568802016520904,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.635,
+          "began_s": 1798550793.6374674,
+          "retried_after": [],
+          "snapshots": 864,
+          "load_table_reply_bytes": 3468708,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T13:26:37Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885918156240413023,
+          "before": [
+            124876,
+            71706812801985453279353,
+            16
+          ],
+          "after": [
+            124876,
+            71706812801985453279353,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.587,
+          "began_s": 1798551706.8345182,
+          "retried_after": [],
+          "snapshots": 880,
+          "load_table_reply_bytes": 3535536,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T13:41:51Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885919110305063469,
+          "before": [
+            127126,
+            73018506895935827356605,
+            16
+          ],
+          "after": [
+            127126,
+            73018506895935827356605,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.728,
+          "began_s": 1798552616.628271,
+          "retried_after": [],
+          "snapshots": 896,
+          "load_table_reply_bytes": 3602364,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T13:57:01Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885920067720973845,
+          "before": [
+            129376,
+            74310630918370396918017,
+            16
+          ],
+          "after": [
+            129376,
+            74310630918370396918017,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.707,
+          "began_s": 1798553529.6534789,
+          "retried_after": [],
+          "snapshots": 912,
+          "load_table_reply_bytes": 3669192,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T14:12:14Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885921022634991200,
+          "before": [
+            131626,
+            75619597112867025742879,
+            16
+          ],
+          "after": [
+            131626,
+            75619597112867025742879,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.688,
+          "began_s": 1798554440.3428936,
+          "retried_after": [],
+          "snapshots": 928,
+          "load_table_reply_bytes": 3730053,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T14:27:24Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885921915289918723,
+          "before": [
+            133876,
+            76939838477079325848484,
+            15
+          ],
+          "after": [
+            133876,
+            76939838477079325848484,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.691,
+          "began_s": 1798555291.668658,
+          "retried_after": [],
+          "snapshots": 943,
+          "load_table_reply_bytes": 3789845,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T14:41:36Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885922871738906030,
+          "before": [
+            136126,
+            78245403117957272000736,
+            16
+          ],
+          "after": [
+            136126,
+            78245403117957272000736,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.95,
+          "began_s": 1798556203.625246,
+          "retried_after": [],
+          "snapshots": 959,
+          "load_table_reply_bytes": 3856674,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T14:56:48Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885923826799755441,
+          "before": [
+            138376,
+            79535323206845928556704,
+            16
+          ],
+          "after": [
+            138376,
+            79535323206845928556704,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.847,
+          "began_s": 1798557114.5116842,
+          "retried_after": [],
+          "snapshots": 975,
+          "load_table_reply_bytes": 3923502,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T15:11:59Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885924782904051397,
+          "before": [
+            140626,
+            80797246588566115117051,
+            16
+          ],
+          "after": [
+            140626,
+            80797246588566115117051,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.801,
+          "began_s": 1798558026.3503823,
+          "retried_after": [],
+          "snapshots": 991,
+          "load_table_reply_bytes": 3990330,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T15:27:10Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885925738315222711,
+          "before": [
+            142876,
+            82076100529587740179770,
+            16
+          ],
+          "after": [
+            142876,
+            82076100529587740179770,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.081,
+          "began_s": 1798558937.223938,
+          "retried_after": [],
+          "snapshots": 1007,
+          "load_table_reply_bytes": 4051368,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T15:42:22Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885926632845874707,
+          "before": [
+            145126,
+            83373779867931288725463,
+            15
+          ],
+          "after": [
+            145126,
+            83373779867931288725463,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.923,
+          "began_s": 1798559790.5609143,
+          "retried_after": [],
+          "snapshots": 1022,
+          "load_table_reply_bytes": 4111155,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T15:56:35Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885927588111219816,
+          "before": [
+            147376,
+            84694370819488869393441,
+            16
+          ],
+          "after": [
+            147376,
+            84694370819488869393441,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.916,
+          "began_s": 1798560701.547071,
+          "retried_after": [],
+          "snapshots": 1038,
+          "load_table_reply_bytes": 4178000,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T16:11:46Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885928544353907592,
+          "before": [
+            149626,
+            85992781550177332092697,
+            16
+          ],
+          "after": [
+            149626,
+            85992781550177332092697,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.93,
+          "began_s": 1798561613.4907932,
+          "retried_after": [],
+          "snapshots": 1054,
+          "load_table_reply_bytes": 4244844,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T16:26:58Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885929500665536857,
+          "before": [
+            151876,
+            87263102537539675311998,
+            16
+          ],
+          "after": [
+            151876,
+            87263102537539675311998,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.01,
+          "began_s": 1798562525.433838,
+          "retried_after": [],
+          "snapshots": 1070,
+          "load_table_reply_bytes": 4311688,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T16:42:10Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885930455939415151,
+          "before": [
+            154126,
+            88541248248161958122521,
+            16
+          ],
+          "after": [
+            154126,
+            88541248248161958122521,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.279,
+          "began_s": 1798563436.3045235,
+          "retried_after": [],
+          "snapshots": 1086,
+          "load_table_reply_bytes": 4372779,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T16:57:21Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885931349467595964,
+          "before": [
+            156376,
+            89828874568973779315429,
+            15
+          ],
+          "after": [
+            156376,
+            89828874568973779315429,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.212,
+          "began_s": 1798564288.487786,
+          "retried_after": [],
+          "snapshots": 1101,
+          "load_table_reply_bytes": 4432566,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T17:11:33Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885932305650503793,
+          "before": [
+            158626,
+            91101938006977489191386,
+            16
+          ],
+          "after": [
+            158626,
+            91101938006977489191386,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.059,
+          "began_s": 1798565200.4481864,
+          "retried_after": [],
+          "snapshots": 1117,
+          "load_table_reply_bytes": 4499411,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T17:26:45Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885933264203071656,
+          "before": [
+            160876,
+            92367924102145193022126,
+            16
+          ],
+          "after": [
+            160876,
+            92367924102145193022126,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.133,
+          "began_s": 1798566114.5577219,
+          "retried_after": [],
+          "snapshots": 1133,
+          "load_table_reply_bytes": 4566255,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T17:41:59Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885934220644720034,
+          "before": [
+            163126,
+            93658435658477993192230,
+            16
+          ],
+          "after": [
+            163126,
+            93658435658477993192230,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.282,
+          "began_s": 1798567026.5828326,
+          "retried_after": [],
+          "snapshots": 1149,
+          "load_table_reply_bytes": 4633099,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T17:57:11Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885935176897917009,
+          "before": [
+            165376,
+            94939961052238088161119,
+            16
+          ],
+          "after": [
+            165376,
+            94939961052238088161119,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.504,
+          "began_s": 1798567938.538086,
+          "retried_after": [],
+          "snapshots": 1165,
+          "load_table_reply_bytes": 4694100,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T18:12:24Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885936070374828076,
+          "before": [
+            167626,
+            96211303941516750411327,
+            15
+          ],
+          "after": [
+            167626,
+            96211303941516750411327,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.145,
+          "began_s": 1798568790.7204022,
+          "retried_after": [],
+          "snapshots": 1180,
+          "load_table_reply_bytes": 4753887,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T18:26:35Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885937026852252161,
+          "before": [
+            169876,
+            97501365622966843664181,
+            16
+          ],
+          "after": [
+            169876,
+            97501365622966843664181,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.331,
+          "began_s": 1798569702.8123832,
+          "retried_after": [],
+          "snapshots": 1196,
+          "load_table_reply_bytes": 4820732,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T18:41:48Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885937984237903572,
+          "before": [
+            172126,
+            98796183383333519935430,
+            16
+          ],
+          "after": [
+            172126,
+            98796183383333519935430,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.427,
+          "began_s": 1798570615.7607298,
+          "retried_after": [],
+          "snapshots": 1212,
+          "load_table_reply_bytes": 4887576,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T18:57:01Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885938941598154972,
+          "before": [
+            174376,
+            100059954344783259297892,
+            16
+          ],
+          "after": [
+            174376,
+            100059954344783259297892,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.335,
+          "began_s": 1798571528.8172054,
+          "retried_after": [],
+          "snapshots": 1228,
+          "load_table_reply_bytes": 4954420,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T19:12:14Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885939897861714586,
+          "before": [
+            176626,
+            101357996753181107441862,
+            16
+          ],
+          "after": [
+            176626,
+            101357996753181107441862,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.458,
+          "began_s": 1798572440.7328162,
+          "retried_after": [],
+          "snapshots": 1244,
+          "load_table_reply_bytes": 5015287,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T19:27:26Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885940792636894354,
+          "before": [
+            178876,
+            102661130755509299455954,
+            15
+          ],
+          "after": [
+            178876,
+            102661130755509299455954,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.525,
+          "began_s": 1798573294.0590355,
+          "retried_after": [],
+          "snapshots": 1259,
+          "load_table_reply_bytes": 5075074,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T19:41:39Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885941752393139055,
+          "before": [
+            181126,
+            103955735846737145954192,
+            16
+          ],
+          "after": [
+            181126,
+            103955735846737145954192,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.58,
+          "began_s": 1798574209.309124,
+          "retried_after": [],
+          "snapshots": 1275,
+          "load_table_reply_bytes": 5141918,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T19:56:55Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885942711002335582,
+          "before": [
+            183376,
+            105249412007708937625328,
+            16
+          ],
+          "after": [
+            183376,
+            105249412007708937625328,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.474,
+          "began_s": 1798575123.5441976,
+          "retried_after": [],
+          "snapshots": 1291,
+          "load_table_reply_bytes": 5208762,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T20:12:09Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885943668734974162,
+          "before": [
+            185626,
+            106527898831028275677476,
+            16
+          ],
+          "after": [
+            185626,
+            106527898831028275677476,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.686,
+          "began_s": 1798576036.8047879,
+          "retried_after": [],
+          "snapshots": 1307,
+          "load_table_reply_bytes": 5269892,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T20:27:22Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885944563197724689,
+          "before": [
+            187876,
+            107830684240600384549215,
+            15
+          ],
+          "after": [
+            187876,
+            107830684240600384549215,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.805,
+          "began_s": 1798576889.766229,
+          "retried_after": [],
+          "snapshots": 1322,
+          "load_table_reply_bytes": 5329679,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T20:41:35Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885945525589073523,
+          "before": [
+            190126,
+            109110069266002694417575,
+            16
+          ],
+          "after": [
+            190126,
+            109110069266002694417575,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 8.615,
+          "began_s": 1798577805.1742945,
+          "retried_after": [],
+          "snapshots": 1338,
+          "load_table_reply_bytes": 5396524,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T20:56:56Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885946491472307133,
+          "before": [
+            192376,
+            110416477403853762565738,
+            15
+          ],
+          "after": [
+            192376,
+            110416477403853762565738,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 7.564,
+          "began_s": 1798578725.6064558,
+          "retried_after": [],
+          "snapshots": 1353,
+          "load_table_reply_bytes": 5462574,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T21:12:26Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885947400092833029,
+          "before": [
+            194626,
+            111694759301290263888606,
+            15
+          ],
+          "after": [
+            194626,
+            111694759301290263888606,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.749,
+          "began_s": 1798579595.2996752,
+          "retried_after": [],
+          "snapshots": 1368,
+          "load_table_reply_bytes": 5522422,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T21:26:41Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885948359817722169,
+          "before": [
+            196876,
+            112987996521044540430042,
+            16
+          ],
+          "after": [
+            196876,
+            112987996521044540430042,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.618,
+          "began_s": 1798580510.636777,
+          "retried_after": [],
+          "snapshots": 1384,
+          "load_table_reply_bytes": 5589266,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T21:41:56Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885949319094764999,
+          "before": [
+            199126,
+            114289364096127733896939,
+            16
+          ],
+          "after": [
+            199126,
+            114289364096127733896939,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.528,
+          "began_s": 1798581424.9932578,
+          "retried_after": [],
+          "snapshots": 1400,
+          "load_table_reply_bytes": 5656110,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T21:57:12Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885950278228310449,
+          "before": [
+            201376,
+            115586135363697315879767,
+            16
+          ],
+          "after": [
+            201376,
+            115586135363697315879767,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.851,
+          "began_s": 1798582340.008546,
+          "retried_after": [],
+          "snapshots": 1416,
+          "load_table_reply_bytes": 5717113,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T22:12:26Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885951177588905541,
+          "before": [
+            203626,
+            116878464338725062816260,
+            15
+          ],
+          "after": [
+            203626,
+            116878464338725062816260,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 4.818,
+          "began_s": 1798583196.7620323,
+          "retried_after": [],
+          "snapshots": 1431,
+          "load_table_reply_bytes": 5776900,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T22:26:45Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885952137516230649,
+          "before": [
+            205876,
+            118204460902863841757793,
+            16
+          ],
+          "after": [
+            205876,
+            118204460902863841757793,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.111,
+          "began_s": 1798584113.0256336,
+          "retried_after": [],
+          "snapshots": 1447,
+          "load_table_reply_bytes": 5843744,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T22:41:59Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885953098437502002,
+          "before": [
+            208126,
+            119496836624968627153218,
+            16
+          ],
+          "after": [
+            208126,
+            119496836624968627153218,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.112,
+          "began_s": 1798585029.3640397,
+          "retried_after": [],
+          "snapshots": 1463,
+          "load_table_reply_bytes": 5910588,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T22:57:18Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885954001100871125,
+          "before": [
+            210376,
+            120812421440906473638776,
+            15
+          ],
+          "after": [
+            210376,
+            120812421440906473638776,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 4.264,
+          "began_s": 1798585890.438231,
+          "retried_after": [],
+          "snapshots": 1478,
+          "load_table_reply_bytes": 5970427,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T23:11:38Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885954961532640109,
+          "before": [
+            212626,
+            122116640361213388210966,
+            16
+          ],
+          "after": [
+            212626,
+            122116640361213388210966,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.036,
+          "began_s": 1798586806.2771347,
+          "retried_after": [],
+          "snapshots": 1494,
+          "load_table_reply_bytes": 6037271,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T23:26:52Z"
+        },
+        {
+          "table": "t0",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885955920654742754,
+          "before": [
+            214876,
+            123400379713074769681265,
+            16
+          ],
+          "after": [
+            214876,
+            123400379713074769681265,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.529,
+          "began_s": 1798587720.4379141,
+          "retried_after": [],
+          "snapshots": 1510,
+          "load_table_reply_bytes": 6104115,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T23:42:07Z"
+        }
+      ]
+    },
+    "t1": {
+      "age_at_publish_start": {
+        "count": 216000,
+        "p50_s": 31.21,
+        "p95_s": 57.6,
+        "p99_s": 59.63,
+        "max_s": 148.55
+      },
+      "age_at_publish_start_within_bound": false,
+      "ledger_lag": {
+        "count": 216000,
+        "p50_s": 32.72,
+        "p95_s": 59.04,
+        "p99_s": 61.46,
+        "max_s": 172.73
+      },
+      "publish_duration": {
+        "count": 1421,
+        "p50_s": 1.52,
+        "p95_s": 2.67,
+        "p99_s": 3.35,
+        "max_s": 24.18
+      },
+      "publish_duration_over_time": {
+        "count": 1421,
+        "first_quarter_median_s": 0.627,
+        "last_quarter_median_s": 2.438,
+        "last_over_first": 3.89
+      },
+      "publishes": 1421,
+      "segments_per_publish": {
+        "publishes": 1421,
+        "min": 3,
+        "median": 151,
+        "max": 315
+      },
+      "commits_per_minute": 150.0,
+      "rewrite_duration_over_time": {
+        "count": 95,
+        "first_quarter_median_s": 1.299,
+        "last_quarter_median_s": 3.641,
+        "last_over_first": 2.8
+      },
+      "age_at_publish_start_while_another_table_is_rewritten": {
+        "windows": 96,
+        "in_windows": {
+          "count": 4511,
+          "max_s": 60.33
+        },
+        "outside": {
+          "count": 211489,
+          "max_s": 148.55
+        },
+        "rise_s": -88.21
+      },
+      "at_the_end": {
+        "snapshots": 1516,
+        "manifests_of_the_current_snapshot": 16
+      },
+      "pending_segments_max": 399,
+      "pending_bytes_max": 12369,
+      "pending_segments_drift": {
+        "first_quarter_max": 312,
+        "last_quarter_max": 399
+      },
+      "rows_inserted": 216000,
+      "rewrites": [
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885866700587943989,
+          "before": [
+            2251,
+            1309381597518262614897,
+            15
+          ],
+          "after": [
+            2251,
+            1309381597518262614897,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 0.794,
+          "began_s": 1798502636.037976,
+          "retried_after": [],
+          "snapshots": 16,
+          "load_table_reply_bytes": 65950,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T00:03:57Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885867653612451019,
+          "before": [
+            4501,
+            2599580133818799486743,
+            16
+          ],
+          "after": [
+            4501,
+            2599580133818799486743,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 0.926,
+          "began_s": 1798503544.800826,
+          "retried_after": [],
+          "snapshots": 32,
+          "load_table_reply_bytes": 130945,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T00:19:06Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885868606415832339,
+          "before": [
+            6751,
+            3900198413368789114564,
+            16
+          ],
+          "after": [
+            6751,
+            3900198413368789114564,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 0.887,
+          "began_s": 1798504453.505371,
+          "retried_after": [],
+          "snapshots": 48,
+          "load_table_reply_bytes": 197691,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T00:34:14Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885869559341707437,
+          "before": [
+            9001,
+            5173319578768152534962,
+            16
+          ],
+          "after": [
+            9001,
+            5173319578768152534962,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 0.948,
+          "began_s": 1798505362.2298384,
+          "retried_after": [],
+          "snapshots": 64,
+          "load_table_reply_bytes": 264935,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T00:49:23Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885870513535428101,
+          "before": [
+            11251,
+            6484465318578288043689,
+            16
+          ],
+          "after": [
+            11251,
+            6484465318578288043689,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.077,
+          "began_s": 1798506272.1349146,
+          "retried_after": [],
+          "snapshots": 80,
+          "load_table_reply_bytes": 332191,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T01:04:33Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885871466267465101,
+          "before": [
+            13501,
+            7786778502958283447228,
+            16
+          ],
+          "after": [
+            13501,
+            7786778502958283447228,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.033,
+          "began_s": 1798507180.7723706,
+          "retried_after": [],
+          "snapshots": 96,
+          "load_table_reply_bytes": 394280,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T01:19:42Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885872419073899887,
+          "before": [
+            15751,
+            9087227688388080037917,
+            16
+          ],
+          "after": [
+            15751,
+            9087227688388080037917,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.103,
+          "began_s": 1798508089.3749964,
+          "retried_after": [],
+          "snapshots": 112,
+          "load_table_reply_bytes": 453920,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T01:34:51Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885873310496601554,
+          "before": [
+            18001,
+            10391190718145061609536,
+            15
+          ],
+          "after": [
+            18001,
+            10391190718145061609536,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.158,
+          "began_s": 1798508939.5203211,
+          "retried_after": [],
+          "snapshots": 127,
+          "load_table_reply_bytes": 511467,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T01:49:01Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885874261058072196,
+          "before": [
+            20251,
+            11695672372722077073489,
+            16
+          ],
+          "after": [
+            20251,
+            11695672372722077073489,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.09,
+          "began_s": 1798509846.0493731,
+          "retried_after": [],
+          "snapshots": 143,
+          "load_table_reply_bytes": 576028,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T02:04:07Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885875214067736576,
+          "before": [
+            22501,
+            13003236442580083044192,
+            16
+          ],
+          "after": [
+            22501,
+            13003236442580083044192,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.299,
+          "began_s": 1798510754.7842138,
+          "retried_after": [],
+          "snapshots": 159,
+          "load_table_reply_bytes": 640588,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T02:19:16Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885876168033028901,
+          "before": [
+            24751,
+            14308181285344438253437,
+            16
+          ],
+          "after": [
+            24751,
+            14308181285344438253437,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.205,
+          "began_s": 1798511664.632567,
+          "retried_after": [],
+          "snapshots": 175,
+          "load_table_reply_bytes": 705148,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T02:34:26Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885877121077281430,
+          "before": [
+            27001,
+            15612232622137849729092,
+            16
+          ],
+          "after": [
+            27001,
+            15612232622137849729092,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.351,
+          "began_s": 1798512573.3909605,
+          "retried_after": [],
+          "snapshots": 191,
+          "load_table_reply_bytes": 769708,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T02:49:35Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885878075058210587,
+          "before": [
+            29251,
+            16924272023402302460896,
+            16
+          ],
+          "after": [
+            29251,
+            16924272023402302460896,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.289,
+          "began_s": 1798513483.2268693,
+          "retried_after": [],
+          "snapshots": 207,
+          "load_table_reply_bytes": 829017,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T03:04:45Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885878965168161823,
+          "before": [
+            31501,
+            18232609392399146789824,
+            15
+          ],
+          "after": [
+            31501,
+            18232609392399146789824,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.318,
+          "began_s": 1798514332.0802498,
+          "retried_after": [],
+          "snapshots": 222,
+          "load_table_reply_bytes": 887054,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T03:18:54Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885879919247469710,
+          "before": [
+            33751,
+            19565175703701915662731,
+            16
+          ],
+          "after": [
+            33751,
+            19565175703701915662731,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.376,
+          "began_s": 1798515241.9237216,
+          "retried_after": [],
+          "snapshots": 238,
+          "load_table_reply_bytes": 951615,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T03:34:04Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885880873148726525,
+          "before": [
+            36001,
+            20870472949990682634634,
+            16
+          ],
+          "after": [
+            36001,
+            20870472949990682634634,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.342,
+          "began_s": 1798516151.6682422,
+          "retried_after": [],
+          "snapshots": 254,
+          "load_table_reply_bytes": 1016176,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T03:49:13Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885881827195368675,
+          "before": [
+            38251,
+            22197138259239816241377,
+            16
+          ],
+          "after": [
+            38251,
+            22197138259239816241377,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.368,
+          "began_s": 1798517061.5167236,
+          "retried_after": [],
+          "snapshots": 270,
+          "load_table_reply_bytes": 1080736,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T04:04:23Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885882781307309543,
+          "before": [
+            40501,
+            23468315469002172995123,
+            16
+          ],
+          "after": [
+            40501,
+            23468315469002172995123,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.436,
+          "began_s": 1798517971.38081,
+          "retried_after": [],
+          "snapshots": 286,
+          "load_table_reply_bytes": 1145296,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T04:19:33Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885883735492644382,
+          "before": [
+            42751,
+            24778599037114868134949,
+            16
+          ],
+          "after": [
+            42751,
+            24778599037114868134949,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.651,
+          "began_s": 1798518881.2374582,
+          "retried_after": [],
+          "snapshots": 302,
+          "load_table_reply_bytes": 1204670,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T04:34:43Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885884688373476837,
+          "before": [
+            45001,
+            26060753345181470119398,
+            16
+          ],
+          "after": [
+            45001,
+            26060753345181470119398,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.537,
+          "began_s": 1798519790.003114,
+          "retried_after": [],
+          "snapshots": 318,
+          "load_table_reply_bytes": 1263562,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T04:49:52Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885885578570401181,
+          "before": [
+            47251,
+            27355103128264013614752,
+            15
+          ],
+          "after": [
+            47251,
+            27355103128264013614752,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.728,
+          "began_s": 1798520638.7964509,
+          "retried_after": [],
+          "snapshots": 333,
+          "load_table_reply_bytes": 1321406,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T05:04:01Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885886531289836820,
+          "before": [
+            49501,
+            28665865064569164762596,
+            16
+          ],
+          "after": [
+            49501,
+            28665865064569164762596,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.587,
+          "began_s": 1798521547.5180418,
+          "retried_after": [],
+          "snapshots": 349,
+          "load_table_reply_bytes": 1385967,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T05:19:10Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885887484119296217,
+          "before": [
+            51751,
+            29982888686529377039665,
+            16
+          ],
+          "after": [
+            51751,
+            29982888686529377039665,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.551,
+          "began_s": 1798522456.2540607,
+          "retried_after": [],
+          "snapshots": 365,
+          "load_table_reply_bytes": 1452278,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T05:34:18Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885888438151548429,
+          "before": [
+            54001,
+            31270073663221444872905,
+            16
+          ],
+          "after": [
+            54001,
+            31270073663221444872905,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.612,
+          "began_s": 1798523366.0547786,
+          "retried_after": [],
+          "snapshots": 381,
+          "load_table_reply_bytes": 1519088,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T05:49:28Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885889392157507909,
+          "before": [
+            56251,
+            32603944683286987681927,
+            16
+          ],
+          "after": [
+            56251,
+            32603944683286987681927,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.657,
+          "began_s": 1798524275.8173466,
+          "retried_after": [],
+          "snapshots": 397,
+          "load_table_reply_bytes": 1585898,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T06:04:38Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885890345149600500,
+          "before": [
+            58501,
+            33902751526894735686718,
+            16
+          ],
+          "after": [
+            58501,
+            33902751526894735686718,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.656,
+          "began_s": 1798525184.67259,
+          "retried_after": [],
+          "snapshots": 413,
+          "load_table_reply_bytes": 1647010,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T06:19:47Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885891235255241972,
+          "before": [
+            60751,
+            35183011435808135516625,
+            15
+          ],
+          "after": [
+            60751,
+            35183011435808135516625,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.805,
+          "began_s": 1798526033.4450567,
+          "retried_after": [],
+          "snapshots": 428,
+          "load_table_reply_bytes": 1706897,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T06:33:56Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885892190459742636,
+          "before": [
+            63001,
+            36469136836674374814657,
+            16
+          ],
+          "after": [
+            63001,
+            36469136836674374814657,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.89,
+          "began_s": 1798526944.3470392,
+          "retried_after": [],
+          "snapshots": 444,
+          "load_table_reply_bytes": 1773708,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T06:49:07Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885893145608839606,
+          "before": [
+            65251,
+            37731210987861457547337,
+            16
+          ],
+          "after": [
+            65251,
+            37731210987861457547337,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.823,
+          "began_s": 1798527855.2888598,
+          "retried_after": [],
+          "snapshots": 460,
+          "load_table_reply_bytes": 1840518,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T07:04:18Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885894098512559375,
+          "before": [
+            67501,
+            39018365225407930887654,
+            16
+          ],
+          "after": [
+            67501,
+            39018365225407930887654,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.863,
+          "began_s": 1798528764.027932,
+          "retried_after": [],
+          "snapshots": 476,
+          "load_table_reply_bytes": 1907328,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T07:19:27Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885895051621134800,
+          "before": [
+            69751,
+            40312527240382950341790,
+            16
+          ],
+          "after": [
+            69751,
+            40312527240382950341790,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.91,
+          "began_s": 1798529672.9509962,
+          "retried_after": [],
+          "snapshots": 492,
+          "load_table_reply_bytes": 1974138,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T07:34:36Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885896005458095687,
+          "before": [
+            72001,
+            41589644104609622540684,
+            16
+          ],
+          "after": [
+            72001,
+            41589644104609622540684,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.859,
+          "began_s": 1798530582.6212049,
+          "retried_after": [],
+          "snapshots": 508,
+          "load_table_reply_bytes": 2035410,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T07:49:45Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885896959783903774,
+          "before": [
+            74251,
+            42903395003340637220272,
+            16
+          ],
+          "after": [
+            74251,
+            42903395003340637220272,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 1.973,
+          "began_s": 1798531492.6798234,
+          "retried_after": [],
+          "snapshots": 524,
+          "load_table_reply_bytes": 2096197,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T08:04:56Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885897850629067796,
+          "before": [
+            76501,
+            44206927406470969794068,
+            15
+          ],
+          "after": [
+            76501,
+            44206927406470969794068,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 1.935,
+          "began_s": 1798532342.2802434,
+          "retried_after": [],
+          "snapshots": 539,
+          "load_table_reply_bytes": 2155952,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T08:19:05Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885898805794718122,
+          "before": [
+            78751,
+            45507646780657523254391,
+            16
+          ],
+          "after": [
+            78751,
+            45507646780657523254391,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.0,
+          "began_s": 1798533253.1465971,
+          "retried_after": [],
+          "snapshots": 555,
+          "load_table_reply_bytes": 2222763,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T08:34:16Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885899759840553387,
+          "before": [
+            81001,
+            46801014014901177652424,
+            16
+          ],
+          "after": [
+            81001,
+            46801014014901177652424,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.057,
+          "began_s": 1798534162.9590924,
+          "retried_after": [],
+          "snapshots": 571,
+          "load_table_reply_bytes": 2289573,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T08:49:26Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885900715054408667,
+          "before": [
+            83251,
+            48082915991694856640471,
+            16
+          ],
+          "after": [
+            83251,
+            48082915991694856640471,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.155,
+          "began_s": 1798535073.8449051,
+          "retried_after": [],
+          "snapshots": 587,
+          "load_table_reply_bytes": 2356383,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T09:04:37Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885901667949022472,
+          "before": [
+            85501,
+            49350032647991493917161,
+            16
+          ],
+          "after": [
+            85501,
+            49350032647991493917161,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.196,
+          "began_s": 1798535982.6056323,
+          "retried_after": [],
+          "snapshots": 603,
+          "load_table_reply_bytes": 2417595,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T09:19:46Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885902560279751418,
+          "before": [
+            87751,
+            50656072793465462322952,
+            15
+          ],
+          "after": [
+            87751,
+            50656072793465462322952,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.104,
+          "began_s": 1798536833.6311202,
+          "retried_after": [],
+          "snapshots": 618,
+          "load_table_reply_bytes": 2477548,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T09:33:57Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885903514317100032,
+          "before": [
+            90001,
+            51936029417718397287091,
+            16
+          ],
+          "after": [
+            90001,
+            51936029417718397287091,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.181,
+          "began_s": 1798537743.4483397,
+          "retried_after": [],
+          "snapshots": 634,
+          "load_table_reply_bytes": 2544359,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T09:49:07Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885904468355696092,
+          "before": [
+            92251,
+            53241589058779832234873,
+            16
+          ],
+          "after": [
+            92251,
+            53241589058779832234873,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.178,
+          "began_s": 1798538653.2829864,
+          "retried_after": [],
+          "snapshots": 650,
+          "load_table_reply_bytes": 2611170,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T10:04:16Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885905422330188734,
+          "before": [
+            94501,
+            54543212711402194599783,
+            16
+          ],
+          "after": [
+            94501,
+            54543212711402194599783,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.236,
+          "began_s": 1798539563.0110474,
+          "retried_after": [],
+          "snapshots": 666,
+          "load_table_reply_bytes": 2677980,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T10:19:26Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885906377500022719,
+          "before": [
+            96751,
+            55871487995939239606655,
+            16
+          ],
+          "after": [
+            96751,
+            55871487995939239606655,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.25,
+          "began_s": 1798540473.9526424,
+          "retried_after": [],
+          "snapshots": 682,
+          "load_table_reply_bytes": 2744790,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T10:34:37Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885907330343137685,
+          "before": [
+            99001,
+            57164352087555156472719,
+            16
+          ],
+          "after": [
+            99001,
+            57164352087555156472719,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.264,
+          "began_s": 1798541382.6258233,
+          "retried_after": [],
+          "snapshots": 698,
+          "load_table_reply_bytes": 2805976,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T10:49:46Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885908222927927107,
+          "before": [
+            101251,
+            58465632813984583562809,
+            15
+          ],
+          "after": [
+            101251,
+            58465632813984583562809,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.39,
+          "began_s": 1798542233.7344887,
+          "retried_after": [],
+          "snapshots": 713,
+          "load_table_reply_bytes": 2865939,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T11:03:57Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885909179226942330,
+          "before": [
+            103501,
+            59784267955441404122436,
+            16
+          ],
+          "after": [
+            103501,
+            59784267955441404122436,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.426,
+          "began_s": 1798543145.743624,
+          "retried_after": [],
+          "snapshots": 729,
+          "load_table_reply_bytes": 2932768,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T11:19:09Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885910133298136843,
+          "before": [
+            105751,
+            61064385565538461517593,
+            16
+          ],
+          "after": [
+            105751,
+            61064385565538461517593,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.402,
+          "began_s": 1798544055.6253698,
+          "retried_after": [],
+          "snapshots": 745,
+          "load_table_reply_bytes": 2999596,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T11:34:19Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885911087185604265,
+          "before": [
+            108001,
+            62336289556403164167515,
+            16
+          ],
+          "after": [
+            108001,
+            62336289556403164167515,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.413,
+          "began_s": 1798544965.329368,
+          "retried_after": [],
+          "snapshots": 761,
+          "load_table_reply_bytes": 3066424,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T11:49:29Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885912041449516954,
+          "before": [
+            110251,
+            63633645193359919820958,
+            16
+          ],
+          "after": [
+            110251,
+            63633645193359919820958,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.487,
+          "began_s": 1798545875.3520262,
+          "retried_after": [],
+          "snapshots": 777,
+          "load_table_reply_bytes": 3133252,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T12:04:39Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885912996192514517,
+          "before": [
+            112501,
+            64940826194158040055046,
+            16
+          ],
+          "after": [
+            112501,
+            64940826194158040055046,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.402,
+          "began_s": 1798546785.91849,
+          "retried_after": [],
+          "snapshots": 793,
+          "load_table_reply_bytes": 3194365,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T12:19:49Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885913888947089432,
+          "before": [
+            114751,
+            66223221219111240603435,
+            15
+          ],
+          "after": [
+            114751,
+            66223221219111240603435,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.545,
+          "began_s": 1798547637.2134018,
+          "retried_after": [],
+          "snapshots": 808,
+          "load_table_reply_bytes": 3254571,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T12:34:01Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885914844075014920,
+          "before": [
+            117001,
+            67542419989447508206228,
+            16
+          ],
+          "after": [
+            117001,
+            67542419989447508206228,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.581,
+          "began_s": 1798548548.0596383,
+          "retried_after": [],
+          "snapshots": 824,
+          "load_table_reply_bytes": 3321400,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T12:49:12Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885915799088557473,
+          "before": [
+            119251,
+            68835592549577622164662,
+            16
+          ],
+          "after": [
+            119251,
+            68835592549577622164662,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.519,
+          "began_s": 1798549458.8971019,
+          "retried_after": [],
+          "snapshots": 840,
+          "load_table_reply_bytes": 3388228,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T13:04:23Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885916754076007643,
+          "before": [
+            121501,
+            70135906111108156645762,
+            16
+          ],
+          "after": [
+            121501,
+            70135906111108156645762,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.49,
+          "began_s": 1798550369.6991627,
+          "retried_after": [],
+          "snapshots": 856,
+          "load_table_reply_bytes": 3455056,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T13:19:33Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885917709512314327,
+          "before": [
+            123751,
+            71402016035640030806175,
+            16
+          ],
+          "after": [
+            123751,
+            71402016035640030806175,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.63,
+          "began_s": 1798551280.6762025,
+          "retried_after": [],
+          "snapshots": 872,
+          "load_table_reply_bytes": 3516430,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T13:34:44Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885918665817889766,
+          "before": [
+            126001,
+            72709306969185341034772,
+            16
+          ],
+          "after": [
+            126001,
+            72709306969185341034772,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.645,
+          "began_s": 1798552192.7543943,
+          "retried_after": [],
+          "snapshots": 888,
+          "load_table_reply_bytes": 3577236,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T13:49:57Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885919558142489297,
+          "before": [
+            128251,
+            74017083545626516541546,
+            15
+          ],
+          "after": [
+            128251,
+            74017083545626516541546,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.635,
+          "began_s": 1798553043.713027,
+          "retried_after": [],
+          "snapshots": 903,
+          "load_table_reply_bytes": 3637008,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T14:04:08Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885920513379347227,
+          "before": [
+            130501,
+            75317180958687051070872,
+            16
+          ],
+          "after": [
+            130501,
+            75317180958687051070872,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.717,
+          "began_s": 1798553954.6411955,
+          "retried_after": [],
+          "snapshots": 919,
+          "load_table_reply_bytes": 3703837,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T14:19:19Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885921468513689143,
+          "before": [
+            132751,
+            76633426621623141329623,
+            16
+          ],
+          "after": [
+            132751,
+            76633426621623141329623,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.779,
+          "began_s": 1798554865.496457,
+          "retried_after": [],
+          "snapshots": 935,
+          "load_table_reply_bytes": 3770665,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T14:34:29Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885922424764549167,
+          "before": [
+            135001,
+            77937322444537856146244,
+            16
+          ],
+          "after": [
+            135001,
+            77937322444537856146244,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.746,
+          "began_s": 1798555777.4794705,
+          "retried_after": [],
+          "snapshots": 951,
+          "load_table_reply_bytes": 3837493,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T14:49:41Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885923381064987925,
+          "before": [
+            137251,
+            79213112168096393974963,
+            16
+          ],
+          "after": [
+            137251,
+            79213112168096393974963,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.834,
+          "began_s": 1798556689.4139729,
+          "retried_after": [],
+          "snapshots": 967,
+          "load_table_reply_bytes": 3898480,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T15:04:54Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885924273684009568,
+          "before": [
+            139501,
+            80493335110109537806511,
+            15
+          ],
+          "after": [
+            139501,
+            80493335110109537806511,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 2.886,
+          "began_s": 1798557540.656606,
+          "retried_after": [],
+          "snapshots": 982,
+          "load_table_reply_bytes": 3958274,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T15:19:05Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885925229828071357,
+          "before": [
+            141751,
+            81770804453040309370585,
+            16
+          ],
+          "after": [
+            141751,
+            81770804453040309370585,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.103,
+          "began_s": 1798558452.5226312,
+          "retried_after": [],
+          "snapshots": 998,
+          "load_table_reply_bytes": 4025103,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T15:34:17Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885926186110668233,
+          "before": [
+            144001,
+            83082794806535511899925,
+            16
+          ],
+          "after": [
+            144001,
+            83082794806535511899925,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 2.996,
+          "began_s": 1798559364.4648306,
+          "retried_after": [],
+          "snapshots": 1014,
+          "load_table_reply_bytes": 4091947,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T15:49:29Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885927141324433439,
+          "before": [
+            146251,
+            84379605338449333490038,
+            16
+          ],
+          "after": [
+            146251,
+            84379605338449333490038,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.114,
+          "began_s": 1798560275.3336072,
+          "retried_after": [],
+          "snapshots": 1030,
+          "load_table_reply_bytes": 4158791,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T16:04:40Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885928097590270883,
+          "before": [
+            148501,
+            85668610198887121019734,
+            16
+          ],
+          "after": [
+            148501,
+            85668610198887121019734,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.057,
+          "began_s": 1798561187.322053,
+          "retried_after": [],
+          "snapshots": 1046,
+          "load_table_reply_bytes": 4219870,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T16:19:52Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885928991369007596,
+          "before": [
+            150751,
+            86976273521297658841249,
+            15
+          ],
+          "after": [
+            150751,
+            86976273521297658841249,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.282,
+          "began_s": 1798562039.473871,
+          "retried_after": [],
+          "snapshots": 1061,
+          "load_table_reply_bytes": 4279657,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T16:34:04Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885929947482677170,
+          "before": [
+            153001,
+            88251118604917438077380,
+            16
+          ],
+          "after": [
+            153001,
+            88251118604917438077380,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.09,
+          "began_s": 1798562951.504484,
+          "retried_after": [],
+          "snapshots": 1077,
+          "load_table_reply_bytes": 4346502,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T16:49:16Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885930903909818464,
+          "before": [
+            155251,
+            89532923956196842907577,
+            16
+          ],
+          "after": [
+            155251,
+            89532923956196842907577,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.141,
+          "began_s": 1798563863.604111,
+          "retried_after": [],
+          "snapshots": 1093,
+          "load_table_reply_bytes": 4413346,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T17:04:28Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885931860087342586,
+          "before": [
+            157501,
+            90826108135450731454997,
+            16
+          ],
+          "after": [
+            157501,
+            90826108135450731454997,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.171,
+          "began_s": 1798564775.4816701,
+          "retried_after": [],
+          "snapshots": 1109,
+          "load_table_reply_bytes": 4480190,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T17:19:40Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885932817410025304,
+          "before": [
+            159751,
+            92141939649255400331121,
+            16
+          ],
+          "after": [
+            159751,
+            92141939649255400331121,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.142,
+          "began_s": 1798565688.4658608,
+          "retried_after": [],
+          "snapshots": 1125,
+          "load_table_reply_bytes": 4541251,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T17:34:53Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885933709972608777,
+          "before": [
+            162001,
+            93439232343116596571031,
+            15
+          ],
+          "after": [
+            162001,
+            93439232343116596571031,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.226,
+          "began_s": 1798566539.593555,
+          "retried_after": [],
+          "snapshots": 1140,
+          "load_table_reply_bytes": 4601038,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T17:49:04Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885934667470456042,
+          "before": [
+            164251,
+            94733359651333179346561,
+            16
+          ],
+          "after": [
+            164251,
+            94733359651333179346561,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.345,
+          "began_s": 1798567452.6728692,
+          "retried_after": [],
+          "snapshots": 1156,
+          "load_table_reply_bytes": 4667883,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T18:04:18Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885935623669967636,
+          "before": [
+            166501,
+            96020185813219090780437,
+            16
+          ],
+          "after": [
+            166501,
+            96020185813219090780437,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.282,
+          "began_s": 1798568364.599724,
+          "retried_after": [],
+          "snapshots": 1172,
+          "load_table_reply_bytes": 4734727,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T18:19:29Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885936581213759483,
+          "before": [
+            168751,
+            97326785135665182774595,
+            16
+          ],
+          "after": [
+            168751,
+            97326785135665182774595,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.419,
+          "began_s": 1798569277.7886007,
+          "retried_after": [],
+          "snapshots": 1188,
+          "load_table_reply_bytes": 4801571,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T18:34:43Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885937538586791174,
+          "before": [
+            171001,
+            98625786764688046863615,
+            16
+          ],
+          "after": [
+            171001,
+            98625786764688046863615,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.381,
+          "began_s": 1798570190.753363,
+          "retried_after": [],
+          "snapshots": 1204,
+          "load_table_reply_bytes": 4862484,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T18:49:56Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885938432123502392,
+          "before": [
+            173251,
+            99907658608822342078158,
+            15
+          ],
+          "after": [
+            173251,
+            99907658608822342078158,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.323,
+          "began_s": 1798571042.9300432,
+          "retried_after": [],
+          "snapshots": 1219,
+          "load_table_reply_bytes": 4922271,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T19:04:08Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885939389546659340,
+          "before": [
+            175501,
+            101218802002023112706537,
+            16
+          ],
+          "after": [
+            175501,
+            101218802002023112706537,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.402,
+          "began_s": 1798571955.987529,
+          "retried_after": [],
+          "snapshots": 1235,
+          "load_table_reply_bytes": 4989115,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T19:19:21Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885940347063289059,
+          "before": [
+            177751,
+            102522756833529436171408,
+            16
+          ],
+          "after": [
+            177751,
+            102522756833529436171408,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.444,
+          "began_s": 1798572869.1091604,
+          "retried_after": [],
+          "snapshots": 1251,
+          "load_table_reply_bytes": 5055959,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T19:34:34Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885941304600960632,
+          "before": [
+            180001,
+            103836707065154857664215,
+            16
+          ],
+          "after": [
+            180001,
+            103836707065154857664215,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.499,
+          "began_s": 1798573782.241524,
+          "retried_after": [],
+          "snapshots": 1267,
+          "load_table_reply_bytes": 5117339,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T19:49:47Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885942199197789975,
+          "before": [
+            182251,
+            105160860906034655744885,
+            15
+          ],
+          "after": [
+            182251,
+            105160860906034655744885,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.552,
+          "began_s": 1798574635.3182018,
+          "retried_after": [],
+          "snapshots": 1282,
+          "load_table_reply_bytes": 5177236,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T20:04:00Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885943157710518529,
+          "before": [
+            184501,
+            106435620958095160252765,
+            16
+          ],
+          "after": [
+            184501,
+            106435620958095160252765,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.611,
+          "began_s": 1798575549.486572,
+          "retried_after": [],
+          "snapshots": 1298,
+          "load_table_reply_bytes": 5244081,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T20:19:15Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885944116965783698,
+          "before": [
+            186751,
+            107738013635256108605146,
+            16
+          ],
+          "after": [
+            186751,
+            107738013635256108605146,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 5.331,
+          "began_s": 1798576462.593539,
+          "retried_after": [],
+          "snapshots": 1314,
+          "load_table_reply_bytes": 5310925,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T20:34:30Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885945075070644913,
+          "before": [
+            189001,
+            109036994657737622829629,
+            16
+          ],
+          "after": [
+            189001,
+            109036994657737622829629,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 3.558,
+          "began_s": 1798577378.074788,
+          "retried_after": [],
+          "snapshots": 1330,
+          "load_table_reply_bytes": 5377769,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T20:49:43Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885946033712303125,
+          "before": [
+            191251,
+            110335175375578832790486,
+            16
+          ],
+          "after": [
+            191251,
+            110335175375578832790486,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.383,
+          "began_s": 1798578291.8441713,
+          "retried_after": [],
+          "snapshots": 1346,
+          "load_table_reply_bytes": 5438662,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T21:04:58Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 14,
+          "files_out": 1,
+          "new_snapshot": 1885946963749905732,
+          "before": [
+            193501,
+            111625715693258351709269,
+            14
+          ],
+          "after": [
+            193501,
+            111625715693258351709269,
+            1
+          ],
+          "small_files_before": 14,
+          "seconds": 3.641,
+          "began_s": 1798579179.3055587,
+          "retried_after": [],
+          "snapshots": 1360,
+          "load_table_reply_bytes": 5490712,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T21:19:45Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885947922256479434,
+          "before": [
+            195751,
+            112939415258045650110316,
+            16
+          ],
+          "after": [
+            195751,
+            112939415258045650110316,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.239,
+          "began_s": 1798580093.227872,
+          "retried_after": [],
+          "snapshots": 1376,
+          "load_table_reply_bytes": 5551525,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T21:34:59Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885948818193353644,
+          "before": [
+            198001,
+            114212547984775381935520,
+            15
+          ],
+          "after": [
+            198001,
+            114212547984775381935520,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.922,
+          "began_s": 1798580947.589022,
+          "retried_after": [],
+          "snapshots": 1391,
+          "load_table_reply_bytes": 5611334,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T21:49:13Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885949778636486380,
+          "before": [
+            200251,
+            115532811913288570051860,
+            16
+          ],
+          "after": [
+            200251,
+            115532811913288570051860,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.299,
+          "began_s": 1798581863.298984,
+          "retried_after": [],
+          "snapshots": 1407,
+          "load_table_reply_bytes": 5678178,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T22:04:30Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885950743691169870,
+          "before": [
+            202501,
+            116841310808359764221007,
+            16
+          ],
+          "after": [
+            202501,
+            116841310808359764221007,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.217,
+          "began_s": 1798582783.5559423,
+          "retried_after": [],
+          "snapshots": 1423,
+          "load_table_reply_bytes": 5745022,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T22:19:50Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885951639202550127,
+          "before": [
+            204751,
+            118127463739033371983646,
+            15
+          ],
+          "after": [
+            204751,
+            118127463739033371983646,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 4.127,
+          "began_s": 1798583637.8410044,
+          "retried_after": [],
+          "snapshots": 1438,
+          "load_table_reply_bytes": 5804809,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T22:34:04Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885952602461035393,
+          "before": [
+            207001,
+            119427735892847794795841,
+            16
+          ],
+          "after": [
+            207001,
+            119427735892847794795841,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.775,
+          "began_s": 1798584555.8212974,
+          "retried_after": [],
+          "snapshots": 1454,
+          "load_table_reply_bytes": 5871654,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T22:49:23Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885953563103503115,
+          "before": [
+            209251,
+            120732972392361444368423,
+            16
+          ],
+          "after": [
+            209251,
+            120732972392361444368423,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.004,
+          "began_s": 1798585472.5670025,
+          "retried_after": [],
+          "snapshots": 1470,
+          "load_table_reply_bytes": 5938498,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T23:04:40Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 16,
+          "files_out": 1,
+          "new_snapshot": 1885954523997603306,
+          "before": [
+            211501,
+            122018192027370364479976,
+            16
+          ],
+          "after": [
+            211501,
+            122018192027370364479976,
+            1
+          ],
+          "small_files_before": 16,
+          "seconds": 4.009,
+          "began_s": 1798586388.9619248,
+          "retried_after": [],
+          "snapshots": 1486,
+          "load_table_reply_bytes": 5999583,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T23:19:57Z"
+        },
+        {
+          "table": "t1",
+          "status": "replaced",
+          "files_in": 15,
+          "files_out": 1,
+          "new_snapshot": 1885955419629370753,
+          "before": [
+            213751,
+            123327670550710414512626,
+            15
+          ],
+          "after": [
+            213751,
+            123327670550710414512626,
+            1
+          ],
+          "small_files_before": 15,
+          "seconds": 3.929,
+          "began_s": 1798587243.174591,
+          "retried_after": [],
+          "snapshots": 1501,
+          "load_table_reply_bytes": 6059368,
+          "manifests": "not read (the lake reader counts them at each row check and at the end)",
+          "at_utc": "2026-12-29T23:34:09Z"
+        }
+      ]
+    }
+  },
+  "row_checks": 576,
+  "samples": 17286,
+  "ledger_relation_bytes": {
+    "first": 65536,
+    "last": 425984,
+    "max": 434176
+  },
+  "memory": {
+    "samples": 17286,
+    "backends_kb": {
+      "first": 93272,
+      "last": 541476,
+      "max": 724064
+    },
+    "publisher_kb": {
+      "first": 27008,
+      "last": 124244,
+      "max": 128932,
+      "first_quarter_max": 77096,
+      "last_quarter_max": 128932
+    }
+  },
+  "host_load_1min": {
+    "min": 0.23,
+    "max": 35.26
+  },
+  "processes": {
+    "samples": 17286,
+    "names_looked_for": [
+      "cc1",
+      "cc1plus",
+      "rustc",
+      "cargo",
+      "ninja",
+      "meson",
+      "make",
+      "ld",
+      "clang",
+      "Runner.Worker",
+      "pytest"
+    ],
+    "seen": {
+      "cc1": "in 27 of 17286 samples",
+      "rustc": "in 2820 of 17286 samples",
+      "cargo": "in 3170 of 17286 samples",
+      "Runner.Worker": "in 43 of 17286 samples"
+    },
+    "not_seen": "no process named cc1plus, ninja, meson, make, ld, clang, pytest in 17286 samples",
+    "note": "names only, sampled; a process with another name, or one that ran between two samples, is not in this log"
+  },
+  "lake_read_method": "PyIceberg, a scan of each remote table at its current snapshot, after the drain, with the store's own keys and not through the catalog's signer",
+  "lake_last_read_retried": 0,
+  "lake_last_read_came": true,
+  "lake_manifests": {
+    "t0": {
+      "samples": 289,
+      "max_manifests": 13,
+      "at_s": 4802.2,
+      "bound_at_max": 100,
+      "max_manifest_bytes": 39640
+    },
+    "t1": {
+      "samples": 289,
+      "max_manifests": 16,
+      "at_s": 86431.5,
+      "bound_at_max": 100,
+      "max_manifest_bytes": 48920
+    }
+  },
+  "manifest_bound": "the default properties of Iceberg's writer: one short of 100 in the newest bin, then two for each 8 MB of the manifests and one less (module 05d)",
+  "lake_counts_missing": 0,
+  "lake_counts_retried": 0,
+  "lake_count_seconds_max": 6.9,
+  "threads_ended_early": [],
+  "threads_alive_at_verdict": [],
+  "reported_not_judged": "commits per minute, segments per publish, publish and rewrite duration over time, snapshot count and load-table reply size at each rewrite, manifests at the end, and the ages while another table is rewritten",
+  "not_exercised": [
+    "A rewrite racing an append of its own table: the product refuses a rewrite while a segment is pending (55000) or a writer holds the table (55P03), so the script holds the table's writers and waits for an empty ledger first.",
+    "Snapshot expiry and orphan-file removal: none runs, by the owner's decision of 2026-12-27. Snapshots and replaced files accumulate for the whole run, and the behaviour of a table under expiry is not shown."
+  ],
+  "invariants": {
+    "rows": {
+      "verdict": "PASS",
+      "reasons": [],
+      "does_not_show": "Between two checks a row could be absent and return. The checks read through the extension; only the last one is compared with a reader of its own. A reader that pinned an older snapshot is not exercised, and neither are UPDATE, DELETE, a crash or a restart."
+    },
+    "publication_age": {
+      "verdict": "FAIL",
+      "reasons": [
+        "t0: a publication started 177.83s after a segment it took was staged, over the bound of 90s",
+        "t1: a publication started 148.55s after a segment it took was staged, over the bound of 90s"
+      ],
+      "does_not_show": "How long a publication ran: the gate sets no bound on it. staged_at is the start of the inserting transaction, which overstates the age a little. Rows inserted while their table's writers were held do not exist, so the time around a rewrite carries fewer segments."
+    },
+    "rewrite": {
+      "verdict": "PASS",
+      "reasons": [],
+      "does_not_show": "A rewrite that meets a pending append or a publication of the same table: the script holds the table's writers and waits for an empty ledger first, because the rewrite refuses otherwise. The checksum is of key and value as the extension reads them, not of the files' bytes. No snapshot is expired and no file removed, so what a rewrite leaves behind is not looked at, and neither is a table under expiry. A rewrite's duration, the snapshot count and the size of the catalog's reply are reported and not judged. A rewrite that has not answered after 1800 seconds is ended and fails the run."
+    },
+    "errors": {
+      "verdict": "FAIL",
+      "reasons": [
+        "11 samples showed a failed publish (40003)"
+      ],
+      "does_not_show": "Errors the server logged without failing a statement, and publish failures that began and cleared between two samples of the status view."
+    },
+    "ledger": {
+      "verdict": "PASS",
+      "reasons": [],
+      "does_not_show": "Bytes are reported, not judged: the ceiling is in segments. The ceiling is the script's own, derived from the rate and the bound; the specs state none. Dead rows of the ledger relation are the server's autovacuum's to remove; its size is reported."
+    },
+    "manifests": {
+      "verdict": "PASS",
+      "reasons": [],
+      "does_not_show": "Counted by a reader of its own at each row check and at the end, not at each commit: the most between two counts is not seen. The bound is the one for a table at the default properties of Iceberg's writer whose store answers in time. Manifests that have to stay, a backlog and a slow store are not made here."
+    },
+    "threads": {
+      "verdict": "PASS",
+      "reasons": []
+    },
+    "memory": {
+      "verdict": "REPORTED, NOT JUDGED",
+      "reasons": [],
+      "does_not_show": "Whether the growth, if any, is a leak: resident size includes shared memory a process has touched, and the specs give no limit. Nothing is judged."
+    },
+    "declared_load": {
+      "verdict": "PASS",
+      "reasons": []
+    }
+  },
+  "verdict": "FAIL"
+}
