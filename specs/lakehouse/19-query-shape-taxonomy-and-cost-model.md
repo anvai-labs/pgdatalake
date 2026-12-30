@@ -1405,6 +1405,32 @@ shape above. Paired-statistics collection and the experimental empty-set
 guard are separate.
 [Fork samples, snapshot IDs and cost scope](modules/fixtures/sf10-membership-default.json).
 
+#### Managed membership in shadow
+
+With `lakehouse.reader_shadow` enabled for the authenticated superuser,
+the PostgreSQL matcher can also visit a managed producer, outer input
+or joined membership input. Keep the same checks for every alias,
+positive membership consumer, built-in operator and permission. Any
+managed input prevents the rewrite, including under `force`. Setting
+`lakehouse.grouped_membership` to `off` disables the comparison.
+
+Save the cost inputs before core plans the query. After planning, require
+each relation to have an available, same-role, outermost dynamic statistics
+entry with a positive snapshot matching its explicit pin. Foreign tables
+use table options. Managed tables require a copy-on-write attachment
+without inline identity overrides, row security or capture binding.
+Reject statement selectors and local write entries. Missing evidence
+leaves the choice unknown. Never open a statistics head for this check.
+
+The host uses the existing producer model. Managed estimates use column
+marginals because the paired summary signature requires foreign table
+options. Report `grouped membership shadow choice=grouped` or
+`choice=pairs` at DEBUG1 when a comparison is possible. The observation
+is scoped to planning. It makes no claim about execution after a role,
+pin, attachment or transaction change. Serving would require a separate
+review of visibility and invalidation across cached plan reuse.
+[Fixture and scope](modules/06o-grouped-controls.md#pinned-membership-in-shadow).
+
 #### Sparse and skewed keys under concurrent reads
 
 On the same 8,192 live rows, one integer column had a single duplicated key

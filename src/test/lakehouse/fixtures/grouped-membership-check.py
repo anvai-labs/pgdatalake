@@ -49,7 +49,101 @@ def membership(key="device", value="source_id"):
     """
 
 
-def check(sql, endpoint, ddl, calls):
+def check_managed_shadow(sql, calls, endpoint):
+    # The two faces share the same pinned v2 files and position deletes.
+    sql("CREATE SCHEMA managed")
+    for name in (*tables, "staged_signals"):
+        source = "signals" if name == "staged_signals" else name
+        mode = "staged" if name == "staged_signals" else "cow"
+        sql(f"""
+            CREATE TABLE managed.{name} (LIKE remote.{source}) USING lakehouse
+                WITH (write_mode='{mode}');
+            SELECT lakehouse.attach_table('managed.{name}', 'membership.{source}', 'catalog');
+            UPDATE lakehouse.managed_tables SET snapshot_id='501'
+              WHERE relid='managed.{name}'::regclass;
+        """)
+    sql("GRANT USAGE ON SCHEMA managed TO membership_reader; "
+        "GRANT SELECT ON ALL TABLES IN SCHEMA managed TO membership_reader")
+    settings = ("SET search_path=managed; SET lakehouse.stats_source=dynamic; "
+                "SET max_parallel_workers_per_gather=0; SET client_min_messages=debug1; ")
+    marker = "lakehouse: grouped membership shadow choice="
+
+    def observe(statement, choice, extra="", answer=None):
+        # Separate backends give both arms a fresh planning memo.
+        def arm(shadow):
+            prefix = settings + f"SET lakehouse.reader_shadow={shadow}; " + extra
+            messages = []
+            start = len(calls)
+            plan = sql(prefix + "EXPLAIN (VERBOSE) " + statement, messages=messages)
+            requests = sorted(calls[start:])
+            assert "Filter: (count(DISTINCT" not in plan, plan
+            assert not any("grouped membership applied" in m for m in messages), messages
+            log = [m[m.index(marker):] for m in messages if marker in m]
+            expected = [marker + choice] if shadow == "on" and choice else []
+            assert log == expected, (log, expected, messages)
+            if answer is not None:
+                assert sql(prefix + statement) == answer
+            return plan, requests
+
+        baseline = arm("off")
+        observed = arm("on")
+        assert observed == baseline, (observed, baseline)
+        return observed
+
+    dense = membership()
+    pair_plan, requests = observe(dense, "grouped", answer="3996")
+    assert requests.count(("GET", "/v1/local/namespaces/membership/tables/signals")) == 1, requests
+    assert "device" in pair_plan and "source_id <>" in pair_plan, pair_plan
+    observe(membership("serial_id"), "pairs", answer="0")
+    observe(membership(value="fixed_id"), None)
+    # A foreign producer must also stay untouched with a managed outer input.
+    reverse = dense.replace("FROM signals a, signals b", "FROM remote.signals a, remote.signals b")
+    observe(reverse, "grouped", answer="3996")
+    # Inline identity and an attachment can coexist. Do not assume their
+    # agreement, even if today's endpoints happen to match.
+    sql(f"""
+        CREATE TABLE managed.inline_source (LIKE remote.signals) USING lakehouse
+            WITH (table='membership.signals', endpoint='{endpoint}', warehouse='smoke',
+                  s3_endpoint='{endpoint}', write_mode='cow');
+        SELECT lakehouse.attach_table('managed.inline_source', 'membership.signals', 'catalog');
+        UPDATE lakehouse.managed_tables SET snapshot_id='501'
+          WHERE relid='managed.inline_source'::regclass;
+    """)
+    observe(dense.replace("signals", "inline_source"), None)
+    # Pending local changes roll back when the test session disconnects.
+    observe(dense, None, "BEGIN; INSERT INTO signals VALUES (0,0,0,1,0,0); ")
+    disabled = "SET lakehouse.grouped_membership=off; "
+    assert observe(dense, None, disabled, "3996") == (pair_plan, requests)
+    # Force can skip the FDW cost comparison. It cannot change managed execution.
+    force = settings + "SET lakehouse.reader_shadow=on; SET lakehouse.grouped_membership=force; "
+    for statement, answer in [(dense, "3996"), (query, "2|18.00|18.00")]:
+        explain = "EXPLAIN (VERBOSE) " + statement
+        baseline = sql(settings + disabled + explain)
+        assert "Filter: (count(DISTINCT" not in baseline, baseline
+        assert sql(force + explain) == baseline
+        assert sql(force + statement) == answer
+    observe(dense, None, "SET ROLE membership_reader; ")
+    _, requests = observe(dense, None, "SET lakehouse.stats_source=recorded; ")
+    assert not requests, requests
+    observe(dense.replace(" IN (", " NOT IN (", 1), None)
+    observe(dense.replace("signals", "staged_signals"), None)
+    # A pinned producer cannot certify a separate unpinned consumer.
+    joined = membership("source_id", "device").replace(
+        "SELECT source_id FROM pairs)",
+        "SELECT wr_order_number FROM web_returns, pairs WHERE wr_order_number = source_id)", 1)
+    observe(joined, "grouped")
+    mixed = joined.replace("FROM web_returns", "FROM remote.web_returns")
+    observe(mixed, "grouped")
+    # A SELECT-level override on the foreign consumer wins over its table pin,
+    # even when the two selectors happen to designate the same snapshot.
+    observe(mixed.replace("= source_id)", "= source_id FOR VERSION AS OF 501)"), None)
+    sql("UPDATE lakehouse.managed_tables SET snapshot_id=NULL WHERE relid='managed.web_returns'::regclass")
+    observe(joined, None)
+    sql("UPDATE lakehouse.managed_tables SET snapshot_id=NULL WHERE relid='managed.signals'::regclass")
+    observe(dense, None)
+
+
+def check(sql, endpoint, ddl, calls, *, fork):
     sql(f"""
         CREATE EXTENSION lakehouse;
         CREATE SCHEMA remote;
@@ -165,6 +259,8 @@ def check(sql, endpoint, ddl, calls):
         CREATE USER MAPPING FOR membership_reader SERVER catalog OPTIONS
           (s3_access_key 'fixture',s3_secret_key 'fixture-secret');
     """)
+    if fork:
+        check_managed_shadow(sql, calls, endpoint)
     explain = "EXPLAIN (COSTS OFF) EXECUTE membership_test;"
     acl = "EXECUTE ON FUNCTION pg_catalog.int8gt(bigint,bigint)"
     marker = "SELECT '---NEXT---';"
@@ -219,7 +315,8 @@ def main():
                     raise AssertionError("lakehouse.grouped_membership is defined on PostgreSQL 17")
                 print("grouped membership: not built on PostgreSQL 17, no setting")
                 return
-            check(sql, endpoint, ddl, calls)
+            check(sql, endpoint, ddl, calls,
+                  fork=args.module.name == "lakehouse.so" and int(sql("SHOW server_version_num")) >= 200000)
 
 
 if __name__ == "__main__":

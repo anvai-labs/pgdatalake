@@ -37,6 +37,10 @@
 
 #include "lakehouse_fdw.h"
 #include "read_planning.h"
+#ifndef LAKEHOUSE_STOCK_FDW
+#include "access/tableam.h"
+#include "lakehouse_tableam.h"
+#endif
 
 #if LAKEHOUSE_PG_HAS_GROUP_RTE
 
@@ -64,31 +68,35 @@ flat_select(Query *q)
 	return true;
 }
 
-/* Inspect local metadata only. Two reads of a moving head need not agree. */
-static bool
-pinned_reader(Query *q, RangeTblEntry *rte, Oid extid)
+/*
+ * The same walk visits producer aliases, outer inputs and IN consumers.
+ * Only foreign pins can authorize a rewrite. A managed input defers the
+ * entire candidate to observation, even when the producer is foreign.
+ */
+typedef struct MembershipInputs
 {
-	Relation	rel;
-	TupleConstr *constraints;
-	bool		has_virtual;
+	Oid			extid;
+	bool		observe;
+	bool		managed;
+	List	   *relids;
+} MembershipInputs;
+
+struct LakehouseMembershipShadow
+{
+	List	   *relids;
+	RangeTblEntry *source;
+	Var		   *key;
+	Var		   *value;
+	int			width;
+	int			readers;
+};
+
+static bool
+foreign_pin(Oid relid)
+{
 	ListCell   *lc;
 
-	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_FOREIGN_TABLE ||
-		!rte->inFromCl || rte->lateral || rte->tablesample || rte->securityQuals ||
-		!rte->perminfoindex || (rte->inh && has_subclass(rte->relid)) ||
-		OidIsValid(getRTEPermissionInfo(q->rteperminfos, rte)->checkAsUser) ||
-		!lakehouse_is_fdw_relation(rte->relid, extid))
-		return false;
-	if (lakehouse_rte_snapshot(rte) != NULL)
-		return false;
-	rel = table_open(rte->relid, NoLock);
-	constraints = RelationGetDescr(rel)->constr;
-	has_virtual = constraints && constraints->has_generated_virtual;
-	table_close(rel, NoLock);
-	if (has_virtual)
-		return false;
-
-	foreach(lc, GetForeignTable(rte->relid)->options)
+	foreach(lc, GetForeignTable(relid)->options)
 	{
 		DefElem    *def = lfirst_node(DefElem, lc);
 
@@ -101,6 +109,51 @@ pinned_reader(Query *q, RangeTblEntry *rte, Oid extid)
 		}
 	}
 	return false;
+}
+
+static bool
+membership_reader(Query *q, RangeTblEntry *rte, MembershipInputs *inputs)
+{
+	Relation	rel;
+	TupleConstr *constraints;
+	bool		unsafe;
+	bool		managed;
+
+	if (rte->rtekind != RTE_RELATION || !rte->inFromCl || rte->lateral ||
+		rte->tablesample || rte->securityQuals || !rte->perminfoindex ||
+		(rte->inh && has_subclass(rte->relid)) ||
+		OidIsValid(getRTEPermissionInfo(q->rteperminfos, rte)->checkAsUser) ||
+		lakehouse_rte_snapshot(rte) != NULL)
+		return false;
+	managed = rte->relkind == RELKIND_RELATION;
+	if (managed)
+	{
+#ifdef LAKEHOUSE_STOCK_FDW
+		return false;
+#else
+		if (!inputs->observe || !lakehouse_rel_is_managed(rte->relid))
+			return false;
+#endif
+	}
+	else if (rte->relkind != RELKIND_FOREIGN_TABLE ||
+			 !lakehouse_is_fdw_relation(rte->relid, inputs->extid) ||
+			 !foreign_pin(rte->relid))
+		return false;
+
+	rel = table_open(rte->relid, NoLock);
+	constraints = RelationGetDescr(rel)->constr;
+	unsafe = (constraints && constraints->has_generated_virtual) ||
+		(managed && rel->rd_rel->relrowsecurity);
+	table_close(rel, NoLock);
+	if (unsafe)
+		return false;
+
+	if (inputs->observe)
+	{
+		inputs->managed |= managed;
+		inputs->relids = lappend_oid(inputs->relids, rte->relid);
+	}
+	return true;
 }
 
 static bool
@@ -141,7 +194,7 @@ plain_body(Query *q)
  * of a payload, negative use or other consumer of the CTE is admitted.
  */
 static bool
-key_membership(SubLink *link, CommonTableExpr *cte, Oid type, Oid eqfn, Oid extid)
+key_membership(SubLink *link, CommonTableExpr *cte, Oid type, Oid eqfn, MembershipInputs *inputs)
 {
 	Query	   *q;
 	OpExpr	   *test;
@@ -179,7 +232,7 @@ key_membership(SubLink *link, CommonTableExpr *cte, Oid type, Oid eqfn, Oid exti
 				return false;
 			ref = i;
 		}
-		else if (!pinned_reader(q, rte, extid))
+		else if (!membership_reader(q, rte, inputs))
 			return false;
 	}
 	tle = linitial_node(TargetEntry, q->targetList);
@@ -207,7 +260,7 @@ key_membership(SubLink *link, CommonTableExpr *cte, Oid type, Oid eqfn, Oid exti
 }
 
 static bool
-membership_consumers(Query *q, CommonTableExpr *cte, Oid type, Oid eqfn, Oid extid)
+membership_consumers(Query *q, CommonTableExpr *cte, Oid type, Oid eqfn, MembershipInputs *inputs)
 {
 	int			refs = 0;
 	ListCell   *lc;
@@ -215,7 +268,7 @@ membership_consumers(Query *q, CommonTableExpr *cte, Oid type, Oid eqfn, Oid ext
 
 	foreach(lc, q->rtable)
 	{
-		if (!pinned_reader(q, lfirst_node(RangeTblEntry, lc), extid))
+		if (!membership_reader(q, lfirst_node(RangeTblEntry, lc), inputs))
 			return false;
 	}
 	foreach(lc, q->targetList)
@@ -249,7 +302,7 @@ membership_consumers(Query *q, CommonTableExpr *cte, Oid type, Oid eqfn, Oid ext
 
 		if (IsA(n, SubLink))
 		{
-			if (!key_membership((SubLink *) n, cte, type, eqfn, extid))
+			if (!key_membership((SubLink *) n, cte, type, eqfn, inputs))
 				return false;
 			refs++;
 		}
@@ -354,7 +407,7 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 	Var		   *value;
 	LakehouseGroupEstimate estimate;
 	double		rows;
-	Oid			extid;
+	MembershipInputs inputs = {0};
 
 	if (input->reloptkind != RELOPT_BASEREL || input->rtekind != RTE_RELATION ||
 		q->commandType != CMD_SELECT || q->hasRowSecurity || q->groupingSets ||
@@ -389,8 +442,8 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 	else if (!bms_is_member(key->varattno, input->notnullattnums))
 		return;					/* core removes redundant IS NOT NULL tests */
 	rte = root->simple_rte_array[input->relid];
-	extid = get_extension_oid("lakehouse", true);
-	if (!OidIsValid(extid) || !pinned_reader(q, rte, extid))
+	inputs.extid = get_extension_oid("lakehouse", true);
+	if (!OidIsValid(inputs.extid) || !membership_reader(q, rte, &inputs))
 		return;
 	/* Both positive and negative SELECT checks can change on SET ROLE. */
 	root->glob->dependsOnRole = true;
@@ -440,6 +493,13 @@ self_hash_input_cost(double rows, int width)
 	return workspace.total_cost;
 }
 
+typedef enum MembershipChoice
+{
+	MEMBERSHIP_UNKNOWN,
+	MEMBERSHIP_PAIRS,
+	MEMBERSHIP_GROUPED
+} MembershipChoice;
+
 /*
  * Prefer the measured same-key work when available. The marginal fallback
  * excludes the diagonal and assumes independent nulls and values. Charge
@@ -447,7 +507,7 @@ self_hash_input_cost(double rows, int width)
  * per key. With a measured live population, charge the original for one
  * extra serial scan of at least the non-NULL key rows. No remote lookup.
  */
-static bool
+static MembershipChoice
 prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers)
 {
 	LakehouseGroupEstimate estimate;
@@ -458,7 +518,8 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 	double		n;
 	double		comparisons;
 	int			input_width = get_typlen(key->vartype) + get_typlen(value->vartype);
-	bool		have_groups = lakehouse_group_estimate(rte, key, value, &estimate);
+	bool		have_groups = rte->relkind == RELKIND_FOREIGN_TABLE &&
+		lakehouse_group_estimate(rte, key, value, &estimate);
 	bool		measured = have_groups && estimate.has_pairs;
 
 	if (!lakehouse_column_estimate(rte, key->varattno, !measured, &k) ||
@@ -466,7 +527,7 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 		k.rows != v.rows || v.distinct <= 1)
 	{
 		elog(DEBUG1, "lakehouse: grouped membership lacks evidence of distinct pairs");
-		return false;
+		return MEMBERSHIP_UNKNOWN;
 	}
 	grouped.output_rows = have_groups ? estimate.rows : k.distinct;
 	if (measured)
@@ -499,8 +560,36 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 	grouped.sort_rows = n;
 	grouped.sort_width = input_width;
 	grouped.producer_cost = n * (2 * cpu_operator_cost + cpu_tuple_cost) + k.distinct * cpu_tuple_cost;
-	return lakehouse_prefer_cte(&pairs, &grouped, width, readers);
+	return lakehouse_prefer_cte(&pairs, &grouped, width, readers) ?
+		MEMBERSHIP_GROUPED : MEMBERSHIP_PAIRS;
 }
+
+#ifndef LAKEHOUSE_STOCK_FDW
+/*
+ * Cost only with evidence already acquired by ordinary planning. Recheck
+ * the role and every input before calling the shared estimator. No query,
+ * plan or permission dependency is handed back to the serving path.
+ */
+void
+lakehouse_membership_observe(const LakehouseMembershipShadow *shadow)
+{
+	MembershipChoice choice;
+	ListCell   *lc;
+
+	if (!lakehouse_reader_shadow_active() || !lakehouse_stats_dynamic())
+		return;
+	foreach(lc, shadow->relids)
+	{
+		if (!lakehouse_stats_shadow_pinned(lfirst_oid(lc)))
+			return;
+	}
+	choice = prefer_grouping(shadow->source, shadow->key, shadow->value,
+							 shadow->width, shadow->readers);
+	if (choice != MEMBERSHIP_UNKNOWN)
+		elog(DEBUG1, "lakehouse: grouped membership shadow choice=%s",
+			 choice == MEMBERSHIP_GROUPED ? "grouped" : "pairs");
+}
+#endif
 
 /* Construct the replacement only after admission and selection. */
 static void
@@ -560,13 +649,14 @@ emit_grouped_producer(Query *body, Var *key, Var *value, Oid gt)
 }
 
 bool
-lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
+lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
+								   LakehouseMembershipShadow **shadow)
 {
 	CommonTableExpr *cte;
 	Query	   *body;
 	RangeTblEntry *first;
 	RangeTblEntry *second;
-	Oid			extid;
+	MembershipInputs inputs = {0};
 	Oid			type;
 	Oid			eqfn;
 	int			width = 0;
@@ -577,6 +667,7 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 	ListCell   *lc;
 	Oid			gt;
 	Node	   *limit = q->limitCount;
+	List	   *procs;
 
 	if (list_length(q->cteList) != 1 || !q->hasSubLinks || !q->hasAggs ||
 		!flat_select(q) || q->limitOffset)
@@ -608,9 +699,11 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 		return false;
 	first = linitial_node(RangeTblEntry, body->rtable);
 	second = lsecond_node(RangeTblEntry, body->rtable);
-	extid = get_extension_oid("lakehouse", true);
-	if (!OidIsValid(extid) || first->relid != second->relid || !pinned_reader(body, first, extid) ||
-		!pinned_reader(body, second, extid))
+	inputs.extid = get_extension_oid("lakehouse", true);
+	inputs.observe = lakehouse_reader_shadow_active() && lakehouse_stats_dynamic();
+	if (!OidIsValid(inputs.extid) || first->relid != second->relid ||
+		!membership_reader(body, first, &inputs) ||
+		!membership_reader(body, second, &inputs))
 		return false;
 	output = linitial_node(TargetEntry, body->targetList);
 	type = exprType((Node *) output->expr);
@@ -641,22 +734,39 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 			return false;
 		width += get_typlen(coltype);
 	}
-	if (!membership_consumers(q, cte, type, eqfn, extid))
+	if (!membership_consumers(q, cte, type, eqfn, &inputs))
 		return false;
 	get_sort_group_operators(INT8OID, false, false, true, NULL, NULL, &gt, NULL);
 	if (gt >= FirstUnpinnedObjectId || get_opcode(gt) != F_INT8GT)
 		return false;
 
 	/* GRANT can enable the fold just as REVOKE can disable it. */
-	*checked_procs = list_make4_oid(eqfn, value->vartype == INT8OID ? F_INT8NE : F_INT4NE,
-									F_INT8GT, F_COUNT_ANY);
-	foreach(lc, *checked_procs)
+	procs = list_make4_oid(eqfn, value->vartype == INT8OID ? F_INT8NE : F_INT4NE,
+						   F_INT8GT, F_COUNT_ANY);
+	if (!inputs.managed)
+		*checked_procs = procs;
+	foreach(lc, procs)
 	{
 		if (object_aclcheck(ProcedureRelationId, lfirst_oid(lc), GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
 			return false;
 	}
 
-	if (!force && !prefer_grouping(first, key, value, width, cte->cterefcount))
+	if (inputs.managed)
+	{
+		/* Core may destructively plan the tree. Keep only the cost inputs. */
+		LakehouseMembershipShadow *candidate = palloc_object(LakehouseMembershipShadow);
+
+		candidate->relids = inputs.relids;
+		candidate->source = copyObject(first);
+		candidate->key = copyObject(key);
+		candidate->value = copyObject(value);
+		candidate->width = width;
+		candidate->readers = cte->cterefcount;
+		*shadow = candidate;
+		return false;
+	}
+
+	if (!force && prefer_grouping(first, key, value, width, cte->cterefcount) != MEMBERSHIP_GROUPED)
 		return false;
 
 	emit_grouped_producer(body, key, value, gt);
