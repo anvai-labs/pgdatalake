@@ -568,6 +568,10 @@ from the extracted archive alone.
 denies file 1 as the first open and checks that invalid grants
 consume no requests or range capacity.
 
+2026-12-31 UTC · The [recorded pruning checks][ftile06p] select only the
+second file or neither file. They check ordinal changes, empty
+coverage and the absence of data and delete reads on refusal.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

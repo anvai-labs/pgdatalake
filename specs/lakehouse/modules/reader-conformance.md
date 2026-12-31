@@ -123,6 +123,13 @@ read only the equality delete and first data file after
 planning. Expect keys 11 and 12. The host applies the residual
 filter.
 
+Repeat the late-filter case with field 17 equal to 21. Change
+the evidence and its digest together. The second file now
+occupies ordinal zero. Its keys are 20, 21 and 22 because the
+delete and data file have the same sequence number. With
+field 17 equal to 15, both assignments are stale. Dispatch
+no units. Neither refusal may trigger a delete or data read.
+
 On Linux run the three owner fixtures.
 
 - For `reader-f5-ledger-v1.json`, fill a 1 MiB ledger with

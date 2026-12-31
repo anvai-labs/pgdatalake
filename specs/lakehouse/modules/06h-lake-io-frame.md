@@ -1140,6 +1140,18 @@ delete removes 10 and the host still has to filter out 11.
 This exercises a single hint in a synthetic host. It supplies
 neither general hint translation nor an installed executor.
 
+**2026-12-31 · F2 ordinal after filtering.** Repeat the
+late-filter test with 21 and 15. For 21 only the second file
+remains. Verify its path, sequence 2 and manifest bytes at
+ordinal zero. Require the projected schema with field 17 and
+keys 20, 21 and 22. The equality delete at sequence 2 leaves
+key 20 intact. The host still applies the residual predicate.
+
+For 15 neither file remains. Require an empty dispatch with no
+tile end and reject a phantom end. Reject either one-file
+assignment as an inventory mismatch without polling even an
+empty end iterator. Read no delete or data file in those cases.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,
