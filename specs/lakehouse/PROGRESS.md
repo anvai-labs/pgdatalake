@@ -12,6 +12,8 @@ now runs in the Anvai Lake I/O test build only. Direct Parquet and
 delete-filtered Arrow batches exercise the same reducer. Today's
 PostgreSQL executor still groups the rows. A shared fixture checks keys
 and outer identities on the fork and loaded stock FDW.
+The [ignored comparison](modules/06o-grouped-controls.md#manual-arrow-membership-comparison)
+includes final grouping and requires a separate timing grant.
 
 ## Direct Parquet membership regression
 

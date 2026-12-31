@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [manual comparison](06o-grouped-controls.md#manual-arrow-membership-comparison)
+includes final grouping in both arms and checks the qualifying keys.
+It supplies no planner cost or per-host serving authorization.
+
 2026-12-31 · [Offline parity](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 compares the same membership keys and outer identities in the Rust
 test build and PostgreSQL SQL plans. The adapter still runs its

@@ -112,6 +112,36 @@ data before requesting serving approval. The [scalar observer](06q-postgres-batc
 remains separate. Each adapter needs its own adoption and qualification.
 No runtime, ABI, release or wider grouped experiment is enabled here.
 
+## Manual Arrow membership comparison
+
+The [ignored Rust test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/manual.rs)
+compares the reference caller with the same caller preceded by the
+shared reduction. Use a [reserved window](../RULES.md#102-reserving-shared-machines-owner-2026-12-27).
+From the core workspace run the release test on one thread.
+
+```sh
+cargo test --locked --offline --release -p pgdatalake-core --no-default-features \
+  --lib shadow::membership::manual::compare_membership -- \
+  --ignored --exact --nocapture --test-threads=1
+```
+
+Each case supplies 96 visible batches of 8,192 non-null Int64 pairs.
+The dense case has 32 keys, the unique case has no repetitions and
+the skewed case directs about nine rows in ten to eight keys. The
+clustered and shuffled cases have identical rows with twelve copies
+of each key and differ only in order. Materialize, sort and group
+the pairs in Rust in both arms. Include the reducer in the second
+arm's clock. Compare exact qualifying keys against a separate map of
+minima and maxima outside the measured interval.
+
+Use one warm-up per arm and three pairs, alternating which arm starts.
+Each line records the case, zero-based round, reduction flag, input and
+submitted row counts, batches reduced, number of qualifying keys and
+elapsed nanoseconds. Keep the wall interval for the whole process,
+including construction and warm-ups, for the single-launch cost model.
+This measures a local Rust caller over visible arrays. It excludes
+decoding, object access, PostgreSQL conversion and executor spill.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership

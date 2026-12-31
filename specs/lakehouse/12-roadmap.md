@@ -315,8 +315,10 @@ because the pull request carried none.
 **2026-12-31 · Arrow membership restart.** The owner requested the
 [next reducer checks](modules/06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 after #904. Exercise the shared algorithm in the Reader test build
-and compare with PostgreSQL offline. No serving, release, new public
-API, timed experiment or change to the closed #724 diagnostics.
+and compare with PostgreSQL offline. The owner subsequently granted a
+[synthetic comparison](modules/06o-grouped-controls.md#manual-arrow-membership-comparison)
+before publication. No serving, release, new public API or change to
+the closed #724 diagnostics.
 
 **2026-12-31 · Focused owner restart for foreign membership.** Extend
 [entry 4](19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
