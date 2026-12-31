@@ -1,6 +1,8 @@
 //! Observe the same Arrow positions backing the PostgreSQL batch. Only the
 //! existence test can use witnesses. The outer side keeps every visible row.
-use super::{PgDatalakeReadStatus, RowsHandle};
+use super::{
+    batch_for_c, panic_message, PgDatalakeReadStatus, PgDatalakeRowBatch, RowsFailure, RowsHandle,
+};
 use crate::memory::read::ReadBudget;
 use crate::parquet::{CellValue, EqDeleteMatch, ParquetRows, RowDeletes};
 use crate::shadow::membership::{
@@ -15,10 +17,7 @@ use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::sync::Arc;
 
-fn open(dir: &std::path::Path, input: &[(i32, i64, i64)]) -> RowsHandle {
-    test_allow_local_stores();
-    let location = parse_location(&format!("file://{}", dir.display())).unwrap();
-    let io = StorageIo::open(&location, None).unwrap();
+fn write(dir: &std::path::Path, input: &[(i32, i64, i64)]) {
     let batch = RecordBatch::try_from_iter([
         (
             "device",
@@ -38,7 +37,12 @@ fn open(dir: &std::path::Path, input: &[(i32, i64, i64)]) -> RowsHandle {
     let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
+}
 
+fn open(dir: &std::path::Path) -> RowsHandle {
+    test_allow_local_stores();
+    let location = parse_location(&format!("file://{}", dir.display())).unwrap();
+    let io = StorageIo::open(&location, None).unwrap();
     let mut deletes = RowDeletes::default();
     deletes.positions.insert(1025);
     deletes.equality.push(EqDeleteMatch {
@@ -64,6 +68,38 @@ fn open(dir: &std::path::Path, input: &[(i32, i64, i64)]) -> RowsHandle {
 }
 
 type Row = (u64, i64, i64);
+
+fn c_rows(handle: &RowsHandle, raw: &PgDatalakeRowBatch, indices: &[u32]) -> Vec<Row> {
+    let view = handle.current_batch.as_ref().unwrap();
+    // Read through the owners of the C pointers while this batch is live.
+    assert_eq!(raw.n_cols, 2);
+    assert_eq!(raw.cols, handle.batch_cols.as_ptr());
+    assert_eq!(raw.live_count, u64::try_from(view.live_idx.len()).unwrap());
+    assert_eq!(raw.live_idx, view.live_idx.as_ptr());
+    for (column, buffer) in handle.batch_cols.iter().zip(&view.cols) {
+        assert_eq!(column.values, buffer.i64s.as_ptr().cast());
+        assert_eq!(column.nulls, buffer.nulls.as_ptr());
+    }
+    let row = |&index: &u32| {
+        let i = index as usize;
+        assert_eq!((view.cols[0].nulls[i], view.cols[1].nulls[i]), (0, 0));
+        (
+            raw.start_abs + u64::from(index),
+            view.cols[1].i64s[i],
+            view.cols[0].i64s[i],
+        )
+    };
+    indices.iter().map(row).collect()
+}
+
+fn expected_visible(input: &[(i32, i64, i64)]) -> Vec<Row> {
+    input
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| *i != 1025 && r.1 != 41)
+        .map(|(i, &(k, _, v))| (u64::try_from(i).unwrap(), i64::from(k), v))
+        .collect()
+}
 
 fn qualifying(rows: &[Row]) -> BTreeSet<i64> {
     rows.iter()
@@ -98,7 +134,8 @@ fn check_witnesses(mut input: Vec<(i32, i64, i64)>, first: &[u32]) {
         (3, 0, wide),
     ]);
     let dir = tempfile::tempdir().unwrap();
-    let mut handle = open(dir.path(), &input);
+    write(dir.path(), &input);
+    let mut handle = open(dir.path());
     let budget = ReadBudget::for_test(1 << 20);
     let mut outer = Vec::new();
     let mut witnesses = Vec::new();
@@ -130,34 +167,11 @@ fn check_witnesses(mut input: Vec<(i32, i64, i64)>, first: &[u32]) {
             assert_eq!(view.live_idx, [0, 3, 4]);
         }
 
-        // Read through the owners of the C pointers while this batch is live.
-        assert_eq!(raw.n_cols, 2);
-        assert_eq!(raw.cols, handle.batch_cols.as_ptr());
-        assert_eq!(raw.live_count, u64::try_from(view.live_idx.len()).unwrap());
-        assert_eq!(raw.live_idx, view.live_idx.as_ptr());
-        for (column, buffer) in handle.batch_cols.iter().zip(&view.cols) {
-            assert_eq!(column.values, buffer.i64s.as_ptr().cast());
-            assert_eq!(column.nulls, buffer.nulls.as_ptr());
-        }
-        let row = |&index: &u32| {
-            let i = index as usize;
-            assert_eq!((view.cols[0].nulls[i], view.cols[1].nulls[i]), (0, 0));
-            (
-                raw.start_abs + u64::from(index),
-                view.cols[1].i64s[i],
-                view.cols[0].i64s[i],
-            )
-        };
-        witnesses.extend(indices.iter().map(row));
-        outer.extend(view.live_idx.iter().map(row));
+        witnesses.extend(c_rows(&handle, &raw, indices));
+        outer.extend(c_rows(&handle, &raw, &view.live_idx));
     }
     assert_eq!(budget.free(), 1 << 20);
-    let expected: Vec<Row> = input
-        .iter()
-        .enumerate()
-        .filter(|(i, r)| *i != 1025 && r.1 != 41)
-        .map(|(i, &(k, _, v))| (u64::try_from(i).unwrap(), i64::from(k), v))
-        .collect();
+    let expected = expected_visible(&input);
     assert_eq!(outer, expected);
     let keys = qualifying(&witnesses);
     assert_eq!(keys, BTreeSet::from([0, 3]));
@@ -170,4 +184,75 @@ fn check_witnesses(mut input: Vec<(i32, i64, i64)>, first: &[u32]) {
             .filter(|r| matches!(r.1, 0 | 3))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn only_the_producer_exports_reduced_live_positions() {
+    let wide = 7 + (1_i64 << 32);
+    let mut input = (0..1024).map(|i| (i / 256, 0, 7)).collect::<Vec<_>>();
+    input[780].2 = wide;
+    input.extend([
+        (0, 0, wide),  // qualifies across batches
+        (1, 0, wide),  // position delete
+        (2, 41, wide), // equality delete on a hidden column
+        (3, 0, wide),
+        (3, 0, wide),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), &input);
+    let mut producer = open(dir.path());
+    let mut outer = open(dir.path());
+    let budget = ReadBudget::for_test(1 << 20);
+    let cancel = ReadCancellation::default();
+    let mut witnesses = Vec::new();
+    let mut visible = Vec::new();
+    while let Some(raw) = producer
+        .advance(
+            |h| {
+                // Projected order is source, device. The physical order is different.
+                let Some(view) = h
+                    .rows
+                    .next_membership_batch(1, 0, &budget, || cancel.check())
+                    .map_err(|error| RowsFailure::storage(&error))?
+                else {
+                    h.complete_file();
+                    return Ok(None);
+                };
+                if !view.live_idx.is_empty() {
+                    h.give_row();
+                }
+                let batch = batch_for_c(&view, &mut h.batch_cols);
+                h.current_batch = Some(view);
+                Ok(Some(batch))
+            },
+            panic_message,
+        )
+        .unwrap()
+    {
+        let all = outer.advance_batch().unwrap().unwrap();
+        assert_eq!((raw.start_abs, raw.rows), (all.start_abs, all.rows));
+        let positions = &producer.current_batch.as_ref().unwrap().live_idx;
+        let original = &outer.current_batch.as_ref().unwrap().live_idx;
+        if raw.start_abs == 0 {
+            assert_eq!((raw.live_count, all.live_count), (5, 1024));
+            assert_eq!(positions, &[0, 256, 512, 768, 780]);
+        } else {
+            assert_eq!((raw.live_count, all.live_count), (3, 3));
+            assert_eq!(positions, &[0, 3, 4]);
+        }
+        witnesses.extend(c_rows(&producer, &raw, positions));
+        visible.extend(c_rows(&outer, &all, original));
+    }
+    assert!(outer.advance_batch().unwrap().is_none());
+    assert_eq!(budget.free(), 1 << 20);
+    let expected = expected_visible(&input);
+    assert_eq!(visible, expected);
+    assert_eq!(
+        witnesses,
+        [0, 256, 512, 768, 780, 1024, 1025, 1026].map(|i| expected[i])
+    );
+    let keys = qualifying(&witnesses);
+    assert_eq!(keys, BTreeSet::from([0, 3]));
+    assert_eq!(keys, qualifying(&visible));
+    assert_eq!(visible.iter().filter(|r| keys.contains(&r.1)).count(), 515);
 }

@@ -312,6 +312,13 @@ because the pull request carried none.
 [serial803]: modules/06q-postgres-batch-aggregates.md#serial-observer
 [rows803]: modules/06l-scan-controls.md#observing-selected-rows
 
+**2026-12-31 · Adapter comparison.** The owner authorized an isolated
+opt-in execution experiment on pinned read-only inputs. Keep production
+behavior, the public ABI and release gates unchanged. The committed
+[controls](modules/06o-grouped-controls.md#pinned-postgresql-controls)
+exercise both default adapters and explicit grouping. Standalone
+Parquet remains a separate Reader input.
+
 **2026-12-31 · SIMD follow-up.** The owner requested
 [vector comparisons](modules/06o-grouped-controls.md#simd-for-ordered-membership)
 for ordered Arrow batches after #907. Keep this experiment in the Reader

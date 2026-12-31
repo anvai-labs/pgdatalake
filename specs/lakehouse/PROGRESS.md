@@ -1,5 +1,12 @@
 # Lakehouse progress and release gates
 
+## Reader and adapter membership controls
+
+2026-12-31 · The [two PostgreSQL adapters](modules/06o-grouped-controls.md#pinned-postgresql-controls)
+agree on the ordered fixture. Separate Reader tests check witness
+positions before typed conversion and five-table standalone Parquet
+results. Managed automatic grouping stays in observation.
+
 ## SIMD for ordered membership
 
 2026-12-31 · [Packed comparisons](modules/06o-grouped-controls.md#simd-for-ordered-membership)

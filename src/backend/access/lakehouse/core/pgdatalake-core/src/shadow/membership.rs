@@ -211,4 +211,5 @@ mod cases;
 mod direct;
 mod manual;
 mod parity;
+mod q99_direct;
 mod simd_cases;
