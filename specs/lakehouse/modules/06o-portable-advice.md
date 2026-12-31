@@ -1056,6 +1056,10 @@ in each archive. Fixture expectations and host policy stay unchanged.
 match the [Reader inputs](reader-conformance.md) byte for byte.
 This check creates no new planning evidence or qualification.
 
+**2026-12-31 · Local admission.** The [Rust host test][hold06o]
+checks the local directory boundary in both profiles. The host
+retains its grant decisions and scheduling.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

@@ -441,6 +441,10 @@ can read the instructions without opening repository-only specs.
 checks every registered Reader input against both source archives
 before writing a candidate. A one-byte mismatch stops the build.
 
+2026-12-31 UTC · The [Linux local binding][ftile06p] refuses an
+entered runtime before the grant or directory callback. A fresh
+attempt exercises both callbacks with the original output held.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

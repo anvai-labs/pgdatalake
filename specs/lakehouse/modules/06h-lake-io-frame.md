@@ -1502,6 +1502,16 @@ time, no completion, no more grants, requests or range charges
 and no surviving stream or output charge. A new stream must
 return all five keys. This exercises Rust host integration only.
 
+**2026-12-31 · Local F6 admission.** On Linux in both
+Rust profiles, hold one 11-byte output reservation and open
+a local assignment in an entered Tokio runtime. Require the
+unsupported error without calling the host for a grant or
+directory. Leave the runtime and retry. The grant callback
+sees no stream. The directory callback sees one, then returns
+a controlled failure. The original output reservation must
+survive both refusals. Drop it and check the final balance.
+No directory or table access is needed.
+
 **2026-12-29 · F5 and F6 together.** With host integration enabled,
 `reader-f5-f6-v1.json` extends the F6 case to two batch slots.
 Hold a one-row slice of the first batch while canceling a conditional
