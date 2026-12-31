@@ -835,6 +835,59 @@ cargo test --locked --offline -p pgdatalake-core --lib -- \
   index::churn recovery_cost::bounded combined_recovery::contenders --nocapture
 ```
 
+### Persistent lookups within one grant
+
+**2026-12-31 · C2l, Linux test only.** The
+[lookup experiment](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup.rs)
+keeps the decoded slot array from the record check. Each of two
+sorted indexes stores slot numbers. The free queue holds the same
+type of number. Fund all three at full capacity so that neither
+growing the live set nor releasing every grant needs more memory.
+
+```text
+1  Check table length and slot count S (1..1024 in this test).
+2  Reserve S * (sizeof(Record) + 3 * sizeof(usize)) as execution.
+   |
+   +-- refused -> no backing allocation
+   |
+3  Decode once into rows[S] in table order
+   |     ^                   ^
+   |     |                   |
+   |   by ID[S]            by replay key[S]
+   |   sorted slots        holder + generation + request
+   +-- free[S] -> FIFO of empty and released slots
+   |
+4  Reject duplicate identities, drop all storage and refund on error.
+5  While live, update both sorted lists and the queue in place.
+6  Drop all four buffers -> await acknowledgement -> return credit.
+```
+
+On the sampled x86-64 Linux build the record occupies 64 bytes
+and each slot number occupies eight. Four allocation requests give
+the following peak and live layout bytes, independent of occupancy.
+
+| Slots | Rows | Two indexes | Queue | Total |
+|---:|---:|---:|---:|---:|
+| 8 | 512 | 128 | 64 | 704 |
+| 64 | 4,096 | 1,024 | 512 | 5,632 |
+| 1,024 | 65,536 | 16,384 | 8,192 | 90,112 |
+
+This is a fixed cost **per live table of a given size**. Derive it
+from the slot count and build layout, before dividing the remaining
+RAM among caches. The C2k scratch vector is the row storage here.
+Adding it again would double count it. Two simultaneous instances
+need two grants even if both are empty. The input image, external
+admission ledger, stack, allocator overhead and host oracle are outside
+this measurement. The totals cannot be compared directly with the
+whole-host peaks above.
+
+Building the indexes costs O(S log S). Lookup is O(log S), and
+insertion and removal can shift O(S) offsets. A full queue of free
+slots still costs the full grant. The fixed design trades sparse
+memory and movement for predictable capacity. Keep the production
+maps and tree. No latency result, operator knob or live host bound
+follows from this test.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
