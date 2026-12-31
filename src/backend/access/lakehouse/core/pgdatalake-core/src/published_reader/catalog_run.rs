@@ -27,17 +27,21 @@ impl CatalogRunBinding<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `VisibleReadError::BindingChanged` when the record is not the
-    /// assignment of this request, run and enrollment, or the current grant has
-    /// another generation, and the error of `authorize` unchanged. Returns
-    /// `VisibleReadError::Unsupported` when the input was not resolved by a
-    /// catalog with a manifest list digest, is not a retained `main` snapshot
-    /// with its schema, or the grant requires governed execution. Returns
-    /// `VisibleReadError::BindingChanged` also when the manifest list read is
-    /// not of the recorded digest. Otherwise fails as
-    /// [`PublishedTable::prepare`] does for the recorded snapshot, except that
-    /// a refused read of the metadata is `VisibleReadError::PermissionDenied`
-    /// here.
+    /// Propagates errors from `authorize` and cancellation checks. A refused
+    /// metadata read returns `VisibleReadError::PermissionDenied`.
+    ///
+    /// * `VisibleReadError::Unsupported` for a governed grant, a record without
+    ///   catalog evidence, a `main` snapshot ID or schema ID, a zero batch limit,
+    ///   or validators outside the configured limits.
+    /// * `VisibleReadError::PinUnavailable` when the recorded snapshot is no
+    ///   longer reachable through retained main history.
+    /// * `VisibleReadError::BindingChanged` for a mismatched assignment,
+    ///   enrollment, grant generation, recorded schema, expected projection
+    ///   or manifest list digest, or missing or mismatched required data
+    ///   validators.
+    /// * `VisibleReadError::Unavailable` when admission has no free stream slot.
+    ///
+    /// Snapshot preparation can also fail as in [`PublishedTable::prepare`].
     pub fn open<'a>(
         &'a self,
         run: RecordedRun<'_>,
