@@ -208,6 +208,14 @@ keep incomplete or invalid samples inconclusive. Only the ignored
 [Timing privacy and host qualification](modules/06o-portable-advice.md#c2-exit-checks)
 remain open. No serving or operator changes.
 
+**C2v · 2026-12-31.** A [cold match](modules/21d-payload-tests.md#cold-comparison-and-settlement)
+still compares bytes at zero fanout. A
+[warm hit](modules/21d-payload-tests.md#warm-copy-at-equal-occupancy)
+keeps the reader's own payload wrapper and copy charge when physical
+occupancy is equalized. These untimed checks leave
+[A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) open.
+No serving, protocol or settings changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
