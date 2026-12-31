@@ -861,7 +861,15 @@ then require the authenticated version to match the request during
 decoding. All [six checks](#scanunit-v1) still precede delete and
 data reads. Existing recorded reads retain their grant order.
 
-In a future test, give the artifact and executor v1 on route A
+**2026-12-31 · Version examples.** The [contracts replay](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/scan_unit_versions.rs)
+uses the [portable cases](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/fixtures/scan-unit-versions-v1.json)
+for the decision below. It also omits and substitutes each profile
+dimension in turn. A matched synthetic profile still needs a valid
+tag, the exact authenticated version and a live grant. The replay
+simulates host events and performs no dispatch or I/O. Advertisement
+and execution remain open.
+
+Give the artifact and executor v1 on route A
 and v2 on route B. A request for v1 on A may proceed to the six
 checks. Swap only the executor's routes. Both sides still list
 v1 and A, but the same request must now fail. Also test missing

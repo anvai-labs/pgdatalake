@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries nineteen JSON examples under `specs/lakehouse/modules/fixtures`.
+carries twenty JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -90,6 +90,19 @@ across the statement and finish all checks before sending any unit.
    with IDs 18446744073709551615, 0, 7 and 18446744073709551614.
 3. Keep the repair. Set the first end and last start in `second`
    to `invalid_cut`. Expect `misaligned_interval` and no sends.
+
+For `scan-unit-versions-v1.json`, compare the requested profile by
+all ten fields and the exact version against each list of pairs.
+Also compare the loaded generation with the pinned one. Every
+unsupported combination has an empty event trace. In admitted
+examples open the unchanged v1 seed from `scan-unit-v1.json`.
+The tag decision precedes comparison with the authenticated version.
+Only a matching version reaches the simulated grant. A revoked grant
+blocks resolution. The successful trace uses recorded inventory facts.
+
+The examples use illustrative generation labels, versions and event
+names. Dispatch, grant, resolution and origin events are simulated.
+They define no manifest format and qualify no new version.
 
 For `scan-unit-host-v1.json`, use the workspace test
 `replay_assignment_before_delete_loading`. It mints the first
@@ -274,7 +287,7 @@ and six rows with no projected columns.
 The governed-read replay uses only the standard library. It compares
 18 synthetic attempts against `governed-read-v1.json` in the Reader
 ZIP and checks that the CLI rejects ambiguous observations. This
-fixture is separate from the nineteen portable JSON inputs. It
+fixture is separate from the twenty portable JSON inputs. It
 cannot establish provider authorization or qualify a live deployment.
 
 The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and
