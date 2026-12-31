@@ -55,7 +55,11 @@ fn row(file: usize, position: usize) -> Row {
     } else {
         format!("{file}:{position}")
     };
-    (file as i64, position as i64, label)
+    (
+        i64::try_from(file).unwrap(),
+        i64::try_from(position).unwrap(),
+        label,
+    )
 }
 
 /// What Iceberg's rules leave, worked out without the reader.
@@ -90,8 +94,8 @@ fn table() -> Origin {
             // Template 0 has sequence 1 and template 1 has sequence 2.
             let mut entry = data[usize::from(file >= OLD_FILES)].clone();
             entry.data_file.file_path = format!("{ROOT}/part-{file}.parquet");
-            entry.data_file.record_count = rows.len() as i64;
-            entry.data_file.file_size_in_bytes = bytes.len() as i64;
+            entry.data_file.record_count = i64::try_from(rows.len()).unwrap();
+            entry.data_file.file_size_in_bytes = i64::try_from(bytes.len()).unwrap();
             objects.insert(path(file), bytes);
             entry
         })
@@ -99,7 +103,12 @@ fn table() -> Origin {
 
     let (targets, positions): (Vec<_>, Vec<_>) = POSITIONS
         .iter()
-        .map(|&(file, at)| (format!("{ROOT}/part-{file}.parquet"), at as i64))
+        .map(|&(file, at)| {
+            (
+                format!("{ROOT}/part-{file}.parquet"),
+                i64::try_from(at).unwrap(),
+            )
+        })
         .unzip();
     let position = parquet(vec![
         (
@@ -116,20 +125,20 @@ fn table() -> Origin {
     let mut delete = deletes[0].clone();
     delete.data_file.file_path = format!("{ROOT}/{POSITION}");
     delete.data_file.content = DataContent::PositionDeletes;
-    delete.data_file.record_count = POSITIONS.len() as i64;
-    delete.data_file.file_size_in_bytes = position.len() as i64;
+    delete.data_file.record_count = i64::try_from(POSITIONS.len()).unwrap();
+    delete.data_file.file_size_in_bytes = i64::try_from(position.len()).unwrap();
     delete.data_file.equality_ids = None;
     deletes.push(delete);
 
     let data = build_manifest_bytes_entries(&entries).unwrap();
     let deletes = build_manifest_bytes_entries(&deletes).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&fixed["list.avro"]).unwrap();
-    list[0].manifest_length = data.len() as i64;
-    list[0].added_files_count = Some(FILES as i64);
-    list[0].added_rows_count = Some((0..FILES).map(rows_in).sum::<usize>() as i64);
-    list[1].manifest_length = deletes.len() as i64;
+    list[0].manifest_length = i64::try_from(data.len()).unwrap();
+    list[0].added_files_count = Some(i64::try_from(FILES).unwrap());
+    list[0].added_rows_count = Some(i64::try_from((0..FILES).map(rows_in).sum::<usize>()).unwrap());
+    list[1].manifest_length = i64::try_from(deletes.len()).unwrap();
     list[1].added_files_count = Some(2);
-    list[1].added_rows_count = Some(1 + POSITIONS.len() as i64);
+    list[1].added_rows_count = Some(1 + i64::try_from(POSITIONS.len()).unwrap());
     fixed.insert("data.avro", data);
     fixed.insert("deletes.avro", deletes);
     fixed.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
@@ -505,7 +514,9 @@ fn a_stage_reads_the_rows_and_sends_the_requests_of_the_serial_tiles() {
             assert_eq!(files.start, next, "{case}");
             next = files.end;
             let rows = rows_of(batches);
-            assert!(rows.iter().all(|r| files.contains(&(r.0 as usize))));
+            assert!(rows
+                .iter()
+                .all(|r| files.contains(&usize::try_from(r.0).unwrap())));
             assert_eq!(&rows, serial, "{case}, files {files:?}");
         }
         assert_eq!(next, FILES);
@@ -813,7 +824,10 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     drop(parts);
     let stats = ranges.stats();
     assert_eq!(stats.peak_requests, 2);
-    assert_eq!(stats.admitted as usize, 1 + origin.since(mark).len());
+    assert_eq!(
+        usize::try_from(stats.admitted).unwrap(),
+        1 + origin.since(mark).len()
+    );
     assert_all_returned(&host, 3, &plan, &ranges, 2);
 }
 
@@ -829,7 +843,7 @@ fn a_stage_waits_for_range_bytes_and_goes_on() {
     }
     let length = |call: &crate::reuse::test_origin::Served| {
         let (start, end) = call.byte_range.unwrap();
-        (end.unwrap() - start + 1) as usize
+        usize::try_from(end.unwrap() - start + 1).unwrap()
     };
     let serial = origin.since(mark);
     let largest = serial.iter().map(length).max().unwrap();
@@ -858,7 +872,10 @@ fn a_stage_waits_for_range_bytes_and_goes_on() {
     drop(parts);
     let stats = ranges.stats();
     assert_eq!(stats.peak_bytes, largest);
-    assert_eq!(stats.admitted as usize, origin.since(mark).len());
+    assert_eq!(
+        usize::try_from(stats.admitted).unwrap(),
+        origin.since(mark).len()
+    );
     assert_eq!(origin.since(mark).len(), serial.len());
     assert_all_returned(&host, 3, &plan, &ranges, 8);
 }

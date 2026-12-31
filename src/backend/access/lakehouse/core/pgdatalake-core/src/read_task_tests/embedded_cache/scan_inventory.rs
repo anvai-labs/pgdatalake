@@ -54,12 +54,12 @@ fn expected_with_deletes(
         [
             InventoryFile {
                 path: &first,
-                size: Some(objects[FIRST].len() as i64),
+                size: Some(i64::try_from(objects[FIRST].len()).unwrap()),
                 sequence_number: 1,
             },
             InventoryFile {
                 path: &later,
-                size: Some(objects[LATER].len() as i64),
+                size: Some(i64::try_from(objects[LATER].len()).unwrap()),
                 sequence_number: later_sequence,
             },
         ],

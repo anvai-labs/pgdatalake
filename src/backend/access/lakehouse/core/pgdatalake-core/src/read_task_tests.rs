@@ -133,7 +133,7 @@ fn with_label_delete(
             file_format: "PARQUET".into(),
             partition: None,
             record_count: rows,
-            file_size_in_bytes: bytes.len() as i64,
+            file_size_in_bytes: i64::try_from(bytes.len()).unwrap(),
             column_sizes: BTreeMap::new(),
             value_counts: BTreeMap::new(),
             null_value_counts: BTreeMap::new(),
@@ -165,7 +165,7 @@ fn with_label_delete(
     .unwrap();
     let manifest = |name, bytes: &[u8], content, files, rows| ManifestListEntry {
         manifest_path: format!("{ROOT}/{name}"),
-        manifest_length: bytes.len() as i64,
+        manifest_length: i64::try_from(bytes.len()).unwrap(),
         partition_spec_id: 0,
         content: Some(content),
         added_snapshot_id: PIN,
@@ -238,7 +238,7 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
             file_format: "PARQUET".into(),
             partition: None,
             record_count: rows,
-            file_size_in_bytes: bytes.len() as i64,
+            file_size_in_bytes: i64::try_from(bytes.len()).unwrap(),
             column_sizes: BTreeMap::new(),
             value_counts: BTreeMap::new(),
             null_value_counts: BTreeMap::new(),
@@ -263,7 +263,7 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
     let list = build_manifest_list_bytes(&[
         ManifestListEntry {
             manifest_path: format!("{ROOT}/data.avro"),
-            manifest_length: data_manifest.len() as i64,
+            manifest_length: i64::try_from(data_manifest.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: PIN,
@@ -278,7 +278,7 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
         },
         ManifestListEntry {
             manifest_path: format!("{ROOT}/deletes.avro"),
-            manifest_length: objects["deletes.avro"].len() as i64,
+            manifest_length: i64::try_from(objects["deletes.avro"].len()).unwrap(),
             partition_spec_id: 0,
             content: Some(1),
             added_snapshot_id: PIN,
@@ -424,7 +424,7 @@ fn partitioned_equality_objects(
                             ("record_count".into(), Value::Long(rows)),
                             (
                                 "file_size_in_bytes".into(),
-                                Value::Long(objects[name].len() as i64),
+                                Value::Long(i64::try_from(objects[name].len()).unwrap()),
                             ),
                             ("equality_ids".into(), keys),
                             ("partition".into(), Value::Record(partition)),
@@ -439,9 +439,9 @@ fn partitioned_equality_objects(
     let delete_manifest = manifest(partitioned_delete, 2, &[(DELETE, 2, 1, 1234)]);
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
     list[0].partition_spec_id = 1;
-    list[0].manifest_length = data_manifest.len() as i64;
+    list[0].manifest_length = i64::try_from(data_manifest.len()).unwrap();
     list[1].partition_spec_id = i32::from(partitioned_delete);
-    list[1].manifest_length = delete_manifest.len() as i64;
+    list[1].manifest_length = i64::try_from(delete_manifest.len()).unwrap();
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     objects.insert("data.avro", data_manifest);
     objects.insert("deletes.avro", delete_manifest);
@@ -708,7 +708,7 @@ fn lookahead_objects() -> BTreeMap<&'static str, Vec<u8>> {
     }
     let bytes = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[0].manifest_length = bytes.len() as i64;
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
     list[0].added_files_count = Some(4);
     list[0].added_rows_count = Some(12);
     objects.insert("data.avro", bytes);
@@ -807,7 +807,7 @@ fn visible_continuation_depends_on_delivery_even_with_footer_lookahead() {
                     ),
                 ]),
             );
-            entries[0].data_file.file_size_in_bytes = objects[FIRST].len() as i64;
+            entries[0].data_file.file_size_in_bytes = i64::try_from(objects[FIRST].len()).unwrap();
         }
         // Unprojected payload makes the second file eligible for a suffix.
         let later = parquet(vec![
@@ -828,11 +828,11 @@ fn visible_continuation_depends_on_delivery_even_with_footer_lookahead() {
             ),
         ]);
         let len = later.len();
-        entries[1].data_file.file_size_in_bytes = len as i64;
+        entries[1].data_file.file_size_in_bytes = i64::try_from(len).unwrap();
         objects.insert(LATER, later);
         let bytes = build_manifest_bytes_entries(&entries).unwrap();
         let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-        list[0].manifest_length = bytes.len() as i64;
+        list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
         objects.insert("data.avro", bytes);
         objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
         let fixture = SignedFixture::new(objects, ProviderResponse::Available);
@@ -1018,7 +1018,7 @@ fn misdeclared_objects(delta: i64) -> BTreeMap<&'static str, Vec<u8>> {
     entries[0].data_file.file_size_in_bytes += delta;
     let bytes = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[0].manifest_length = bytes.len() as i64;
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
     objects.insert("data.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     objects
@@ -1067,7 +1067,7 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
     for delta in [-1, 1] {
         let objects = misdeclared_objects(delta);
         let file_len = objects[FIRST].len();
-        let tail_start = (file_len as i64 + delta - 8) as usize;
+        let tail_start = usize::try_from(i64::try_from(file_len).unwrap() + delta - 8).unwrap();
 
         let _off = crate::read_parallel::test_skip_file_head(false);
         let fixture = SignedFixture::new(objects.clone(), ProviderResponse::Available);
@@ -1092,7 +1092,7 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
         assert!(
             message.contains(&format!(
                 "object size {file_len} differs from the manifest's {}",
-                file_len as i64 + delta
+                i64::try_from(file_len).unwrap() + delta
             )),
             "{message}"
         );
@@ -1100,7 +1100,8 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert_eq!(asked[0].method, Method::Get);
         // clipped to the object when the manifest overstates it
-        let tail_end = (file_len as i64 + delta - 1).clamp(0, file_len as i64 - 1) as usize;
+        let signed_len = i64::try_from(file_len).unwrap();
+        let tail_end = usize::try_from((signed_len + delta - 1).clamp(0, signed_len - 1)).unwrap();
         assert_eq!(asked[0].range, Some((tail_start, tail_end)));
     }
 }
@@ -1113,7 +1114,7 @@ fn overstated_last_objects() -> BTreeMap<&'static str, Vec<u8>> {
     entries[3].data_file.file_size_in_bytes += 1;
     let bytes = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[0].manifest_length = bytes.len() as i64;
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
     objects.insert("data.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     objects
@@ -1242,12 +1243,12 @@ fn add_position_delete(objects: &mut BTreeMap<&'static str, Vec<u8>>, row: i64) 
     let mut delete = entries[0].clone();
     delete.data_file.file_path = format!("{ROOT}/{POSITION}");
     delete.data_file.content = DataContent::PositionDeletes;
-    delete.data_file.file_size_in_bytes = length as i64;
+    delete.data_file.file_size_in_bytes = i64::try_from(length).unwrap();
     delete.data_file.equality_ids = None;
     entries.push(delete);
     let bytes = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[1].manifest_length = bytes.len() as i64;
+    list[1].manifest_length = i64::try_from(bytes.len()).unwrap();
     list[1].added_files_count = Some(2);
     objects.insert("deletes.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
@@ -1767,14 +1768,14 @@ fn historical_deleted_entry_does_not_mask_readded_live_file() {
     let new_bytes = build_manifest_bytes_entries(&data[1..]).unwrap();
     let mut old_manifest = manifests[0].clone();
     old_manifest.manifest_path = format!("{ROOT}/history.avro");
-    old_manifest.manifest_length = old_bytes.len() as i64;
+    old_manifest.manifest_length = i64::try_from(old_bytes.len()).unwrap();
     old_manifest.added_snapshot_id = PIN - 1;
     old_manifest.sequence_number = Some(1);
     old_manifest.added_files_count = Some(1);
     old_manifest.added_rows_count = Some(3);
     old_manifest.deleted_files_count = Some(1);
     old_manifest.deleted_rows_count = Some(3);
-    manifests[0].manifest_length = new_bytes.len() as i64;
+    manifests[0].manifest_length = i64::try_from(new_bytes.len()).unwrap();
     manifests[0].min_sequence_number = Some(2);
     manifests[0].added_files_count = Some(1);
     manifests[0].added_rows_count = Some(3);
@@ -1879,7 +1880,7 @@ fn scoped_parquet_profile_rejects_unsupported_live_content_before_file_reads() {
         list.iter_mut()
             .find(|m| m.manifest_path == format!("{ROOT}/{manifest}"))
             .unwrap()
-            .manifest_length = bytes.len() as i64;
+            .manifest_length = i64::try_from(bytes.len()).unwrap();
         objects.insert(manifest, bytes);
         objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
         let fixture = SignedFixture::new(objects, ProviderResponse::Available);
@@ -3670,12 +3671,12 @@ fn dropped_key_without_history_is_unsupported_before_delete_io() {
     )]);
     first.data_file.equality_ids = Some(vec![7]);
     first.data_file.file_path = format!("{ROOT}/score-delete.parquet");
-    first.data_file.file_size_in_bytes = data.len() as i64;
+    first.data_file.file_size_in_bytes = i64::try_from(data.len()).unwrap();
     objects.insert("score-delete.parquet", data);
     entries.insert(0, first);
     let manifest = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[1].manifest_length = manifest.len() as i64;
+    list[1].manifest_length = i64::try_from(manifest.len()).unwrap();
     list[1].added_files_count = Some(2);
     list[1].added_rows_count = Some(2);
     objects.insert("deletes.avro", manifest);

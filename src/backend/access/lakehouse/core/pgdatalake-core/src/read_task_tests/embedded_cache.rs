@@ -93,14 +93,14 @@ fn sibling_objects() -> BTreeMap<&'static str, Vec<u8>> {
         ]);
         let key = path.strip_prefix("/warehouse/ns/events/").unwrap();
         entry.data_file.file_path = format!("{ROOT}/{key}");
-        entry.data_file.file_size_in_bytes = bytes.len() as i64;
+        entry.data_file.file_size_in_bytes = i64::try_from(bytes.len()).unwrap();
         objects.insert(key, bytes);
     }
     objects.remove(FIRST);
     objects.remove(LATER);
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
     let body = build_manifest_bytes_entries(&entries).unwrap();
-    list[0].manifest_length = body.len() as i64;
+    list[0].manifest_length = i64::try_from(body.len()).unwrap();
     objects.insert("data.avro", body);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     objects

@@ -160,7 +160,9 @@ fn wide_file() -> SignedFixture {
         (
             "old_score",
             Some(7),
-            Arc::new(Int64Array::from_iter_values(0..count as i64)),
+            Arc::new(Int64Array::from_iter_values(
+                0..i64::try_from(count).unwrap(),
+            )),
         ),
         (
             "old_prefix",
@@ -172,12 +174,12 @@ fn wide_file() -> SignedFixture {
     ]);
     let mut objects = with_label_delete(first, Vec::new(), "long", "binary");
     let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
-    entries[0].data_file.record_count = count as i64;
+    entries[0].data_file.record_count = i64::try_from(count).unwrap();
     let bytes = build_manifest_bytes_entries(&entries[..1]).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[0].manifest_length = bytes.len() as i64;
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
     list[0].added_files_count = Some(1);
-    list[0].added_rows_count = Some(count as i64);
+    list[0].added_rows_count = Some(i64::try_from(count).unwrap());
     objects.insert("data.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     SignedFixture::new(objects, ProviderResponse::Available)
