@@ -772,7 +772,6 @@ mod tests {
     ///   cargo test -p pgdatalake-core --lib -- --ignored bench --nocapture
     #[test]
     #[ignore = "manual throughput benchmark; run explicitly"]
-    #[expect(clippy::cast_precision_loss, reason = "test-only metrics formatting")]
     fn bench_write_push_json_throughput() {
         let cols = vec![
             WriteColumn {
@@ -841,15 +840,16 @@ mod tests {
             .unwrap();
         }
         let builder_dt = t1.elapsed();
+        let rows = crate::float_conv::usize_to_f64(nrows);
         println!(
             "write staging JSON pipeline: {} rows in {:?} = {:.0} rows/s \
              ({:.2}M cells/s); arrow-append-only floor: {:?} = {:.0} rows/s",
             nrows,
             dt,
-            nrows as f64 / dt.as_secs_f64(),
-            nrows as f64 * 5.0 / dt.as_secs_f64() / 1e6,
+            rows / dt.as_secs_f64(),
+            rows * 5.0 / dt.as_secs_f64() / 1e6,
             builder_dt,
-            nrows as f64 / builder_dt.as_secs_f64(),
+            rows / builder_dt.as_secs_f64(),
         );
     }
 

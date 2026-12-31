@@ -26,6 +26,7 @@ pub mod catalog;
 #[cfg(feature = "host-integration")]
 mod catalog_batch;
 pub mod ffi;
+mod float_conv;
 pub mod join_estimate;
 mod lock;
 #[cfg(feature = "host-integration")]

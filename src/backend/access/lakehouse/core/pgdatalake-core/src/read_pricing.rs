@@ -10,6 +10,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::float_conv::u64_to_f64;
+
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const BUILTIN_CATALOG: &[u8] = include_bytes!("read_pricing_defaults.json");
 
@@ -393,7 +395,6 @@ impl PriceCatalog {
     /// Counts are already classified billable units. An omitted meter means
     /// measured zero. The host declines the quote when usage coverage is unknown.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)] // Cost is an estimate in USD.
     pub fn quote(
         &self,
         scope: &PricingScope,
@@ -417,7 +418,8 @@ impl PriceCatalog {
             let Some(rate) = profile.rates.get(&meter) else {
                 return PriceQuote::Unpriced;
             };
-            let amount = count as f64 / rate.units as f64 * rate.usd;
+            // Cost is an estimate in USD: each count rounds to the nearest float8.
+            let amount = u64_to_f64(count) / u64_to_f64(rate.units) * rate.usd;
             match meter {
                 StorageMeter::TransferBytes => transfer_usd += amount,
                 StorageMeter::RetrievalBytes => retrieval_usd += amount,

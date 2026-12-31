@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+use crate::float_conv::{i128_to_f64, u128_to_f64, usize_to_f64};
+
 /// PostgreSQL ANALYZE targets allow up to 10,000 statistics entries.
 const MAX_STATS: usize = 10_001;
 /// A bounded diagnostic for small build domains, including their duplicates.
@@ -85,15 +87,15 @@ pub(crate) enum IntegerJoinEvidence {
 }
 
 impl IntegerJoinEvidence {
-    #[allow(clippy::cast_precision_loss)] // The diagnostic SQL result is float8.
     pub(crate) fn estimated_pairs(&self) -> Option<f64> {
+        // The diagnostic SQL result is float8: a count rounds to the nearest.
         match self {
-            Self::Counts(counts) => counts.pairs().map(|pairs| pairs as f64),
+            Self::Counts(counts) => counts.pairs().map(u128_to_f64),
             Self::Sample(sample) => sample.estimated_pairs(),
             Self::Composite { left, right } => {
                 let counts = complete_groups(left.rows, &left.groups)?;
                 let build = complete_groups(right.rows, &right.groups)?;
-                Some(strict_pairs(&counts, build.into_iter()) as f64)
+                Some(u128_to_f64(strict_pairs(&counts, build.into_iter())))
             }
         }
     }
@@ -114,7 +116,6 @@ impl IntegerJoinSample {
     /// Estimate pairs using MCV probability mass and equal-depth histogram
     /// bins. Non-MCV integer positions within a bin share its mass uniformly.
     /// A missing estimate cannot certify empty output or exclude storage.
-    #[allow(clippy::cast_precision_loss)] // Interpolation is approximate. Subtract keys in i128 first.
     #[must_use]
     pub fn estimated_pairs(&self) -> Option<f64> {
         let valid_fraction = |v: f64| (0.0..=1.0).contains(&v);
@@ -169,7 +170,7 @@ impl IntegerJoinSample {
                 return None;
             }
             let bins = self.histogram.len() - 1;
-            let bin_mass = residual / bins as f64;
+            let bin_mass = residual / usize_to_f64(bins);
             for (i, pair) in self.histogram.windows(2).enumerate() {
                 // Each tied interval puts its own mass on the shared key.
                 // Other bins are half-open except the final bin by position:
@@ -184,10 +185,11 @@ impl IntegerJoinSample {
                 if occurrences == 0 {
                     continue;
                 }
+                // Interpolation is approximate. Subtract keys in i128 first.
                 let slots =
                     i128::from(hi) - i128::from(lo) + 1 - common.range(lo..=hi).count() as i128;
                 debug_assert!(slots > 0);
-                weighted += bin_mass * f64::from(occurrences) / slots as f64;
+                weighted += bin_mass * f64::from(occurrences) / i128_to_f64(slots);
             }
         }
         let estimate = weighted * self.fact_rows;
