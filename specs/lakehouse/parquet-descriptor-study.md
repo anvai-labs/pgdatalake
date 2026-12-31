@@ -773,3 +773,98 @@ responses with SQLSTATE 58030. On recovery the same session fetched a fresh rang
 returned all 18 values. Live write races, failures, deployment
 workloads and memory pressure, and billed costs remain open. Keep
 the default off and the 13% ceiling.
+
+## AWS Emulator qualification
+
+On December 31, 2026 the two pinned SF10 projections returned the
+expected typed rows with reuse off, shadow, footer and full. All four
+modes issued the same number of GETs and read the same number of
+object bytes in the archived run. This gives no evidence of request
+savings. Keep the default off and the 13% ceiling.
+
+### Local behavior
+
+The [untimed checks](../../src/test/lakehouse/README.md#native-aws-emulator)
+used the fork at `6c9b7db48ebddb7ffc857e360a76787016ab6cc5`
+(combined PostgreSQL and extension digest
+`8e5e1ae1ecbdae1933dfad7f1174cfa4dca3e69050d15e4b05eff921f8de3989`)
+and [AWS Emulator 1.0.580](../../.github/actions/aws-emulator-setup/action.yml).
+A test REST endpoint resolves the pinned Iceberg pointer through
+Glue. The host retains control of access. The emulator IAM test
+used STS to check the reader identity. With no grant, an allow,
+an explicit deny and a restored grant, ranged S3 reads returned
+403, 206, 403 and 206. Glue `GetTable` returned 200 in every case,
+including under denial. This fixture cannot certify Glue permissions.
+
+* [Direct TLS S3](../../scripts/perf/test_parquet_descriptor_emulator.py)
+  used an emulator IAM reader in PostgreSQL. The 160 cold and warm
+  scans cover one and four clients at 32 MiB and 256 KiB. These checks
+  observe backend totals. A separate single-session sequence at 32 MiB
+  denied, deleted and replaced one object per mode and layout. The 24
+  failures returned 58030, LD001 and 58030 respectively. The reader
+  had bucket list permission to distinguish loss from denial. Each
+  repair allowed the next scan and the following warm scan to succeed.
+* [Signed SDK bridge](../../scripts/perf/test_parquet_descriptor_providers.py)
+  checked each warm file's conditional probe. On receipt of the
+  selected probe, the relay deleted or replaced its object before
+  submitting the signed GET. The emulator returned 404 or 412. The
+  same backend recovered after restoration. This orders the write
+  before the SDK read and leaves races during provider execution open.
+  The rerun compares API operations and statuses outside setup to the
+  archive and reconciles returned lengths with bytes read by the relay.
+  It also compares the requested paths, ranges and validators in
+  each phase against the same regenerated files with reuse off.
+
+### Archived API counts and modeled costs
+
+The [metered series](../../scripts/perf/parquet_descriptor_emulator_20261231/pass2/queries.jsonl)
+ran separately on the tree from [#880](https://github.com/anvai-labs/pgdatalake/pull/880),
+with combined PostgreSQL and extension digest
+`60afbb2f0fbd73dc9c48f6715d8c4d086b9f66e7a1c3d8da4aae9599e7a132cb`.
+The shared Linux reservation ran from 05:56:32 to 05:57:15 UTC on
+December 31, 2026. PostgreSQL, Rust, Python, browser, container and
+inference processes were also present. One functional series including
+faults cannot establish latency or throughput. The direct S3 matrix,
+IAM checks and subsequent reruns are outside this estimate.
+
+The emulator returned 501 for Cost Explorer `GetCostAndUsage`. The
+[SDK log](../../scripts/perf/parquet_descriptor_emulator_20261231/pass2/api.jsonl)
+records 899 calls without retries for setup, 48 successful scans,
+16 expected failures and repairs. It omits object keys and validator
+values, so it cannot prove per-file coverage. The [first attempt](../../scripts/perf/parquet_descriptor_emulator_20261231/pass1/api.jsonl)
+logged three setup calls before the meter failed reading the length
+of a streamed upload after the PUT returned. Add that PUT to the
+902 logged calls for 903 calls in all. Its status and length remain unknown.
+
+| API class, both attempts | Calls | Modeled USD |
+|---|---:|---:|
+| S3 GET, including eight 404s and eight 412s | 816 | 0.0003264 |
+| S3 PUT | 47 | 0.0002350 |
+| S3 DELETE | 8 | 0 |
+| S3 HEAD or LIST | 0 | 0 |
+| Glue CreateDatabase, CreateTable and GetTable | 28 | 0 with allowance, 0.000028 if exhausted |
+| STS GetCallerIdentity and S3 CreateBucket | 4 | Unpriced |
+
+The 800 successful GETs delivered 7,480,120 object bytes. Uploads on
+the completed pass totaled 31,995,962 bytes. Both exclude headers
+and error bodies. Outside setup each mode had 204 GETs, six PUTs,
+two DELETEs, six Glue lookups and 1,870,030 downloaded object bytes.
+
+[Offline replay](../../scripts/perf/parquet_descriptor_emulator_cost.py)
+reconciles the [estimate](../../scripts/perf/parquet_descriptor_emulator_20261231/bill.json)
+with the two attempts. Round the outer interval including startup,
+repair gap and teardown outward to 44 seconds. Apply the 60-second
+minimum once. The fixture uses us-west-2. The archived [US East
+reference](../../scripts/perf/aws-cost.md) assumes one r8id.4xlarge,
+a 32 GiB OS volume and same-region gateway. The workspace had no
+matching allocation. Use USD 0.0004 per thousand GET
+attempts and USD 0.005 per thousand PUTs. With Glue allowance, compute,
+OS disk and requests total USD 0.0083539926 Spot or 0.0227966593
+On-Demand. At the marginal Glue rate add USD 0.000028 to either.
+These partial estimates exclude object retention, external egress,
+encryption, logs, taxes and account adjustments. See the assumptions
+for [S3](https://aws.amazon.com/s3/pricing/),
+[failed requests](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ErrorCodeBilling.html)
+and [Glue](https://aws.amazon.com/glue/pricing/).
+Live authorization, write races, failures, deployment workloads and
+pressure, and provider bills remain open.

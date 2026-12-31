@@ -158,6 +158,13 @@ a later read of a different generation. A retention refusal must leave
 the current parse usable and existing pins charged. Ordinary opens with
 a read budget remain outside the descriptor path.
 
+For [AWS Emulator qualification](../parquet-descriptor-study.md#aws-emulator-qualification),
+separate direct PostgreSQL S3 reads from requests relayed by the test SDK.
+Only the relay observes the file and validator for each probe. A Glue
+pointer check does not establish permission. The host must still
+authorize access even when the emulator serves a denied catalog request.
+Keep modeled request and compute charges separate from provider bills.
+
 ### Experimental physical descriptors
 
 `lakehouse.parquet_metadata_cache` defaults to `off`. With `shadow` the
