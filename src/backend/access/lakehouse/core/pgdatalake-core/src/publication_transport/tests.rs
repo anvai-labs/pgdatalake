@@ -1739,23 +1739,86 @@ fn carried_at(outcome: CarrierOnMain) -> Option<(i64, Option<i64>)> {
     }
 }
 
+/// The claim both walks judge carriers for.
+fn claimed_identity() -> PublicationIdentity {
+    PublicationIdentity {
+        operation_id: Uuid::from_u128(6),
+        table_uuid: Uuid::from_u128(5),
+        input_digest: [3; 32],
+    }
+}
+
+/// What a ledger knows of its lineage.
+fn lineage(anchor: Option<i64>, verified: &[i64]) -> PublicationChain {
+    PublicationChain {
+        anchor,
+        verified: verified.to_vec(),
+    }
+}
+
+fn assert_another_writers_snapshot_is_passed_over(identity: &PublicationIdentity) {
+    // Neither is a snapshot another writer left, even above a lost carrier
+    // of this ledger: the walk passes it over and finds the carrier below.
+    for other in [json!({"operation": "append"}), json!({})] {
+        let unstamped: TableMetadata = serde_json::from_value(json!({
+            "format-version": 2, "table-uuid": Uuid::from_u128(1),
+            "location": "s3://w/t", "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "last-sequence-number": 3, "current-snapshot-id": 44,
+            "snapshots": [
+                {"snapshot-id": 44, "timestamp-ms": 0, "sequence-number": 3,
+                 "manifest-list": "s3://w/t/metadata/snap-44.avro",
+                 "parent-snapshot-id": 43, "summary": other},
+                {"snapshot-id": 43, "timestamp-ms": 1, "sequence-number": 2,
+                 "manifest-list": "s3://w/t/metadata/snap-43.avro",
+                 "parent-snapshot-id": 42, "summary": bound_carrier(6, [3; 32])},
+                {"snapshot-id": 42, "timestamp-ms": 2, "sequence-number": 1,
+                 "manifest-list": "s3://w/t/metadata/snap-42.avro"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            carried_at(carrier_on_main(
+                identity,
+                &unstamped,
+                &lineage(None, &[]),
+                None
+            )),
+            Some((43, Some(42)))
+        );
+        assert_eq!(
+            carrier_on_main(identity, &unstamped, &lineage(None, &[43]), None),
+            CarrierOnMain::Clear,
+            "a lost carrier this lineage verified ends the walk"
+        );
+    }
+}
+
+fn assert_an_empty_table_is_clear(identity: &PublicationIdentity) {
+    // An empty table has nothing to judge.
+    let empty: TableMetadata = serde_json::from_value(json!({
+        "format-version": 2, "table-uuid": Uuid::from_u128(1),
+        "location": "s3://w/t", "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+        "last-sequence-number": 0, "current-snapshot-id": null, "snapshots": []
+    }))
+    .unwrap();
+    assert_eq!(
+        carrier_on_main(identity, &empty, &lineage(None, &[]), None),
+        CarrierOnMain::Clear
+    );
+}
+
 /// 04b, "A lost tail on a bound table": the dispatcher's walk starts at the
 /// head and stops at the first snapshot verified in this lineage or at the
 /// anchor, whichever it meets first. Only a carrier the bound transport
 /// stamped is judged; another writer's is passed over.
 #[test]
 fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
-    let identity = PublicationIdentity {
-        operation_id: Uuid::from_u128(6),
-        table_uuid: Uuid::from_u128(5),
-        input_digest: [3; 32],
-    };
+    let identity = claimed_identity();
     let foreign = || bound_carrier(77, [7; 32]);
     let mine = || bound_carrier(6, [3; 32]);
-    let chain = |anchor: Option<i64>, verified: &[i64]| PublicationChain {
-        anchor,
-        verified: verified.to_vec(),
-    };
+    let chain = lineage;
     let clear = CarrierOnMain::Clear;
 
     // Nothing is known: a bound carrier at the head is judged.
@@ -1843,53 +1906,37 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         ),
         clear
     );
-    // Neither is a snapshot another writer left, even above a lost carrier
-    // of this ledger: the walk passes it over and finds the carrier below.
-    for other in [json!({"operation": "append"}), json!({})] {
-        let unstamped: TableMetadata = serde_json::from_value(json!({
-            "format-version": 2, "table-uuid": Uuid::from_u128(1),
-            "location": "s3://w/t", "current-schema-id": 0,
-            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
-            "last-sequence-number": 3, "current-snapshot-id": 44,
-            "snapshots": [
-                {"snapshot-id": 44, "timestamp-ms": 0, "sequence-number": 3,
-                 "manifest-list": "s3://w/t/metadata/snap-44.avro",
-                 "parent-snapshot-id": 43, "summary": other},
-                {"snapshot-id": 43, "timestamp-ms": 1, "sequence-number": 2,
-                 "manifest-list": "s3://w/t/metadata/snap-43.avro",
-                 "parent-snapshot-id": 42, "summary": mine()},
-                {"snapshot-id": 42, "timestamp-ms": 2, "sequence-number": 1,
-                 "manifest-list": "s3://w/t/metadata/snap-42.avro"}
-            ]
-        }))
-        .unwrap();
+    assert_another_writers_snapshot_is_passed_over(&identity);
+    assert_an_empty_table_is_clear(&identity);
+}
+
+fn assert_what_the_ledger_knows_stops_the_walk(
+    identity: &PublicationIdentity,
+    stamps: &crate::catalog::publication::BoundMemberStamps,
+    head: &Value,
+) {
+    // What the ledger already verified, and its anchor, still stop the walk
+    // before any carrier is judged.
+    for known in [
+        PublicationChain {
+            anchor: None,
+            verified: vec![44],
+        },
+        PublicationChain {
+            anchor: Some(44),
+            verified: vec![],
+        },
+    ] {
         assert_eq!(
-            carried_at(carrier_on_main(
-                &identity,
-                &unstamped,
-                &chain(None, &[]),
-                None
-            )),
-            Some((43, Some(42)))
-        );
-        assert_eq!(
-            carrier_on_main(&identity, &unstamped, &chain(None, &[43]), None),
-            clear,
-            "a lost carrier this lineage verified ends the walk"
+            carrier_on_main(
+                identity,
+                &chained(&[Some(head.clone()), None, None]),
+                &known,
+                Some(stamps)
+            ),
+            CarrierOnMain::Clear
         );
     }
-    // An empty table has nothing to judge.
-    let empty: TableMetadata = serde_json::from_value(json!({
-        "format-version": 2, "table-uuid": Uuid::from_u128(1),
-        "location": "s3://w/t", "current-schema-id": 0,
-        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
-        "last-sequence-number": 0, "current-snapshot-id": null, "snapshots": []
-    }))
-    .unwrap();
-    assert_eq!(
-        carrier_on_main(&identity, &empty, &chain(None, &[]), None),
-        clear
-    );
 }
 
 /// 04b, "A lost tail on a bound table", stage 3: a carrier this ledger
@@ -1904,11 +1951,7 @@ fn a_carrier_of_this_ledger_is_judged_member_by_member() {
         SEND_SEGMENT_IDS_KEY,
     };
 
-    let identity = PublicationIdentity {
-        operation_id: Uuid::from_u128(6),
-        table_uuid: Uuid::from_u128(5),
-        input_digest: [3; 32],
-    };
+    let identity = claimed_identity();
     let chain = PublicationChain {
         anchor: None,
         verified: vec![],
@@ -2005,26 +2048,5 @@ fn a_carrier_of_this_ledger_is_judged_member_by_member() {
         ),
         CarrierOnMain::Refused { snapshot: 44 }
     );
-    // What the ledger already verified, and its anchor, still stop the walk
-    // before any carrier is judged.
-    for known in [
-        PublicationChain {
-            anchor: None,
-            verified: vec![44],
-        },
-        PublicationChain {
-            anchor: Some(44),
-            verified: vec![],
-        },
-    ] {
-        assert_eq!(
-            carrier_on_main(
-                &identity,
-                &chained(&[Some(carrier("43", "11", d11.clone())), None, None]),
-                &known,
-                Some(&stamps)
-            ),
-            CarrierOnMain::Clear
-        );
-    }
+    assert_what_the_ledger_knows_stops_the_walk(&identity, &stamps, &carrier("43", "11", d11));
 }
