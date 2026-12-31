@@ -3,6 +3,10 @@
 use super::{BTreeMap, Binding, Error, Extent, Owner};
 use std::ops::Range;
 
+mod funded;
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+pub(super) use funded::FundedFlat;
+
 pub(super) trait RangeIndex {
     fn floor(&self, offset: u64) -> Option<(u64, &Extent)>;
     fn starting_in(&self, span: Range<u64>) -> impl Iterator<Item = (u64, &Extent)>;
@@ -40,9 +44,12 @@ impl RangeIndex for BTreeMap<u64, Extent> {
 struct Flat(Vec<(u64, Extent)>);
 
 impl Flat {
+    fn bytes(slots: usize) -> Option<usize> {
+        slots.checked_mul(size_of::<(u64, Extent)>())
+    }
+
     fn new(slots: usize, budget: usize) -> Option<Self> {
-        let cost = slots.checked_mul(size_of::<(u64, Extent)>())?;
-        if cost > budget {
+        if Self::bytes(slots)? > budget {
             return None;
         }
         let mut entries = Vec::new();

@@ -1,6 +1,8 @@
 //! Isolated owner experiments. No production entry point, lease or provider.
 mod cancel;
 mod capacity;
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+mod combined_recovery;
 mod copies;
 mod cutover;
 mod drain;
