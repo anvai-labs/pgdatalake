@@ -407,7 +407,14 @@ def check(args, directory):
     pointer = materialize(vector, directory, root)
     assert (directory / "data/part-0.parquet").stat().st_size == (directory / "data/part-1.parquet").stat().st_size
     metadata = json.loads(pointer.read_text())
-    metadata["schemas"] = [s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"]]
+    # The table never had another schema. As in Iceberg, its first is number 0:
+    # a later number alone would say that older schemas were removed, and then
+    # a read by name rules out no file (module 06r, column identity).
+    metadata["schemas"] = [s | {"schema-id": 0} for s in metadata["schemas"]
+                           if s["schema-id"] == metadata["current-schema-id"]]
+    metadata["current-schema-id"] = 0
+    for snapshot in metadata["snapshots"]:
+        snapshot["schema-id"] = 0
     pointer.write_text(json.dumps(metadata))
     entered = Condition()
     probe_overlap = Event()

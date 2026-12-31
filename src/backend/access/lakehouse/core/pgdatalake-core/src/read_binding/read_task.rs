@@ -18,7 +18,7 @@ use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 #[cfg(feature = "host-integration")]
 use crate::storage::ReadInterruptProbe;
 use crate::storage::{ReadCancellation, RowDemand, S3Options, StorageError, StorageIo};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 struct TaskScope {
@@ -56,6 +56,8 @@ struct ReadInventory {
     maps: FieldMaps,
     deletes: LoadedDeletes,
     predicate: Option<ScanPredicate>,
+    // A mixed cut must validate every file, even if its footer has IDs.
+    task_only: bool,
     guarded_row_groups: Option<ScanPredicate>,
     // Never enter manifest, row group or page planning. Decode all decimals first.
     decimal_batch_mask: Option<Box<ScanPredicate>>,
@@ -126,6 +128,8 @@ pub(crate) struct PlanExport {
     ambiguous_field_ids: Option<Box<[i64]>>,
     s3: S3Options,
     predicate: Option<ScanPredicate>,
+    #[serde(default)]
+    task_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guarded_row_groups: Option<ScanPredicate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +166,8 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) continued_file: bool,
     pub(crate) rows_given: bool,
     pub(crate) join_predicate: Option<&'a Arc<ScanPredicate>>,
+    /// The manifest entry holds none of the key pairs of a join.
+    pub(crate) paired_out: bool,
 }
 
 impl Default for ReadTaskOptions<'_> {
@@ -178,6 +184,7 @@ impl Default for ReadTaskOptions<'_> {
             continued_file: false,
             rows_given: false,
             join_predicate: None,
+            paired_out: false,
         }
     }
 }
@@ -339,8 +346,11 @@ impl PreparedReadPlan {
     /// before releasing the table observation.
     pub(crate) fn with_schema_history(mut self, retained: &[Schema]) -> Result<Self, StorageError> {
         let inventory = Self::exclusive_inventory(&mut self.inventory)?;
-        inventory.ambiguous_field_ids =
-            crate::stat_bounds::ambiguous_field_ids(&inventory.schema, retained);
+        // Planning with a predicate has made this comparison already.
+        let planned = inventory.plan.field_conflicts.take();
+        inventory.ambiguous_field_ids = planned
+            .or_else(|| crate::stat_bounds::field_conflicts(&inventory.schema, retained))
+            .map(|conflicts| conflicts.all);
         Ok(self)
     }
 
@@ -395,6 +405,7 @@ impl PreparedReadPlan {
             ambiguous_field_ids: self.inventory.ambiguous_field_ids.clone(),
             s3: self.s3.clone(),
             predicate: self.inventory.predicate.clone(),
+            task_only: self.inventory.task_only,
             guarded_row_groups: self.inventory.guarded_row_groups.clone(),
             decimal_batch_mask: self.inventory.decimal_batch_mask.clone(),
             field_mode: self.scope.as_ref().map(|s| s.field_mode),
@@ -504,6 +515,7 @@ impl PreparedReadPlan {
                 maps: maps.unwrap_or_default(),
                 deletes: e.deletes,
                 predicate: e.predicate,
+                task_only: e.task_only,
                 guarded_row_groups: e.guarded_row_groups,
                 decimal_batch_mask: e.decimal_batch_mask,
             }),
@@ -553,6 +565,7 @@ impl PreparedReadPlan {
             maps,
             deletes,
             predicate,
+            task_only: false,
             guarded_row_groups: None,
             decimal_batch_mask: None,
         };
@@ -619,18 +632,60 @@ impl PreparedReadPlan {
         })
     }
 
+    /// Whether the schemas leave open that a name in a file without field IDs
+    /// means another field than the manifest's evidence. A bound read by
+    /// physical ID leaves nothing open. With a single schema it can read by
+    /// name, and only a table's first schema shows that none was removed.
+    fn names_unproved(&self) -> bool {
+        match &self.scope {
+            Some(scope) => {
+                scope.field_mode != ScopedFieldMode::Evolved && self.schema().schema_id != 0
+            }
+            #[cfg(feature = "host-integration")]
+            None => (self.inventory.ambiguous_field_ids.as_ref()).is_none_or(|ids| !ids.is_empty()),
+            #[cfg(not(feature = "host-integration"))]
+            None => false,
+        }
+    }
+
+    /// Whether the manifest rules out a task that planning had to keep. It
+    /// holds only for a file whose own field IDs prove its columns, and for a
+    /// schema that uses each name and each ID once. `options` bring the late
+    /// ranges and pairs of a join.
+    fn rules_out(&self, index: usize, options: &ReadTaskOptions<'_>) -> bool {
+        let fields = &self.schema().fields;
+        let unique = |fields: &[crate::catalog::metadata::Field]| {
+            let names: BTreeSet<_> = fields.iter().map(|field| &field.name).collect();
+            let ids: BTreeSet<_> = fields.iter().map(|field| field.id).collect();
+            names.len() == fields.len() && ids.len() == fields.len()
+        };
+        let join = options.join_predicate.map(Arc::as_ref);
+        let mut hints = self.inventory.predicate.iter().chain(join);
+        !self.inventory.task_only
+            && self.names_unproved()
+            && (options.paired_out
+                || hints.any(|hint| !self.plan().may_match(index, self.schema(), hint)))
+            && unique(fields)
+    }
+
     /// Apply coverage only to an admitted, private plan before issuing tiles.
     pub(crate) fn restrict_coverage(
         &mut self,
         hint: ScanPredicate,
         cancellation: &ReadCancellation,
     ) -> Result<(), StorageError> {
+        let by_name = self.names_unproved();
         // Never renumber another active plan's tasks or clone the inventory
         // on a late filter. Coverage is decided before issuing tiles.
         #[cfg(feature = "host-integration")]
         let inventory = Self::exclusive_inventory(&mut self.inventory)?;
         #[cfg(not(feature = "host-integration"))]
         let inventory = &mut self.inventory;
+        if by_name {
+            // Each open decides once the file shows its field IDs.
+            inventory.add_task_predicate(hint);
+            return Ok(());
+        }
         let plan = &mut inventory.plan;
         let before = plan.tasks.len();
         let mut selected = 0;
@@ -660,7 +715,9 @@ impl PreparedReadPlan {
     /// its original file index, including files with disjoint manifest bounds.
     #[cfg(feature = "host-integration")]
     pub(crate) fn add_task_predicate(&mut self, hint: ScanPredicate) -> Result<(), StorageError> {
-        Self::exclusive_inventory(&mut self.inventory)?.add_task_predicate(hint);
+        let inventory = Self::exclusive_inventory(&mut self.inventory)?;
+        inventory.task_only = true;
+        inventory.add_task_predicate(hint);
         Ok(())
     }
 
@@ -679,20 +736,18 @@ impl PreparedReadPlan {
         &self.inventory.plan
     }
 
-    /// Scoped admission requires a single stable schema or binds evolved
-    /// files by physical ID. A legacy worker without history evidence cannot
-    /// prove the name it reads describes the ID used for manifest metrics.
+    /// Scoped admission binds evolved files by physical ID. A legacy worker
+    /// without history evidence cannot prove the name it reads describes the
+    /// ID used for manifest metrics.
     #[cfg(feature = "host-integration")]
     pub(crate) fn metric_field(&self, name: &str) -> Option<&crate::catalog::metadata::Field> {
         let fields = &self.schema().fields;
         let field = fields.iter().find(|f| f.name == name)?;
-        if self.scope.is_none()
-            && self
-                .inventory
-                .ambiguous_field_ids
-                .as_ref()?
-                .contains(&field.id)
-        {
+        let unproved = match &self.scope {
+            Some(_) => self.names_unproved(),
+            None => (self.inventory.ambiguous_field_ids.as_ref()?).contains(&field.id),
+        };
+        if unproved {
             return None;
         }
         (fields
@@ -703,16 +758,35 @@ impl PreparedReadPlan {
             .then_some(field)
     }
 
-    /// No scalar or paired join coverage before decimal validation.
+    /// No scalar or paired join coverage before decimal validation. The name
+    /// need not be proved: until it is, only an open applies the range.
     #[cfg(feature = "host-integration")]
     pub(crate) fn permits_join_coverage(&self, name: &str) -> bool {
-        self.inventory.decimal_batch_mask.is_none() && self.metric_field(name).is_some()
+        let fields = &self.schema().fields;
+        let Some(field) = fields.iter().find(|f| f.name == name) else {
+            return false;
+        };
+        let same = |f: &&crate::catalog::metadata::Field| f.name == name || f.id == field.id;
+        !self.inventory.task_only
+            && self.inventory.decimal_batch_mask.is_none()
+            && fields.iter().filter(same).count() == 1
     }
 
-    /// Evaluate a late join hint without changing physical task indexes.
+    /// Evaluate a late join hint without changing physical task indexes. A
+    /// range on a column that is not proved leaves the file to its open.
     #[cfg(feature = "host-integration")]
     pub(crate) fn join_keeps_task(&self, index: usize, hint: Option<&ScanPredicate>) -> bool {
-        hint.is_none_or(|hint| self.plan().may_match(index, self.schema(), hint))
+        match hint {
+            None => true,
+            Some(ScanPredicate::And(parts)) => {
+                (parts.iter()).all(|part| self.join_keeps_task(index, Some(part)))
+            }
+            Some(part) => {
+                let proved = |name: &str| self.metric_field(name).is_some();
+                !crate::scan::fields_all(part, &proved)
+                    || self.plan().may_match(index, self.schema(), part)
+            }
+        }
     }
 
     pub(crate) fn same_file_format(&self, first: usize, next: usize) -> bool {
@@ -788,6 +862,23 @@ impl PreparedReadPlan {
         self.open_task_with_lookahead(task_index, projection, options, None)
     }
 
+    /// The deletes of one file. Where its footer can still rule it out, the
+    /// open reports what cannot be applied.
+    fn task_deletes(
+        &self,
+        task: &crate::scan::ScanTask,
+        ruled_out: bool,
+    ) -> Result<crate::parquet::RowDeletes, StorageError> {
+        let path = &task.entry.data_file.file_path;
+        let loaded = &self.inventory.deletes;
+        match loaded.for_task(path, task.sequence_number, task.partitioned) {
+            Err(StorageError::Config(reason)) if ruled_out => {
+                Ok(crate::parquet::RowDeletes::refused(reason))
+            }
+            deletes => deletes,
+        }
+    }
+
     pub(crate) fn open_task_with_lookahead(
         &self,
         task_index: u64,
@@ -806,11 +897,8 @@ impl PreparedReadPlan {
         }
         self.refuse_dropped_columns(projection)?;
         let maps = &self.inventory.maps;
-        let deletes = self.inventory.deletes.for_task(
-            &file.file_path,
-            task.sequence_number,
-            task.partitioned,
-        )?;
+        let ruled_out = self.rules_out(index, &options);
+        let deletes = self.task_deletes(task, ruled_out)?;
 
         let fields = scope.map(|scope| ScopedFields {
             fields: &maps.fields,
@@ -821,7 +909,8 @@ impl PreparedReadPlan {
             self.inventory.predicate.as_ref(),
             options.join_predicate.map(Arc::as_ref),
         )
-        .with_decimal_batch_mask(self.inventory.decimal_batch_mask.as_deref());
+        .with_decimal_batch_mask(self.inventory.decimal_batch_mask.as_deref())
+        .with_ruled_out(ruled_out.then_some(&self.schema().fields[..]));
         let open = |index: usize| {
             let file = &plan.tasks[index].entry.data_file;
             let root = scope.map(|scope| &scope.root);
@@ -1298,6 +1387,7 @@ mod v3_position_tests {
                 maps: FieldMaps::default(),
                 deletes,
                 predicate: None,
+                task_only: false,
                 guarded_row_groups: None,
                 decimal_batch_mask: None,
             }),
@@ -1544,14 +1634,62 @@ mod v3_position_tests {
         assert_eq!(read.plan(), &tasks);
     }
 
+    /// Whether the task check skips the first file by a range beyond its
+    /// bounds. Otherwise its open decides, from the footer.
+    fn range_skips_first_file(read: &PreparedReadPlan) -> bool {
+        let hint = ScanPredicate::Ge {
+            field: "id".into(),
+            value: 10.into(),
+        };
+        assert!(read.permits_join_coverage("id"));
+        let skipped = !read.join_keeps_task(0, Some(&hint));
+        let range = Arc::new(hint.clone());
+        let options = |join, paired_out| ReadTaskOptions {
+            join_predicate: join,
+            paired_out,
+            ..Default::default()
+        };
+        assert_eq!(read.rules_out(0, &options(Some(&range), false)), !skipped);
+        assert_eq!(read.rules_out(0, &options(None, true)), !skipped);
+        assert!(!read.rules_out(0, &options(None, false)));
+        // One proved part of a conjunction would be enough.
+        let both = ScanPredicate::And(vec![hint.clone(), hint]);
+        assert_eq!(read.join_keeps_task(0, Some(&both)), !skipped);
+        skipped
+    }
+
+    #[test]
+    fn a_file_that_may_be_ruled_out_defers_deletes_it_cannot_apply() {
+        let mut read = plan();
+        let inventory = Arc::get_mut(&mut read.inventory).unwrap();
+        inventory
+            .deletes
+            .equality
+            .push(crate::parquet::EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![crate::parquet::CellValue::Int64(7)],
+                sequence_number: 9,
+            });
+        let mut task = read.plan().tasks[0].clone();
+        task.partitioned = true;
+        assert!(read.task_deletes(&task, false).is_err());
+        assert!(read.task_deletes(&task, true).is_ok());
+    }
+
     #[test]
     fn late_coverage_needs_field_identity_on_every_worker() {
-        let scoped = scoped_plan(AbsentFields::new());
+        let bounded = |mut read: PreparedReadPlan| {
+            let inventory = Arc::get_mut(&mut read.inventory).unwrap();
+            let file = &mut inventory.plan.tasks[0].entry.data_file;
+            file.lower_bounds.insert(1, 5_i64.to_le_bytes().to_vec());
+            file.upper_bounds.insert(1, 5_i64.to_le_bytes().to_vec());
+            read
+        };
+        let scoped = bounded(scoped_plan(AbsentFields::new()));
         let mut export = scoped.to_export();
         // Evolved bound reads resolve physical IDs and need no name history.
-        assert!(PreparedReadPlan::from_export(scoped.to_export())
-            .unwrap()
-            .permits_join_coverage("id"));
+        let evolved = PreparedReadPlan::from_export(scoped.to_export()).unwrap();
+        assert!(range_skips_first_file(&evolved));
         export.root_uri = None;
         export.field_mode = None;
         let import =
@@ -1559,22 +1697,58 @@ mod v3_position_tests {
         let wire = serde_json::to_value(export).unwrap();
         assert!(wire.get("ambiguous_field_ids").is_none());
         let unproved = import(wire);
-        assert!(!unproved.permits_join_coverage("id"));
+        assert!(!range_skips_first_file(&unproved));
 
         let history = [unproved.schema().clone()];
         let stable = unproved.with_schema_history(&history).unwrap();
         let wire = serde_json::to_value(stable.to_export()).unwrap();
         assert_eq!(wire["ambiguous_field_ids"], serde_json::json!([]));
-        assert!(import(wire).permits_join_coverage("id"));
+        assert!(range_skips_first_file(&import(wire)));
+        // One schema other than the first does not show what came before it.
+        // A bound read may then use its metrics only where it goes by ID.
+        for (schema_id, mode, skips) in [
+            (0, ScopedFieldMode::Stable, true),
+            (1, ScopedFieldMode::Stable, false),
+            (1, ScopedFieldMode::StableFullSchema, false),
+            (1, ScopedFieldMode::Evolved, true),
+        ] {
+            let mut bound = bounded(scoped_plan(AbsentFields::default()));
+            bound.scope.as_mut().unwrap().field_mode = mode;
+            let inventory = Arc::get_mut(&mut bound.inventory).unwrap();
+            inventory.schema.schema_id = schema_id;
+            assert_eq!(range_skips_first_file(&bound), skips, "{schema_id}");
+        }
+        // A mixed v2 predicate can restrict rows only after the file has
+        // passed the full projection check. A worker inherits that limit.
+        let mut mixed = bounded(scoped_plan(AbsentFields::new()));
+        mixed.scope.as_mut().unwrap().field_mode = ScopedFieldMode::StableFullSchema;
+        Arc::get_mut(&mut mixed.inventory).unwrap().schema.schema_id = 1;
+        let filter = ScanPredicate::Ge {
+            field: "id".into(),
+            value: 10.into(),
+        };
+        mixed.add_task_predicate(filter).unwrap();
+        let worker = import(serde_json::to_value(mixed.to_export()).unwrap());
+        for read in [&mixed, &worker] {
+            assert!(read.names_unproved());
+            assert!(!read.permits_join_coverage("id"));
+            assert!(!read.rules_out(0, &ReadTaskOptions::default()));
+        }
         for (id, name) in [(1, "other"), (2, "id")] {
             let mut duplicate = stable.to_export();
             let mut field = duplicate.schema.fields[0].clone();
             field.id = id;
             field.name = name.into();
             duplicate.schema.fields.push(field);
-            assert!(!PreparedReadPlan::from_export(duplicate)
-                .unwrap()
-                .permits_join_coverage("id"));
+            // Neither does a pair of keys decide at the open.
+            duplicate.ambiguous_field_ids = None;
+            let duplicate = PreparedReadPlan::from_export(duplicate).unwrap();
+            assert!(!duplicate.permits_join_coverage("id"));
+            let paired = ReadTaskOptions {
+                paired_out: true,
+                ..Default::default()
+            };
+            assert!(duplicate.names_unproved() && !duplicate.rules_out(0, &paired));
         }
     }
 

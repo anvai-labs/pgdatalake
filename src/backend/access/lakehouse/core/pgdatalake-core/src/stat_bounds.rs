@@ -23,7 +23,6 @@
 use std::cmp::Ordering;
 
 use crate::catalog::metadata::IcebergType;
-#[cfg(any(test, feature = "host-integration"))]
 use crate::catalog::metadata::Schema;
 use crate::manifest::DataFile;
 
@@ -250,44 +249,95 @@ pub(crate) struct ExactColumn {
     pub range: ExactRange,
 }
 
-/// Current field IDs whose names changed or belonged to another field.
-/// Without the current schema in the history, no proof is available.
+/// Iceberg metrics use one ID namespace at every depth. A nested name
+/// belongs to its parent, so it never aliases a top-level name by itself.
+pub(crate) fn visit_nested_ids(ty: &IcebergType, visit: &mut impl FnMut(i64)) {
+    match ty {
+        IcebergType::Struct(fields) => {
+            for field in fields {
+                visit(field.id);
+                visit_nested_ids(&field.r#type, visit);
+            }
+        }
+        IcebergType::List(list) => {
+            visit(list.element_id);
+            visit_nested_ids(&list.element, visit);
+        }
+        IcebergType::Map(map) => {
+            visit(map.key_id);
+            visit_nested_ids(&map.key, visit);
+            visit(map.value_id);
+            visit_nested_ids(&map.value, visit);
+        }
+        _ => {}
+    }
+}
+
+/// Current field IDs, in order, that a schema history leaves in doubt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FieldConflicts {
+    /// The name changed, or it is in `reused`.
+    pub all: Box<[i64]>,
+    /// Another field had the name, or a schema uses the name or ID twice. A
+    /// file without IDs can give another field's values under this name.
+    pub reused: Box<[i64]>,
+}
+
+/// Compare the names and IDs of the current fields with the whole history.
+/// No proof is available without the current schema in the history, or where
+/// schemas are missing. Iceberg numbers them from 0 and can remove unused ones
+/// while files of theirs live on. One missing after the last cannot be seen.
 ///
 /// Manifest metrics use IDs. An unscoped scan reads by name and can see
 /// another field's values in a file without IDs. Index just the current
 /// fields while walking history once, keeping only conflicts for workers.
-/// The caller checks uniqueness within the current schema at lookup.
-#[cfg(any(test, feature = "host-integration"))]
-pub(crate) fn ambiguous_field_ids(current: &Schema, retained: &[Schema]) -> Option<Box<[i64]>> {
+pub(crate) fn field_conflicts(current: &Schema, retained: &[Schema]) -> Option<FieldConflicts> {
     use std::collections::{BTreeSet, HashMap};
 
-    if !retained.contains(current) {
+    let mut ids: Vec<_> = retained.iter().map(|schema| schema.schema_id).collect();
+    ids.sort_unstable();
+    if !ids.into_iter().eq((0..).take(retained.len())) || !retained.contains(current) {
         return None;
     }
-    if retained.len() == 1 {
-        return Some(Box::default());
-    }
-    let mut by_name = HashMap::with_capacity(current.fields.len());
-    let mut by_id = HashMap::with_capacity(current.fields.len());
-    for field in &current.fields {
-        by_name.insert(&field.name, field.id);
-        by_id.insert(field.id, &field.name);
-    }
-    let mut conflicts = BTreeSet::new();
-    for other in retained.iter().flat_map(|schema| &schema.fields) {
-        if by_id
-            .get(&other.id)
-            .is_some_and(|&name| name != &other.name)
-        {
-            conflicts.insert(other.id);
+    let fields = &current.fields;
+    let mut by_name = HashMap::with_capacity(fields.len());
+    let mut by_id = HashMap::with_capacity(fields.len());
+    let mut renamed = BTreeSet::new();
+    let mut reused = BTreeSet::new();
+    for field in fields {
+        if let Some(previous) = by_name.insert(&field.name, field.id) {
+            reused.extend([previous, field.id]);
         }
-        if let Some(&id) = by_name.get(&other.name) {
-            if id != other.id {
-                conflicts.insert(id);
+        if by_id.insert(field.id, &field.name).is_some() {
+            reused.insert(field.id);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for schema in retained {
+        seen.clear();
+        for other in &schema.fields {
+            if let Some(&name) = by_id.get(&other.id) {
+                if name != &other.name {
+                    renamed.insert(other.id);
+                }
+                if !seen.insert(other.id) {
+                    reused.insert(other.id);
+                }
+            }
+            visit_nested_ids(&other.r#type, &mut |id| {
+                if by_id.contains_key(&id) {
+                    reused.insert(id);
+                }
+            });
+            if let Some(&id) = by_name.get(&other.name).filter(|&&id| id != other.id) {
+                reused.insert(id);
             }
         }
     }
-    Some(conflicts.into_iter().collect())
+    Some(FieldConflicts {
+        all: renamed.union(&reused).copied().collect(),
+        reused: reused.into_iter().collect(),
+    })
 }
 
 /// Prove the row count, the non-NULL count and the integer range of a field.
@@ -472,23 +522,94 @@ mod tests {
             .unwrap()
         };
         let current = schema(1, &[(1, "a"), (2, "b"), (4, "d")]);
-        assert_eq!(ambiguous_field_ids(&current, &[]), None);
-        assert_eq!(
-            ambiguous_field_ids(&current, &[schema(0, &[(1, "a")])]),
-            None
-        );
-        let proved = |old: Schema| {
-            let retained = [old, current.clone()];
-            let conflicts = ambiguous_field_ids(&current, &retained).unwrap();
-            let kept = current.fields.iter().filter(|f| !conflicts.contains(&f.id));
-            kept.map(|field| field.id).collect::<Vec<_>>()
+        assert_eq!(field_conflicts(&current, &[]), None);
+        assert_eq!(field_conflicts(&current, &[schema(0, &[(1, "a")])]), None);
+        let conflicts = |old: Schema| {
+            let found = field_conflicts(&current, &[old, current.clone()]).unwrap();
+            (found.all.to_vec(), found.reused.to_vec())
         };
         // Added and dropped fields leave the others alone.
-        assert_eq!(proved(schema(0, &[(1, "a"), (3, "c")])), [1, 2, 4]);
-        assert_eq!(proved(schema(0, &[(1, "a"), (2, "z")])), [1, 4]);
-        assert_eq!(proved(schema(0, &[(1, "a"), (3, "b")])), [1, 4]);
+        assert_eq!(
+            conflicts(schema(0, &[(1, "a"), (3, "c")])),
+            (vec![], vec![])
+        );
+        // A rename alone keeps the name with one field. A reused name does not.
+        assert_eq!(
+            conflicts(schema(0, &[(1, "a"), (2, "z")])),
+            (vec![2], vec![])
+        );
+        assert_eq!(
+            conflicts(schema(0, &[(1, "a"), (3, "b")])),
+            (vec![2], vec![2])
+        );
+        // An older schema that gives one ID to two names.
+        assert_eq!(
+            conflicts(schema(0, &[(1, "a"), (2, "z"), (2, "b")])),
+            (vec![2], vec![2])
+        );
+        // Neither the first schema nor one between may be missing.
+        assert_eq!(
+            field_conflicts(&current, std::slice::from_ref(&current)),
+            None
+        );
+        let gap = [schema(0, &[(1, "a")]), schema(2, &[(1, "a")])];
+        assert_eq!(field_conflicts(&gap[1], &gap), None);
+        assert!(field_conflicts(&gap[0], &gap[..1]).is_some());
+        // Fields that share a name or an ID, without any other schema.
+        for (fields, conflicts) in [
+            (&[(3, "i"), (1, "i"), (2, "l")][..], &[1, 3][..]),
+            (&[(1, "i"), (3, "i"), (2, "l"), (4, "i")], &[1, 3, 4]),
+            (&[(3, "w"), (3, "i"), (2, "l")], &[3]),
+            (&[(3, "w"), (1, "i"), (2, "l")], &[]),
+        ] {
+            let one = schema(0, fields);
+            let got = field_conflicts(&one, std::slice::from_ref(&one)).unwrap();
+            assert_eq!(
+                (&got.all[..], &got.reused[..]),
+                (conflicts, conflicts),
+                "{fields:?}"
+            );
+        }
         // Two fields that changed names.
-        assert_eq!(proved(schema(0, &[(1, "b"), (2, "a")])), [4]);
+        assert_eq!(
+            conflicts(schema(0, &[(1, "b"), (2, "a")])),
+            (vec![1, 2], vec![1, 2])
+        );
+    }
+
+    #[test]
+    fn nested_ids_share_the_manifest_namespace_but_names_are_scoped() {
+        let nested: Schema = serde_json::from_value(serde_json::json!({
+            "type":"struct", "schema-id":0, "fields":[
+                {"id":1, "name":"nest", "required":false, "type":{
+                    "type":"map", "key-id":2, "key":"string", "value-id":3,
+                    "value":{"type":"list", "element-id":4, "element":{
+                        "type":"struct", "fields":[
+                            {"id":5, "name":"i", "type":"int", "required":false}
+                        ]
+                    }}
+                }}
+            ]
+        }))
+        .unwrap();
+        for id in 2..=6 {
+            let current: Schema = serde_json::from_value(serde_json::json!({
+                "type":"struct", "schema-id":1, "fields":[
+                    {"id":id, "name":"i", "type":"int", "required":false},
+                    {"id":7, "name":"safe", "type":"int", "required":false}
+                ]
+            }))
+            .unwrap();
+            let mut single = current.clone();
+            single.schema_id = 0;
+            single.fields.extend(nested.fields.clone());
+            let proof = field_conflicts(&single, std::slice::from_ref(&single));
+            assert_eq!(proof.unwrap().all.contains(&id), id != 6, "current ID {id}");
+            let retained = [nested.clone(), current.clone()];
+            let conflicts = field_conflicts(&current, &retained).unwrap();
+            let expected = if id == 6 { vec![] } else { vec![id] };
+            assert_eq!(&*conflicts.reused, expected, "historical ID {id}");
+        }
     }
 
     #[test]

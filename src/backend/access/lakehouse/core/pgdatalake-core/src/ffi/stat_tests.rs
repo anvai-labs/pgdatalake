@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 
 #[test]
-fn late_ranges_reject_reused_names_on_leader_and_worker() {
+fn late_ranges_on_reused_names_leave_files_to_their_open() {
     use crate::reuse::test_origin::object_path;
     use serde_json::json;
 
@@ -65,21 +65,22 @@ fn late_ranges_reject_reused_names_on_leader_and_worker() {
                 1,
                 false
             ));
-            let hint = (*scan).join_hint.clone().unwrap();
-            assert!(!pg_datalake_join_add_range(
+            // The manifest describes w here, so neither the range nor the
+            // keys may skip the file by it.
+            assert!(pg_datalake_join_add_range(
                 scan,
                 c"id".as_ptr(),
                 1,
                 i64::MAX,
                 false
             ));
-            assert!(!pg_datalake_join_add_keys(
+            assert!(pg_datalake_join_add_keys(
                 scan,
                 c"id".as_ptr(),
                 keys.as_ptr(),
                 1
             ));
-            assert!(Arc::ptr_eq(&hint, (*scan).join_hint.as_ref().unwrap()));
+            assert!(pg_datalake_join_keeps_task(scan, 0));
             assert_eq!(
                 pg_datalake_join_next_paired_task_before(
                     scan,
@@ -94,6 +95,20 @@ fn late_ranges_reject_reused_names_on_leader_and_worker() {
                 0
             );
         }
+        // No key pair is in the worker's entry, so the open is told.
+        assert_eq!(worker.paired_out, Some(0));
+        pg_datalake_join_clear(&raw mut worker);
+        assert_eq!(worker.paired_out, None);
+        // The column that kept its name still skips it.
+        let stable = c"stable".as_ptr();
+        assert!(pg_datalake_join_add_range(
+            &raw mut worker,
+            stable,
+            2,
+            3,
+            false
+        ));
+        assert!(!pg_datalake_join_keeps_task(&raw const worker, 0));
         pg_datalake_scan_free(leader);
     }
 }

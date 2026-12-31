@@ -61,6 +61,11 @@ known upstream quirk, not a reader bug.
 
 ## 2. Precision rules
 
+- For Arrow `Time32`, convert seconds to microseconds by multiplying by
+  1,000,000 and milliseconds by 1,000. Widen to 64 bits before multiplying.
+  Render six fractional digits even when the input has lower precision.
+  For example, 5 ms after midnight reads as `00:00:00.005000`.
+
 - `timestamptz`: PG stores µs since epoch UTC. Iceberg `timestamptz` (v2) is µs;
   v3 adds `nanotimestamptz`. Read: if ns field ≠ 0 and `lakehouse.nanosecond_mode =
   truncate` (default), truncate with a DEBUG log; `= error` raises

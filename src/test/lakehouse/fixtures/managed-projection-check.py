@@ -37,7 +37,7 @@ def disposable():
 
 @contextmanager
 def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=None,
-            row_group_size=None, field_ids=True):
+            row_group_size=None, field_ids=True, extra_added=False):
     with disposable() as (db, role), ExitStack() as stack:
         location = f"s3://warehouse/{db}"
         table_uuid = uuid4()
@@ -55,12 +55,17 @@ def fixture(columns, *, bands=None, responses=None, object_store=None, catalog=N
             if bands:
                 values = pa.array([v + offset for v in columns[0][3]], type=pa.int64())
                 batch = batch.set_column(0, arrays[0], values)
+                if extra_added and offset == 0:
+                    batch = batch.drop_columns(["extra"])
                 metrics[data.name] = evidence
             options = {} if row_group_size is None else {"row_group_size": row_group_size}
             pq.write_table(batch, data, store_schema=False, **options)
             paths.append(data)
         analyze.write_snapshot(root, location, table_uuid, fields, paths, rows.num_rows, metrics=metrics)
         md = json.loads((root / "metadata.json").read_text())
+        if extra_added:
+            # Only schema 1 remains. Band 0 predates the addition of extra.
+            md["schemas"][0]["schema-id"] = md["current-schema-id"] = md["snapshots"][0]["schema-id"] = 1
         objects = {} if object_store is None else object_store
         assert not objects
         objects.update({f"/warehouse/{db}/{path.name}": path.read_bytes() for path in root.iterdir()})
@@ -89,7 +94,7 @@ def enrolled_database(*, foreign_peer=False, columns=None,
         sql(db, "CREATE EXTENSION lakehouse")
         binding = {"catalog_endpoint": origin, "object_endpoint": origin, "catalog_prefix": "enrolled",
                    "storage_root": md["location"], "table_uuid": md["table-uuid"]}
-        reader.enroll_managed_reader(db, role, binding, descriptor, 0, 0, analyze.HEAD)
+        reader.enroll_managed_reader(db, role, binding, descriptor, md["current-schema-id"], 0, analyze.HEAD)
         if foreign_peer:
             sql(db, f"""
                 CREATE SERVER peer FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
@@ -703,6 +708,21 @@ def v2_coverage():
     print("passed managed v2 bounds, signed reads, cached plans and mixed task retention", flush=True)
 
 
+def mixed_schema_validation():
+    """A mixed cut must check even a published file whose bounds exclude the only match."""
+    bands = {0: bounds(1, 2), 10: bounds(11, 12)}
+    with enrolled_database(bands=bands, extra_added=True) as (db, role, _):
+        settings = f"SET lakehouse.stats_source=recorded; SET ROLE {role}; "
+        query = "SELECT extra FROM managed WHERE id=42"
+        # A base-only cut can use the file IDs to rule out the older file.
+        assert sql(db, settings + "SET lakehouse.rowgroup_pruning=on; " + query) == ""
+        sql(db, "INSERT INTO managed VALUES (42,NULL,42)")
+        for mode in ("off", "on"):
+            guard.refused(db, settings + f"SET lakehouse.rowgroup_pruning={mode}; " + query,
+                          "58030", "band-0.parquet", '"extra"')
+    print("passed mixed v2 schema validation after schema expiry", flush=True)
+
+
 def domain(pg_type, ice_type, arrow_type, value, failure=None, applied=None, *, pad=True):
     # A safely omissible column before the sensitive one tests slot numbering.
     columns = [ID, PAD] if pad else [ID]
@@ -857,6 +877,7 @@ if __name__ == "__main__":
     inner_join_projection()
     semi_join_projection()
     v2_coverage()
+    mixed_schema_validation()
     domain("smallint", "int", pa.int32(), 40000, ("22003", "40000", "smallint"))
     domain("varchar(4)", "string", pa.string(), "toolong", ("22001", "too long"))
     domain("char(4)", "string", pa.string(), "toolong", ("22001", "too long"))

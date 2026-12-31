@@ -124,7 +124,11 @@ independent predicate or join hint that names a private key supplies no
 evidence for skipping rows, including on a parallel worker.
 
 A missing current schema, duplicate schema IDs, or
-ambiguous logical field names or IDs return `08000`. The evolved profile uses
+ambiguous logical field names or IDs return `08000`. This includes a
+top-level ID of the selected schema used by a nested field in any retained
+schema. Reject it before reading the manifest list, even with pruning off.
+An absent root would read as NULL while the nested field's null count
+could exclude that file. The evolved profile uses
 the selected schema for projection and pruning and requires
 physical IDs and exact types in Parquet for every field it has, save the
 ones the admission named as possibly absent. A data file open failure returns

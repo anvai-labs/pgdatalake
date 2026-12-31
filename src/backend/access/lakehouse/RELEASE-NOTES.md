@@ -17,12 +17,55 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Fixed: a filter or join could miss rows after a column name was reused.**
+  This needs data files without Iceberg field IDs, such as imported files, and
+  a table where a column was dropped and another was renamed to its name. File
+  statistics and partition values then described the other column, and files
+  with matching rows were left out. A removed schema after the last retained
+  one leaves no visible gap. If it hides the reuse, matching rows can still
+  be missed. In that case, or on earlier builds with affected tables, set
+  `lakehouse.rowgroup_pruning = off` and `lakehouse.join_key_pruning = off`.
+  Keep `lakehouse.top_n_pruning` and `lakehouse.metadata_aggregates` off.
+- **Bound reads reject conflicting IDs.** A bound read returns `08000`
+  before opening the manifest list if a selected top-level ID belongs to
+  a nested field in any retained schema. A read of a table enrolled for
+  managed capture returns `55000`.
+- **Some tables read more as a result, and some queries now fail.** This
+  applies to a column whose name another column had, or whose field ID a
+  nested field had. It applies to every column where old schemas were removed
+  from the table's metadata, or where their numbers never started at 0. A
+  server that names a `storage_root` is affected only while the metadata of a
+  version 2 table holds a single schema.
+  - A filter, join or top N on it opens each file and reads its footer first.
+    A file in which every field, nested ones included, has its own ID can
+    then still be skipped. For a version 3 table, planning also loads the
+    deletion vectors of these files.
+  - Anything that stops the reader from reading a file now fails the query.
+    Skipping the file used to hide it. The cause can be the file: it is ORC or
+    Avro, or it or its deletion vector is missing or denied. An equality delete
+    may not apply to it because it is partitioned.
+  - The cause can also be a column that the query needs, if it has no field ID
+    in the file and is missing there, has an older name or stores another type.
+    Without a `storage_root`, an older name also fails if any other field of
+    the file has no ID. The key columns of equality deletes count as needed. A
+    table enrolled for managed capture needs every column. With a
+    `storage_root`, it is enough that other columns have IDs, or that the table
+    sets `schema.name-mapping.default`.
+  - A top N can open a file before it has a cutoff. It can then fail on a
+    renamed column, in a parallel plan depending on timing.
+  - Rewrite such files as Parquet with field IDs to read them.
+    The spec lists what happens in each state of a column and for each read.
+  - With `lakehouse.metadata_aggregates = on`, `min`, `max` and `count(column)`
+    read the data files there. They fail if a file has the column under an older
+    name. Only foreign tables without a `storage_root` use this setting.
+
+  [The rule](../../../../specs/lakehouse/modules/06r-scan-predicates.md#column-identity-in-manifests).
+
 - **`ORDER BY key LIMIT n` can skip files that cannot reach the result, if
   you ask.** Set `lakehouse.top_n_pruning = on`. It works for a first sort
   column of an integer or date type with `NULLS LAST`. Write that out for
   `DESC`, whose default is `NULLS FIRST`. It helps where files hold separate
-  ranges of the key. The scan declines the cutoff when a reused column
-  name makes the key ambiguous. It is off by default.
+  ranges of the key. It is off by default.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff).
 
 - **A commit merges the manifests it wrote again.** When an `UPDATE` or a

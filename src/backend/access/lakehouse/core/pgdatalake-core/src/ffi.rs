@@ -385,6 +385,9 @@ pub struct ScanSession {
     tile_end: usize,
     // Exclusive lookahead limit for the next paired probe. No build pointers survive.
     paired_open_end: usize,
+    // The task whose manifest entry holds none of the key pairs, though its
+    // columns are not proved. Its open decides.
+    paired_out: Option<usize>,
     // Pruning can skip task zero. A permit request is not a successful open.
     last_tiled_task: Option<u64>,
     // The session publishes immutable hints. A helper opening a file may
@@ -430,6 +433,7 @@ impl ScanSession {
             continued_file: self.completed_visible_file.load(Ordering::Relaxed),
             rows_given: self.rows_given.load(Ordering::Relaxed),
             join_predicate,
+            paired_out: false,
         }
     }
 
@@ -471,6 +475,7 @@ impl ScanSession {
             open_status: PgDatalakeReadStatus::ReadOk,
             tile_end: 0,
             paired_open_end: usize::MAX,
+            paired_out: None,
             last_tiled_task: None,
             join_hint: None,
             preferences,
@@ -1173,6 +1178,7 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
             return start;
         };
         s.paired_open_end = usize::MAX;
+        s.paired_out = None;
         if s.join_hint.is_none()
             || left_name.is_null()
             || right_name.is_null()
@@ -1198,15 +1204,22 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
         } else {
             None
         };
+        let proved = [a, b]
+            .iter()
+            .all(|name| s.read.metric_field(name).is_some());
         let len = plan.tasks.len();
         let start = usize::try_from(start).unwrap_or(len).min(len);
         let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
         let next = (start..end)
-            .find(|&i| s.join_keeps_task(i) && check.as_ref().is_none_or(|keep| keep(i)))
+            .find(|&i| {
+                s.join_keeps_task(i) && (!proved || check.as_ref().is_none_or(|keep| keep(i)))
+            })
             .unwrap_or(end);
         // Speculative opens must stop at the first disjoint pair, even
         // when each column overlaps its independent scalar domain.
-        if next < end && s.read.is_scoped() {
+        if next < end && !proved {
+            s.paired_out = check.filter(|keep| !keep(next)).map(|_| next);
+        } else if next < end && s.read.is_scoped() {
             if let Some(keep) = check {
                 s.paired_open_end = next + s.file_open.requested(next, end, keep);
             }
@@ -1223,8 +1236,10 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
 /// Only subsequent file opens see the range, as do
 /// `pg_datalake_join_next_task_before` and `pg_datalake_join_keeps_task`;
 /// `pg_datalake_join_clear` and `pg_datalake_scan_file_open_rewind` remove it.
+/// A file whose manifest entry may describe another column is kept by the task
+/// checks, and its open applies the range once the footer proves the field.
 /// Returns false (leaving the session unchanged) when `field` does not match,
-/// its identity is ambiguous, or `lo > hi`.
+/// the schema uses its name or ID twice, or `lo > hi`.
 ///
 /// # Safety
 /// The session is exclusive and the name is a valid NUL-terminated string.
@@ -1305,6 +1320,7 @@ pub unsafe extern "C" fn pg_datalake_join_clear(session: *mut ScanSession) {
     if let Some(s) = unsafe { session.as_mut() } {
         s.join_hint = None;
         s.paired_open_end = usize::MAX;
+        s.paired_out = None;
     }
 }
 
@@ -1344,6 +1360,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_configure(
             session.file_open = FileOpenQueue::new(width as usize);
             session.tile_end = 0;
             session.paired_open_end = usize::MAX;
+            session.paired_out = None;
             session.last_tiled_task = None;
         }
     });
@@ -1396,6 +1413,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSes
             session.join_hint = None;
             session.tile_end = 0;
             session.paired_open_end = usize::MAX;
+            session.paired_out = None;
             session.last_tiled_task = None;
             // A detached old row handle cannot mark a rewound scan.
             session.completed_visible_file = Arc::default();
@@ -2562,7 +2580,10 @@ unsafe fn rows_open_impl(
                 .iter()
                 .map(std::string::String::as_str)
                 .collect();
-            let options = s.read_options(read_interrupt, s.join_hint.as_ref());
+            let options = ReadTaskOptions {
+                paired_out: s.paired_out.is_some_and(|out| out as u64 == task_idx),
+                ..s.read_options(read_interrupt, s.join_hint.as_ref())
+            };
             let rows = if let Some(end) = lookahead_end
                 .filter(|_| s.continues_tiled_scan(task_idx))
                 .and_then(|end| usize::try_from(end).ok())

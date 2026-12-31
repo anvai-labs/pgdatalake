@@ -19,9 +19,11 @@ pub(crate) use crate::read_root::ensure_within_table_root;
 pub use crate::read_root::open_for;
 use crate::read_root::{check_read_object, ReadError, ScopedReadRoot};
 use crate::row_file::RowFileReader;
+use crate::stat_bounds::FieldConflicts;
 use crate::storage::{S3Options, StorageError, StorageIo};
 pub use anvai_io_contracts::predicate::ScanPredicate;
 use anvai_io_contracts::predicate::{date_literal, decimal_literal, timestamp_literal};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One planned scan task: a surviving data/delete file entry. The executor
@@ -65,6 +67,10 @@ pub struct ScanPlan {
     /// Legacy masks are needed only by the fresh, local write plan.
     #[serde(skip)]
     pub(crate) relies_on_legacy_mask: bool,
+    /// What planning found when it compared the schemas, for the admission that
+    /// follows. `None` when no predicate made it look, or nothing is proved.
+    #[serde(skip)]
+    pub(crate) field_conflicts: Option<FieldConflicts>,
     /// Validate delete references against the whole v3 snapshot even when
     /// a predicate prunes some of its data tasks.
     scoped_v3_data: Option<BTreeMap<String, ScopedDataFile>>,
@@ -384,6 +390,56 @@ impl ScanPlan {
         }
         ranges.validate()?;
         Ok(())
+    }
+}
+
+/// `pred` with every condition on the named fields taken as undecided. `None`
+/// when nothing is left to decide.
+fn without_fields(pred: &ScanPredicate, names: &BTreeSet<&str>) -> Option<ScanPredicate> {
+    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, IsNull, Le, Lt, NotNull, Or, PruningOnly};
+    match pred {
+        PruningOnly(inner) => {
+            without_fields(inner, names).map(|inner| PruningOnly(Box::new(inner)))
+        }
+        And(parts) => {
+            let kept: Vec<_> = parts
+                .iter()
+                .filter_map(|part| without_fields(part, names))
+                .collect();
+            (!kept.is_empty()).then_some(And(kept))
+        }
+        // One undecided part leaves the whole undecided.
+        Or(parts) => parts
+            .iter()
+            .map(|part| without_fields(part, names))
+            .collect::<Option<Vec<_>>>()
+            .map(Or),
+        IsNull { field }
+        | NotNull { field }
+        | IntegerIn { field, .. }
+        | Eq { field, .. }
+        | Lt { field, .. }
+        | Le { field, .. }
+        | Gt { field, .. }
+        | Ge { field, .. } => (!names.contains(&field.as_str())).then(|| pred.clone()),
+    }
+}
+
+/// Whether `holds` for every field that `pred` names.
+#[cfg(feature = "host-integration")]
+pub(crate) fn fields_all(pred: &ScanPredicate, holds: &dyn Fn(&str) -> bool) -> bool {
+    use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, IsNull, Le, Lt, NotNull, Or, PruningOnly};
+    match pred {
+        PruningOnly(inner) => fields_all(inner, holds),
+        And(parts) | Or(parts) => parts.iter().all(|part| fields_all(part, holds)),
+        IsNull { field }
+        | NotNull { field }
+        | IntegerIn { field, .. }
+        | Eq { field, .. }
+        | Lt { field, .. }
+        | Le { field, .. }
+        | Gt { field, .. }
+        | Ge { field, .. } => holds(field),
     }
 }
 
@@ -810,6 +866,22 @@ fn join_domain_hint(
         if f.r#type != IT::Date || i32::try_from(lo).is_err() || i32::try_from(hi).is_err() {
             return None;
         }
+        // The unit goes with the value. A file read by name can store another
+        // type under this one, and counts a plain number in its own unit.
+        let day = |days: i64| serde_json::json!({ "date": days });
+        let field = || field.to_owned();
+        return Some(ScanPredicate::PruningOnly(Box::new(ScanPredicate::And(
+            vec![
+                ScanPredicate::Ge {
+                    field: field(),
+                    value: day(lo),
+                },
+                ScanPredicate::Le {
+                    field: field(),
+                    value: day(hi),
+                },
+            ],
+        ))));
     } else if !matches!(f.r#type, IT::Int | IT::Long) {
         return None;
     }
@@ -892,6 +964,7 @@ pub(crate) fn plan_observed(
                     files_before_pruning: 0,
                     files_after_pruning: 0,
                     relies_on_legacy_mask: false,
+                    field_conflicts: None,
                     partition_specs: BTreeMap::new(),
                     scoped_v3_data: None,
                     pruned_position_targets: BTreeMap::new(),
@@ -1104,6 +1177,53 @@ impl WalkInputs<'_> {
     fn scoped_v3(&self) -> bool {
         self.bound_root.is_some() && self.pinned.md.format_version == FormatVersion::V3
     }
+
+    /// The part of the predicate that manifest evidence may decide.
+    ///
+    /// Bounds, counts and partition values belong to a field ID. An unbound
+    /// scan reads a file without field IDs by column name. Where another field
+    /// had the name too, the two can speak of different columns, so a condition
+    /// on it rules out no file. A renamed field whose name is its own keeps its
+    /// conditions: a file from before the rename has no column of that name.
+    /// A bound read that resolves physical IDs keeps the whole predicate.
+    ///
+    /// The second value is the comparison itself, for the ranges that arrive
+    /// after planning.
+    fn file_predicate(&self) -> (Option<Cow<'_, ScanPredicate>>, Option<FieldConflicts>) {
+        let PinnedSnapshot { md, schema, .. } = self.pinned;
+        let (Some(predicate), Some(schema)) = (self.predicate, schema) else {
+            return (self.predicate.map(Cow::Borrowed), None);
+        };
+        if self.bound_root.is_some()
+            && crate::read_binding::scoped_field_mode(md) == ScopedFieldMode::Evolved
+        {
+            return (Some(Cow::Borrowed(predicate)), None);
+        }
+        // Without a complete history nothing is proved.
+        let Some(conflicts) = crate::stat_bounds::field_conflicts(schema, &md.schemas) else {
+            return (None, None);
+        };
+        let kept = clear_predicate(predicate, schema, &conflicts.reused);
+        (kept, Some(conflicts))
+    }
+}
+
+/// `predicate` without the conditions on the fields of these IDs, in order.
+fn clear_predicate<'p>(
+    predicate: &'p ScanPredicate,
+    schema: &Schema,
+    reused: &[i64],
+) -> Option<Cow<'p, ScanPredicate>> {
+    if reused.is_empty() {
+        return Some(Cow::Borrowed(predicate));
+    }
+    let names: BTreeSet<&str> = schema
+        .fields
+        .iter()
+        .filter(|field| reused.binary_search(&field.id).is_ok())
+        .map(|field| field.name.as_str())
+        .collect();
+    without_fields(predicate, &names).map(Cow::Owned)
 }
 
 /// Open and read the manifest list of the pinned snapshot, and check it
@@ -1510,6 +1630,7 @@ struct RoutedFiles {
     files_after_pruning: usize,
     scoped_v3_data: Option<BTreeMap<String, ScopedDataFile>>,
     relies_on_legacy_mask: bool,
+    field_conflicts: Option<FieldConflicts>,
 }
 
 impl RoutedFiles {
@@ -1536,6 +1657,7 @@ impl RoutedFiles {
             files_after_pruning,
             scoped_v3_data,
             relies_on_legacy_mask,
+            field_conflicts,
         } = self;
         if deletes.needs_legacy_inventory || deletes.has_position_rows || deletes.has_named_vectors
         {
@@ -1570,6 +1692,7 @@ impl RoutedFiles {
             pruned_position_targets,
             partition_specs,
             relies_on_legacy_mask,
+            field_conflicts,
         })
     }
 }
@@ -1582,7 +1705,7 @@ fn route_live_entries(
     deletes: LiveDeletes,
 ) -> Result<RoutedFiles, StorageError> {
     let PinnedSnapshot { md, schema, .. } = inputs.pinned;
-    let predicate = inputs.predicate;
+    let (predicate, field_conflicts) = inputs.file_predicate();
     let LiveDeletes {
         has_named_vectors,
         needs_legacy_inventory,
@@ -1618,7 +1741,7 @@ fn route_live_entries(
         let is_delete = !is_data_file(&e.data_file);
         let selected = is_delete
             || needs_legacy_inventory
-            || predicate.is_none_or(|pred| {
+            || predicate.as_deref().is_none_or(|pred| {
                 file_may_match(
                     &e.data_file,
                     can_prune_by_partition.then_some(spec),
@@ -1663,6 +1786,7 @@ fn route_live_entries(
         files_after_pruning,
         scoped_v3_data,
         relies_on_legacy_mask,
+        field_conflicts,
     })
 }
 
@@ -3216,6 +3340,7 @@ mod scoped_v3_delete_tests {
             files_before_pruning: 2,
             files_after_pruning: 1,
             relies_on_legacy_mask: false,
+            field_conflicts: None,
             partition_specs: BTreeMap::new(),
             scoped_v3_data: Some(BTreeMap::from([(DATA.into(), data)])),
             pruned_position_targets: BTreeMap::new(),
@@ -5694,6 +5819,193 @@ mod tests {
         let _ = md;
     }
 
+    /// One file of ten rows: fields 2 and 3 are in 0..=9 without NULLs, or
+    /// its partition value is 5 and it has no metrics.
+    fn file_of_fields_2_and_3(partitioned: bool) -> crate::manifest::ManifestEntry {
+        let mut file = super::prune_i64_tests::data_file(0, 9);
+        file.record_count = 10;
+        for bounds in [&mut file.lower_bounds, &mut file.upper_bounds] {
+            bounds.clear();
+        }
+        if !partitioned {
+            for id in [2, 3] {
+                file.lower_bounds.insert(id, 0_i64.to_le_bytes().to_vec());
+                file.upper_bounds.insert(id, 9_i64.to_le_bytes().to_vec());
+                file.value_counts.insert(id, 10);
+                file.null_value_counts.insert(id, 0);
+            }
+        }
+        file.partition = partitioned.then(|| serde_json::json!({"part": 5}));
+        crate::manifest::ManifestEntry {
+            status: crate::manifest::ManifestEntryStatus::Added,
+            snapshot_id: 42,
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            data_file: file,
+        }
+    }
+
+    fn manifest_of_one_file() -> crate::manifest::ManifestListEntry {
+        crate::manifest::ManifestListEntry {
+            manifest_path: "file:///t/manifest.avro".into(),
+            manifest_length: 1,
+            partition_spec_id: 0,
+            content: Some(0),
+            added_snapshot_id: 42,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(10),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(1),
+            min_sequence_number: Some(1),
+        }
+    }
+
+    /// The top-level fields of a schema with this ID.
+    fn long_fields(schema_id: i64, fields: &[(i64, &str)]) -> serde_json::Value {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(id, name)| serde_json::json!({"id": id, "name": name, "type": "long", "required": false}))
+            .collect();
+        serde_json::json!({"type": "struct", "schema-id": schema_id, "fields": fields})
+    }
+
+    /// A v2 table that is read with the last of these schemas.
+    fn table_of_schemas(schemas: &[serde_json::Value]) -> crate::catalog::metadata::TableMetadata {
+        serde_json::from_value(serde_json::json!({
+            "format-version": 2, "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+            "location": "s3://bucket/t", "schemas": schemas,
+            "current-schema-id": schemas.last().unwrap()["schema-id"],
+            "partition-specs": [{"spec-id": 0, "fields": [
+                {"source-id": 2, "field-id": 1000, "name": "part", "transform": "identity"}]}],
+            "snapshots": [{"snapshot-id": 42, "timestamp-ms": 1,
+                "manifest-list": "s3://bucket/t/list.avro"}],
+            "current-snapshot-id": 42,
+        }))
+        .unwrap()
+    }
+
+    /// How many files a walk selects of the one from `file_of_fields_2_and_3`.
+    fn selected_files(
+        md: &crate::catalog::metadata::TableMetadata,
+        root: Option<&ScopedReadRoot>,
+        partitioned: bool,
+        text: &str,
+    ) -> usize {
+        let predicate = predicate_from_json(&serde_json::from_str(text).unwrap()).unwrap();
+        let inputs = WalkInputs {
+            pinned: PinnedSnapshot {
+                md,
+                snapshot: md.current_snapshot().unwrap(),
+                schema: md.current_schema(),
+            },
+            s3: None,
+            predicate: Some(&predicate),
+            #[cfg(feature = "host-integration")]
+            scope: SnapshotScope::Ordinary,
+            authority: &crate::reuse::authority::ReadAuthority::PerOpen,
+            bound_root: root,
+        };
+        let deletes = LiveDeletes {
+            has_named_vectors: false,
+            needs_legacy_inventory: false,
+            has_position_rows: false,
+        };
+        let (mle, entry) = (manifest_of_one_file(), file_of_fields_2_and_3(partitioned));
+        let live = vec![(&mle, &md.partition_specs[0], partitioned, entry)];
+        let routed = route_live_entries(&inputs, live, None, deletes).unwrap();
+        routed.tasks.len()
+    }
+
+    const I_IS_77: &str = r#"{"op":"eq","field":"i","value":77}"#;
+    const L_OVER_77: &str = r#"{"op":"gt","field":"l","value":77}"#;
+
+    /// Files without field IDs are read by name, manifests describe IDs. A
+    /// name that another field had decides nothing about a file, neither by
+    /// bounds and counts nor by partition values. Other names still do.
+    #[test]
+    fn a_reused_name_rules_out_no_file() {
+        let (i, l) = (I_IS_77, L_OVER_77);
+        let steady = table_of_schemas(&[long_fields(0, &[(2, "i"), (3, "l")])]);
+        let unclear = [
+            // `i` was field 1. It was dropped, and field 2 took its name.
+            table_of_schemas(&[
+                long_fields(0, &[(1, "i"), (2, "w"), (3, "l")]),
+                long_fields(1, &[(2, "i"), (3, "l")]),
+            ]),
+            // One schema that gives a name to two fields, or an ID to two names.
+            table_of_schemas(&[long_fields(0, &[(1, "i"), (2, "i"), (3, "l")])]),
+            table_of_schemas(&[long_fields(0, &[(2, "w"), (2, "i"), (3, "l")])]),
+        ];
+        for text in [
+            i.to_string(),
+            r#"{"op":"lt","field":"i","value":-1}"#.into(),
+            r#"{"op":"is_null","field":"i"}"#.into(),
+            r#"{"op":"in","field":"i","value":[77,78]}"#.into(),
+            format!(r#"{{"or":[{i},{l}]}}"#),
+            format!(r#"{{"and":[{i},{i}]}}"#),
+        ] {
+            assert_eq!(selected_files(&steady, None, false, &text), 0, "{text}");
+            for md in &unclear {
+                assert_eq!(selected_files(md, None, false, &text), 1, "{text}");
+            }
+        }
+        assert_eq!(selected_files(&steady, None, true, i), 0);
+        for md in &unclear {
+            assert_eq!(selected_files(md, None, true, i), 1);
+            for text in [
+                l.to_string(),
+                format!(r#"{{"and":[{i},{l}]}}"#),
+                format!(r#"{{"or":[{l},{l}]}}"#),
+            ] {
+                assert_eq!(selected_files(md, None, false, &text), 0, "{text}");
+            }
+        }
+    }
+
+    /// Manifest evidence counts only where the schema history can prove a
+    /// name, or where the read does not go by name.
+    #[test]
+    fn manifest_evidence_needs_the_history_of_a_read_by_name() {
+        let root = ScopedReadRoot::parse_s3("s3://bucket/t".into()).unwrap();
+        let old = long_fields(0, &[(1, "i"), (2, "w"), (3, "l")]);
+        let new = long_fields(1, &[(2, "i"), (3, "l")]);
+        let renamed = long_fields(0, &[(2, "w"), (3, "l")]);
+        let grown = long_fields(1, &[(2, "i"), (3, "l"), (4, "x")]);
+        for (schemas, unbound, bound) in [
+            // With two schemas a bound read resolves physical IDs.
+            (vec![old, new.clone()], (1, 0), (0, 0)),
+            // Nobody else had the name `i`.
+            (vec![renamed, new.clone()], (0, 0), (0, 0)),
+            (
+                vec![long_fields(0, &[(2, "i"), (3, "l")]), grown],
+                (0, 0),
+                (0, 0),
+            ),
+            // The first schema is gone. One schema alone is read by name.
+            (vec![new.clone()], (1, 1), (1, 1)),
+            (
+                vec![new, long_fields(2, &[(2, "i"), (3, "l")])],
+                (1, 1),
+                (0, 0),
+            ),
+            (vec![long_fields(0, &[(2, "i"), (3, "l")])], (0, 0), (0, 0)),
+        ] {
+            let md = table_of_schemas(&schemas);
+            let both = |root| {
+                let selected = |text| selected_files(&md, root, false, text);
+                (selected(I_IS_77), selected(L_OVER_77))
+            };
+            assert_eq!(
+                (both(None), both(Some(&root))),
+                (unbound, bound),
+                "{schemas:?}"
+            );
+        }
+    }
+
     /// A file holds rows by its null counts only where every count it gives
     /// says so, and an OR keeps a file that one part keeps.
     #[test]
@@ -6722,6 +7034,13 @@ mod prune_i64_tests {
         assert!(range(None, "id", 5, 4, false).is_none());
         assert!(range(None, "id", 1, 2, true).is_none());
         assert!(range(None, "sale_date", 1, 2, false).is_none());
+        // A plain number would count microseconds in a file of timestamps.
+        let days = range(None, "sale_date", 1, 2, true).unwrap();
+        let days = serde_json::to_string(&*days).unwrap();
+        assert!(
+            days.contains(r#"{"date":1}"#) && days.contains(r#"{"date":2}"#),
+            "{days}"
+        );
         assert!(range(None, "sale_date", i64::from(i32::MAX) + 1, i64::MAX, true).is_none());
 
         let wide = range(None, "id", i64::MIN, i64::MAX, false).unwrap();

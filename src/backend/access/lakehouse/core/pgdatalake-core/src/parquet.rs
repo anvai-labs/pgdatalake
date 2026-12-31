@@ -2249,6 +2249,18 @@ pub struct RowDeletes {
     check_position_bounds: bool,
     /// Equality delete tuples applicable to this data file.
     pub equality: Vec<EqDeleteMatch>,
+    /// Why the deletes of this file cannot be applied. The open reports it,
+    /// unless the footer shows that the file has no row to delete from.
+    refused: Option<String>,
+}
+
+impl RowDeletes {
+    pub(crate) fn refused(reason: String) -> Self {
+        Self {
+            refused: Some(reason),
+            ..Self::default()
+        }
+    }
 }
 
 /// serde shim: `Arc<RoaringTreemap>` has no Serialize/Deserialize itself, but
@@ -2372,6 +2384,7 @@ impl LoadedDeletes {
                 .filter(|m| m.sequence_number > task_sequence_number)
                 .cloned()
                 .collect(),
+            refused: None,
         })
     }
 }
@@ -2895,6 +2908,10 @@ pub(crate) struct FilePredicates<'a> {
     base: Option<&'a ScanPredicate>,
     join: Option<&'a ScanPredicate>,
     guarded: Option<&'a ScanPredicate>,
+    /// The root fields of the schema when the manifest rules the file out.
+    /// The file must still prove that its columns are the fields the manifest
+    /// describes.
+    ruled_out: Option<&'a [crate::catalog::metadata::Field]>,
     // Deliberately absent from storage visitors. Only compile after file binding.
     decimal_batch_mask: Option<&'a ScanPredicate>,
 }
@@ -2906,7 +2923,15 @@ impl<'a> FilePredicates<'a> {
             join,
             guarded: None,
             decimal_batch_mask: None,
+            ruled_out: None,
         }
+    }
+
+    pub(crate) fn with_ruled_out(
+        self,
+        ruled_out: Option<&'a [crate::catalog::metadata::Field]>,
+    ) -> Self {
+        Self { ruled_out, ..self }
     }
 
     pub(crate) fn with_decimal_batch_mask(self, mask: Option<&'a ScanPredicate>) -> Self {
@@ -2926,6 +2951,34 @@ impl<'a> FilePredicates<'a> {
         } else {
             Self { guarded, ..self }
         }
+    }
+
+    /// The file settles what planning left open when every field in it has
+    /// its own positive ID and no nested field has the ID of a root of the
+    /// schema. A nested field could otherwise own the very metric that a
+    /// missing root appears to match.
+    fn rules_out(
+        self,
+        parquet: &parquet::schema::types::SchemaDescriptor,
+    ) -> Result<bool, StorageError> {
+        let Some(roots) = self.ruled_out else {
+            return Ok(false);
+        };
+        let fields = parquet.root_schema().get_fields();
+        let mut count = 0;
+        for field in fields {
+            visit_file_ids(field, false, &mut |_, _| count += 1);
+        }
+        let mut found = funded_field_ids(count)?;
+        let mut settled = count > 0;
+        for field in fields {
+            visit_file_ids(field, false, &mut |id, nested| {
+                settled &= id.is_some_and(|id| !nested || roots.iter().all(|root| root.id != id));
+                found.ids.push(id);
+            });
+        }
+        found.ids.sort_unstable();
+        Ok(settled && found.ids.windows(2).all(|pair| pair[0] != pair[1]))
     }
 
     fn iter(self) -> impl Iterator<Item = &'a ScanPredicate> {
@@ -3345,9 +3398,49 @@ fn root_field_ids(
     parquet: &parquet::schema::types::SchemaDescriptor,
 ) -> Result<RootFieldIds, StorageError> {
     let fields = parquet.root_schema().get_fields();
+    let mut roots = funded_field_ids(fields.len())?;
+    roots.ids.extend(fields.iter().map(|field| file_id(field)));
+    Ok(roots)
+}
+
+/// The Iceberg ID of one field of a file. An ID starts at 1.
+fn file_id(field: &parquet::schema::types::Type) -> Option<i64> {
+    let info = field.get_basic_info();
+    info.has_id()
+        .then(|| i64::from(info.id()))
+        .filter(|id| *id > 0)
+}
+
+/// Visit the ID of a field and of all fields below it, and whether each is
+/// nested. The repeated group inside a list or a map is no Iceberg field.
+fn visit_file_ids(
+    field: &parquet::schema::types::Type,
+    nested: bool,
+    visit: &mut impl FnMut(Option<i64>, bool),
+) {
+    let id = file_id(field);
+    let info = field.get_basic_info();
+    let wrapper = nested
+        && id.is_none()
+        && field.is_group()
+        && info.has_repetition()
+        && info.repetition() == parquet::basic::Repetition::REPEATED;
+    if !wrapper {
+        visit(id, nested);
+    }
+    if field.is_group() {
+        for child in field.get_fields() {
+            visit_file_ids(child, true, visit);
+        }
+    }
+}
+
+/// Room for `count` field IDs, reserved first where a helper opens the file.
+#[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
+fn funded_field_ids(count: usize) -> Result<RootFieldIds, StorageError> {
     #[cfg(feature = "host-integration")]
     let credit = if front::on_helper() && front::enabled() {
-        let bytes = std::alloc::Layout::array::<Option<i64>>(fields.len())
+        let bytes = std::alloc::Layout::array::<Option<i64>>(count)
             .ok()
             .and_then(|layout| u64::try_from(layout.size()).ok())
             .ok_or_else(|| {
@@ -3357,15 +3450,8 @@ fn root_field_ids(
     } else {
         ExecutionPermit::Free
     };
-    let mut ids = Vec::with_capacity(fields.len());
-    ids.extend(fields.iter().map(|field| {
-        let info = field.get_basic_info();
-        info.has_id()
-            .then(|| i64::from(info.id()))
-            .filter(|id| *id > 0)
-    }));
     Ok(RootFieldIds {
-        ids,
+        ids: Vec::with_capacity(count),
         #[cfg(feature = "host-integration")]
         _credit: credit,
     })
@@ -4303,6 +4389,11 @@ impl ParquetRows {
             guarded,
         } = read;
         prepare_deletes(&mut deletes, builder.metadata())?;
+        let ruled_out = predicate.rules_out(builder.parquet_schema())?;
+        // Without its binding, no field of the file is resolved or checked.
+        let binding = binding.filter(|_| !ruled_out);
+        let stand_in = AbsentProjection::of(ruled_out, projection, &mut deletes)?;
+        let columns = stand_in.as_ref().map(|absent| &absent.columns).or(columns);
         let arrow_schema = builder.schema().clone();
         let mut set = ReadSet::resolve(
             builder.parquet_schema(),
@@ -4312,7 +4403,6 @@ impl ParquetRows {
             binding,
             columns,
         )?;
-        let projection_len = projection.len();
         set.check_types(&arrow_schema, builder.parquet_schema(), binding)?;
         let shared = set.admit_guarded(guarded, builder.parquet_schema(), &arrow_schema)?;
         let decimal_mask = predicate.decimal_batch_mask.and_then(|mask| {
@@ -4320,7 +4410,7 @@ impl ParquetRows {
             Some((mask, coverage))
         });
         let roots = predicate.with_guarded(shared.map(|guard| guard.predicate));
-        let predicate = roots.iter().next().map(|_| roots);
+        let predicate = roots.iter().next().map(|_| roots).filter(|_| !ruled_out);
         // A funded helper already owns the read-order vector. Strictly
         // increasing roots are also the sorted, unique physical projection.
         #[cfg(feature = "host-integration")]
@@ -4354,6 +4444,7 @@ impl ParquetRows {
             columns,
             read_order,
             projected_fields: set.projected_fields,
+            ruled_out,
         };
         let plan = plan.prune(&ranged, &arrow_schema, predicate, statistics)?;
 
@@ -4396,7 +4487,7 @@ impl ParquetRows {
         #[cfg(feature = "host-integration")]
         drop(set.read_credit);
 
-        let mut column_names = Vec::with_capacity(projection_len);
+        let mut column_names = Vec::with_capacity(projection.len());
         column_names.extend(projection.iter().map(|name| (*name).to_owned()));
         Ok(layout.into_rows(deletes, column_names))
     }
@@ -5248,6 +5339,47 @@ impl ParquetRows {
     }
 }
 
+/// The projection of a file that is ruled out: every column absent, whatever
+/// the file spells its fields. None of them is read, so none needs its name.
+struct AbsentProjection {
+    columns: std::collections::BTreeMap<String, SchemaColumn>,
+    #[cfg(feature = "host-integration")]
+    _credit: ExecutionPermit,
+}
+
+impl AbsentProjection {
+    fn of(
+        ruled_out: bool,
+        projection: &[&str],
+        deletes: &mut RowDeletes,
+    ) -> Result<Option<Self>, StorageError> {
+        if !ruled_out {
+            let refused = deletes.refused.take();
+            return refused.map_or(Ok(None), |reason| Err(StorageError::Config(reason)));
+        }
+        #[cfg(feature = "host-integration")]
+        let credit = if front::on_helper() && front::enabled() {
+            let bytes: usize = projection.iter().map(|name| name.len()).sum();
+            ExecutionPermit::take(bytes as u64)?
+        } else {
+            ExecutionPermit::Free
+        };
+        // Its rows are gone, and with them what their delete keys resolve to.
+        deletes.equality = Vec::new();
+        // No file has a field with this ID, so the lookup finds none.
+        let absent = SchemaColumn {
+            id: 0,
+            absent: Some(Absence::Null(arrow::datatypes::DataType::Null)),
+        };
+        let names = projection.iter().map(|name| (*name).to_owned());
+        Ok(Some(Self {
+            columns: names.map(|name| (name, absent.clone())).collect(),
+            #[cfg(feature = "host-integration")]
+            _credit: credit,
+        }))
+    }
+}
+
 /// Checks the deletes against the file and prepares the equality-delete keys.
 fn prepare_deletes(
     deletes: &mut RowDeletes,
@@ -5598,6 +5730,8 @@ struct StatisticNames<'n, 'a> {
     columns: Option<SchemaColumns<'n>>,
     read_order: &'n [usize],
     projected_fields: usize,
+    /// The manifest ruled the file out, so no group is asked.
+    ruled_out: bool,
 }
 
 impl<'n, 'a> StatisticNames<'n, 'a> {
@@ -6078,6 +6212,17 @@ impl ReadPlan {
         })
     }
 
+    /// Reads no row group: the manifest ruled the file out.
+    fn without_groups(mut self) -> Result<Self, StorageError> {
+        let md = self.builder.metadata();
+        self.selected_rows = Some(row_positions::SelectedRows::from_groups(md, &[])?);
+        self.row_groups_pruned = self.row_groups_total;
+        self.single_selected_group = None;
+        self.kept_groups = Some(Vec::new());
+        self.builder = self.builder.with_row_groups(Vec::new());
+        Ok(self)
+    }
+
     /// Keeps the row groups, and where the page indexes serve the pages, that
     /// the conditions do not prove empty.
     fn prune(
@@ -6087,6 +6232,9 @@ impl ReadPlan {
         predicate: Option<FilePredicates<'_>>,
         statistics: StatisticNames<'_, '_>,
     ) -> Result<Self, StorageError> {
+        if statistics.ruled_out {
+            return self.without_groups();
+        }
         self.builder = if let Some(pred) = predicate {
             let md = self.builder.metadata();
             let flat = md.num_row_groups() > 0
