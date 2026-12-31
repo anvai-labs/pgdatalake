@@ -790,6 +790,15 @@ and retention occupying every slot. The bounded check is O(S log S)
 and leaves no persistent index. It does not bound the host's own
 maps or replace its mutation, replay or fencing protocol.
 
+Test live rollback separately from the two publication images.
+For each single-row transition, take the published checkpoint and
+restore only the previous header commit sequence on a copy. Require
+the pending sequence to equal the published marker and exceed the
+restored marker. Check balances independently of the shared decoder.
+The nine-byte reservation takes effect only at publication, and the
+release leaves those nine bytes booked until its own publication.
+The live interrupt hook instead clears the pending marker.
+
 ### Fixed capacity under the same churn
 
 **2026-12-31 · C2k.** Repeat both [tree schedules](#growth-between-steady-states)

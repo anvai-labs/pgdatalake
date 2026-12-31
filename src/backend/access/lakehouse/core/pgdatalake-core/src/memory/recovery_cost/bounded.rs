@@ -105,7 +105,7 @@ mod tests {
     use super::*;
     use crate::memory::host::{
         put_u64, record_offset, Fenced, HostError, CLASS_RETENTION, R_BYTES, R_CLASS, R_ID, R_KEY,
-        R_STATE,
+        R_PSEQ, R_STATE,
     };
 
     fn run(table: &[u8], slots: usize, budget: u64) -> Result<Census, Failure> {
@@ -180,8 +180,51 @@ mod tests {
         }
     }
 
+    // Capture a genuine publication with exactly one changed row.
+    // Only the header sequence changes at publish. Restore its prior
+    // value on a copy to keep the pending row armed but unpublished.
+    fn check_publication(mut image: Vec<u8>, prior: u64, before: u64, after: u64) {
+        let at = record_offset(8, 0).unwrap();
+        let pending = u64_at(&image, at + R_PSEQ);
+        assert_eq!(pending, prior + 1);
+        assert_eq!(pending, u64_at(&image, O_COMMIT));
+        verify_balance(&image, after);
+
+        put_u64(&mut image, O_COMMIT, prior);
+        assert!(u64_at(&image, at + R_PSEQ) > u64_at(&image, O_COMMIT));
+        verify_balance(&image, before);
+    }
+
+    fn verify_balance(image: &[u8], retention: u64) {
+        let expected = Census {
+            records: usize::from(retention != 0),
+            usage: Usage {
+                retention,
+                execution: 0,
+            },
+        };
+        // The host and scan share Record::read. Also check the expected
+        // result independently so a common decoding fault cannot pass.
+        assert_eq!(run(image, 8, u64::MAX), Ok(expected));
+        compare(image, 8);
+    }
+
     #[test]
     fn a_pending_change_counts_only_after_publication() {
+        let holder = Holder::Backend(backend(42, 100));
+        let mut image = table();
+        let mut host = attach(&mut image, 1);
+        let prior = u64_at(&host.checkpoint(), O_COMMIT);
+        let id = host.reserve(holder, Class::Retention, sized(9), 7).unwrap();
+        check_publication(host.checkpoint(), prior, 0, 9);
+
+        let prior = u64_at(&host.checkpoint(), O_COMMIT);
+        assert!(host.release(holder, id).unwrap());
+        check_publication(host.checkpoint(), prior, 9, 0);
+    }
+
+    #[test]
+    fn a_live_owner_rolls_back_failed_transitions() {
         let holder = Holder::Backend(backend(42, 100));
         let mut image = table();
         let mut host = attach(&mut image, 1);
@@ -190,16 +233,24 @@ mod tests {
             host.reserve(holder, Class::Retention, sized(9), 7),
             Err(HostError::Interrupted)
         );
-        compare(&host.checkpoint(), 8);
+        assert_eq!(
+            u64_at(&host.checkpoint(), record_offset(8, 0).unwrap() + R_PSEQ),
+            0
+        );
+        verify_balance(&host.checkpoint(), 0);
         let mut host = attach(host.into_table(), 1);
         let id = host.reserve(holder, Class::Retention, sized(9), 7).unwrap();
-        compare(&host.checkpoint(), 8);
+        verify_balance(&host.checkpoint(), 9);
         host.inject(Interrupt::BeforeCommit);
         assert_eq!(host.release(holder, id), Err(HostError::Interrupted));
-        compare(&host.checkpoint(), 8);
+        assert_eq!(
+            u64_at(&host.checkpoint(), record_offset(8, 0).unwrap() + R_PSEQ),
+            0
+        );
+        verify_balance(&host.checkpoint(), 9);
         let mut host = attach(host.into_table(), 1);
         assert!(host.release(holder, id).unwrap());
-        compare(&host.checkpoint(), 8);
+        verify_balance(&host.checkpoint(), 0);
     }
 
     #[test]
