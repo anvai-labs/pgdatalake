@@ -152,7 +152,7 @@ lakehouse_scan_report_join(LakehouseScanReport *report,
 	{
 		report->top = true;
 		report->top_files_skipped = filter->join_files_skipped;
-		report->top_cutoff = filter->join_bound_active || filter->join_files_skipped > 0;
+		report->top_cutoff = filter->top_cutoff_installed;
 	}
 	if (filter->join_deps == NIL)
 		return;

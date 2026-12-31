@@ -21,6 +21,7 @@ Pins:
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from functools import partial
 from importlib import import_module
 import json
 import os
@@ -148,6 +149,11 @@ def main(db, root):
             written.append((f"part-{part}.parquet", [pa.array([row[n] for row in rows], field.type)
                                                      for n, field in enumerate(FIELDS)], bounds))
         write(root, db, objects, name, FIELDS, ICE, written)
+        if name == "up":
+            # No file bounds. Only Parquet row groups can be pruned.
+            groups = [(file, arrays, None) for file, arrays, _ in written]
+            with patch.object(pruning, "write_iceberg_table", partial(pruning.write_iceberg_table, row_group_size=10)):
+                write(root, db, objects, "unbounded", FIELDS, ICE, groups)
     # More rows than the most keys kept.
     long = [[(part * 6000 + n, 0, 0, part * 6000 + n) for n in range(6000)] for part in range(3)]
     write(root, db, objects, "long", FIELDS, ICE, [
@@ -172,7 +178,7 @@ def main(db, root):
                 (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long"))}""")
+            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", "unbounded"))}""")
 
         fork = sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
         # A build may lack scan helpers.
@@ -323,14 +329,30 @@ def main(db, root):
                               "(VALUES (3), (4), (5)) v (n), LATERAL (SELECT i, u FROM up ORDER BY i, u LIMIT n) q"))[0]["Plan"]
         assert [node[SAYS] for node in pruning.iter_plans(plan) if SAYS in node] == [3 * (PARTS - 1)], plan
 
+        # Only the first pass installs a cutoff. Neither pass can skip a file.
+        plan = json.loads(sql(db, COLD + MODES["serial"] + ON + "EXPLAIN (ANALYZE, FORMAT JSON) SELECT n, q.* FROM "
+                              "(VALUES (5), (400)) v (n), LATERAL (SELECT i, u FROM unbounded ORDER BY i, u LIMIT n) q"))[0]["Plan"]
+        scans = [node for node in pruning.iter_plans(plan) if SAYS in node]
+        assert len(scans) == 1 and scans[0]["Actual Loops"] == 2 and scans[0][SAYS] == 0, plan
+        assert scans[0]["Iceberg row groups pruned"] > 0 and scans[0]["Iceberg top N cutoff"], plan
+
         # Pin 5.
         # A plan kept from before the leader stopped taking part: its worker reads alone.
-        plan = json.loads(sql(db, COLD + PARALLEL + ON + "SET plan_cache_mode = force_generic_plan; "
-                              "PREPARE alone AS SELECT i, u FROM up ORDER BY i, u LIMIT 5; EXPLAIN (COSTS OFF, SUMMARY OFF) EXECUTE alone; "
-                              "SET parallel_leader_participation = off; EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE alone").split("\n[", 1)[1].join(("[", "")))[0]["Plan"]
-        nodes = list(pruning.iter_plans(plan))
-        assert [node["Workers Launched"] for node in nodes if node["Node Type"] == "Gather Merge"] == [1], plan
-        assert [node[SAYS] for node in nodes if SAYS in node] == [PARTS - 1], plan
+        for table, limit, skipped, cutoff in (("up", 5, PARTS - 1, True), ("unbounded", 5, 0, True),
+                                              ("unbounded", 400, 0, False)):
+            output = sql(db, COLD + PARALLEL + ON + "SET plan_cache_mode = force_generic_plan; "
+                         f"PREPARE alone AS SELECT i, u FROM {table} ORDER BY i, u LIMIT {limit}; "
+                         "EXPLAIN (COSTS OFF, SUMMARY OFF) EXECUTE alone; SET parallel_leader_participation = off; "
+                         "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE alone")
+            plan = json.loads("[" + output.split("\n[", 1)[1])[0]["Plan"]
+            nodes = list(pruning.iter_plans(plan))
+            assert [node["Workers Launched"] for node in nodes if node["Node Type"] == "Gather Merge"] == [1], plan
+            scans = [node for node in nodes if SAYS in node]
+            assert [node[SAYS] for node in scans] == [skipped], plan
+            if table == "unbounded":
+                # The row-group counter is local to the idle leader. Actual Rows includes the worker.
+                assert scans[0]["Actual Rows"] == (ROWS if cutoff else PARTS * ROWS), plan
+            assert scans[0]["Iceberg top N cutoff"] is cutoff, plan
         sql(db, """CREATE TABLE guarded AS SELECT 1 AS k; ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
             CREATE POLICY p ON guarded USING (true);
             CREATE FUNCTION secured() RETURNS SETOF int LANGUAGE sql STABLE PARALLEL SAFE AS 'SELECT k FROM guarded'""")

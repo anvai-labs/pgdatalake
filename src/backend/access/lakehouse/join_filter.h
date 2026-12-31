@@ -61,7 +61,8 @@ typedef struct LakehouseJoinFilterShared
 {
 	uint64		dsm_epoch;
 	uint32		n_join_filters;
-	uint32		top_n;			/* the leader's scan has a top N cutoff */
+	uint32		top_n;			/* leader permits a top N cutoff */
+	pg_atomic_uint32 top_cutoff_installed;	/* any participant this pass */
 	pg_atomic_uint64 join_disagreed;
 	pg_atomic_uint64 join_files_skipped;
 	pg_atomic_uint64 join_bound_mask;	/* one bit per installed slot */
@@ -164,6 +165,7 @@ struct LakehouseJoinFilter
 	uint64		join_files_skipped;
 	bool		probe_started;
 	bool		join_bound_active;
+	bool		top_cutoff_installed;	/* EXPLAIN only, across all passes */
 	bool		preserve_first_slot;
 	bool		join_retried_unpruned;	/* an empty probe that owed its first
 										 * row was read again without the

@@ -21,7 +21,8 @@ The [stock README](stock/README.md) describes the packages.
   you ask.** Set `lakehouse.top_n_pruning = on`. It works for a first sort
   column of an integer or date type with `NULLS LAST`. Write that out for
   `DESC`, whose default is `NULLS FIRST`. It helps where files hold separate
-  ranges of the key. It is off by default.
+  ranges of the key. The scan declines the cutoff when a reused column
+  name makes the key ambiguous. It is off by default.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff).
 
 - **`min`, `max` and `count(column)` of a whole foreign table can skip the

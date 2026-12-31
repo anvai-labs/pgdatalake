@@ -196,6 +196,15 @@ lakehouse_top_filter_publish(LakehouseJoinFilter *filter)
 		pg_datalake_join_add_range(session, top->column, lo, hi, is_date);
 	if (!filter->join_bound_active)
 		lakehouse_top_filter_retire(filter);
+	else if (!filter->top_cutoff_installed)
+	{
+		LakehouseJoinFilterShared *shared = filter->face->shared_of(filter->node);
+
+		/* Report installation even when only row groups can be skipped. */
+		filter->top_cutoff_installed = true;
+		if (shared != NULL)
+			pg_atomic_write_u32(&shared->top_cutoff_installed, 1);
+	}
 	return true;
 }
 

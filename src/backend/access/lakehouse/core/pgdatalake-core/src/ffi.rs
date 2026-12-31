@@ -335,9 +335,8 @@ pub extern "C" fn pg_datalake_core_skip_file_head_set_enabled(enabled: bool) {
     crate::read_parallel::set_skip_file_head(enabled);
 }
 
-/// `lakehouse.metadata_aggregates`: whether a scan that opens keeps what
-/// [`pg_datalake_scan_exact_column`] needs. A scan opened while it is off
-/// proves nothing and holds nothing for it.
+/// `lakehouse.metadata_aggregates`: whether a scan that opens may answer
+/// [`pg_datalake_scan_exact_column`]. Late range pruning is independent.
 static PROVE_AGGREGATES: AtomicBool = AtomicBool::new(false);
 
 #[no_mangle]
@@ -399,10 +398,9 @@ pub struct ScanSession {
     /// when the scan opened. `None` for a scan that is not given one: a bound
     /// or managed read, a parallel worker's import.
     table_answer: Option<(crate::reuse::scope::PointerSource, std::time::Duration)>,
-    /// Every schema the table's metadata keeps: a proof looks there for
-    /// renamed columns. `None`, so nothing is proved, for the reads above
-    /// without a table answer and while [`PROVE_AGGREGATES`] is off.
-    retained_schemas: Option<Vec<crate::catalog::metadata::Schema>>,
+    /// Only an ordinary catalog scan opened with [`PROVE_AGGREGATES`]
+    /// enabled may answer exact aggregate requests.
+    prove_aggregates: bool,
 }
 
 impl ScanSession {
@@ -490,7 +488,7 @@ impl ScanSession {
             column_stats,
             read,
             table_answer: None,
-            retained_schemas: None,
+            prove_aggregates: false,
         }
     }
 
@@ -842,7 +840,6 @@ struct ObservedRead {
     read: PreparedReadPlan,
     fallback_used: bool,
     source: crate::reuse::scope::PointerSource,
-    retained_schemas: Option<Vec<crate::catalog::metadata::Schema>>,
 }
 
 /// Prepare the read of a bound scan: the binding enrolls the S3 read.
@@ -945,18 +942,13 @@ unsafe fn observed_read(
         ordinary,
         observation.authority().clone(),
     )?
+    .with_schema_history(&observation.metadata().schemas)?
     .with_static_data_grant(explicit)
     .with_guarded_row_groups(shared)?;
-    // A copy of the schemas alone: the snapshots of a long history
-    // are freed with the observation.
-    let retained_schemas = PROVE_AGGREGATES
-        .load(Ordering::Relaxed)
-        .then(|| observation.metadata().schemas.clone());
     Ok(ObservedRead {
         read,
         fallback_used,
         source: observation.source(),
-        retained_schemas,
     })
 }
 
@@ -1040,7 +1032,6 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             selector: selector.as_ref(),
             read_interrupt,
         };
-        let mut retained_schemas = None;
         let (read, fallback_used, source) = if let Some(binding) = unsafe { binding.as_ref() } {
             // The planning stats never prove a bound scan.
             let predicate = if guard.is_some() {
@@ -1058,7 +1049,6 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             };
             let observed =
                 unsafe { observed_read(&target, &token, &s3, predicates, projection_json) }?;
-            retained_schemas = observed.retained_schemas;
             (observed.read, observed.fallback_used, Some(observed.source))
         };
         if let Some(guard) = guard {
@@ -1067,7 +1057,7 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             }
         }
         let mut session = ScanSession::from_read_plan(read).answered_by(source);
-        session.retained_schemas = retained_schemas;
+        session.prove_aggregates = source.is_some() && PROVE_AGGREGATES.load(Ordering::Relaxed);
         Ok(session)
     });
     let session = result.unwrap_or_else(|panic| {
@@ -1203,7 +1193,11 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
             ]
         };
         let plan = s.read.plan();
-        let check = plan.paired_file_check(s.read.schema(), [a, b], keys);
+        let check = if s.read.permits_join_coverage(a) && s.read.permits_join_coverage(b) {
+            plan.paired_file_check(s.read.schema(), [a, b], keys)
+        } else {
+            None
+        };
         let len = plan.tasks.len();
         let start = usize::try_from(start).unwrap_or(len).min(len);
         let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
@@ -1229,8 +1223,8 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
 /// Only subsequent file opens see the range, as do
 /// `pg_datalake_join_next_task_before` and `pg_datalake_join_keeps_task`;
 /// `pg_datalake_join_clear` and `pg_datalake_scan_file_open_rewind` remove it.
-/// Returns false (leaving the session unchanged) when `field` does not match
-/// or `lo > hi`.
+/// Returns false (leaving the session unchanged) when `field` does not match,
+/// its identity is ambiguous, or `lo > hi`.
 ///
 /// # Safety
 /// The session is exclusive and the name is a valid NUL-terminated string.
@@ -1246,12 +1240,17 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
         let Some(s) = (unsafe { session.as_mut() }) else {
             return false;
         };
-        if !s.read.permits_join_coverage() {
+        if field.is_null() {
             return false;
         }
-        let name = borrow_string(field);
+        let Ok(name) = (unsafe { CStr::from_ptr(field) }).to_str() else {
+            return false;
+        };
+        if !s.read.permits_join_coverage(name) {
+            return false;
+        }
         let range = crate::published_reader::IntegerBuildDomain::range(lo, hi);
-        crate::scan::narrow_join_hint(s.read.schema(), &mut s.join_hint, &name, &range, is_date)
+        crate::scan::narrow_join_hint(s.read.schema(), &mut s.join_hint, name, &range, is_date)
     })
 }
 
@@ -1276,8 +1275,7 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
         let Some(s) = (unsafe { session.as_mut() }) else {
             return false;
         };
-        if !s.read.permits_join_coverage()
-            || field.is_null()
+        if field.is_null()
             || keys.is_null()
             || !(1..=crate::published_reader::pruning::PG_DATALAKE_JOIN_BUILD_MAX).contains(&count)
         {
@@ -1286,6 +1284,9 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
         let Ok(name) = (unsafe { CStr::from_ptr(field) }).to_str() else {
             return false;
         };
+        if !s.read.permits_join_coverage(name) {
+            return false;
+        }
         let mut domain = crate::published_reader::IntegerBuildDomain::default();
         for &key in unsafe { std::slice::from_raw_parts(keys, count) } {
             domain.include(key);
@@ -1766,13 +1767,10 @@ impl ScanSession {
     /// predicate with the scan; that is the caller's to know.
     fn exact_column(&self, name: &str) -> Option<PgDatalakeExactColumn> {
         use crate::stat_bounds::ExactRange;
-        if !self.read.manifest_count_safe() {
+        if !self.prove_aggregates || !self.read.manifest_count_safe() {
             return None;
         }
-        let field = self.read.schema().fields.iter().find(|f| f.name == name)?;
-        if !crate::stat_bounds::never_renamed(field, self.retained_schemas.as_ref()?) {
-            return None;
-        }
+        let field = self.read.metric_field(name)?;
         let files = self.read.plan().tasks.iter().map(|t| &t.entry.data_file);
         let exact = crate::stat_bounds::exact_column(files, field.id, &field.r#type)?;
         let (type_code, precision, scale) = crate::stat_bounds::stat_type(&field.r#type);

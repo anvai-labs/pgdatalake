@@ -757,7 +757,7 @@ lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 	/*
 	 * On the face's DSM re-initialization (a Gather rescan) its shutdown has
 	 * not run yet while ExecParallelFinish already stopped the prior pass's
-	 * workers: bank the prior pass's skipped-file count before zeroing DSM.
+	 * workers: bank the prior pass's scan statistics before zeroing DSM.
 	 */
 	if (filter->dsm_epoch > 0)
 		lakehouse_join_filter_dsm_shutdown(filter);
@@ -766,6 +766,7 @@ lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 	shared->dsm_epoch = filter->dsm_epoch;
 	shared->n_join_filters = (uint32) filter->n_join_filters;
 	shared->top_n = lakehouse_top_filter_usable(filter);
+	pg_atomic_init_u32(&shared->top_cutoff_installed, 0);
 	pg_atomic_init_u64(&shared->join_disagreed, 0);
 	pg_atomic_init_u64(&shared->join_files_skipped, 0);
 	pg_atomic_init_u64(&shared->join_bound_mask, 0);
@@ -863,6 +864,8 @@ lakehouse_join_filter_dsm_shutdown(LakehouseJoinFilter *filter)
 		return;
 	filter->dsm_accounted = filter->dsm_epoch;
 	filter->join_files_skipped += pg_atomic_read_u64(&shared->join_files_skipped);
+	if (pg_atomic_read_u32(&shared->top_cutoff_installed) != 0)
+		filter->top_cutoff_installed = true;
 	active = pg_atomic_read_u64(&shared->join_bound_mask);
 	if (active != 0)
 	{

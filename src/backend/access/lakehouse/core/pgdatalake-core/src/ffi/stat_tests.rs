@@ -7,6 +7,97 @@ use crate::storage::S3Options;
 use std::ffi::{CStr, CString};
 use std::ptr;
 
+#[test]
+fn late_ranges_reject_reused_names_on_leader_and_worker() {
+    use crate::reuse::test_origin::object_path;
+    use serde_json::json;
+
+    // An ID-less file still reads old id (1) by name. The new id (2)
+    // inherited w's bounds. The other column keeps its identity.
+    let mut objects = table_objects();
+    let bytes = objects.get_mut(&object_path(METADATA)).unwrap();
+    let mut metadata: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let field =
+        |id: i64, name: &str| json!({"id": id, "name": name, "type": "long", "required": false});
+    let stable = field(3, "stable");
+    metadata["schemas"] = json!([
+        {"type": "struct", "schema-id": 0, "fields": [field(1, "id"), field(2, "w"), stable]},
+        {"type": "struct", "schema-id": 1, "fields": [field(2, "id"), stable]}
+    ]);
+    metadata["current-schema-id"] = json!(1);
+    *bytes = serde_json::to_vec(&metadata).unwrap();
+    let origin = Origin::start(objects, METADATA);
+    let endpoint = CString::new(origin.endpoint.as_str()).unwrap();
+    let mut error = [0; 256];
+    // SAFETY: the names and output buffer outlive each call. The returned
+    // session is exclusively owned here and freed once.
+    unsafe {
+        let leader = pg_datalake_scan_new(
+            endpoint.as_ptr(),
+            c"smoke".as_ptr(),
+            ptr::null(),
+            c"analytics".as_ptr(),
+            c"events".as_ptr(),
+            endpoint.as_ptr(),
+            c"fixture".as_ptr(),
+            c"secret".as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            error.as_mut_ptr(),
+            error.len(),
+        );
+        assert!(!leader.is_null(), "{:?}", CStr::from_ptr(error.as_ptr()));
+        let mut wire = serde_json::to_value((*leader).read.to_export()).unwrap();
+        // Give the worker disjoint bounds for the ambiguous column so
+        // even a paired probe with an unrelated range cannot skip it.
+        let file = &mut wire["plan"]["tasks"][0]["entry"]["data_file"];
+        let bounds = json!({"2": 0_i64.to_le_bytes(), "3": 1_i64.to_le_bytes()});
+        file["lower_bounds"] = bounds.clone();
+        file["upper_bounds"] = bounds;
+        let read = PreparedReadPlan::from_export(serde_json::from_value(wire).unwrap()).unwrap();
+        let mut worker = ScanSession::from_read_plan(read);
+        let keys = [1_i64];
+        for scan in [leader, &raw mut worker] {
+            assert!(pg_datalake_join_add_range(
+                scan,
+                c"stable".as_ptr(),
+                1,
+                1,
+                false
+            ));
+            let hint = (*scan).join_hint.clone().unwrap();
+            assert!(!pg_datalake_join_add_range(
+                scan,
+                c"id".as_ptr(),
+                1,
+                i64::MAX,
+                false
+            ));
+            assert!(!pg_datalake_join_add_keys(
+                scan,
+                c"id".as_ptr(),
+                keys.as_ptr(),
+                1
+            ));
+            assert!(Arc::ptr_eq(&hint, (*scan).join_hint.as_ref().unwrap()));
+            assert_eq!(
+                pg_datalake_join_next_paired_task_before(
+                    scan,
+                    0,
+                    1,
+                    c"stable".as_ptr(),
+                    keys.as_ptr(),
+                    c"id".as_ptr(),
+                    keys.as_ptr(),
+                    1
+                ),
+                0
+            );
+        }
+        pg_datalake_scan_free(leader);
+    }
+}
+
 /// `pg_datalake_scan_column_stats_v2` reports the composed manifest metrics
 /// of the pinned snapshot's data files, and nothing else: no origin is
 /// contacted and a refusal writes nothing.
