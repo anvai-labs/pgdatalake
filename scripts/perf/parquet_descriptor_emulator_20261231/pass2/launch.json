@@ -1,0 +1,93 @@
+{
+  "measured_ns": 18736043264,
+  "blocks": [
+    {
+      "q": "sales_ship_date",
+      "arm": "off",
+      "phase": "series",
+      "status": "ok",
+      "elapsed_ns": 1082908406,
+      "basis": "proxy",
+      "get": 107,
+      "head": 0,
+      "listing": 0
+    },
+    {
+      "q": "sales_ship_date",
+      "arm": "shadow",
+      "phase": "series",
+      "status": "ok",
+      "elapsed_ns": 974752810,
+      "basis": "proxy",
+      "get": 107,
+      "head": 0,
+      "listing": 0
+    },
+    {
+      "q": "sales_ship_date",
+      "arm": "footer",
+      "phase": "series",
+      "status": "ok",
+      "elapsed_ns": 1015783146,
+      "basis": "proxy",
+      "get": 107,
+      "head": 0,
+      "listing": 0
+    },
+    {
+      "q": "sales_ship_date",
+      "arm": "full",
+      "phase": "series",
+      "status": "ok",
+      "elapsed_ns": 1092506715,
+      "basis": "proxy",
+      "get": 107,
+      "head": 0,
+      "listing": 0
+    },
+    {
+      "q": "returns_disjunction",
+      "arm": "off",
+      "phase": "series",
+      "status": "ok",
+      "elapsed_ns": 867616279,
+      "basis": "proxy",
+      "get": 97,
+      "head": 0,
+      "listing": 0
+    },
+    {
+      "q": "returns_disjunction",
+      "arm": "shadow",
+      "phase": "series",
+      "status": "ok",
+      "elapsed_ns": 917408341,
+      "basis": "proxy",
+      "get": 97,
+      "head": 0,
+      "listing": 0
+    },
+    {
+      "q": "returns_disjunction",
+      "arm": "footer",
+      "phase": "series",
+      "status": "ok",
+      "elapsed_ns": 970323894,
+      "basis": "proxy",
+      "get": 97,
+      "head": 0,
+      "listing": 0
+    },
+    {
+      "q": "returns_disjunction",
+      "arm": "full",
+      "phase": "series",
+      "status": "ok",
+      "elapsed_ns": 1210005298,
+      "basis": "proxy",
+      "get": 97,
+      "head": 0,
+      "listing": 0
+    }
+  ]
+}

@@ -1,0 +1,286 @@
+{
+  "scope": "Local bridged SF10 qualification only. No AWS deployment or invoice.",
+  "build": "60afbb2f0fbd73dc9c48f6715d8c4d086b9f66e7a1c3d8da4aae9599e7a132cb",
+  "emulator": "1.0.580",
+  "api_calls_logged": 902,
+  "additional_completed_upload_before_meter_failed": 1,
+  "operations": {
+    "GetCallerIdentity": 2,
+    "CreateBucket": 2,
+    "CreateDatabase": 2,
+    "PutObject": 47,
+    "CreateTable": 2,
+    "GetTable": 24,
+    "GetObject": 816,
+    "DeleteObject": 8
+  },
+  "get_http_status": {
+    "200": 24,
+    "206": 776,
+    "404": 8,
+    "412": 8
+  },
+  "modes_excluding_setup": {
+    "off": {
+      "operations": {
+        "GetTable": 6,
+        "GetObject": 204,
+        "DeleteObject": 2,
+        "PutObject": 6
+      },
+      "download_bytes": 1870030,
+      "s3_request_usd": 0.0001116
+    },
+    "shadow": {
+      "operations": {
+        "GetTable": 6,
+        "GetObject": 204,
+        "DeleteObject": 2,
+        "PutObject": 6
+      },
+      "download_bytes": 1870030,
+      "s3_request_usd": 0.0001116
+    },
+    "footer": {
+      "operations": {
+        "GetTable": 6,
+        "GetObject": 204,
+        "DeleteObject": 2,
+        "PutObject": 6
+      },
+      "download_bytes": 1870030,
+      "s3_request_usd": 0.0001116
+    },
+    "full": {
+      "operations": {
+        "GetTable": 6,
+        "GetObject": 204,
+        "DeleteObject": 2,
+        "PutObject": 6
+      },
+      "download_bytes": 1870030,
+      "s3_request_usd": 0.0001116
+    }
+  },
+  "s3_get_payload_bytes": 7480120,
+  "successful_pass_upload_bytes": 31995962,
+  "full_interval_seconds_rounded_up": 44,
+  "failed_pass_ns": 4526039431,
+  "complete_pass_ns": 18736043264,
+  "get_usd": 0.0003264,
+  "put_usd": 0.000235,
+  "s3_request_usd": 0.0005614,
+  "glue_requests": 28,
+  "glue_with_monthly_allowance_usd": 0,
+  "glue_if_allowance_exhausted_usd": 2.8e-05,
+  "with_glue_allowance_usd": {
+    "spot": 0.0083539926,
+    "on_demand": 0.0227966593
+  },
+  "without_glue_allowance_usd": {
+    "spot": 0.0083819926,
+    "on_demand": 0.0228246593
+  },
+  "compute_os_and_get_reference": {
+    "model": "aws-linux-single-start-v1",
+    "profile": {
+      "region": "us-east-1",
+      "instance": "r8id.4xlarge",
+      "vcpu": 16,
+      "memory_gib": 128,
+      "on_demand_usd_hour": 1.33056,
+      "spot_usd_hour": 0.464,
+      "spot_observed_utc": "2026-12-16T05:38:27Z",
+      "spot_source": "https://website.spot.ec2.aws.a2z.com/spot.json",
+      "ec2_offer": "20261214215958",
+      "s3_offer": "20261214230727",
+      "get_head_usd_per_1000": 0.0004,
+      "list_usd_per_1000": 0.005,
+      "os_gib": 32,
+      "cache_gib": 32,
+      "cache_medium": "instance_nvme",
+      "instance_nvme_gb": 950,
+      "gp3_usd_gib_month": 0.08,
+      "standard_usd_gib_month": 0.023
+    },
+    "measured_ns": 44000000000,
+    "route": "private EC2 to same-region S3 Standard via gateway endpoint",
+    "observed_attempts": {
+      "get": 816,
+      "head": 0,
+      "list": 0
+    },
+    "logical_operations": {
+      "get": null,
+      "head": null,
+      "list": null
+    },
+    "observed_attempts_usd": 0.0003264,
+    "logical_operations_usd": 0.0,
+    "scope": "modeled subtotal, one estimated request per logical operation",
+    "exclusions": [
+      "launch time outside the pass unless supplied",
+      "unmetered requests",
+      "catalog, encryption, logs, control plane, extra IOPS and throughput",
+      "cross-AZ traffic, client egress and taxes"
+    ],
+    "extra_seconds": 0,
+    "billed_seconds": 60,
+    "unallocated_ns": 35868695111,
+    "os_volume_usd": 5.925925925925926e-05,
+    "cache_volume_usd": 0.0,
+    "gp3_usd": 5.925925925925926e-05,
+    "stored_gib": null,
+    "month_seconds": 2592000,
+    "s3_storage_usd": null,
+    "gateway_and_transfer_usd": 0,
+    "s3_requests_usd": 0.0003264,
+    "missing_request_counts": [],
+    "blocks": [
+      {
+        "q": "sales_ship_date",
+        "arm": "off",
+        "phase": "series",
+        "status": "ok",
+        "elapsed_ns": 1082908406,
+        "basis": "proxy",
+        "get": 107,
+        "head": 0,
+        "list": 0,
+        "get_usd": 4.28e-05,
+        "head_usd": 0.0,
+        "list_usd": 0.0,
+        "spot_usd": 0.0002345878187057239,
+        "on_demand_usd": 0.0005900442991236633
+      },
+      {
+        "q": "sales_ship_date",
+        "arm": "shadow",
+        "phase": "series",
+        "status": "ok",
+        "elapsed_ns": 974752810,
+        "basis": "proxy",
+        "get": 107,
+        "head": 0,
+        "list": 0,
+        "get_usd": 4.28e-05,
+        "head_usd": 0.0,
+        "list_usd": 0.0,
+        "spot_usd": 0.00021543298924579123,
+        "on_demand_usd": 0.0005353882146373064
+      },
+      {
+        "q": "sales_ship_date",
+        "arm": "footer",
+        "phase": "series",
+        "status": "ok",
+        "elapsed_ns": 1015783146,
+        "basis": "proxy",
+        "get": 107,
+        "head": 0,
+        "list": 0,
+        "get_usd": 4.28e-05,
+        "head_usd": 0.0,
+        "list_usd": 0.0,
+        "spot_usd": 0.00022269964134545456,
+        "on_demand_usd": 0.0005561227636930909
+      },
+      {
+        "q": "sales_ship_date",
+        "arm": "full",
+        "phase": "series",
+        "status": "ok",
+        "elapsed_ns": 1092506715,
+        "basis": "proxy",
+        "get": 107,
+        "head": 0,
+        "list": 0,
+        "get_usd": 4.28e-05,
+        "head_usd": 0.0,
+        "list_usd": 0.0,
+        "spot_usd": 0.00023628772124242425,
+        "on_demand_usd": 0.0005948947738751516
+      },
+      {
+        "q": "returns_disjunction",
+        "arm": "off",
+        "phase": "series",
+        "status": "ok",
+        "elapsed_ns": 867616279,
+        "basis": "proxy",
+        "get": 97,
+        "head": 0,
+        "list": 0,
+        "get_usd": 3.88e-05,
+        "head_usd": 0.0,
+        "list_usd": 0.0,
+        "spot_usd": 0.00019245864065791247,
+        "on_demand_usd": 0.00047724711138906397
+      },
+      {
+        "q": "returns_disjunction",
+        "arm": "shadow",
+        "phase": "series",
+        "status": "ok",
+        "elapsed_ns": 917408341,
+        "basis": "proxy",
+        "get": 97,
+        "head": 0,
+        "list": 0,
+        "get_usd": 3.88e-05,
+        "head_usd": 0.0,
+        "list_usd": 0.0,
+        "spot_usd": 0.000201277032783165,
+        "on_demand_usd": 0.0005024093706532256
+      },
+      {
+        "q": "returns_disjunction",
+        "arm": "footer",
+        "phase": "series",
+        "status": "ok",
+        "elapsed_ns": 970323894,
+        "basis": "proxy",
+        "get": 97,
+        "head": 0,
+        "list": 0,
+        "get_usd": 3.88e-05,
+        "head_usd": 0.0,
+        "list_usd": 0.0,
+        "spot_usd": 0.00021064860883636364,
+        "on_demand_usd": 0.0005291500761032727
+      },
+      {
+        "q": "returns_disjunction",
+        "arm": "full",
+        "phase": "series",
+        "status": "ok",
+        "elapsed_ns": 1210005298,
+        "basis": "proxy",
+        "get": 97,
+        "head": 0,
+        "list": 0,
+        "get_usd": 3.88e-05,
+        "head_usd": 0.0,
+        "list_usd": 0.0,
+        "spot_usd": 0.0002530972345952862,
+        "on_demand_usd": 0.0006502723069569832
+      }
+    ],
+    "spot": {
+      "compute_usd": 0.007733333333333333,
+      "unallocated_usd": 0.006352502905180472,
+      "subtotal_usd": 0.008118992592592593
+    },
+    "on_demand": {
+      "compute_usd": 0.022176,
+      "unallocated_usd": 0.018126130342827503,
+      "subtotal_usd": 0.022561659259259258
+    },
+    "shape_basis": "reference_only"
+  },
+  "exclusions": [
+    "Object storage duration and footprint",
+    "External transfer, taxes, logging, control plane and encryption",
+    "Other local checks and unmetered previous emulator runs"
+  ]
+}

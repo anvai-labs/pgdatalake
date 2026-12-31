@@ -151,6 +151,34 @@ The stock job also runs the full Glue/S3 reader fixture against the same
 emulator version. These checks qualify the selected API behaviors for
 development. Real-provider retention and performance have separate lanes.
 
+The contract checks an emulator-issued IAM reader with STS, changes its
+policy and verifies ranged S3 access. Version 1.0.580 returns Glue
+`GetTable` even under explicit denial. Keep host permission checks in place.
+
+To run the untimed [PM14 tests](../../../specs/lakehouse/parquet-descriptor-study.md#aws-emulator-qualification)
+from the repository root, use the verified executable from the
+[CI setup action](../../../.github/actions/aws-emulator-setup/action.yml),
+an installed Linux fork and the pinned SF10 `web_sales/data.parquet`
+and `web_returns/data.parquet` under a common directory. The local
+checks used Python 3.12, boto3 1.41.5, psycopg 3.3.9, psutil 5.9.0,
+PyArrow 20.0.0 and avro-python3 1.10.2.
+
+```sh
+export AWS_EMULATOR_BIN=/path/to/aws-emulator
+export PARQUET_FORK_BIN=/path/to/installed/bin
+export SF10_ROOT=/path/to/sf10
+python3 -B -m unittest discover -s scripts/perf -p 'test_parquet_descriptor*.py' -v
+```
+
+Both tests start disposable loopback endpoints and PostgreSQL clusters.
+Check that `test_direct_s3` and `test_conditional_mutation` ran. They
+skip when any of the three inputs is unset. Replay the archived charges
+offline with only the Python standard library.
+
+```sh
+python3 -B -S scripts/perf/parquet_descriptor_emulator_cost.py
+```
+
 ## Bound FDW read pilot
 
 Start the fixture services and Trino, then run `python3 src/test/lakehouse/fixtures/scoped-read-check.py`

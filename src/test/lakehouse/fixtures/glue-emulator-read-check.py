@@ -1,6 +1,7 @@
 """Read the shared Iceberg v2 fixture using native Glue and S3 on AWS Emulator."""
 from collections import Counter
 import configparser
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -17,13 +18,27 @@ BUCKET = "mvp-warehouse"
 ROOT = f"s3://{BUCKET}/orders"
 
 
-def clients(ready):
-    import boto3
-    from botocore.config import Config
+def local_endpoint(ready):
     endpoint = ready["endpoint_url"]
     route = urlsplit(endpoint)
-    if route.scheme != "https" or route.hostname != "127.0.0.1":
+    if (route.scheme != "https" or route.hostname != "127.0.0.1" or route.username is not None
+            or not route.port or route.path not in ("", "/") or route.query or route.fragment):
         raise ValueError("expected a disposable TLS loopback endpoint")
+    return endpoint
+
+
+def client(ready, session, service):
+    from botocore.config import Config
+
+    return session.client(service, endpoint_url=local_endpoint(ready), verify=ready["ca_file"],
+                          config=Config(inject_host_prefix=False, proxies={}, s3={"addressing_style": "path"},
+                                        retries={"total_max_attempts": 1}))
+
+
+def clients(ready):
+    import boto3
+
+    local_endpoint(ready)
     credentials = configparser.ConfigParser()
     credentials.read(Path(ready["config_file"]).with_name("emulator_credentials"))
     key, secret = (credentials["default"][name] for name in ("aws_access_key_id", "aws_secret_access_key"))
@@ -31,14 +46,28 @@ def clients(ready):
         raise ValueError("expected emulator-issued credentials")
     session = boto3.Session(aws_access_key_id=key, aws_secret_access_key=secret, region_name=REGION)
 
-    def client(api):
-        return session.client(api, endpoint_url=endpoint, verify=ready["ca_file"],
-                              config=Config(inject_host_prefix=False, s3={"addressing_style": "path"},
-                                            retries={"total_max_attempts": 1}))
-
-    account = client("sts").get_caller_identity()["Account"]
+    account = client(ready, session, "sts").get_caller_identity()["Account"]
     assert account == "000000000000"
-    return account, key, secret, session, client("s3"), client("glue")
+    return account, key, secret, session, client(ready, session, "s3"), client(ready, session, "glue")
+
+
+def reader_identity(ready, admin, name="fixture-reader"):
+    """Create a reader whose inline policy can change without rotating its key."""
+    import boto3
+
+    iam = client(ready, admin, "iam")
+    user = iam.create_user(UserName=name)["User"]
+    keys = iam.create_access_key(UserName=name)["AccessKey"]
+    access, secret = keys["AccessKeyId"], keys["SecretAccessKey"]
+    reader = boto3.Session(aws_access_key_id=access, aws_secret_access_key=secret, region_name=REGION)
+    identity = client(ready, reader, "sts").get_caller_identity()
+    assert identity["Arn"] == user["Arn"]
+
+    def set_policy(statements):
+        policy = {"Version": "2012-10-17", "Statement": statements}
+        iam.put_user_policy(UserName=name, PolicyName="reader", PolicyDocument=json.dumps(policy))
+
+    return access, secret, set_policy
 
 
 def publish_fixture(s3, glue, account, vector, directory, name):
@@ -484,6 +513,47 @@ def exercise(ready, directory, stream_host=None):
                       "first_scores": observed, "data_file_bytes": len(original)}))
 
 
+def iam_contract(ready, admin, glue, bucket, key, expected):
+    """Exercise the pinned emulator's policy behavior under a distinct identity."""
+    import boto3
+    from botocore.exceptions import ClientError
+
+    glue.create_database(DatabaseInput={"Name": "sales"})
+    glue.create_table(DatabaseName="sales", TableInput={
+        "Name": "orders", "TableType": "EXTERNAL_TABLE",
+        "StorageDescriptor": {"Location": f"s3://{bucket}/", "Columns": [{"Name": "score", "Type": "bigint"}]},
+    })
+    access, secret, set_policy = reader_identity(ready, admin)
+    reader = boto3.Session(aws_access_key_id=access, aws_secret_access_key=secret, region_name=REGION)
+    s3 = client(ready, reader, "s3")
+    catalog = client(ready, reader, "glue")
+    checks = {}
+    allow = {"Effect": "Allow", "Action": ["s3:GetObject", "glue:GetTable"], "Resource": "*"}
+    deny = {**allow, "Effect": "Deny"}
+    for phase, policy, want in (("ungranted", None, 403), ("granted", [allow], 206),
+                                ("denied", [allow, deny], 403), ("regranted", [allow], 206)):
+        if policy:
+            set_policy(policy)
+        try:
+            reply = s3.get_object(Bucket=bucket, Key=key, Range="bytes=1-5")
+        except ClientError as error:
+            assert error.response["Error"]["Code"] == "AccessDenied"
+            status = error.response["ResponseMetadata"]["HTTPStatusCode"]
+        else:
+            with reply["Body"] as body:
+                assert body.read() == expected[1:6]
+            status = reply["ResponseMetadata"]["HTTPStatusCode"]
+        assert status == want, (phase, status)
+        # 1.0.580 serves GetTable even under explicit denial. Pin this
+        # limitation so the fixture cannot certify Glue authorization.
+        table = catalog.get_table(DatabaseName="sales", Name="orders")
+        assert table["Table"]["StorageDescriptor"]["Location"] == f"s3://{bucket}/"
+        glue_status = table["ResponseMetadata"]["HTTPStatusCode"]
+        assert glue_status == 200, (phase, glue_status)
+        checks[phase] = {"GetObject": status, "GetTable": glue_status}
+    print(json.dumps({"case": "aws-emulator-iam", "checks": checks, "glue_enforced": False}), flush=True)
+
+
 def s3_contract(ready):
     """Qualify the pinned server's byte ranges and conditional mutations."""
     from concurrent.futures import ThreadPoolExecutor
@@ -491,7 +561,7 @@ def s3_contract(ready):
 
     from botocore.exceptions import ClientError
 
-    _, _, _, _, s3, _ = clients(ready)
+    _, _, _, admin, s3, glue = clients(ready)
     bucket = "lakehouse-fixture-contract"
     key = "immutable"
     s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": REGION})
@@ -539,18 +609,20 @@ def s3_contract(ready):
     assert [status for status, _ in writes] == [200, 412], writes
     with s3.get_object(Bucket=bucket, Key=race_key)["Body"] as body:
         assert body.read() == writes[0][1]
+    iam_contract(ready, admin, glue, bucket, key, replacement)
     print(json.dumps({"case": "aws-emulator-s3-contract", "range": 206, "stale_read": 412,
                       "duplicate_create": 412, "stale_update": 412, "create_race": [200, 412]}),
           flush=True)
 
 
-def main(binary, *stream_host, s3_only=False):
+@contextmanager
+def emulator(binary):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         path = work / "emulator.log"
         env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
-        env["AWS_EC2_METADATA_DISABLED"] = "true"
-        print(subprocess.check_output([binary, "-v"], text=True).strip(), flush=True)
+        env.update(AWS_EC2_METADATA_DISABLED="true", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+        print(subprocess.check_output([binary, "-v"], env=env, text=True).strip(), flush=True)
         with path.open("w") as log:
             proc = subprocess.Popen([binary, "--port", "0", "--bind", "127.0.0.1", "--telemetry", "off",
                                      "--auth", "on", "--idle-timeout", "120"], env=env, stdout=log, stderr=log)
@@ -564,16 +636,22 @@ def main(binary, *stream_host, s3_only=False):
                         continue
                     ready = event.get("fields", event)
                     if ready.get("message") == "emulator server information":
+                        local_endpoint(ready)
+                        env.update(AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull)
                         env["SSL_CERT_FILE"] = ready["ca_file"]
-                        worker = ["--s3-contract-worker"] if s3_only else ["--worker", str(work / "orders"), *stream_host]
-                        subprocess.run([sys.executable, __file__, *worker], env=env,
-                                       input=json.dumps(ready), text=True, check=True)
+                        yield ready, env, work
                         return
                 time.sleep(0.2)
             raise RuntimeError("emulator did not become ready")
         finally:
             proc.terminate()
             proc.wait(timeout=15)
+
+
+def main(binary, *stream_host, s3_only=False):
+    with emulator(binary) as (ready, env, work):
+        worker = ["--s3-contract-worker"] if s3_only else ["--worker", str(work / "orders"), *stream_host]
+        subprocess.run([sys.executable, __file__, *worker], env=env, input=json.dumps(ready), text=True, check=True)
 
 
 if __name__ == "__main__":

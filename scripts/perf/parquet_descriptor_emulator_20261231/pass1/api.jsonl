@@ -1,0 +1,3 @@
+{"layout": "setup", "mode": "setup", "phase": "setup", "service": "sts", "operation": "GetCallerIdentity", "status": 200, "retry_attempts": 0}
+{"layout": "setup", "mode": "setup", "phase": "setup", "service": "s3", "operation": "CreateBucket", "status": 200, "retry_attempts": 0}
+{"layout": "setup", "mode": "setup", "phase": "setup", "service": "glue", "operation": "CreateDatabase", "status": 200, "retry_attempts": 0}
