@@ -1104,6 +1104,16 @@ F1 C Stream delivery, remaining fixture files, capability negotiation,
 F2 execution, port coverage and the isolated build remain open. Follow
 the [group exits](#revised-delivery-order) before extraction.
 
+**2026-12-31 · Full local stream.** In the Linux test, use the
+outer directory callback to hold the sole stream. Check three
+inner opens against that owner. Grant denial must report the
+denial. Cancellation during a successful grant must interrupt the
+read. A current direct grant without cancellation must reach the
+stream limit. No inner attempt may invoke its directory callback.
+Return the outer directory error, confirm that its slot is free
+and repeat. Keep the unrelated 11-byte output charged until its
+own release. The test opens no real directory.
+
 **2026-12-29 · Recorded Rust admission.** The existing v1
 [validator checks](../23-reader-reuse.md#recorded-s3-data-validators)
 apply to a supplied map with or without a separate limits policy.

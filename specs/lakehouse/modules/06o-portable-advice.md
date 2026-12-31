@@ -1113,6 +1113,10 @@ revive the cancelled handle. File scheduling stays in the host.
 the host's pruned assignment against the manifest planner on a
 fixed test snapshot. No filtered stream is opened.
 
+**2026-12-31 · Full local stream.** The [Rust host test][hold06o]
+checks authorization and cancellation with the only stream in use.
+An inner refusal leaves the existing stream and output alone.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

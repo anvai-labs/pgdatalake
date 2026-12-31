@@ -4,7 +4,7 @@
 use pgdatalake_core::{
     catalog::run_input::{MetadataIdentity, RunRecord, RunRequest},
     published_reader::{
-        local_run::LocalRunBinding,
+        local_run::{LocalPublishedTable, LocalRunBinding},
         run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions},
         CreditClass, ReadCancellation, ReaderAdmission, VisibleReadError,
     },
@@ -60,37 +60,111 @@ fn local_directory_acquisition_follows_assignment_and_grant() {
     }
 }
 
-#[test]
-fn cancellation_during_directory_acquisition_returns_only_the_stream_slot() {
+fn open_orders(
+    owner: &ReaderAdmission,
+    token: &ReadCancellation,
+    mut authorize: impl FnMut(i64) -> Result<RunAccess, VisibleReadError>,
+    acquire: impl FnOnce() -> Result<LocalPublishedTable, VisibleReadError>,
+) -> VisibleReadError {
     let request = RunRequest::decode(include_bytes!("fixtures/run-request-v1.json")).unwrap();
     let record = RunRecord::decode(include_bytes!("fixtures/run-input-v1.json")).unwrap();
     let (enrollment, hash) = orders(&record);
+    let options = RunReadOptions::from(RunReadLimits {
+        max_outstanding_batches: 1,
+        max_retained_bytes: 4096,
+        cancellation: token.clone(),
+    })
+    .with_admission(owner);
+    LocalRunBinding::open_with_table(
+        &enrollment,
+        RecordedRun {
+            request: &request,
+            record: &record,
+            run_id: "nightly-17",
+            alias: "orders",
+        },
+        "file:///orders/metadata/v1.json",
+        hash,
+        options,
+        || authorize(enrollment.generation),
+        acquire,
+    )
+    .err()
+    .expect("the directory callback never returns a handle")
+}
+
+#[test]
+fn full_local_stream_checks_grants_before_refusing_another_directory() {
+    let owner = ReaderAdmission::new(1, 2, 4096);
+    let other = owner.reserve(CreditClass::Output, 11).unwrap();
+    let check_balance = |streams| {
+        assert_eq!(owner.active_streams(), streams);
+        assert_eq!((owner.retained_batches(), owner.retained_bytes()), (1, 11));
+    };
+    let direct = |generation| Ok(RunAccess::Direct { generation });
+    let no_directory = || panic!("inner open acquired a directory");
+    let acquire = || {
+        check_balance(1);
+        let denied = open_orders(
+            &owner,
+            &ReadCancellation::default(),
+            |_| Err(VisibleReadError::PermissionDenied("revoked".into())),
+            no_directory,
+        );
+        assert!(matches!(denied, VisibleReadError::PermissionDenied(msg) if msg == "revoked"));
+        check_balance(1);
+        for cancel in [true, false] {
+            let token = ReadCancellation::default();
+            let mut grants = 0;
+            let error = open_orders(
+                &owner,
+                &token,
+                |generation| {
+                    grants += 1;
+                    check_balance(1);
+                    if cancel {
+                        token.cancel();
+                    }
+                    direct(generation)
+                },
+                no_directory,
+            );
+            assert_eq!(grants, 1);
+            match (cancel, error) {
+                (true, VisibleReadError::Storage(StorageError::ReadInterrupted)) => {}
+                (false, VisibleReadError::Unavailable(msg)) if msg.contains("stream limit") => {}
+                (_, other) => {
+                    panic!("unexpected inner error with cancellation={cancel}: {other:?}")
+                }
+            }
+            check_balance(1);
+        }
+        Err(VisibleReadError::Unavailable(
+            "outer directory failed".into(),
+        ))
+    };
+    // A fresh open must be able to acquire the slot after the first returns.
+    for _ in 0..2 {
+        let error = open_orders(&owner, &ReadCancellation::default(), direct, acquire);
+        assert!(
+            matches!(error, VisibleReadError::Unavailable(msg) if msg == "outer directory failed")
+        );
+        check_balance(0);
+    }
+    drop(other);
+    assert_eq!((owner.retained_batches(), owner.retained_bytes()), (0, 0));
+}
+
+#[test]
+fn cancellation_during_directory_acquisition_returns_only_the_stream_slot() {
     let owner = ReaderAdmission::new(1, 2, 4096);
     let other = owner.reserve(CreditClass::Output, 11).unwrap();
     for cancel in [true, false] {
         let token = ReadCancellation::default();
-        let options = RunReadOptions::from(RunReadLimits {
-            max_outstanding_batches: 1,
-            max_retained_bytes: 4096,
-            cancellation: token.clone(),
-        })
-        .with_admission(&owner);
-        let error = LocalRunBinding::open_with_table(
-            &enrollment,
-            RecordedRun {
-                request: &request,
-                record: &record,
-                run_id: "nightly-17",
-                alias: "orders",
-            },
-            "file:///orders/metadata/v1.json",
-            hash,
-            options,
-            || {
-                Ok(RunAccess::Direct {
-                    generation: enrollment.generation,
-                })
-            },
+        let error = open_orders(
+            &owner,
+            &token,
+            |generation| Ok(RunAccess::Direct { generation }),
             || {
                 assert_eq!(owner.active_streams(), 1);
                 if cancel {
@@ -98,9 +172,7 @@ fn cancellation_during_directory_acquisition_returns_only_the_stream_slot() {
                 }
                 Err(VisibleReadError::Unavailable("directory failed".into()))
             },
-        )
-        .err()
-        .expect("the directory callback always fails");
+        );
         assert_eq!(owner.active_streams(), 0);
         assert_eq!((owner.retained_batches(), owner.retained_bytes()), (1, 11));
         match (cancel, error) {
@@ -117,9 +189,6 @@ fn cancellation_during_directory_acquisition_returns_only_the_stream_slot() {
 
 #[test]
 fn nested_local_open_refuses_before_grant_and_directory_acquisition() {
-    let request = RunRequest::decode(include_bytes!("fixtures/run-request-v1.json")).unwrap();
-    let record = RunRecord::decode(include_bytes!("fixtures/run-input-v1.json")).unwrap();
-    let (enrollment, hash) = orders(&record);
     let owner = ReaderAdmission::new(1, 2, 4096);
     let other = owner.reserve(CreditClass::Output, 11).unwrap();
     let calls = std::cell::RefCell::new(Vec::new());
@@ -128,29 +197,13 @@ fn nested_local_open_refuses_before_grant_and_directory_acquisition() {
         assert_eq!((owner.retained_batches(), owner.retained_bytes()), (1, 11));
     };
     let open = || {
-        let options = RunReadOptions::from(RunReadLimits {
-            max_outstanding_batches: 1,
-            max_retained_bytes: 4096,
-            cancellation: ReadCancellation::default(),
-        })
-        .with_admission(&owner);
-        LocalRunBinding::open_with_table(
-            &enrollment,
-            RecordedRun {
-                request: &request,
-                record: &record,
-                run_id: "nightly-17",
-                alias: "orders",
-            },
-            "file:///orders/metadata/v1.json",
-            hash,
-            options,
-            || {
+        open_orders(
+            &owner,
+            &ReadCancellation::default(),
+            |generation| {
                 calls.borrow_mut().push("grant");
                 check_balance(0);
-                Ok(RunAccess::Direct {
-                    generation: enrollment.generation,
-                })
+                Ok(RunAccess::Direct { generation })
             },
             || {
                 calls.borrow_mut().push("directory");
@@ -158,8 +211,6 @@ fn nested_local_open_refuses_before_grant_and_directory_acquisition() {
                 Err(VisibleReadError::Unavailable("directory failed".into()))
             },
         )
-        .err()
-        .expect("the directory callback always fails")
     };
 
     let runtime = tokio::runtime::Builder::new_current_thread()

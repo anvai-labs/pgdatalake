@@ -501,6 +501,10 @@ the open call. Neither path sends a file request.
 checks one pruned file and a retained equality delete. Approving
 the other file with the same task count fails before any tile end.
 
+2026-12-31 UTC · The [Linux local admission check][ftile06p] holds one stream
+and unrelated output while three inner attempts exercise grant,
+cancellation and stream-limit precedence.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
