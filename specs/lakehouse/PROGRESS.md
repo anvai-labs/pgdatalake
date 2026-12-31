@@ -656,6 +656,10 @@ both generations. The older score of 120 must be removed.
 checks a repeated nullable score across direct and REST reads.
 Its batch charge lasts through the final array reference.
 
+2026-12-31 UTC · A [recorded F2 check][sequence06p] rejects premature
+pruning on a reused name. Two tasks remain in the approved
+inventory until file open establishes field identity.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

@@ -1108,6 +1108,19 @@ JSON input and the seed generator. Check its expected location as
 well as byte equality with the kit. A stale copy at the previous
 path could otherwise feed a different test after a later update.
 
+**2026-12-31 · Reused name before assignment.** On a pin
+with only schema 1 retained, field 17 now has the former name
+of field 7. Bind the score comparison to field 17. Raw manifest
+bounds alone would discard the first file. Compare the recorded
+inventory with an independent manifest walk using the predicate.
+Both must retain two tasks and the equality delete.
+
+Approve the narrowed assignment separately and require an
+inventory mismatch before consuming any tile end or fetching
+payloads. Accept the complete inventory and verify the single
+cut at two. The existing read path resolves physical IDs at
+open. The host retains responsibility for the exact residual.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal

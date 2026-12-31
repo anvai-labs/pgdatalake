@@ -2,6 +2,8 @@
 use super::*;
 use crate::read_task_tests::integer_filter::filter_objects;
 
+mod reuse;
+
 fn check_equality_delete(plan: &crate::scan::ScanPlan) {
     assert_eq!(plan.delete_tasks.len(), 1);
     // The inventory digest alone does not encode the delete kind or key IDs.

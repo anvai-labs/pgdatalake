@@ -1295,6 +1295,10 @@ bags including duplicate scores and nulls.
 [original charge](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
 for a nullable score after EOF and release it with the last alias.
 
+**2026-12-31 · Reused column name.** The [assignment fixture][tiles06o]
+refuses a premature one-task inventory before taking an end or
+issuing a payload request.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
