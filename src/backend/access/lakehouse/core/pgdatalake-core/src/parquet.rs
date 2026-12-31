@@ -16154,6 +16154,55 @@ mod pos_delete_applicability_tests {
         assert_eq!(retained.len(), pair.len());
     }
 
+    /// An exact read that starts in a chunk's window and ends past it takes
+    /// the rest from the windows queued behind it: no more of a queued window
+    /// than the read still lacks, and no more than the window holds.
+    #[test]
+    fn a_stitched_read_takes_only_what_it_lacks_from_a_queued_window() {
+        use parquet::file::reader::ChunkReader;
+
+        let payload: Vec<u8> = (0..=255).collect();
+        let fixture = RangeFixture::new(payload.clone());
+        let cache = Box::leak(Box::new(BlockCache::new(0)));
+        let reader = RangedReader::new(&fixture.io, cache, "data", 256);
+        let chunks = vec![0..200, 200..256];
+        assert!(reader.ahead.projected_chunks.set(chunks).is_ok());
+        assert!(reader.ahead.growth.set(WindowBudget::ORDINARY).is_ok());
+        let window = |range: Range<usize>| ReadWindow {
+            start: range.start as u64,
+            bytes: Bytes::copy_from_slice(&payload[range]),
+        };
+        {
+            let mut windows = reader.ahead.windows.lock().unwrap();
+            *windows.slot(Some(200), WindowBudget::ORDINARY.slots) = Some(window(0..40));
+            windows
+                .queued
+                .insert(200, [window(40..120), window(120..130)].into());
+        }
+
+        // Twenty bytes are left to take from a queued window of eighty.
+        let bytes = reader.get_bytes(10, 50).unwrap();
+        assert_eq!(bytes.as_ref(), &payload[10..60]);
+        assert_eq!(fixture.ranges().len(), 0);
+        {
+            let windows = reader.ahead.windows.lock().unwrap();
+            let held = windows.find_slot(200).unwrap();
+            assert_eq!((held.start, held.end()), (40, 120));
+            assert_eq!(windows.cursors.get(&200), Some(&60));
+        }
+
+        // Forty bytes are left and the next queued window holds ten: the
+        // read takes the ten and asks the store for the rest.
+        let bytes = reader.get_bytes(100, 60).unwrap();
+        assert_eq!(bytes.as_ref(), &payload[100..160]);
+        let wire = fixture.ranges();
+        assert_eq!((wire.len(), wire.first()), (1, Some(&(130..160))));
+        let windows = reader.ahead.windows.lock().unwrap();
+        let held = windows.find_slot(200).unwrap();
+        assert_eq!((held.start, held.end()), (120, 130));
+        assert!(windows.queued.is_empty());
+    }
+
     #[test]
     fn requested_later_file_merges_touching_chunks_in_one_bounded_window() {
         let columns = ["a", "b", "c", "d", "e", "f"];
