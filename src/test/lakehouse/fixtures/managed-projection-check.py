@@ -382,6 +382,55 @@ def decimal_batch_boundary():
     print("passed precision 38, late overflow and LIMIT across groups", flush=True)
 
 
+def decimal_filter_first():
+    """A miss can skip extra only after reading every amount in the group."""
+    size = 32768
+    ids = list(range(0, 2 * size, 2))
+    extra = list(range(100, 100 + size))
+    for invalid in (False, True):
+        amounts = physical_decimals(pa.decimal128(4, 2), [9999] * (size - 1) + [-10000 if invalid else -9999])
+        columns = [("id", "long", pa.int64(), ids), ("amount", "decimal(4, 2)", amounts.type, amounts),
+                   ("extra", "long", pa.int64(), extra)]
+        responses = []
+        with enrolled(columns=columns, descriptor="id bigint, amount numeric(4,2), extra bigint",
+                      row_group_size=size, responses=responses) as (db, _, run, _):
+            # An odd ID misses every published row but lies inside the group bounds.
+            miss = "SELECT extra FROM managed WHERE id=1"
+            first = "SELECT extra FROM managed WHERE id=0"
+            for mixed in (False, True):
+                if mixed:
+                    sql(db, "INSERT INTO managed VALUES (1,5.21,42)")
+                for mode in ("off", "on"):
+                    run("SET lakehouse.rowgroup_pruning=" + mode)
+                    assert run(first + " LIMIT 1") == ["100"]
+                    if invalid:
+                        run(first, "22003")
+                        run(miss, "22003")
+                        continue
+                    assert run(miss) == (["42"] if mixed else [])
+                    assert run(f"SELECT extra FROM managed WHERE id={ids[-1]}") == [str(extra[-1])]
+                    costs = []
+                    for stmt, expected in ((miss, int(mixed)), ("SELECT extra FROM managed WHERE id>=0", size + int(mixed))):
+                        responses.clear()
+                        scan, = scans(run, stmt)
+                        assert scan["Actual Rows"] == expected, scan
+                        skipped = scan.get("Iceberg rows skipped by filter columns", 0)
+                        assert skipped == (size if stmt == miss and mode == "on" else 0), scan
+                        assert scan.get("Iceberg row groups pruned", 0) == 0, scan
+                        assert "Iceberg rows skipped by page" not in scan, scan
+                        gets = [n for method, path, n in responses
+                                if method == "GET" and path.endswith("/rows.parquet")]
+                        assert gets and min(gets) > 0
+                        costs.append((len(gets), sum(gets)))
+                    if mode == "off":
+                        baseline = costs
+                    else:
+                        assert costs[0][0] <= baseline[0][0] and costs[0][1] < baseline[0][1], (baseline, costs)
+                        assert costs[1] == baseline[1], (baseline, costs)
+                        print("decimal probe GETs and bytes", mixed, baseline, costs, flush=True)
+    print("passed decimal filter columns, overlay-only match and late overflow", flush=True)
+
+
 def cut_mask_rescan():
     """A correlated LIMIT rescans the same cut while an append commits."""
     with enrolled() as (db, _, run, calls):
@@ -800,6 +849,7 @@ if __name__ == "__main__":
     decimal_error_parity()
     decimal_masks()
     decimal_batch_boundary()
+    decimal_filter_first()
     floating_masks()
     cut_mask_rescan()
     v3_conversion()

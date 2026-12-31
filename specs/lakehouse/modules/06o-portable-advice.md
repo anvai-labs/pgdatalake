@@ -193,6 +193,7 @@ retain an enabled and disabled control.
 | SP10b | SP10a, 03, 21b | [Mixed v2 masks](06r-scan-predicates.md#mixed-v2-masks) and Boolean fields. Preserve tasks and every staged row | Fork mixed and Boolean controls passed |
 | SP10b.2 | SP10b, 03c | [Scalar conversion parity](06r-scan-predicates.md#scalar-conversion-parity) for floating-point fields and malformed decimals | Fork ordinary, mixed and protected controls passed |
 | SP10b.3a | SP10b.2 | [Validate the current decimal batch](06r-scan-predicates.md#decimal-batch-validation) before a final mask. Preserve every input and host error | Ordinary and mixed masks passed with overflow and protected controls |
+| SP10b.3c | SP10b.3a, SP8 | [Read all decimals with the filter](06r-scan-predicates.md#reading-decimal-columns-first), then defer other columns only for proved rows | Local published and mixed controls passed, including late overflow, dense and overlay-only cases |
 | SP10b.3b | SP10b.3a, 21b | [Validation before storage exclusion](06r-scan-predicates.md#where-to-apply-a-predicate). Require generation, stale, partial and wrong-field controls and measure avoided I/O | Open, no proof for unread bytes |
 | SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
 | SP11 | SP2 | [Integer min and max and count(column) from manifests](06r-scan-predicates.md#aggregates-from-file-statistics), with the scan's own plan as the fallback. Damaged, partial and deleted controls, zero data requests when proved | Fork and stock 17, 18 and 19 controls passed. Off by default. [Iceberg Java and PyIceberg](06r-scan-predicates.md#aggregates-from-file-statistics) record exact integers for values they write, and copy the footers of files they import or join by row groups. Dates, timestamps and decimals open |
@@ -238,10 +239,24 @@ retain an enabled and disabled control.
   groups with precision 38, the mask rejected 4,096 of 4,097 valid rows.
   Replacing only the last amount with an overflow still raised 22003
   on exhaustion with pruning on and off.
+- SP10b.3c. The [managed control](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+  initially decoded the extra column for all 32,768 rows on a miss.
+  Reading the filter and decimal first avoids decoding those payload
+  rows. On both published and mixed scans, data file GETs fell from 14
+  to eight and bytes from 386,109 to 193,230. A dense predicate kept
+  all 14 GETs and 386,109 bytes. The overlay-only match still returned.
+  [Range tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/filter_first_tests.rs)
+  on two groups with one match used 68 reads and 387,159 bytes for an
+  integer filter, down from 98 and 510,369. A direct reader decimal
+  comparison used 38 and 263,949. PostgreSQL numeric comparisons still
+  require existing operator admission. These are synthetic I/O counts.
 - SP10b.3b evidence. The [reader range test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/pages.rs)
   compares a signed decimal equality at -0.01 with page statistics
   and group statistics alone. Both keep physical row 11,999. This
   exercises the portable kernel independently of managed admission.
+  A managed v2 scan without a generation pin cannot reuse a prior
+  validation. A descriptor cache identity or matching footer alone
+  cannot certify decimal payloads in a later open.
   [Decimal bounds](06r-scan-predicates.md#decimal-bounds-before-decoding).
 - SP9. The [Bloom extractor](02g-predicate-evidence.md#implemented-optional-bloom-strategy)
   originally found no membership for two integer chunks. Accept only a

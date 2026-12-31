@@ -222,7 +222,7 @@ have total conversion. The following rules extend the published path.)*
 
 Ordinary scans can mask rows before conversion when every field is int,
 long, Boolean or an [exact floating type](#scalar-conversion-parity).
-Adding a decimal restricts the predicate to the [final batch](#decimal-batch-validation).
+Adding a decimal requires [validation of the decoded batch](#decimal-batch-validation).
 Test true, false, negation, NULL and disjunction against
 the pruning-off control. Keep coverage-only lists out of masks. An
 unsupported mixed schema retains the original read. Decimal payloads
@@ -270,9 +270,9 @@ masks because a descriptor alone could hide a conversion error. The
 reader can validate the actual decoded values before filtering.)*
 
 SP10b.3a admits an ordinary static v2 predicate after the complete
-descriptor check. It can reduce values sent for host conversion. It
-cannot save storage reads. Keep every task, row group, page and numeric
-column. Keep every overlay row. Exclude protected reads, deletes, absent
+descriptor check. Its final mask saves host conversions only. Keep
+every task, row group and numeric column. No page index selects rows
+for a decimal mask. Keep every overlay row. Exclude protected reads, deletes, absent
 fields, v3 and count shortcuts. A pruning-only root grants no mask.
 
 ```text
@@ -300,6 +300,39 @@ join can narrow coverage. Keep the same SQL operator admission. An integer condi
 a decimal NULL test can qualify on its own. A numeric comparison that
 the adapter cannot translate keeps the complete cut expression local,
 including any otherwise eligible sibling.
+
+### Reading decimal columns first
+
+SP10b.3c uses the same batch proof in the shared filter-first reader.
+The reader may defer only columns whose conversion cannot fail. It must
+decode all decimal fields alongside the filter, including decimal
+fields the predicate never mentions. Keep physical columns unique
+even if output positions repeat.
+
+```text
+  filter columns + all decimal columns, in physical order
+                          |
+             validate this decoded batch
+             /                        \
+    invalid or incomplete            valid
+             |                          |
+     join with other columns       evaluate Arrow filter
+      in original row order          /                \
+                              sparse matches      dense or over budget
+                                     |                  |
+                              defer other reads    ordinary batch join
+                                     +--------+---------+
+                                              |
+                               final mask and PostgreSQL recheck
+```
+
+Use the existing first-batch, run-count, memory and group-size limits.
+A missing proof in lookahead must retain the held rows and continue in
+order. Never skip the invalid row or raise its conversion error early.
+The same rule governs the first pull under LIMIT. If every projected
+column is required up front, stay with the ordinary decoder. Count
+avoided payload decoding separately from final mask rejections.
+Protected reads and overlays gain no new admission.
 
 SP10b.3b remains open for [earlier exclusions](#decimal-bounds-before-decoding).
 A batch check proves nothing about unread bytes. Measure requests and

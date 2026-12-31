@@ -648,3 +648,186 @@ fn a_short_group_before_others_is_read_as_before() {
     );
     assert_eq!(rows.next_batch().unwrap().unwrap().rows, 1_024);
 }
+
+const DECIMAL_GROUP: usize = 8_192;
+const DECIMAL_OUTPUT: [&str; 5] = ["amount", "id", "payload", "amount", "fee"];
+
+fn decimal_file(ids: bool, last_fee: i128) -> Vec<u8> {
+    use arrow::array::Decimal128Array;
+    use arrow::datatypes::{Field, Schema};
+
+    let count = 2 * DECIMAL_GROUP;
+    let decimal = |values: Vec<i128>| -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(4, 2)
+                .unwrap(),
+        )
+    };
+    let mut amounts = vec![9999; count];
+    amounts[7] = -1;
+    let mut fees = vec![-9999; count];
+    fees[count - 1] = last_fee;
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from_iter_values((0..count).map(mixed))),
+        decimal(fees),
+        Arc::new(Int64Array::from_iter_values(
+            0..i64::try_from(count).unwrap(),
+        )),
+        decimal(amounts),
+    ];
+    let fields = ["payload", "fee", "id", "amount"]
+        .into_iter()
+        .zip(&columns)
+        .enumerate()
+        .map(|(index, (name, column))| {
+            let field = Field::new(name, column.data_type().clone(), false);
+            if ids {
+                field.with_metadata(std::collections::HashMap::from([(
+                    "PARQUET:field_id".into(),
+                    (index + 1).to_string(),
+                )]))
+            } else {
+                field
+            }
+        })
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(DECIMAL_GROUP))
+        .set_data_page_row_count_limit(1_024)
+        .set_dictionary_enabled(false)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.into_inner().unwrap()
+}
+
+fn decimal_read(io: &StorageIo, projection: &[&str], predicate: &ScanPredicate) -> ParquetRows {
+    use crate::parquet::{
+        FilePredicates, FileRead, IcebergFields, IcebergType, ScopedFieldMode, ScopedFields,
+        NO_ABSENT_FIELDS,
+    };
+
+    let decimal = IcebergType::Decimal {
+        precision: 4,
+        scale: 2,
+    };
+    let fields = IcebergFields::from([
+        ("payload".into(), (1, IcebergType::Long)),
+        ("fee".into(), (2, decimal.clone())),
+        ("id".into(), (3, IcebergType::Long)),
+        ("amount".into(), (4, decimal)),
+    ]);
+    let read = FileRead {
+        projection,
+        deletes: RowDeletes::default(),
+        predicate: FilePredicates::default().with_decimal_batch_mask(Some(predicate)),
+        binding: Some(ScopedFields {
+            fields: &fields,
+            mode: ScopedFieldMode::StableFullSchema,
+            absent: &NO_ABSENT_FIELDS,
+        }),
+        columns: None,
+        guarded: None,
+    };
+    ParquetRows::open_internal_columns(io, "data", read, Box::leak(Box::new(BlockCache::new(0))))
+        .unwrap()
+}
+
+#[test]
+fn validated_decimals_save_payload_reads_in_both_demand_modes() {
+    let fixture = RangeFixture::new(decimal_file(true, 9999));
+    let mut io = fixture
+        .io
+        .clone()
+        .with_read_window_growth(ReadWindowGrowth::Off);
+    io.read_coalescing = false;
+    for given in [false, true] {
+        io.row_demand = demand(given);
+        for predicate in [
+            compare(eq, "id", 7),
+            eq(
+                "amount".into(),
+                json!({"decimal": "-0.01", "column_scale": 2}),
+            ),
+        ] {
+            let cost = |off| {
+                let before = fixture.ranges().len();
+                OFF.set(off);
+                let mut rows = decimal_read(&io, &DECIMAL_OUTPUT, &predicate);
+                OFF.set(false);
+                let mut found = Vec::new();
+                while let Some(view) = rows.next_batch().unwrap() {
+                    for &index in &view.live_idx {
+                        let position = view.start_abs + u64::from(index);
+                        let values: Vec<_> =
+                            view.cols.iter().map(|c| c.i64s[index as usize]).collect();
+                        found.push((position, values));
+                    }
+                }
+                assert_eq!(found, [(7, vec![-1, 7, mixed(7), -1, -9999])]);
+                assert_eq!((rows.row_groups_pruned, rows.page_rows_skipped), (0, 0));
+                let skipped = rows.decode_rows_skipped();
+                assert_eq!(skipped > 0, !off, "{given} {predicate:?}");
+                let ranges = &fixture.ranges()[before..];
+                let bytes = ranges.iter().map(ExactSizeIterator::len).sum::<usize>();
+                (ranges.len(), bytes, skipped)
+            };
+            let (whole_reads, whole, _) = cost(true);
+            let (reads, selected, skipped) = cost(false);
+            println!(
+                "{:?} {predicate:?} skipped {skipped} rows, {reads} reads {selected} bytes, whole {whole_reads} reads {whole} bytes",
+                io.row_demand
+            );
+            assert!(
+                selected < whole,
+                "{given} {predicate:?}: {selected} of {whole}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_overflow_in_an_unfiltered_decimal_reaches_the_host() {
+    let mut io = memory(decimal_file(true, -10000));
+    for given in [false, true] {
+        io.row_demand = demand(given);
+        // No match, even by file statistics. Only the last fee overflows.
+        let read = |off| {
+            OFF.set(off);
+            let mut rows = decimal_read(&io, &DECIMAL_OUTPUT, &compare(eq, "id", -1));
+            OFF.set(false);
+            let mut found = Vec::new();
+            while let Some(view) = rows.next_batch().unwrap() {
+                for &index in &view.live_idx {
+                    found.push((
+                        view.start_abs + u64::from(index),
+                        view.cols[4].i64s[index as usize],
+                    ));
+                }
+            }
+            found
+        };
+        let whole = read(true);
+        assert_eq!(
+            whole.last(),
+            Some(&((2 * DECIMAL_GROUP - 1) as u64, -10000))
+        );
+        assert_eq!(read(false), whole);
+    }
+}
+
+#[test]
+fn repeated_decimal_output_cannot_replace_an_omitted_field_or_missing_ids() {
+    for (ids, projection) in [(true, &DECIMAL_OUTPUT[..4]), (false, &DECIMAL_OUTPUT[..])] {
+        let io = memory(decimal_file(ids, 9999));
+        let mut rows = decimal_read(&io, projection, &compare(eq, "id", -1));
+        let mut count = 0;
+        while let Some(view) = rows.next_batch().unwrap() {
+            count += view.live_idx.len();
+        }
+        assert_eq!(count, 2 * DECIMAL_GROUP);
+        assert_eq!((rows.decode_rows_skipped(), rows.mask_examined), (0, 0));
+    }
+}

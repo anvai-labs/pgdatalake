@@ -54,7 +54,7 @@ struct ReadInventory {
     deletes: LoadedDeletes,
     predicate: Option<ScanPredicate>,
     guarded_row_groups: Option<ScanPredicate>,
-    // Never enter manifest, row group, page or filter-first planning.
+    // Never enter manifest, row group or page planning. Decode all decimals first.
     decimal_batch_mask: Option<Box<ScanPredicate>>,
 }
 

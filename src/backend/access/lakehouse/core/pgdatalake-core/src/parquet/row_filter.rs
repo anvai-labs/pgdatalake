@@ -71,6 +71,7 @@ enum Rule {
 #[derive(Clone, Debug, Default)]
 pub(super) struct RowFilter {
     rules: Vec<Rule>,
+    decimal_coverage: Option<super::DecimalCoverage>,
 }
 
 impl RowFilter {
@@ -90,6 +91,21 @@ impl RowFilter {
     pub(super) fn compile_all(predicates: super::FilePredicates<'_>, projection: &[&str]) -> Self {
         Self {
             rules: Rule::all(predicates.iter(), projection),
+            decimal_coverage: None,
+        }
+    }
+
+    /// Carry the file binding into every mask evaluation, including
+    /// first demand, lookahead and the final full-width batch.
+    pub(super) fn compile_decimal(
+        predicate: &ScanPredicate,
+        projection: &[&str],
+        coverage: super::DecimalCoverage,
+    ) -> Self {
+        let roots = super::FilePredicates::new(Some(predicate), None);
+        Self {
+            decimal_coverage: Some(coverage),
+            ..Self::compile_all(roots, projection)
         }
     }
 
@@ -126,6 +142,12 @@ impl RowFilter {
     /// The rows no rule excludes, or `None` when none applies to this
     /// batch. `columns` maps a projected column to its place in the batch.
     pub(super) fn keeps(&self, batch: &RecordBatch, columns: &[usize]) -> Option<BooleanBuffer> {
+        if self
+            .decimal_coverage
+            .is_some_and(|check| !check.permits_mask(batch))
+        {
+            return None;
+        }
         all_keep(&self.rules, batch, columns)
     }
 }
