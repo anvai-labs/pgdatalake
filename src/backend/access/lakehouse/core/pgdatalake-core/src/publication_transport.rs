@@ -507,6 +507,95 @@ fn carrier_on_main(
     CarrierOnMain::Clear
 }
 
+impl ScopedPublisher {
+    /// The stamps of a claim that names its ledger, one per member (04b
+    /// stage 2); none for a claim that names no ledger.
+    fn member_stamps(
+        claim: &PublicationClaim,
+        members: &[CapturedMember],
+    ) -> Result<Option<BoundMemberStamps>, StorageError> {
+        Ok(match claim.ledger_id.as_deref() {
+            None => None,
+            Some(ledger) => {
+                let inputs: Vec<(i64, i32, [u8; 32])> = members
+                    .iter()
+                    .map(|member| (member.segment_id, member.row_count, sha256(&member.payload)))
+                    .collect();
+                Some(
+                    BoundMemberStamps::from_members(ledger, &inputs).ok_or_else(|| {
+                        StorageError::Conflict(
+                            "a stamped publication holds 1 to 256 ascending members".into(),
+                        )
+                    })?,
+                )
+            }
+        })
+    }
+
+    /// The manifests the base's list carries, read within the manifest
+    /// limits; denied when the list or one of them lies outside the enrolled
+    /// table.
+    fn carried_manifests(
+        &self,
+        base: &TableMetadata,
+    ) -> Result<Vec<crate::manifest::ManifestListEntry>, StorageError> {
+        let Some(snapshot) = base.current_snapshot() else {
+            return Ok(Vec::new());
+        };
+        let path = &snapshot.manifest_list;
+        if !scoped_manifest_location(&self.target.table_root, path) {
+            return Err(StorageError::ReadDenied(
+                "base manifest list is outside the enrolled table".into(),
+            ));
+        }
+        let (io, key) = self.open_scoped_object(path)?;
+        let manifests = crate::manifest::parse_manifest_list(&io.get_bytes_bounded(
+            &key,
+            self.limits.manifest_bytes,
+            self.limits.manifest_timeout,
+        )?)?;
+        if manifests.iter().any(|manifest| {
+            !scoped_manifest_location(&self.target.table_root, &manifest.manifest_path)
+        }) {
+            return Err(StorageError::ReadDenied(
+                "carried manifest is outside the enrolled table".into(),
+            ));
+        }
+        Ok(manifests)
+    }
+
+    /// Stores each encoded file as a new object under the table's data
+    /// directory, in order, and describes it for the manifest.
+    fn put_data_files(
+        io: &StorageIo,
+        bucket: &str,
+        key: &str,
+        encoded: Vec<Encoded>,
+    ) -> Result<Vec<NewDataFile>, StorageError> {
+        let mut files = Vec::with_capacity(encoded.len());
+        for (seq, file) in encoded.into_iter().enumerate() {
+            let object = format!("{key}/data/{}-{}-{seq}.parquet", file.rows, Uuid::new_v4());
+            // The admitted batch bounds the file, and this handle only takes
+            // bytes: its credentials are the binding's.
+            let mut bytes = Vec::with_capacity(file.bytes);
+            std::io::Read::read_to_end(&mut &file.spool, &mut bytes)
+                .map_err(|error| StorageError::Config(format!("Parquet spool: {error}")))?;
+            io.put_bytes_new(&object, bytes)?;
+            files.push(NewDataFile {
+                file_path: format!("s3://{bucket}/{object}"),
+                record_count: crate::num::recorded(file.rows, "data file row count")?,
+                file_size_in_bytes: crate::num::recorded(file.bytes, "data file size")?,
+                column_sizes: file.stats.column_sizes,
+                value_counts: file.stats.value_counts,
+                null_value_counts: file.stats.null_value_counts,
+                lower_bounds: file.stats.lower_bounds,
+                upper_bounds: file.stats.upper_bounds,
+            });
+        }
+        Ok(files)
+    }
+}
+
 impl PublicationCatalog for ScopedPublisher {
     fn prepare(
         &self,
@@ -528,22 +617,7 @@ impl PublicationCatalog for ScopedPublisher {
         // carries one stamp per member. The members were matched to the
         // claim's input digest before this call, so each stamp is bound to
         // the claim. A stamped claim holds at most 256 members.
-        let stamps = match claim.ledger_id.as_deref() {
-            None => None,
-            Some(ledger) => {
-                let inputs: Vec<(i64, i32, [u8; 32])> = members
-                    .iter()
-                    .map(|member| (member.segment_id, member.row_count, sha256(&member.payload)))
-                    .collect();
-                Some(
-                    BoundMemberStamps::from_members(ledger, &inputs).ok_or_else(|| {
-                        StorageError::Conflict(
-                            "a stamped publication holds 1 to 256 ascending members".into(),
-                        )
-                    })?,
-                )
-            }
-        };
+        let stamps = Self::member_stamps(claim, members)?;
 
         let base = self
             .target_metadata(self.load().map_err(storage_error)?)
@@ -594,56 +668,14 @@ impl PublicationCatalog for ScopedPublisher {
             Err(reason) => return Ok(SendPreparation::Unwritable { reason }),
         };
         let encoded = self.encode(&base, policy, members)?;
-        let carried_manifests = if let Some(snapshot) = base.current_snapshot() {
-            let path = &snapshot.manifest_list;
-            if !scoped_manifest_location(&self.target.table_root, path) {
-                return Err(StorageError::ReadDenied(
-                    "base manifest list is outside the enrolled table".into(),
-                ));
-            }
-            let (io, key) = self.open_scoped_object(path)?;
-            let manifests = crate::manifest::parse_manifest_list(&io.get_bytes_bounded(
-                &key,
-                self.limits.manifest_bytes,
-                self.limits.manifest_timeout,
-            )?)?;
-            if manifests.iter().any(|manifest| {
-                !scoped_manifest_location(&self.target.table_root, &manifest.manifest_path)
-            }) {
-                return Err(StorageError::ReadDenied(
-                    "carried manifest is outside the enrolled table".into(),
-                ));
-            }
-            manifests
-        } else {
-            Vec::new()
-        };
+        let carried_manifests = self.carried_manifests(&base)?;
 
         let location = parse_location(&self.target.table_root)?;
         let Location::S3 { bucket, key } = &location else {
             unreachable!("validated S3 root");
         };
         let io = self.open_object(&location)?;
-        let mut files = Vec::with_capacity(encoded.len());
-        for (seq, file) in encoded.into_iter().enumerate() {
-            let object = format!("{key}/data/{}-{}-{seq}.parquet", file.rows, Uuid::new_v4());
-            // The admitted batch bounds the file, and this handle only takes
-            // bytes: its credentials are the binding's.
-            let mut bytes = Vec::with_capacity(file.bytes);
-            std::io::Read::read_to_end(&mut &file.spool, &mut bytes)
-                .map_err(|error| StorageError::Config(format!("Parquet spool: {error}")))?;
-            io.put_bytes_new(&object, bytes)?;
-            files.push(NewDataFile {
-                file_path: format!("s3://{bucket}/{object}"),
-                record_count: crate::num::recorded(file.rows, "data file row count")?,
-                file_size_in_bytes: crate::num::recorded(file.bytes, "data file size")?,
-                column_sizes: file.stats.column_sizes,
-                value_counts: file.stats.value_counts,
-                null_value_counts: file.stats.null_value_counts,
-                lower_bounds: file.stats.lower_bounds,
-                upper_bounds: file.stats.upper_bounds,
-            });
-        }
+        let files = Self::put_data_files(&io, bucket, key, encoded)?;
         let snapshot_id = ((Uuid::new_v4().as_u128() >> 64) as i64) & i64::MAX;
         let written = write_table_snapshot(
             &io,
