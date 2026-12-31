@@ -1010,6 +1010,13 @@ cannot supply a missing file. The distribution test checks paths,
 leaving anchors, external sites and literal command paths outside
 this check.
 
+**2026-12-31 · Recovery examples in the kit.** Include the
+Linux helper terminal cases, partial grant denial and cancellation
+during delivery in the [replay guide](reader-conformance.md).
+Require the guide in the Reader ZIP to name every portable input
+on the distribution test's independent list. Continue to compare
+the bytes against both source archives.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal

@@ -39,6 +39,9 @@ PORT_VECTORS = {
         ("pgdatalake-core", "reader-f5-v1.json"),
         ("pgdatalake-core", "reader-f6-v1.json"),
         ("pgdatalake-core", "reader-f5-f6-v1.json"),
+        ("pgdatalake-core", "reader-f5-helper-terminal-v1.json"),
+        ("pgdatalake-core", "reader-f6-failed-open-v1.json"),
+        ("pgdatalake-core", "reader-f5-f6-delivery-v1.json"),
     )
 }
 INPUTS = {

@@ -1173,6 +1173,10 @@ recorded plan supplies both that preview and the ordinary read.
 the validity and order of inventory keys and reject unexpected
 nulls during recorded retries.
 
+**2026-12-31 · Recovery examples.** The [kit](reader-conformance.md)
+shares inputs for helper termination, a denied partial open and
+cancellation at delivery with both source archives.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

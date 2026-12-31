@@ -548,6 +548,10 @@ It keeps the delete and returns both surviving candidate rows.
 ordinary and assigned rows and reject a null key on recorded
 retries.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md) carries
+18 portable inputs. Its distribution test checks each name in
+the packaged guide and compares bytes across all three archives.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

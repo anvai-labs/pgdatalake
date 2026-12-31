@@ -329,6 +329,7 @@ class Distribution(unittest.TestCase):
         # A kit consumer can take the portable inputs without Rust or PostgreSQL.
         kit.unpack(self.output, self.pin, "reader", self.dest)
         inputs = self.dest / kit.VECTORS
+        guide = (self.dest / GUIDE).read_text(encoding="utf-8")
         for component in ("workspace", "stock"):
             with ZipFile(self.output / kit.ARCHIVES[component]) as bundle:
                 for crate, name in (
@@ -347,8 +348,12 @@ class Distribution(unittest.TestCase):
                     ("pgdatalake-core", "reader-f5-v1.json"),
                     ("pgdatalake-core", "reader-f6-v1.json"),
                     ("pgdatalake-core", "reader-f5-f6-v1.json"),
+                    ("pgdatalake-core", "reader-f5-helper-terminal-v1.json"),
+                    ("pgdatalake-core", "reader-f6-failed-open-v1.json"),
+                    ("pgdatalake-core", "reader-f5-f6-delivery-v1.json"),
                 ):
                     with self.subTest(name=name, component=component):
+                        self.assertIn(f"`{name}`", guide)
                         source = f"{kit.LAKE}/core/{crate}/tests/fixtures/{name}"
                         self.assertEqual((inputs / name).read_bytes(), bundle.read(source))
         self.assertFalse((self.dest / kit.LAKE).exists())
