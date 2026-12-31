@@ -686,6 +686,57 @@ impl StorageIo {
         Self::open_inner(loc, Some(s3), true, credentials, reuse_transport, meter)
     }
 
+    /// The S3 client settings of one handle: its bucket, the credentials it
+    /// was given or the static keys of `opts`, the endpoint and region, and
+    /// the connector that carries its requests.
+    fn s3_builder(
+        bucket: &str,
+        opts: &S3Options,
+        credentials: Option<object_store::aws::AwsCredentialProvider>,
+        scoped: bool,
+        reuse_transport: bool,
+        meter: Option<&S3RequestMeter>,
+    ) -> Result<object_store::aws::AmazonS3Builder, StorageError> {
+        let mut b = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name(bucket)
+            .with_allow_http(s3_allow_http(opts.endpoint.as_deref()));
+        if let Some(credentials) = credentials {
+            b = b.with_credentials(credentials);
+        } else if let (Some(ak), Some(sk)) = (&opts.access_key_id, &opts.secret_access_key) {
+            b = b.with_access_key_id(ak).with_secret_access_key(sk);
+        } else {
+            return Err(StorageError::Config(
+                "static S3 credentials missing: set s3_access_key/s3_secret_key \
+                         on the user mapping (ambient cloud-credential fallback is disabled)"
+                    .into(),
+            ));
+        }
+        if let Some(ep) = &opts.endpoint {
+            b = b.with_endpoint(ep);
+        }
+        if let Some(r) = &opts.region {
+            b = b.with_region(r);
+        }
+        if scoped {
+            b = b.with_virtual_hosted_style_request(false);
+        }
+        let pooled = opts
+            .endpoint
+            .as_deref()
+            .filter(|_| reuse_transport)
+            .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped, meter));
+        if let Some(connector) = pooled {
+            b = b.with_http_connector(ProofConnector(connector));
+        } else if scoped {
+            b = b.with_http_connector(ProofConnector(ScopedS3Connector(meter.cloned())));
+        } else {
+            b = b.with_http_connector(ProofConnector(
+                object_store::client::ReqwestConnector::default(),
+            ));
+        }
+        Ok(b)
+    }
+
     fn open_inner(
         loc: &Location,
         s3: Option<&S3Options>,
@@ -710,44 +761,8 @@ impl StorageIo {
                 let opts = s3.ok_or_else(|| {
                     StorageError::Config("s3 location requires S3Options".to_string())
                 })?;
-                let mut b = object_store::aws::AmazonS3Builder::new()
-                    .with_bucket_name(bucket)
-                    .with_allow_http(s3_allow_http(opts.endpoint.as_deref()));
-                if let Some(credentials) = credentials {
-                    b = b.with_credentials(credentials);
-                } else if let (Some(ak), Some(sk)) = (&opts.access_key_id, &opts.secret_access_key)
-                {
-                    b = b.with_access_key_id(ak).with_secret_access_key(sk);
-                } else {
-                    return Err(StorageError::Config(
-                        "static S3 credentials missing: set s3_access_key/s3_secret_key \
-                         on the user mapping (ambient cloud-credential fallback is disabled)"
-                            .into(),
-                    ));
-                }
-                if let Some(ep) = &opts.endpoint {
-                    b = b.with_endpoint(ep);
-                }
-                if let Some(r) = &opts.region {
-                    b = b.with_region(r);
-                }
-                if scoped {
-                    b = b.with_virtual_hosted_style_request(false);
-                }
-                let pooled = opts
-                    .endpoint
-                    .as_deref()
-                    .filter(|_| reuse_transport)
-                    .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped, meter));
-                if let Some(connector) = pooled {
-                    b = b.with_http_connector(ProofConnector(connector));
-                } else if scoped {
-                    b = b.with_http_connector(ProofConnector(ScopedS3Connector(meter.cloned())));
-                } else {
-                    b = b.with_http_connector(ProofConnector(
-                        object_store::client::ReqwestConnector::default(),
-                    ));
-                }
+                let b =
+                    Self::s3_builder(bucket, opts, credentials, scoped, reuse_transport, meter)?;
                 let s3 = b.build().map_err(|e| StorageError::Config(e.to_string()))?;
                 #[cfg(feature = "host-integration")]
                 if !scoped {
