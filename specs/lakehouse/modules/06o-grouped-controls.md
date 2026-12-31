@@ -112,6 +112,35 @@ data before requesting serving approval. The [scalar observer](06q-postgres-batc
 remains separate. Each adapter needs its own adoption and qualification.
 No runtime, ABI, release or wider grouped experiment is enabled here.
 
+## Adaptive Arrow membership
+
+The [test build](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/adaptive.rs)
+uses the same host proof, visible positions and two-witness contract as
+the hash reducer above. Bind signed 32-bit or 64-bit integer slices once.
+Validate live indices even on refusal. Pass through the original live
+positions for fewer than 128 rows, gaps or nulls in either array.
+
+Inspect the first 128 keys to choose a candidate. These are trial
+thresholds for synthetic comparisons. They do not establish correctness
+or predict host costs.
+
+* At least 64 equal neighboring pairs suggest runs. Compare blocks of
+  eight adjacent pairs for changes in keys and values. Emit the first
+  position for each key and the first different value if present.
+  Check every key boundary against the direction of the endpoints.
+  Discard all selections on reversal or no savings.
+* Otherwise try one slot per integer in the observed range. Reject a
+  width above the smaller of 4,096 and a quarter of the visible rows.
+  Verify the full range before indexing. Unsigned differences handle
+  both signed endpoints. Each slot remembers the first row and whether
+  a different value has already been emitted.
+
+Reserve four bytes per visible row for positions plus at most eight
+bytes per slot on the indexed path. Return the full visible input on
+credit or allocation refusal. Propagate cancellation. The [tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/adaptive_cases.rs)
+cover offset slices, misleading prefixes, budget refunds and interruptions.
+The host still combines all batches and retains all outer duplicates.
+
 ## Manual Arrow membership comparison
 
 The [ignored Rust test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/manual.rs)

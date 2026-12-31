@@ -7,10 +7,10 @@ use arrow::record_batch::RecordBatch;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-type Row = (Option<i64>, Option<i64>);
+pub(super) type Row = (Option<i64>, Option<i64>);
 const CREDIT: u64 = 1 << 20;
 
-fn batch(rows: &[Row], wide_key: bool, wide_value: bool) -> RecordBatch {
+pub(super) fn batch(rows: &[Row], wide_key: bool, wide_value: bool) -> RecordBatch {
     fn integers(values: impl Iterator<Item = Option<i64>>, wide: bool) -> ArrayRef {
         if wide {
             Arc::new(Int64Array::from_iter(values))
@@ -279,4 +279,16 @@ fn interrupt_at_every_checkpoint_releases_the_incomplete_selection() {
         assert!(matches!(result, Err(StorageError::ReadInterrupted)));
         assert_eq!(budget.free(), CREDIT);
     }
+}
+
+#[test]
+fn repeated_runs_need_only_position_credit() {
+    let rows = (0..1024)
+        .map(|i| (Some(i / 16), Some(i % 3)))
+        .collect::<Vec<_>>();
+    let data = batch(&rows, true, false);
+    let budget = ReadBudget::for_test(4096);
+    let selection =
+        super::adaptive::reduce(&data, 1, 0, None, &budget, &ReadCancellation::default()).unwrap();
+    assert_eq!(selection.as_ref().map(|s| s.indices().len()), Some(128));
 }

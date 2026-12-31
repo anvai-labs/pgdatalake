@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Adaptive membership](06o-grouped-controls.md#adaptive-arrow-membership)
+tests ordered runs and small key ranges in the Reader. It can decline
+a whole visible batch. No planner input or public capability changes.
+
 2026-12-31 · [Synthetic timing](06o-grouped-controls.md#first-synthetic-result)
 favored the reducer in one of five shapes. Keep serving disabled.
 Global distinct counts did not predict the effect of batch locality.

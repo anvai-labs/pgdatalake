@@ -1,5 +1,11 @@
 # Lakehouse progress and release gates
 
+## Adaptive Arrow membership
+
+2026-12-31 · The [Reader experiment](modules/06o-grouped-controls.md#adaptive-arrow-membership)
+can skip the per-row hash. The original reducer remains a control.
+Both require a host proof of positive membership. Neither serves queries.
+
 ## Catalog-current membership
 
 2026-12-31 · [PostgreSQL membership](modules/06o-grouped-controls.md#catalog-current-foreign-membership)

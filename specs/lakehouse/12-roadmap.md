@@ -312,6 +312,12 @@ because the pull request carried none.
 [serial803]: modules/06q-postgres-batch-aggregates.md#serial-observer
 [rows803]: modules/06l-scan-controls.md#observing-selected-rows
 
+**2026-12-31 · Adaptive Arrow follow-up.** After the first comparison,
+the owner requested a review of the reducer and another offline test.
+Keep [batch decisions](modules/06o-grouped-controls.md#adaptive-arrow-membership)
+inside the test build. Host eligibility, release and live timing still
+need separate gates.
+
 **2026-12-31 · Arrow membership restart.** The owner requested the
 [next reducer checks](modules/06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 after #904. Exercise the shared algorithm in the Reader test build
