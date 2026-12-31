@@ -1779,6 +1779,77 @@ mod carried_count_tests {
         }
     }
 
+    /// A snapshot that cannot be written says why and stores nothing: no
+    /// files, a sequence past the last one, a deletion with no manifest to
+    /// carry it, and a carried manifest outside the table that an overwrite
+    /// would rewrite or an append would recount.
+    #[test]
+    fn a_refused_snapshot_names_its_reason_and_stores_nothing() {
+        let (dir, location, io) = store();
+        let outside = |count: Option<i64>| ManifestListEntry {
+            manifest_path: "file:///another/metadata/m.avro".into(),
+            manifest_length: 5,
+            partition_spec_id: 0,
+            content: Some(0),
+            added_snapshot_id: 50,
+            added_files_count: count,
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(4),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(1),
+            min_sequence_number: Some(1),
+        };
+        let deleting = |carried| SnapshotParams {
+            deleted_files: vec![DeletedDataFile {
+                file_path: format!("{location}/data/a.parquet"),
+                record_count: 3,
+                file_size_in_bytes: 100,
+            }],
+            ..params(102, carried)
+        };
+        let new = [file(&location, "b", 3)];
+        let cases: [(&[NewDataFile], SnapshotParams, &str); 5] = [
+            (
+                &[],
+                params(102, vec![]),
+                "write path: no data files in snapshot (empty commits are a no-op)",
+            ),
+            (
+                &new,
+                SnapshotParams {
+                    last_sequence_number: Some(i64::MAX),
+                    ..params(102, vec![])
+                },
+                "Iceberg snapshot sequence overflow",
+            ),
+            (
+                &[],
+                deleting(vec![]),
+                "write path: snapshot would reference no manifests (empty commit)",
+            ),
+            (
+                &new,
+                deleting(vec![outside(Some(2))]),
+                "overwrite commit: carried manifest file:///another/metadata/m.avro is outside the table location",
+            ),
+            (
+                &new,
+                params(102, vec![outside(None)]),
+                "append commit: carried manifest file:///another/metadata/m.avro needs a recount and is outside the table location",
+            ),
+        ];
+        for (files, params, reason) in cases {
+            match write_snapshot(&io, &location, files, params) {
+                Err(StorageError::Config(message)) => assert_eq!(message, reason),
+                Err(other) => panic!("expected {reason:?}, got {other:?}"),
+                Ok(_) => panic!("expected {reason:?}, and a snapshot was written"),
+            }
+            assert!(!dir.path().join("metadata").exists(), "{reason}");
+        }
+    }
+
     /// A list with file counts and no row counts: the earlier writer stored
     /// the rows as zero beside the true file counts.
     #[test]
