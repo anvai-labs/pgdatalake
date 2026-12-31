@@ -266,12 +266,21 @@ fn a_cell_that_does_not_render_as_text_stops_the_batch() {
 #[test]
 fn a_cell_reads_each_time_and_timestamp_unit() {
     let text = |value: &str| CellValue::Str(value.to_string());
-    // Whole seconds and tenths only: this test pins the units apart, and
-    // these values read the same under any fraction width.
-    let seconds = Time32SecondArray::from(vec![Some(0), None]);
+    let seconds = Time32SecondArray::from(vec![Some(0), None, Some(3_723), Some(86_399)]);
     assert_eq!(cell_from_arrow(&seconds, 0), text("00:00:00.000000"));
-    let millis = Time32MillisecondArray::from(vec![Some(3_723_250)]);
+    assert_eq!(cell_from_arrow(&seconds, 2), text("01:02:03.000000"));
+    assert_eq!(cell_from_arrow(&seconds, 3), text("23:59:59.000000"));
+    // A fraction under a tenth of a second keeps its leading zeros.
+    let millis = Time32MillisecondArray::from(vec![
+        Some(3_723_250),
+        Some(5),
+        Some(3_723_045),
+        Some(86_399_999),
+    ]);
     assert_eq!(cell_from_arrow(&millis, 0), text("01:02:03.250000"));
+    assert_eq!(cell_from_arrow(&millis, 1), text("00:00:00.005000"));
+    assert_eq!(cell_from_arrow(&millis, 2), text("01:02:03.045000"));
+    assert_eq!(cell_from_arrow(&millis, 3), text("23:59:59.999000"));
     let micros = Time64MicrosecondArray::from(vec![Some(3_723_000_005)]);
     assert_eq!(cell_from_arrow(&micros, 0), text("01:02:03.000005"));
     let nanos = Time64NanosecondArray::from(vec![Some(3_723_000_006_999)]);
