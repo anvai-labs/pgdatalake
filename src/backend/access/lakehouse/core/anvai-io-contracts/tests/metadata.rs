@@ -162,6 +162,13 @@ fn sort_orders_compare_by_meaning_and_never_fail_a_read() {
         ));
         assert!(md.sort_orders.is_empty(), "{entry}");
     }
+    // So is a list or an ID of any other shape.
+    for orders in ["{}", r#""none""#, "7", "null"] {
+        for id in ["{}", r#""0""#, "0.0", "null", "18446744073709551615"] {
+            let text = format!(r#","sort-orders":{orders},"default-sort-order-id":{id}"#);
+            assert_eq!(with(&text), plain, "{text}");
+        }
+    }
     // An order of a later format is no reason to refuse a scan.
     let odd = with(
         r#","sort-orders":[{"order-id":3,"fields":[{"source-ids":[1,2]}]}],"default-sort-order-id":3"#,

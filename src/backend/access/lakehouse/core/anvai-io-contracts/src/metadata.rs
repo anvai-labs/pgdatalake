@@ -333,9 +333,11 @@ pub struct SortOrder {
 /// Orders with keys, by ID, since a catalog may list them in any order.
 /// An order this model cannot hold is left out, and so is every order whose ID
 /// is the `order-id` of another entry: no read depends on one, and a sort by it
-/// then fails.
+/// then fails. A list of any other shape holds no orders.
 fn sort_orders<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<SortOrder>, D::Error> {
-    let orders = Option::<Vec<serde_json::Value>>::deserialize(from)?.unwrap_or_default();
+    let serde_json::Value::Array(orders) = serde_json::Value::deserialize(from)? else {
+        return Ok(Vec::new());
+    };
     let mut seen = std::collections::BTreeMap::<Option<i64>, usize>::new();
     for order in &orders {
         *seen.entry(order["order-id"].as_i64()).or_default() += 1;
@@ -349,9 +351,11 @@ fn sort_orders<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<SortOrde
     Ok(orders)
 }
 
-/// Order 0 is the unsorted order, which a table may also leave out.
+/// Order 0 is the unsorted order, which a table may also leave out. An ID that
+/// is no integer counts as left out, so no read fails on it.
 fn sort_order_id<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<i64>, D::Error> {
-    Ok(Option::<i64>::deserialize(from)?.filter(|&id| id != 0))
+    let id = serde_json::Value::deserialize(from)?;
+    Ok(id.as_i64().filter(|&id| id != 0))
 }
 
 /// A table snapshot. Serializes for the commitTable `add-snapshot` update

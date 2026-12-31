@@ -346,6 +346,36 @@ fn a_wide_row_with_a_late_key_is_refused_before_any_output() {
     );
 }
 
+/// Text and binary columns have 32-bit offsets, whatever the memory is.
+#[test]
+fn more_memory_makes_no_larger_batches() {
+    let vast = SortLimits {
+        memory_bytes: 1 << 40,
+        ..ROOMY
+    };
+    assert_eq!(ROOMY.input_batch_bytes(), 4 << 20);
+    assert_eq!(vast.input_batch_bytes(), 128 << 20);
+    let rows = shuffled(4000);
+    let order = [key(10, false, true)];
+    for (limits, spills) in [(ROOMY, false), (TIGHT, true)] {
+        let mut sorter = Sorter::new(schema(), &order, limits, &|| Ok(())).unwrap();
+        sorter.batch_cap = 400;
+        for part in rows.chunks(100) {
+            sorter.push(batch(part)).unwrap();
+        }
+        assert_eq!(sorter.runs() > 0, spills);
+        let mut found = Vec::new();
+        for cut in sorter.finish().unwrap() {
+            let cut = cut.unwrap();
+            let widths = super::stream::Widths::new(&cut).unwrap();
+            let bytes = (0..cut.num_rows()).map(|i| widths.row(i)).sum::<usize>();
+            assert!(bytes <= 400 || cut.num_rows() == 1, "{bytes}");
+            found.extend(unbatch(&cut));
+        }
+        assert_eq!(found, oracle(&rows, &order));
+    }
+}
+
 #[test]
 fn a_column_that_the_encoder_refuses_is_refused_at_the_start() {
     let mut fields = schema().fields().to_vec();

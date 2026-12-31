@@ -402,7 +402,7 @@ impl Report {
         let schema = ws.writer.staged().map_err(StorageError::Config)?.schema();
         let mut sorter =
             Sorter::new(schema, &order.fields, limits, &probe).map_err(StorageError::Config)?;
-        let batch_bytes = limits.memory_bytes / 16;
+        let batch_bytes = limits.input_batch_bytes();
         let total = decode(ws, md, inputs, |ws, cells| {
             match ws.writer.stage(cells, batch_bytes) {
                 Ok(Some(batch)) => sorter.push(batch),

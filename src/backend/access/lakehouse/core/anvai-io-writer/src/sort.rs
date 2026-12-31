@@ -22,6 +22,9 @@ const TOO_WIDE: &str = "sort limit reached: the rows are too wide for the memory
 
 /// Rows of one spilled or merged batch.
 const BATCH_ROWS: usize = 8192;
+/// Soft limit of any batch, however much memory the sort has. It is the largest
+/// row group, and far below the 2 GiB that a text column can address.
+const BATCH_BYTES: usize = 128 << 20;
 
 /// What one sort may use. The caller's current input batch, the encoder's
 /// open row group and the output spool have their own limits.
@@ -35,6 +38,14 @@ pub struct SortLimits {
     pub spill_bytes: u64,
     /// Temporary runs, each of which is an open file.
     pub runs: usize,
+}
+
+impl SortLimits {
+    /// The soft size of the batches that a host should push.
+    #[must_use]
+    pub fn input_batch_bytes(&self) -> usize {
+        (self.memory_bytes / 16).min(BATCH_BYTES)
+    }
 }
 
 /// Asked before each batch of work. An error ends the sort.
@@ -183,6 +194,8 @@ pub struct Sorter<'a> {
     order: Vec<SortField>,
     keys: Keys,
     limits: SortLimits,
+    /// [`BATCH_BYTES`], or less in a test.
+    pub(super) batch_cap: usize,
     probe: &'a Probe<'a>,
     arrival: Observer,
     arrived_sorted: bool,
@@ -220,6 +233,7 @@ impl<'a> Sorter<'a> {
             arrived_sorted: true,
             keys,
             limits,
+            batch_cap: BATCH_BYTES,
             probe,
             held: Vec::new(),
             held_bytes: 0,
@@ -233,7 +247,7 @@ impl<'a> Sorter<'a> {
     /// The soft size of one spilled batch: the first batches of all runs fit
     /// half of the memory, and what they merge into fits the other half.
     fn batch_bytes(&self) -> usize {
-        self.limits.memory_bytes / (2 * self.limits.runs.max(1) + 2)
+        (self.limits.memory_bytes / (2 * self.limits.runs.max(1) + 2)).min(self.batch_cap)
     }
 
     /// Take the next batch of the input.
@@ -402,6 +416,8 @@ struct Cursor {
 struct Merge {
     keys: Keys,
     memory: usize,
+    /// Soft limit of one merged batch.
+    bytes: usize,
     cursors: Vec<Cursor>,
     /// The current batch of each run, by run.
     batches: Vec<RecordBatch>,
@@ -415,6 +431,7 @@ impl Merge {
         let empty = RecordBatch::new_empty(sorter.schema.clone());
         let mut merge = Self {
             memory: sorter.limits.memory_bytes,
+            bytes: sorter.batch_cap,
             cursors: Vec::with_capacity(sorter.runs.len()),
             batches: vec![empty.clone(); sorter.runs.len()],
             live: Vec::with_capacity(sorter.runs.len()),
@@ -464,27 +481,40 @@ impl Merge {
     }
 
     fn next(&mut self) -> Result<Option<RecordBatch>, String> {
-        let mut picked = Vec::new();
-        while let Some(run) = self.live.pop() {
-            let cursor = &mut self.cursors[run];
-            picked.push((run, cursor.row));
-            cursor.row += 1;
-            let ended = cursor.row == self.batches[run].num_rows();
-            if !ended {
-                self.place(run);
-            }
-            // The picked rows point into the current batches.
-            if ended || picked.len() == BATCH_ROWS {
-                let batches = self.batches.iter().collect::<Vec<_>>();
-                let merged =
-                    interleave_record_batch(&batches, &picked).map_err(|e| e.to_string())?;
-                if ended {
-                    self.load(run)?;
-                }
-                return Ok(Some(merged));
-            }
+        if self.live.is_empty() {
+            return Ok(None);
         }
-        Ok(None)
+        let widths = self
+            .batches
+            .iter()
+            .map(Widths::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut bytes = 0;
+        let mut picked = Vec::new();
+        let mut ended = None;
+        while let Some(&run) = self.live.last() {
+            let row = self.cursors[run].row;
+            bytes += widths[run].row(row);
+            if picked.len() == BATCH_ROWS || (!picked.is_empty() && bytes > self.bytes) {
+                break;
+            }
+            picked.push((run, row));
+            self.live.pop();
+            self.cursors[run].row += 1;
+            // The picked rows point into the current batches.
+            if row + 1 == self.batches[run].num_rows() {
+                ended = Some(run);
+                break;
+            }
+            let cursors = &self.cursors;
+            place(&mut self.live, run, |r| cursors[r].keys.row(cursors[r].row));
+        }
+        let merged = interleave_record_batch(&self.batches.iter().collect::<Vec<_>>(), &picked)
+            .map_err(|e| e.to_string())?;
+        if let Some(run) = ended {
+            self.load(run)?;
+        }
+        Ok(Some(merged))
     }
 }
 
