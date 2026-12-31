@@ -710,6 +710,36 @@ struct RefundVector {
     retry_file_rows: [(u64, usize); 4],
 }
 
+impl RefundVector {
+    fn matches_scores(&self, scores: &Int64Array) -> bool {
+        use arrow::array::Array as _;
+
+        self.first_live_idx
+            .into_iter()
+            .zip(self.first_scores)
+            .all(|(row, expected)| {
+                let index = usize::try_from(row).unwrap();
+                scores.is_valid(index) && scores.value(index) == expected
+            })
+    }
+}
+
+#[test]
+fn refund_scores_reject_nulls_with_the_expected_backing_values() {
+    let case = refund_vector();
+    assert_eq!(case.first_live_idx, [1, 2]);
+    let [a, b] = case.first_scores;
+    // All three arrays have identical physical values. Only row zero is deleted.
+    for (valid, matches) in [
+        ([false, true, true], true),
+        ([true, false, true], false),
+        ([true, true, false], false),
+    ] {
+        let scores = Int64Array::new(vec![0, a, b].into(), Some(valid.to_vec().into()));
+        assert_eq!(case.matches_scores(&scores), matches, "{valid:?}");
+    }
+}
+
 fn refund_vector() -> RefundVector {
     let json = include_str!("../../tests/fixtures/reader-f6-refund-v1.json");
     assert!(json.trim_start().starts_with('{'));
@@ -868,7 +898,8 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
         .as_any()
         .downcast_ref::<Int64Array>()
         .unwrap();
-    assert_eq!(&scores.values()[1..], &case.first_scores);
+    assert_eq!(scores.len(), 3);
+    assert!(case.matches_scores(scores));
 }
 
 #[test]

@@ -469,9 +469,9 @@ fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
             let rest = ExecutionPermit::take(v.second_debit_bytes).unwrap();
             refused(u64::MAX);
             drop(part);
-            let reused = ExecutionPermit::take(v.first_debit_bytes).unwrap();
+            let replacement = ExecutionPermit::take(v.first_debit_bytes).unwrap();
             refused(1);
-            drop((rest, reused));
+            drop((rest, replacement));
             flush_all();
             send.send(std::thread::current().id()).unwrap();
             Ok(())

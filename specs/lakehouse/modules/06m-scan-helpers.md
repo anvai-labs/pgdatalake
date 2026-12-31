@@ -653,6 +653,12 @@ check live row counts by file and verify both scores of 20 in
 the original output after dropping the cancelled pool. This
 checks a Rust fixture with no real budgeted helper startup.
 
+**2026-12-31 · F6 retained score validity.** At both positions in
+`first_live_idx`, require a valid score matching `first_scores`.
+Hold the physical values fixed and move a null from the deleted
+row to each surviving row in turn. Only the deleted-row null may
+pass. This control checks the retained batch after cancellation.
+
 ### Memory credit across helper lifetimes (S4d)
 
 The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)

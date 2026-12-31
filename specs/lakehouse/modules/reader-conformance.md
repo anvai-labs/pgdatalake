@@ -136,7 +136,8 @@ pending opens. Cancel with a range on the second file still
 waiting. Reacquire the full 1 MiB before releasing the reply.
 Retry all four files and compare the file and live row count
 pairs with `retry_file_rows`. Check the first batch's live
-positions and scores after the cancelled pool is gone.
+positions and require both scores to be non-null and equal to
+20 after the cancelled pool is gone.
 
 **2026-12-31 · Archive consistency.** Before writing a
 candidate, the producer compares the four wire examples and

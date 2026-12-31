@@ -473,6 +473,10 @@ owner request even when the ledger balances stay unchanged.
 adds five inputs and the host steps for replaying approved
 assignments, output isolation, helper funding and cancellation.
 
+2026-12-31 UTC · The [retained F6 batch](modules/06m-scan-helpers.md#file-opens-and-outstanding-helper-requests-s4c)
+check rejects nulls at either live position even when the backing
+values still equal the expected scores.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
