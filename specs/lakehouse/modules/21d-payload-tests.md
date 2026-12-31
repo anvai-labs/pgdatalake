@@ -978,7 +978,8 @@ no latency measurement, provider billing estimate or positive-age proof.
 **2026-12-31 · C2u, test build.** The
 [paired test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired.rs)
 runs actual test-owner requests with **synthetic clock marks** by
-default. This exercise accesses no provider and authorizes no sharing. Keep C3
+default. Only the explicitly invoked diagnostic uses elapsed time.
+Neither exercise accesses a provider or authorizes sharing. Keep C3
 and serving off.
 
 ```text
@@ -1040,6 +1041,42 @@ exposing peer state.
    result, unexplained control difference or unapproved observation.
    Check clock resolution, drift and order effects. Even if all cells
    fall within the band, keep linking off pending privacy review.
+
+#### Manual pilot
+
+Run `cargo test -p pgdatalake-core --lib experiment::paired` for the
+untimed fixture, synthetic boundary cases and the
+[handoff](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/pilot.rs)
+with an atomic counter replacing the clock. Verify three ordered marks
+for each of 72 requests. The manual test stays ignored.
+
+```text
+  Client                         Owner thread, fresh state per call
+    wait <------------------------ set up peer, scope, optional hit
+    submit ----------------------> dispatch
+                                      lookup / fill / deny
+                                   complete
+                                   verify outcome and release
+```
+
+Queue delay includes channel and scheduler cost. Completion ends
+when the in-process call returns, before the fixture verifies the
+result. There is one outstanding request at a time. This cannot
+measure production IPC, multi-client queueing, a provider or an SQL
+adapter. A dynamic versus recorded statistics comparison does not
+exercise these peer states either.
+
+After an explicit [quiet reservation](../RULES.md#102-reserving-shared-machines-owner-2026-12-27),
+use a prebuilt optimized core test binary with `PGDL_A9_PILOT=reserved`.
+Select only `experiment::paired::pilot::reserved_visibility_pilot`
+with `--ignored --nocapture --test-threads=1`. The flag guards against
+accidental invocation. It grants no reservation. Record the build,
+host activity, reserved and actual UTC intervals and verdicts. Keep
+raw observations private. Compute each arm's queue and completion
+summaries from its three observations, including absent and evicted
+controls. Test success means collection completed. Examine the screen
+output separately. A functional failure, lost sample or interruption
+invalidates the receipt. Never splice two runs.
 
 ### C2a partitioned owner cases
 

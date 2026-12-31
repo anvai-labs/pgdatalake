@@ -1,6 +1,7 @@
-//! A9 paired controls with synthetic marks.
+//! A9 paired controls. Only the ignored pilot takes clock readings.
 mod bounds;
 mod fixture;
+mod pilot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Peer {
