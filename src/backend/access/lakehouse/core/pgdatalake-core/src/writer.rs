@@ -286,6 +286,16 @@ impl BatchWriter {
                 self.builders.len()
             )));
         }
+        self.validate_row(row)?;
+        self.append_row(row)?;
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Checks every value of a row against its column without touching a
+    /// builder.
+    #[inline]
+    fn validate_row(&self, row: &[CellValue]) -> Result<(), StorageError> {
         // PASS 1 — validate the ENTIRE row before mutating any builder
         // (13-review #8b): a bad cell mid-row used to leave earlier
         // builders advanced, misaligning every subsequent row in the
@@ -376,6 +386,12 @@ impl BatchWriter {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Appends a row that `validate_row` has accepted, one value per builder.
+    #[inline]
+    fn append_row(&mut self, row: &[CellValue]) -> Result<(), StorageError> {
         // PASS 2 — append; every possible failure was rejected above.
         for (i, v) in row.iter().enumerate() {
             match (&mut self.builders[i], v) {
@@ -445,7 +461,6 @@ impl BatchWriter {
                 }
             }
         }
-        self.rows += 1;
         Ok(())
     }
 
@@ -902,22 +917,9 @@ mod tests {
         assert!(!rows.advance().unwrap());
     }
 
-    /// Type-matrix round trip: bool/int32/float/date/time/decimal/uuid/
-    /// binary all survive write->read as canonical reader forms.
-    #[test]
-    fn write_read_type_matrix_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        // file:// stores are refused unless the test allowlist is set; this
-        // is process-global, so every test that opens one must set it itself
-        // rather than inherit it from whichever sibling happened to run first.
-        crate::storage::test_allow_local_stores();
-        let io = StorageIo::open(
-            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
-            None,
-        )
-        .unwrap();
-
-        let mut w = BatchWriter::new(vec![
+    /// One column of each type the matrix round-trips.
+    fn type_matrix_columns() -> Vec<WriteColumn> {
+        vec![
             WriteColumn {
                 name: "b".into(),
                 ty: IcebergType::Boolean,
@@ -980,8 +982,25 @@ mod tests {
                 ty: IcebergType::Timestamptz,
                 field_id: None,
             },
-        ])
+        ]
+    }
+
+    /// Type-matrix round trip: bool/int32/float/date/time/decimal/uuid/
+    /// binary all survive write->read as canonical reader forms.
+    #[test]
+    fn write_read_type_matrix_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        // file:// stores are refused unless the test allowlist is set; this
+        // is process-global, so every test that opens one must set it itself
+        // rather than inherit it from whichever sibling happened to run first.
+        crate::storage::test_allow_local_stores();
+        let io = StorageIo::open(
+            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
+            None,
+        )
         .unwrap();
+
+        let mut w = BatchWriter::new(type_matrix_columns()).unwrap();
         w.push(&[
             CellValue::Bool(true),
             CellValue::Int64(-42),
