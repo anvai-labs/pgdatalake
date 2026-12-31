@@ -68,7 +68,7 @@ impl File {
     ) -> Option<usize> {
         let mut count = 0usize;
         while start < end {
-            let (&base, extent) = self.extents.range(..=start).next_back()?;
+            let (base, extent) = self.extents.floor(start)?;
             let limit = end.min(base.checked_add(extent.len() as u64)?);
             if limit <= start {
                 return None;
