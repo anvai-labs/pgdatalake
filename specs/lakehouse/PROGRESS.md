@@ -327,6 +327,10 @@ tasks. The matching record passes before the ordinary read.
 projected UTF-8 literals before copying. The debit lasts through
 batch discard. Host admission stays closed for budgeted helpers.
 
+2026-12-31 UTC · The [kit check](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+requires the packaged core to depend directly on the checked
+local contracts and planning crates.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

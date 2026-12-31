@@ -34,38 +34,51 @@ def locked_edges(package):
         yield package["replace"]
 
 
-def names_below(lock, root, version, *, direct=None):
-    """Follow the local package at the declared version, including the root."""
-    packages = lock["package"]
+def package_index(packages):
     by_name = {}
     for index, package in enumerate(packages):
         by_name.setdefault(package["name"], []).append(index)
-    roots = [i for i in by_name.get(root, ())
+    return by_name
+
+
+def local_root(packages, by_name, name, version):
+    roots = [i for i in by_name.get(name, ())
              if packages[i]["version"] == version and "source" not in packages[i]]
     if len(roots) != 1:
-        raise ValueError(f"expected one local package for {root} {version}")
-    seen = set(roots)
-    todo = list(locked_edges(packages[roots[0]]))
+        raise ValueError(f"expected one local package for {name} {version}")
+    return roots[0]
+
+
+def resolve(packages, by_name, dependency):
+    name, *qualifiers = dependency.split(maxsplit=2)
+    matches = by_name.get(name, ())
+    if qualifiers:
+        matches = [i for i in matches if packages[i]["version"] == qualifiers[0]]
+    if len(qualifiers) == 2:
+        matches = [i for i in matches if matches_source(packages[i], qualifiers[1])]
+    elif qualifiers and len(matches) > 1:
+        # Cargo leaves the path dependency unqualified when only its
+        # source distinguishes it from a registry or Git package.
+        matches = [i for i in matches if "source" not in packages[i]]
+    if not matches:
+        raise ValueError(f"unresolved locked dependency: {dependency}")
+    return matches
+
+
+def names_below(lock, root, version, *, direct=None):
+    """Follow the local package at the declared version, including the root."""
+    packages = lock["package"]
+    by_name = package_index(packages)
+    start = local_root(packages, by_name, root, version)
+    seen = {start}
+    todo = list(locked_edges(packages[start]))
     if direct is not None:
         expected = sorted(direct)
         names = sorted(edge.split(maxsplit=1)[0] for edge in todo)
         if names != expected:
             raise ValueError(f"{root} direct dependencies: expected {expected}, got {names}")
     while todo:
-        dependency = todo.pop()
-        name, *qualifiers = dependency.split(maxsplit=2)
-        matches = by_name.get(name, ())
-        if qualifiers:
-            matches = [i for i in matches if packages[i]["version"] == qualifiers[0]]
-        if len(qualifiers) == 2:
-            matches = [i for i in matches if matches_source(packages[i], qualifiers[1])]
-        elif qualifiers and len(matches) > 1:
-            # Cargo leaves the path dependency unqualified when only its
-            # source distinguishes it from a registry or Git package.
-            matches = [i for i in matches if "source" not in packages[i]]
-        if not matches:
-            raise ValueError(f"unresolved locked dependency: {dependency}")
-        for index in matches:
+        for index in resolve(packages, by_name, todo.pop()):
             if index not in seen:
                 seen.add(index)
                 todo.extend(locked_edges(packages[index]))
@@ -77,7 +90,39 @@ def contract_violations(lock, version, *, direct=None):
     return {name for name in below if name in HOST_PACKAGES or name.startswith("arrow-")}
 
 
+def check_core_edges(lock, version, required):
+    """The local roots we checked must be the ones the packaged core uses."""
+    packages = lock["package"]
+    by_name = package_index(packages)
+    core = local_root(packages, by_name, "pgdatalake-core", version)
+    dependencies = packages[core].get("dependencies", ())
+    for name, expected in required.items():
+        target = local_root(packages, by_name, name, expected)
+        edges = [edge for edge in dependencies if edge.split(maxsplit=1)[0] == name]
+        if len(edges) != 1 or resolve(packages, by_name, edges[0]) != [target]:
+            raise ValueError(f"expected one direct core dependency on local {name} {expected}")
+
+
 class LockGraph(unittest.TestCase):
+    def test_core_requires_the_checked_local_roots(self):
+        core = {"name": "pgdatalake-core", "version": "1"}
+        required = {"anvai-io-contracts": "2", "anvai-io-plan": "3"}
+        registry = "registry+https://example.org/index"
+        for name, version in required.items():
+            other, = required.keys() - {name}
+            local = {"name": name, "version": version}
+            lock = {"package": [core, local, dict(local, source=registry),
+                                dict(local, version="4", source=registry),
+                                {"name": other, "version": required[other]}]}
+            direct = f"{name} {version}"
+            remote = f"{direct} ({registry})"
+            core["dependencies"] = [other, direct]
+            check_core_edges(lock, "1", required)
+            for edges in ([], [name], [remote], [f"{name} 4"], [direct, remote]):
+                with self.subTest(name=name, edges=edges), self.assertRaisesRegex(ValueError, name):
+                    core["dependencies"] = [other, *edges]
+                    check_core_edges(lock, "1", required)
+
     def test_direct_dependencies_are_locked_package_names(self):
         # The manifest can call an unrelated package "uuid". Cargo.lock
         # records the actual package, even when its version needs a qualifier.
@@ -263,7 +308,11 @@ class Distribution(unittest.TestCase):
                      "anvai-io-writer/src/stream.rs"):
             self.assertTrue((lake / "core" / path).is_file(), path)
         core = tomllib.loads((lake / "core/pgdatalake-core/Cargo.toml").read_text())
-        self.assertEqual(core["dependencies"]["anvai-io-plan"]["path"], "../anvai-io-plan")
+        self.assertEqual(core["package"]["name"], "pgdatalake-core")
+        for name in ("anvai-io-plan", "anvai-io-contracts"):
+            dep = core["dependencies"][name]
+            self.assertEqual(dep["path"], f"../{name}")
+            self.assertEqual(dep.get("package", name), name)
         writer = core["dependencies"]["anvai-io-writer"]
         self.assertEqual(writer["path"], "../anvai-io-writer")
         self.assertIs(writer["optional"], True)
@@ -295,6 +344,10 @@ class Distribution(unittest.TestCase):
         self.assertEqual(contract_violations(lock, version(contracts), direct=CONTRACT_DEPENDENCIES), set())
         self.assertEqual(plan["package"]["name"], "anvai-io-plan")
         self.assertEqual(names_below(lock, "anvai-io-plan", version(plan), direct=()), {"anvai-io-plan"})
+        check_core_edges(lock, version(core), {
+            "anvai-io-contracts": version(contracts),
+            "anvai-io-plan": version(plan),
+        })
         self.assertFalse((lake / "stock").exists())
         self.assertFalse((lake / "tableam.c").exists())
 

@@ -578,6 +578,15 @@ At the local `anvai-io-plan` root require no edges. Resolve each
 root at its own declared or inherited version. This checks names
 and graph shape. It does not authenticate a source.
 
+**2026-12-31 · Core dependencies.** Check that the packaged core
+names the two local crates in its manifest and uses their relative
+paths. For each one require a single direct lock edge from the
+local core to the same local root checked above. A disconnected
+registry copy is allowed. A missing, duplicate, ambiguous or
+wrong-version edge fails, as does selecting the registry copy
+at the same version. This checks the packaged graph. It leaves
+the independent Group 5 graph open.
+
 Follow dependencies and Cargo replacement edges, including their
 version and source qualifiers. Keep packages with the same name
 and version from different sources distinct.
