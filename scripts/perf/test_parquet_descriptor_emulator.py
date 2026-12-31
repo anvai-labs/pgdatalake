@@ -9,9 +9,23 @@ from functools import partial
 from threading import Barrier
 
 
+def map_reader(conn, access, secret):
+    import psycopg
+    from psycopg import sql
+
+    try:
+        conn.execute(
+            sql.SQL(
+                "ALTER USER MAPPING FOR CURRENT_USER SERVER source OPTIONS (SET s3_access_key {}, SET s3_secret_key {})"
+            ).format(sql.Literal(access), sql.Literal(secret))
+        )
+    except psycopg.Error:
+        raise AssertionError("could not configure the emulator reader") from None
+
+
 @unittest.skipUnless(
     all(os.getenv(key) for key in ("AWS_EMULATOR_BIN", "PARQUET_FORK_BIN", "SF10_ROOT")),
-    "needs AWS Emulator, installed fork and pinned SF10 inputs",
+    "needs AWS Emulator, installed PostgreSQL and pinned SF10 inputs",
 )
 class EmulatorReaderTest(unittest.TestCase):
     def test_direct_s3(self):
@@ -21,14 +35,6 @@ class EmulatorReaderTest(unittest.TestCase):
         for layout in WORKLOADS:
             with self.subTest(layout=layout), installed_fixture(layout) as setup:
                 study, aws, ready, table, bindir, stack = setup
-                access, secret, set_policy = aws.reader_identity(ready, table.admin)
-                bucket = "arn:aws:s3:::" + table.bucket
-                # List permission lets S3 distinguish a missing object from denial.
-                grants = [
-                    {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": bucket + "/*"},
-                    {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": bucket},
-                ]
-                set_policy(grants)
                 endpoint = stack.enter_context(study.fixture.recorder(table.catalog))
                 host, _ = study.start(stack, bindir, endpoint, ready["endpoint_url"], table.pin, columns=table.columns)
 
@@ -41,22 +47,9 @@ class EmulatorReaderTest(unittest.TestCase):
                     autocommit=True,
                     options="",
                 )
-                with connect() as admin:
-                    sql = study.psycopg.sql
-                    try:
-                        admin.execute(
-                            sql.SQL(
-                                "ALTER USER MAPPING FOR CURRENT_USER SERVER source "
-                                "OPTIONS (SET s3_access_key {}, SET s3_secret_key {})"
-                            ).format(sql.Literal(access), sql.Literal(secret))
-                        )
-                    except study.psycopg.Error:
-                        raise AssertionError("could not configure the emulator reader") from None
-
                 for mode in study.SAME_MODES:
                     with self.subTest(mode=mode):
-                        self.check_waves(connect, mode, table)
-                        self.check_recovery(connect, mode, table, set_policy, grants)
+                        self.check_mode(connect, mode, table, aws, ready)
 
     def scan(self, conn, table):
         from parquet_descriptor_check import BIGINT_OID
@@ -64,6 +57,17 @@ class EmulatorReaderTest(unittest.TestCase):
         cursor = conn.execute(table.query)
         self.assertEqual([c.type_code for c in cursor.description], [BIGINT_OID] * len(table.expected[0]))
         self.assertEqual(Counter(cursor.fetchall()), Counter(table.expected))
+        return self.stats(conn)
+
+    def failed_scan(self, conn, table, fault, state):
+        import psycopg
+
+        with self.assertRaises(psycopg.Error, msg=fault) as raised:
+            conn.execute(table.query).fetchall()
+        self.assertEqual(raised.exception.sqlstate, state, fault)
+        return self.stats(conn)[0]
+
+    def stats(self, conn):
         report = conn.execute("SELECT lakehouse.cache_memory_stats()").fetchone()[0]
         self.assertEqual(report["parquet_retention"]["pinned"], 0)
         return report["parquet_metadata"], report["parquet_retention"]
@@ -105,9 +109,19 @@ class EmulatorReaderTest(unittest.TestCase):
                                 self.assertEqual(work[key] > 0, matched and mode == "full")
                     self.assertGreaterEqual(len(table.lookups) - lookups, clients)
 
-    def check_recovery(self, connect, mode, table, set_policy, grants):
-        from parquet_descriptor_check import configure_local, psycopg
+    def check_mode(self, connect, mode, table, aws, ready):
+        from botocore.exceptions import BotoCoreError, ClientError
+        from parquet_descriptor_check import configure_local
 
+        reader = f"fixture-reader-{mode}"
+        access, secret, set_policy = aws.reader_identity(ready, table.admin, reader)
+        bucket = "arn:aws:s3:::" + table.bucket
+        # List permission lets S3 distinguish a missing object from denial.
+        grants = [
+            {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": bucket + "/*"},
+            {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": bucket},
+        ]
+        set_policy(grants)
         path = table.target
         original = table.objects[path]
 
@@ -117,6 +131,8 @@ class EmulatorReaderTest(unittest.TestCase):
 
         deny = {"Effect": "Deny", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::" + path.lstrip("/")}
         with connect() as conn:
+            map_reader(conn, access, secret)
+            self.check_waves(connect, mode, table)
             configure_local(conn, mode)
             cold, _ = self.scan(conn, table)
             warm, _ = self.scan(conn, table)
@@ -130,17 +146,34 @@ class EmulatorReaderTest(unittest.TestCase):
                     changed = original[:-1] + bytes([original[-1] ^ 1])
                     self.assertNotEqual(table.upload(path, changed), table.tags[path])
                 try:
-                    with self.assertRaises(psycopg.Error, msg=fault) as raised:
-                        conn.execute(table.query).fetchall()
-                    self.assertEqual(raised.exception.sqlstate, state, fault)
-                    failed = conn.execute("SELECT lakehouse.cache_memory_stats()").fetchone()[0]
-                    self.assertEqual(failed["parquet_retention"]["pinned"], 0)
+                    failed = self.failed_scan(conn, table, fault, state)
                 finally:
                     if fault == "revoke":
                         set_policy(grants)
                     else:
                         self.assertEqual(table.upload(path, original), table.tags[path])
                 before, _ = self.scan(conn, table)
-                after, _ = self.scan(conn, table)
-                check_reuse(failed["parquet_metadata"], before)
-                check_reuse(before, after)
+                warm, _ = self.scan(conn, table)
+                check_reuse(failed, before)
+                check_reuse(before, warm)
+
+            iam = aws.client(ready, table.admin, "iam")
+            try:
+                replacement = iam.create_access_key(UserName=reader)["AccessKey"]
+                # Emulator 1.0.580 still serves S3 reads for an inactive key.
+                iam.delete_access_key(UserName=reader, AccessKeyId=access)
+            except (BotoCoreError, ClientError):
+                raise AssertionError("could not rotate the emulator reader key") from None
+            # A deleted key fails without another recorded footer open.
+            failed = self.failed_scan(conn, table, "rotation", "08000")
+            self.assertEqual(failed["opens"], warm["opens"])
+            map_reader(conn, replacement["AccessKeyId"], replacement["SecretAccessKey"])
+            # The same user with new credentials needs a new authority scope.
+            first, _ = self.scan(conn, table)
+            for field in ("matches", "hits", "offset_hits", "column_hits"):
+                self.assertEqual(first[field], failed[field], field)
+            self.assertEqual(first["parsed"] - failed["parsed"], len(table.paths))
+            warm, _ = self.scan(conn, table)
+            check_reuse(first, warm)
+            for field in ("offset_hits", "column_hits"):
+                self.assertEqual(warm[field] > first[field], mode == "full", field)
