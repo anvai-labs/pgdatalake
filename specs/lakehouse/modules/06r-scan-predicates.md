@@ -138,20 +138,34 @@ its own positive ID, and no nested field may have the ID of a root of the
 schema. The repeated group inside a list or a map is no field. A file that
 fails this still uses its own row group and page statistics once it is read.
 
-The state of a column decides what each operation may do with a file that the
-manifest rules out:
+In an unbound read, the state of a column decides what each operation may do
+with a file that the manifest rules out:
 
 | State of the column | Filter | Range of a join or top N, key pairs | Exact aggregates |
 | --- | --- | --- | --- |
-| Proved: whole history, own name and ID in every kept schema. Or a bound read of several schemas or v3 | Skipped without an open | Skipped without an open | From statistics |
+| Proved: whole history, own name and ID in every kept schema | Skipped without an open | Skipped without an open | From statistics |
 | Renamed, and no other field had the name | Skipped without an open | Each open decides | Read the files |
-| Another field had its name, or a nested one its ID | Each open decides | Each open decides | Read the files |
-| History incomplete, or a bound v2 read whose one schema is not number 0 | Each open decides | Each open decides | Read the files |
+| Another field had its name, a nested one its ID, or an older schema used its ID twice | Each open decides | Each open decides | Read the files |
+| History incomplete | Each open decides | Each open decides | Read the files |
 | Its name or ID is there twice in the current schema | File is read | File is read | Read the files |
-| Any, in a managed v2 read with staged rows | File is read | No range is taken | Not offered |
 
-A bound read refuses a nested field with a selected root's ID with `08000`, and
-a managed read with `55000`, before any of this.
+Bound and managed reads never answer an exact aggregate from statistics. For a
+filter, a range or key pairs, the read decides, not the column:
+
+| Read | A file that the manifest rules out |
+| --- | --- |
+| Bound, several schemas or v3 | Skipped without an open |
+| Bound, one v2 schema with number 0 | Skipped without an open |
+| Bound, one v2 schema with another number | Each open decides |
+| Managed v2, no staged rows | As the bound read, where the managed read admits the condition for skipping files |
+| Managed v2, staged rows | Read |
+
+A managed table in staged write mode takes no range, with or without staged
+rows.
+
+A bound read refuses a nested field with a selected root's ID, and a name or ID
+that is twice in the current schema, with `08000`. A managed read refuses such
+a nested field with `55000`.
 
 Any other undecided file is read. Skipping it used to hide whatever stops the
 reader from reading it, also where its values could not match. Every such
@@ -161,7 +175,7 @@ refusal now fails the query. Those known are:
 | --- | --- |
 | Before the open | The manifest declares another format than Parquet. A v3 deletion vector, which planning loads for each kept file, is missing or denied |
 | Footer | The object is missing or denied |
-| Any read | A column it needs has no field ID and is missing, has an older name or stores a type that does not convert. An equality delete cannot be applied to a partitioned file |
+| Any read | A column it needs has no field ID and is missing, has an older name or stores a type that does not convert. An unbound read also refuses an older name with an ID, if another field of the file has none. An equality delete cannot be applied to a partitioned file |
 | Bound read | A column it needs has no field ID while another one has, or the file has no field IDs and the table sets a name mapping |
 
 A file that its footer rules out is not checked for the last two rows. A read

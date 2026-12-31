@@ -44,13 +44,15 @@ The [stock README](stock/README.md) describes the packages.
     may not apply to it because it is partitioned.
   - The cause can also be a column that the query needs, if it has no field ID
     in the file and is missing there, has an older name or stores another type.
-    The key columns of equality deletes count as needed. A managed table needs
-    every column. With a `storage_root`, it is enough that other columns have
-    IDs, or that the table sets `schema.name-mapping.default`.
+    Without a `storage_root`, an older name also fails if any other field of
+    the file has no ID. The key columns of equality deletes count as needed. A
+    managed table needs every column. With a `storage_root`, it is enough that
+    other columns have IDs, or that the table sets
+    `schema.name-mapping.default`.
   - A top N can open a file before it has a cutoff. It can then fail on a
     renamed column, in a parallel plan depending on timing.
   - Rewrite such files as Parquet with field IDs to read them.
-    The spec lists each state of a column and what happens in it.
+    The spec lists what happens in each state of a column and for each read.
   - With `lakehouse.metadata_aggregates = on`, `min`, `max` and `count(column)`
     read the data files there. They fail if a file has the column under an older
     name.
