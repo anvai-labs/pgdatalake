@@ -553,6 +553,17 @@ policy to the Reader.
   output and a reserved host copy. Check cancellation after funding and
   before delivery. No new caller setting or downstream pin follows.
 
+**2026-12-31 · Metadata ownership.** A clone of Arrow
+`Metadata` can keep the original map alive after the last
+field or schema expires. Test the field ID map after the
+buffer reservation has been reused and released. Also project
+a batch with synthetic schema metadata to zero columns. Drop
+the retained wrapper and require the batch slot back without
+any call to reserve host bytes. The raw batch still reports two
+rows. After dropping that batch, check the metadata survives
+alone and disappears with its last clone. Payload credit does
+not cover this separate lifetime. Keep host schema limits.
+
 ## Group 3 contracts crate, first part (2026-12-22)
 
 [anvai-io-contracts](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/lib.rs)

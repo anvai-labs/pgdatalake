@@ -976,6 +976,10 @@ skip the identity map and order vector when every column is
 the same array. Keep the existing delivery charges, 06l facts,
 preferences and 08d gates.
 
+**2026-12-31 · Arrow metadata.** The [funding tests](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+follow cloned metadata past the last field or schema. Keep
+host limits, 06l facts, preferences and 08d gates unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

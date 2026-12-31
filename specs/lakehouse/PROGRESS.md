@@ -379,6 +379,10 @@ disabled or full. A failed task stays failed through its clone.
 of one Arrow array repeated across every output uses the schema
 width to restore the columns after admission.
 
+2026-12-31 UTC · A [funded batch](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+can release its credit while cloned Arrow metadata survives.
+The same applies to a count-only batch slot.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
