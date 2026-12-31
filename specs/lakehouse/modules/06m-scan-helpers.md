@@ -1875,6 +1875,15 @@ check field metadata after cursor release. The shared cursor performs
 augmentation. Only the PostgreSQL helper takes this projected vector.
 These tests add no supported transport types or admission credit.
 
+**2026-12-31 · Field lifetime after transfer.** Transfer a full
+ordered projection in the Rust helper fixture. Keep the Arrow field
+and slices of the detached array and live indices. Drop the output.
+The schema can go away but either last slice keeps all 1,536 bytes
+charged. Refuse another index reservation. Release the slice on a
+different thread and spend the full credit again while the original
+field name and field ID remain readable. The payload grant cannot
+bound this separate field lifetime. Real budgeted helpers stay off.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

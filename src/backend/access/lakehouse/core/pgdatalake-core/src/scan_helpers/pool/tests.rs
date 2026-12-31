@@ -710,6 +710,73 @@ fn host_capacity_tracks_the_number_of_started_helpers() {
 }
 
 #[test]
+fn helper_field_outlives_both_detached_slices() {
+    use crate::memory::{front, read::ReadBudget};
+    use crate::parquet::ParquetRows;
+    use crate::storage::StorageError;
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    thread::spawn(|| {
+        const BYTES: usize = 128 * (size_of::<u32>() + size_of::<i64>());
+        let credit = ReadBudget::for_test(BYTES as u64);
+        front::install_helper(Some(credit.clone()));
+        let pending = || {
+            let field = Field::new("clé", DataType::Int64, false).with_metadata(
+                std::collections::HashMap::from([("PARQUET:field_id".into(), "17".into())]),
+            );
+            let data = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![field])),
+                vec![Arc::new(Int64Array::from(vec![42; 128]))],
+            )
+            .unwrap();
+            let mut cursor = ParquetRows::from_test_batches(std::iter::once(Ok(data)));
+            FileBatch::next(&mut cursor, 0)
+        };
+
+        for index_last in [true, false] {
+            let batch = pending().unwrap().unwrap();
+            let source = Arc::downgrade(&batch.data.schema_ref().fields()[0]);
+            let (output, charge) = batch.transfer(BYTES).unwrap();
+            assert_eq!(charge, BYTES);
+            let schema = Arc::downgrade(output.data.schema_ref());
+            let field = output.data.schema_ref().fields()[0].clone();
+            assert!(source.ptr_eq(&Arc::downgrade(&field)));
+            let mut array = Some(output.data.column(0).slice(127, 1));
+            let mut index = Some(output.live_idx.slice(127, 1));
+            drop(output);
+            assert!(schema.upgrade().is_none());
+            assert_eq!(Arc::strong_count(&field), 1);
+
+            if index_last {
+                drop(array.take());
+            } else {
+                drop(index.take());
+            }
+            assert_eq!(credit.free(), 0);
+            assert!(matches!(
+                pending(),
+                Err(StorageError::MemoryBudgetExhausted(_))
+            ));
+            thread::spawn(move || drop((array, index))).join().unwrap();
+            assert_eq!(credit.free(), BYTES as u64);
+
+            // A retry can spend the entire payload grant while the field
+            // and its metadata still have an independent owner.
+            let (retry, _) = pending().unwrap().unwrap().transfer(BYTES).unwrap();
+            assert_eq!(credit.free(), 0);
+            assert_eq!(field.name(), "clé");
+            assert_eq!(field.metadata()["PARQUET:field_id"], "17");
+            drop(field);
+            assert!(source.upgrade().is_none());
+            drop(retry);
+            assert_eq!(credit.free(), BYTES as u64);
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn helper_live_index_credit_follows_the_last_retained_buffer() {
     use crate::memory::{front, read::ReadBudget};
     use crate::parquet::ParquetRows;

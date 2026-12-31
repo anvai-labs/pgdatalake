@@ -335,6 +335,10 @@ local contracts and planning crates.
 10 back. All three classes check refusal and recovery while
 the worker holds the remaining credit.
 
+2026-12-31 UTC · The [helper transfer test][batch06p] checks both
+last-slice orders. An Arrow field outlives the returned payload
+credit. Funding that metadata remains open.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
