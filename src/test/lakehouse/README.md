@@ -167,26 +167,34 @@ PyArrow 20.0.0 and avro-python3 1.10.2.
 export AWS_EMULATOR_BIN=/path/to/aws-emulator
 export PARQUET_FORK_BIN=/path/to/installed/bin
 export SF10_ROOT=/path/to/sf10
-python3 -B -m unittest discover -s scripts/perf -p 'test_parquet_descriptor*.py' -v
+python3 -B scripts/perf/parquet_descriptor_emulator.py
 ```
 
-For stock PostgreSQL 19, keep the emulator and SF10 variables above
-and use a separate invocation. Point the bin directory at an installation
-with the stock `lakehouse` extension and `anvai_lake_fdw.so`. Select only
-the four emulator cases because other installed tests require the fork.
+For stock PostgreSQL 19, keep the emulator and SF10 variables above.
+Point the bin directory at an installation with the stock `lakehouse`
+extension and `anvai_lake_fdw.so`.
 
 ```sh
 PARQUET_STOCK_19=1 PARQUET_FORK_BIN=/path/to/stock19/bin \
-  python3 -B -m unittest discover -s scripts/perf -p 'test_parquet_descriptor*.py' \
-  -k EmulatorReaderTest -k ProviderTest -k ConditionalWriterTest -v
+  python3 -B scripts/perf/parquet_descriptor_emulator.py
 ```
 
-Check that `test_direct_s3`, `test_conditional_mutation`,
-`test_unread_trailer` and `test_competing_replacements` ran without
-skips on each installation. They start disposable loopback endpoints
-and PostgreSQL clusters. The stock fixture uses `CREATE EXTENSION`
-and binds two diagnostics with public execution revoked in the same
-transaction. These bindings exist only in the disposable test database.
+The command requires six passing cases on each installation. They
+exercise direct S3 access, conditional mutations, an unread trailer,
+competing writers, cancellation and revocation for one of two readers.
+The emulator and relay use loopback. Disposable PostgreSQL clusters
+use Unix sockets. The stock fixture uses `CREATE EXTENSION` and binds two diagnostics
+with public execution revoked in the same transaction. The isolation
+case grants those diagnostics to two test roles only in this disposable
+database. See the [concurrent checks](../../../specs/lakehouse/parquet-descriptor-study.md#concurrent-failures-and-recovery).
+
+The wider descriptor suite also includes fork-only tests. Run it with
+the fork bin directory. Ordinary unittest discovery skips installed
+cases when their prerequisites are missing.
+
+```sh
+python3 -B -m unittest discover -s scripts/perf -p 'test_parquet_descriptor*.py' -v
+```
 
 Replay the archived charges offline with only the Python standard library.
 

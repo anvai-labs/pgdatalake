@@ -172,6 +172,14 @@ trailer response cannot authorize a later range from another generation.
 On a failed probe, check the provider status and release of pins before
 repairing the object. A disconnected relay alone cannot prove rejection.
 
+For [concurrent failures](../parquet-descriptor-study.md#concurrent-failures-and-recovery),
+check the unaffected reader independently. Require its complete typed
+result and successful validation while the other scan is denied or
+waiting for a reply. Verify pin release, recovery on the same connection
+and retention charges at both budgets. Direct S3 diagnostics count
+probes per backend. Only report per-file coverage where the relay
+observes the individual successful probes.
+
 ### Experimental physical descriptors
 
 `lakehouse.parquet_metadata_cache` defaults to `off`. With `shadow` the
