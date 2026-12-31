@@ -447,6 +447,35 @@ fn check_partition_header(
     Ok(())
 }
 
+/// A manifest written for a replacement holds data files of the list
+/// entry's unpartitioned spec, and says so in its header when it declares v2.
+fn check_replacement_header(
+    ctx: &ManifestContext<'_>,
+    metadata: &std::collections::HashMap<String, Vec<u8>>,
+    file_schema: &apache_avro::schema::RecordSchema,
+    version: AvroManifestVersion,
+) -> Result<(), StorageError> {
+    let manifest = ctx.list_entry;
+    let spec_id = manifest.partition_spec_id;
+    check_data_content(file_schema, version)?;
+    let declared_v2 = version == AvroManifestVersion::V2;
+    let data = metadata
+        .get("content")
+        .map_or(!declared_v2, |v| v == b"data");
+    let same_id = metadata.get("partition-spec-id").map_or(!declared_v2, |v| {
+        v.as_slice() == spec_id.to_string().as_bytes()
+    });
+    let empty = metadata.get("partition-spec").map_or(!declared_v2, |v| {
+        serde_json::from_slice::<Vec<serde_json::Value>>(v).is_ok_and(|fields| fields.is_empty())
+    });
+    if !data || !same_id || !empty {
+        return Err(StorageError::Conflict(
+            "inconsistent replacement manifest header".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_manifest_impl(
     bytes: &[u8],
     table_version: Option<FormatVersion>,
@@ -482,25 +511,7 @@ fn parse_manifest_impl(
         }
     }
     if let Some(ctx) = context.as_ref().filter(|ctx| ctx.replacement) {
-        let manifest = ctx.list_entry;
-        let spec_id = manifest.partition_spec_id;
-        check_data_content(file_schema, version)?;
-        let declared_v2 = version == AvroManifestVersion::V2;
-        let data = metadata
-            .get("content")
-            .map_or(!declared_v2, |v| v == b"data");
-        let same_id = metadata.get("partition-spec-id").map_or(!declared_v2, |v| {
-            v.as_slice() == spec_id.to_string().as_bytes()
-        });
-        let empty = metadata.get("partition-spec").map_or(!declared_v2, |v| {
-            serde_json::from_slice::<Vec<serde_json::Value>>(v)
-                .is_ok_and(|fields| fields.is_empty())
-        });
-        if !data || !same_id || !empty {
-            return Err(StorageError::Conflict(
-                "inconsistent replacement manifest header".into(),
-            ));
-        }
+        check_replacement_header(ctx, metadata, file_schema, version)?;
     }
     // An inherited v1 manifest may carry partition IDs. Bind those just as
     // for newer writers. A bare physical name never proves the transform.
@@ -791,6 +802,210 @@ fn partition_pruning_value(value: &apache_avro::types::Value) -> Option<serde_js
     }
 }
 
+/// The status of a manifest entry.
+fn entry_status(
+    found: Option<&(String, apache_avro::types::Value)>,
+) -> Result<ManifestEntryStatus, StorageError> {
+    use apache_avro::types::Value as V;
+    Ok(match found {
+        Some((_, V::Int(i))) => match *i {
+            0 => ManifestEntryStatus::Existing,
+            1 => ManifestEntryStatus::Added,
+            2 => ManifestEntryStatus::Deleted,
+            other => return Err(StorageError::Decode(format!("status {other} out of range"))),
+        },
+        other => return Err(StorageError::Decode(format!("status: {other:?}"))),
+    })
+}
+
+/// The snapshot of a manifest entry; a null one is the manifest's own.
+fn entry_snapshot_id(
+    found: Option<&(String, apache_avro::types::Value)>,
+    added_snapshot_fallback: Option<i64>,
+) -> Result<i64, StorageError> {
+    use apache_avro::types::Value as V;
+    let snapshot_id = found.map(|(_, value)| match value {
+        V::Union(_, inner) => inner.as_ref(),
+        other => other,
+    });
+    // Snapshot IDs inherit across entry statuses. Int values promote to long.
+    Ok(match snapshot_id {
+        Some(V::Long(n)) => *n,
+        Some(V::Int(n)) => i64::from(*n),
+        Some(V::Null) => added_snapshot_fallback.ok_or_else(|| {
+            StorageError::Decode("snapshot_id is null and has no inherited snapshot ID".into())
+        })?,
+        other => return Err(StorageError::Decode(format!("snapshot_id: {other:?}"))),
+    })
+}
+
+/// An optional long of a manifest entry, in a union or bare.
+fn optional_long(
+    found: Option<&(String, apache_avro::types::Value)>,
+    k: &str,
+) -> Result<Option<i64>, StorageError> {
+    use apache_avro::types::Value as V;
+    match found {
+        None | Some((_, V::Null)) => Ok(None),
+        Some((_, V::Union(_, inner))) => match inner.as_ref() {
+            V::Long(n) => Ok(Some(*n)),
+            V::Null => Ok(None),
+            o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
+        },
+        Some((_, V::Long(n))) => Ok(Some(*n)),
+        Some((k2, o)) => Err(StorageError::Decode(format!("{k2}: {o:?}"))),
+    }
+}
+
+/// A map of counts by field ID of a data file.
+fn metric_counts(
+    found: Option<&(String, apache_avro::types::Value)>,
+    k: &str,
+) -> Result<std::collections::BTreeMap<i64, i64>, StorageError> {
+    use apache_avro::types::Value as V;
+    let mut m = std::collections::BTreeMap::new();
+    // metrics live in the array branch of the nullable union (the
+    // spec Avro schema encodes them as arrays of kv records);
+    // plain Avro maps are accepted leniently
+    let unwrapped = match found {
+        Some((_, V::Union(_, inner))) => inner.as_ref(),
+        Some((_, other)) => other,
+        None => &V::Null,
+    };
+    match unwrapped {
+        V::Array(items) => {
+            for it in items {
+                let V::Record(kv) = it else {
+                    return Err(StorageError::Decode(format!("{k} item: {it:?}")));
+                };
+                let key = kv.iter().find(|(fk, _)| fk == "key");
+                let value = kv.iter().find(|(fk, _)| fk == "value");
+                let (Some((_, V::Int(field_id))), Some((_, V::Long(n)))) = (key, value) else {
+                    return Err(StorageError::Decode(format!("{k} kv: {kv:?}")));
+                };
+                m.insert(i64::from(*field_id), *n);
+            }
+        }
+        V::Map(pairs) => {
+            for (key, val) in pairs {
+                let V::Long(n) = val else {
+                    return Err(StorageError::Decode(format!("{k}[{key}]: {val:?}")));
+                };
+                m.insert(
+                    key.parse::<i64>().map_err(|e| {
+                        StorageError::Decode(format!("{k}[{key}]: field id not an int: {e}"))
+                    })?,
+                    *n,
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(m)
+}
+
+/// A map of bounds by field ID of a data file.
+fn metric_bounds(
+    found: Option<&(String, apache_avro::types::Value)>,
+    k: &str,
+) -> Result<std::collections::BTreeMap<i64, Vec<u8>>, StorageError> {
+    use apache_avro::types::Value as V;
+    let mut m = std::collections::BTreeMap::new();
+    let unwrapped = match found {
+        Some((_, V::Union(_, inner))) => inner.as_ref(),
+        Some((_, other)) => other,
+        None => &V::Null,
+    };
+    match unwrapped {
+        V::Array(items) => {
+            for it in items {
+                let V::Record(kv) = it else {
+                    return Err(StorageError::Decode(format!("{k} item: {it:?}")));
+                };
+                let key = kv.iter().find(|(fk, _)| fk == "key");
+                let value = kv.iter().find(|(fk, _)| fk == "value");
+                let (Some((_, V::Int(field_id))), Some((_, V::Bytes(b)))) = (key, value) else {
+                    return Err(StorageError::Decode(format!("{k} kv: {kv:?}")));
+                };
+                m.insert(i64::from(*field_id), b.clone());
+            }
+        }
+        V::Map(pairs) => {
+            for (key, val) in pairs {
+                let V::Bytes(b) = val else {
+                    return Err(StorageError::Decode(format!("{k}[{key}]: {val:?}")));
+                };
+                m.insert(
+                    key.parse::<i64>().map_err(|e| {
+                        StorageError::Decode(format!("{k}[{key}]: field id not an int: {e}"))
+                    })?,
+                    b.clone(),
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(m)
+}
+
+/// An optional list of ints of a data file, or a single optional int.
+fn optional_int_list(
+    found: Option<&(String, apache_avro::types::Value)>,
+    k: &str,
+) -> Result<Option<Vec<i32>>, StorageError> {
+    use apache_avro::types::Value as V;
+    match found {
+        None | Some((_, V::Null)) => Ok(None),
+        Some((_, V::Union(_, inner))) => match inner.as_ref() {
+            V::Null => Ok(None),
+            // single-int optional fields (sort_order_id): Trino writes
+            // Int inside the union; pyiceberg writes Array or Null
+            V::Int(i) => Ok(Some(vec![*i])),
+            V::Long(l) => Ok(Some(vec![crate::num::low_32(*l)])),
+            V::Array(items) => {
+                // spec says int; pyiceberg writes long — accept promotion
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    match it {
+                        V::Int(i) => out.push(*i),
+                        V::Long(l) => {
+                            let v = i32::try_from(*l)
+                                .map_err(|e| StorageError::Decode(format!("{k} item {l}: {e}")))?;
+                            out.push(v);
+                        }
+                        other => return Err(StorageError::Decode(format!("{k} item: {other:?}"))),
+                    }
+                }
+                Ok(Some(out))
+            }
+            o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
+        },
+        // Trino writes optional-typed fields (sort_order_id etc.) with a
+        // PLAIN int schema and plain Int values — no union (M1 interop
+        // gate, Trino-written manifests)
+        Some((_, V::Int(i))) => Ok(Some(vec![*i])),
+        Some((_, V::Long(l))) => Ok(Some(vec![crate::num::low_32(*l)])),
+        o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
+    }
+}
+
+/// The key metadata of a data file, when it has any.
+fn key_metadata(
+    found: Option<&(String, apache_avro::types::Value)>,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    use apache_avro::types::Value as V;
+    Ok(match found {
+        None | Some((_, V::Null)) => None,
+        Some((_, V::Union(_, inner))) => match inner.as_ref() {
+            V::Null => None,
+            V::Bytes(b) => Some(b.clone()),
+            o => return Err(StorageError::Decode(format!("key_metadata: {o:?}"))),
+        },
+        Some((_, V::Bytes(b))) => Some(b.clone()),
+        o => return Err(StorageError::Decode(format!("key_metadata: {o:?}"))),
+    })
+}
+
 fn manifest_entry_from_value(
     v: &apache_avro::types::Value,
     added_snapshot_fallback: Option<i64>,
@@ -803,40 +1018,9 @@ fn manifest_entry_from_value(
         ));
     };
     let find = |k: &str| fields.iter().find(|(fk, _)| fk == k);
-    let status = match find("status") {
-        Some((_, V::Int(i))) => match *i {
-            0 => ManifestEntryStatus::Existing,
-            1 => ManifestEntryStatus::Added,
-            2 => ManifestEntryStatus::Deleted,
-            other => return Err(StorageError::Decode(format!("status {other} out of range"))),
-        },
-        other => return Err(StorageError::Decode(format!("status: {other:?}"))),
-    };
-    let snapshot_id = find("snapshot_id").map(|(_, value)| match value {
-        V::Union(_, inner) => inner.as_ref(),
-        other => other,
-    });
-    // Snapshot IDs inherit across entry statuses. Int values promote to long.
-    let snapshot_id = match snapshot_id {
-        Some(V::Long(n)) => *n,
-        Some(V::Int(n)) => i64::from(*n),
-        Some(V::Null) => added_snapshot_fallback.ok_or_else(|| {
-            StorageError::Decode("snapshot_id is null and has no inherited snapshot ID".into())
-        })?,
-        other => return Err(StorageError::Decode(format!("snapshot_id: {other:?}"))),
-    };
-    let opt_long = |k: &str| -> Result<Option<i64>, StorageError> {
-        match find(k) {
-            None | Some((_, V::Null)) => Ok(None),
-            Some((_, V::Union(_, inner))) => match inner.as_ref() {
-                V::Long(n) => Ok(Some(*n)),
-                V::Null => Ok(None),
-                o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
-            },
-            Some((_, V::Long(n))) => Ok(Some(*n)),
-            Some((k2, o)) => Err(StorageError::Decode(format!("{k2}: {o:?}"))),
-        }
-    };
+    let status = entry_status(find("status"))?;
+    let snapshot_id = entry_snapshot_id(find("snapshot_id"), added_snapshot_fallback)?;
+    let opt_long = |k: &str| optional_long(find(k), k);
     let Some((_, data_file_val)) = find("data_file") else {
         return Err(StorageError::Decode(
             "manifest entry missing data_file".into(),
@@ -874,123 +1058,9 @@ fn manifest_entry_from_value(
         Some((_, V::Int(2))) => DataContent::EqualityDeletes,
         Some((_, o)) => return Err(StorageError::Decode(format!("content: {o:?}"))),
     };
-    let i64_map = |k: &str| -> Result<std::collections::BTreeMap<i64, i64>, StorageError> {
-        let mut m = std::collections::BTreeMap::new();
-        // metrics live in the array branch of the nullable union (the
-        // spec Avro schema encodes them as arrays of kv records);
-        // plain Avro maps are accepted leniently
-        let unwrapped = match df_find(k) {
-            Some((_, V::Union(_, inner))) => inner.as_ref(),
-            Some((_, other)) => other,
-            None => &V::Null,
-        };
-        match unwrapped {
-            V::Array(items) => {
-                for it in items {
-                    let V::Record(kv) = it else {
-                        return Err(StorageError::Decode(format!("{k} item: {it:?}")));
-                    };
-                    let key = kv.iter().find(|(fk, _)| fk == "key");
-                    let value = kv.iter().find(|(fk, _)| fk == "value");
-                    let (Some((_, V::Int(field_id))), Some((_, V::Long(n)))) = (key, value) else {
-                        return Err(StorageError::Decode(format!("{k} kv: {kv:?}")));
-                    };
-                    m.insert(i64::from(*field_id), *n);
-                }
-            }
-            V::Map(pairs) => {
-                for (key, val) in pairs {
-                    let V::Long(n) = val else {
-                        return Err(StorageError::Decode(format!("{k}[{key}]: {val:?}")));
-                    };
-                    m.insert(
-                        key.parse::<i64>().map_err(|e| {
-                            StorageError::Decode(format!("{k}[{key}]: field id not an int: {e}"))
-                        })?,
-                        *n,
-                    );
-                }
-            }
-            _ => {}
-        }
-        Ok(m)
-    };
-    let bytes_map = |k: &str| -> Result<std::collections::BTreeMap<i64, Vec<u8>>, StorageError> {
-        let mut m = std::collections::BTreeMap::new();
-        let unwrapped = match df_find(k) {
-            Some((_, V::Union(_, inner))) => inner.as_ref(),
-            Some((_, other)) => other,
-            None => &V::Null,
-        };
-        match unwrapped {
-            V::Array(items) => {
-                for it in items {
-                    let V::Record(kv) = it else {
-                        return Err(StorageError::Decode(format!("{k} item: {it:?}")));
-                    };
-                    let key = kv.iter().find(|(fk, _)| fk == "key");
-                    let value = kv.iter().find(|(fk, _)| fk == "value");
-                    let (Some((_, V::Int(field_id))), Some((_, V::Bytes(b)))) = (key, value) else {
-                        return Err(StorageError::Decode(format!("{k} kv: {kv:?}")));
-                    };
-                    m.insert(i64::from(*field_id), b.clone());
-                }
-            }
-            V::Map(pairs) => {
-                for (key, val) in pairs {
-                    let V::Bytes(b) = val else {
-                        return Err(StorageError::Decode(format!("{k}[{key}]: {val:?}")));
-                    };
-                    m.insert(
-                        key.parse::<i64>().map_err(|e| {
-                            StorageError::Decode(format!("{k}[{key}]: field id not an int: {e}"))
-                        })?,
-                        b.clone(),
-                    );
-                }
-            }
-            _ => {}
-        }
-        Ok(m)
-    };
-    let opt_i32_list = |k: &str| -> Result<Option<Vec<i32>>, StorageError> {
-        match df_find(k) {
-            None | Some((_, V::Null)) => Ok(None),
-            Some((_, V::Union(_, inner))) => match inner.as_ref() {
-                V::Null => Ok(None),
-                // single-int optional fields (sort_order_id): Trino writes
-                // Int inside the union; pyiceberg writes Array or Null
-                V::Int(i) => Ok(Some(vec![*i])),
-                V::Long(l) => Ok(Some(vec![crate::num::low_32(*l)])),
-                V::Array(items) => {
-                    // spec says int; pyiceberg writes long — accept promotion
-                    let mut out = Vec::with_capacity(items.len());
-                    for it in items {
-                        match it {
-                            V::Int(i) => out.push(*i),
-                            V::Long(l) => {
-                                let v = i32::try_from(*l).map_err(|e| {
-                                    StorageError::Decode(format!("{k} item {l}: {e}"))
-                                })?;
-                                out.push(v);
-                            }
-                            other => {
-                                return Err(StorageError::Decode(format!("{k} item: {other:?}")))
-                            }
-                        }
-                    }
-                    Ok(Some(out))
-                }
-                o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
-            },
-            // Trino writes optional-typed fields (sort_order_id etc.) with a
-            // PLAIN int schema and plain Int values — no union (M1 interop
-            // gate, Trino-written manifests)
-            Some((_, V::Int(i))) => Ok(Some(vec![*i])),
-            Some((_, V::Long(l))) => Ok(Some(vec![crate::num::low_32(*l)])),
-            o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
-        }
-    };
+    let i64_map = |k: &str| metric_counts(df_find(k), k);
+    let bytes_map = |k: &str| metric_bounds(df_find(k), k);
+    let opt_i32_list = |k: &str| optional_int_list(df_find(k), k);
     let raw_partition = df_find("partition").map(|(_, value)| value);
     let partition = match partition_mapping {
         Some((fields, allow_opaque)) => normalize_partition(raw_partition, fields, allow_opaque)?,
@@ -1025,16 +1095,7 @@ fn manifest_entry_from_value(
             nan_value_counts: i64_map("nan_value_counts")?,
             lower_bounds: bytes_map("lower_bounds")?,
             upper_bounds: bytes_map("upper_bounds")?,
-            key_metadata: match df_find("key_metadata") {
-                None | Some((_, V::Null)) => None,
-                Some((_, V::Union(_, inner))) => match inner.as_ref() {
-                    V::Null => None,
-                    V::Bytes(b) => Some(b.clone()),
-                    o => return Err(StorageError::Decode(format!("key_metadata: {o:?}"))),
-                },
-                Some((_, V::Bytes(b))) => Some(b.clone()),
-                o => return Err(StorageError::Decode(format!("key_metadata: {o:?}"))),
-            },
+            key_metadata: key_metadata(df_find("key_metadata"))?,
             split_offsets: opt_i32_list("split_offsets")?,
             equality_ids: opt_i32_list("equality_ids")?,
             sort_order_id: opt_i32_list("sort_order_id")?.and_then(|v| v.first().copied()),
@@ -1502,6 +1563,218 @@ mod tests {
         assert!(manifest_entry_from_value(&entry(V::Double(4.0)), None, None).is_err());
     }
 
+    /// An entry with a status, a snapshot and a data file of the four
+    /// required fields followed by `extra`.
+    fn entry_with(
+        status: apache_avro::types::Value,
+        snapshot: apache_avro::types::Value,
+        extra: Vec<(&str, apache_avro::types::Value)>,
+    ) -> apache_avro::types::Value {
+        use apache_avro::types::Value as V;
+        let mut file = vec![
+            (
+                "file_path".to_owned(),
+                V::String("s3://bucket/t/d.parquet".into()),
+            ),
+            ("file_format".to_owned(), V::String("PARQUET".into())),
+            ("record_count".to_owned(), V::Long(2)),
+            ("file_size_in_bytes".to_owned(), V::Long(9)),
+        ];
+        file.extend(extra.into_iter().map(|(k, v)| (k.to_owned(), v)));
+        V::Record(vec![
+            ("status".into(), status),
+            ("snapshot_id".into(), snapshot),
+            ("data_file".into(), V::Record(file)),
+        ])
+    }
+
+    fn kv_pair(
+        key: apache_avro::types::Value,
+        value: apache_avro::types::Value,
+    ) -> apache_avro::types::Value {
+        apache_avro::types::Value::Record(vec![("key".into(), key), ("value".into(), value)])
+    }
+
+    fn present(value: apache_avro::types::Value) -> apache_avro::types::Value {
+        apache_avro::types::Value::Union(1, Box::new(value))
+    }
+
+    fn decode_refusal(value: &apache_avro::types::Value) -> String {
+        match manifest_entry_from_value(value, None, None) {
+            Err(StorageError::Decode(said)) => said,
+            Err(other) => panic!("expected a decode refusal, got {other:?}"),
+            Ok(_) => panic!("expected a refusal"),
+        }
+    }
+
+    /// The status, snapshot or sequence of an entry the decoder refuses,
+    /// each with the text of its refusal.
+    #[test]
+    fn an_entry_names_the_field_it_cannot_decode() {
+        use apache_avro::types::Value as V;
+
+        assert_eq!(
+            decode_refusal(&entry_with(V::Int(3), V::Long(7), vec![])),
+            "status 3 out of range"
+        );
+        assert!(decode_refusal(&entry_with(V::Long(1), V::Long(7), vec![]))
+            .starts_with("status: Some("));
+        assert_eq!(
+            decode_refusal(&entry_with(V::Int(1), V::Null, vec![])),
+            "snapshot_id is null and has no inherited snapshot ID"
+        );
+        assert!(
+            decode_refusal(&entry_with(V::Int(1), V::Double(1.0), vec![]))
+                .starts_with("snapshot_id: Some(")
+        );
+        let mut sequenced = entry_with(V::Int(1), V::Long(7), vec![]);
+        if let V::Record(fields) = &mut sequenced {
+            fields.push(("sequence_number".into(), present(V::Int(1))));
+        }
+        assert_eq!(decode_refusal(&sequenced), "sequence_number: Int(1)");
+    }
+
+    /// The fields of a data file the decoder refuses, each with the text of
+    /// its refusal.
+    #[test]
+    fn a_data_file_names_the_field_it_cannot_decode() {
+        use apache_avro::types::Value as V;
+
+        for (field, value, said) in [
+            (
+                "value_counts",
+                V::Array(vec![V::Int(1)]),
+                "value_counts item: Int(1)",
+            ),
+            (
+                "value_counts",
+                V::Array(vec![kv_pair(V::Long(1), V::Long(2))]),
+                "value_counts kv: [",
+            ),
+            (
+                "value_counts",
+                V::Map([("x".to_owned(), V::Long(1))].into()),
+                "value_counts[x]: field id not an int: ",
+            ),
+            (
+                "value_counts",
+                V::Map([("1".to_owned(), V::Int(1))].into()),
+                "value_counts[1]: Int(1)",
+            ),
+            (
+                "lower_bounds",
+                V::Array(vec![V::Int(1)]),
+                "lower_bounds item: Int(1)",
+            ),
+            (
+                "lower_bounds",
+                V::Array(vec![kv_pair(V::Int(1), V::Long(2))]),
+                "lower_bounds kv: [",
+            ),
+            (
+                "lower_bounds",
+                V::Map([("x".to_owned(), V::Bytes(vec![1]))].into()),
+                "lower_bounds[x]: field id not an int: ",
+            ),
+            (
+                "lower_bounds",
+                V::Map([("1".to_owned(), V::Long(1))].into()),
+                "lower_bounds[1]: Long(1)",
+            ),
+            (
+                "split_offsets",
+                present(V::Array(vec![V::Double(1.0)])),
+                "split_offsets item: Double(1.0)",
+            ),
+            (
+                "split_offsets",
+                present(V::Array(vec![V::Long(i64::MAX)])),
+                "split_offsets item 9223372036854775807: ",
+            ),
+            (
+                "split_offsets",
+                present(V::Double(1.0)),
+                "split_offsets: Double(1.0)",
+            ),
+            ("equality_ids", V::Double(1.0), "equality_ids: Some("),
+            ("key_metadata", V::Long(1), "key_metadata: Some("),
+            ("key_metadata", present(V::Long(1)), "key_metadata: Long(1)"),
+        ] {
+            let got = decode_refusal(&entry_with(V::Int(1), V::Long(7), vec![(field, value)]));
+            assert!(got.starts_with(said), "{field}: {got}");
+        }
+    }
+
+    /// The other forms of those fields that the decoder accepts.
+    #[test]
+    fn an_entry_accepts_each_form_its_writers_use() {
+        use apache_avro::types::Value as V;
+
+        let parsed = manifest_entry_from_value(
+            &entry_with(
+                V::Int(2),
+                present(V::Int(5)),
+                vec![
+                    (
+                        "value_counts",
+                        present(V::Array(vec![kv_pair(V::Int(1), V::Long(2))])),
+                    ),
+                    (
+                        "null_value_counts",
+                        V::Map([("4".to_owned(), V::Long(0))].into()),
+                    ),
+                    (
+                        "lower_bounds",
+                        V::Map([("3".to_owned(), V::Bytes(vec![9]))].into()),
+                    ),
+                    (
+                        "upper_bounds",
+                        V::Array(vec![kv_pair(V::Int(3), V::Bytes(vec![8]))]),
+                    ),
+                    (
+                        "split_offsets",
+                        present(V::Array(vec![V::Int(4), V::Long(8)])),
+                    ),
+                    ("equality_ids", V::Long(2)),
+                    ("sort_order_id", V::Int(6)),
+                    ("key_metadata", present(V::Bytes(vec![1]))),
+                ],
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(parsed.status, ManifestEntryStatus::Deleted));
+        assert_eq!(parsed.snapshot_id, 5);
+        assert_eq!(
+            (parsed.sequence_number, parsed.file_sequence_number),
+            (None, None)
+        );
+        let file = parsed.data_file;
+        assert_eq!(file.value_counts.into_iter().collect::<Vec<_>>(), [(1, 2)]);
+        assert_eq!(
+            file.null_value_counts.into_iter().collect::<Vec<_>>(),
+            [(4, 0)]
+        );
+        assert_eq!(
+            file.lower_bounds.into_iter().collect::<Vec<_>>(),
+            [(3, vec![9])]
+        );
+        assert_eq!(
+            file.upper_bounds.into_iter().collect::<Vec<_>>(),
+            [(3, vec![8])]
+        );
+        assert_eq!(file.split_offsets, Some(vec![4, 8]));
+        assert_eq!(file.equality_ids, Some(vec![2]));
+        assert_eq!(file.sort_order_id, Some(6));
+        assert_eq!(file.key_metadata, Some(vec![1]));
+        let inherited =
+            manifest_entry_from_value(&entry_with(V::Int(0), V::Null, vec![]), Some(11), None)
+                .unwrap();
+        assert!(matches!(inherited.status, ManifestEntryStatus::Existing));
+        assert_eq!(inherited.snapshot_id, 11);
+    }
+
     /// TDD anchor (M1 slice 5): an Avro file written with the Iceberg
     /// manifest-list schema parses into `ManifestListEntry` records. The
     /// fixture is written with the same schema the spec mandates (v2 shape:
@@ -1579,13 +1852,9 @@ mod tests {
         }
     }
 
-    /// TDD anchor (M1 slice 6): a manifest Avro (embedded writer schema,
-    /// per-table partition struct) parses into `ManifestEntry` records with
-    /// data-file stats — the inputs to scan planning (doc 06 §2).
-    #[test]
-    fn parses_manifest_avro_entries() {
-        use apache_avro::types::{Record, Value};
-        use apache_avro::{Schema as AvroSchema, Writer};
+    /// One data file with counts and bounds for the fields 1 and 2.
+    fn events_data_file() -> apache_avro::types::Value {
+        use apache_avro::types::Value;
         let map = |pairs: &[(&str, i64)]| {
             Value::Array(
                 pairs
@@ -1612,23 +1881,7 @@ mod tests {
                     .collect(),
             )
         };
-
-        let schema = AvroSchema::parse_str(MANIFEST_ENTRY_SCHEMA_V2).unwrap();
-        let mut writer = Writer::new(&schema, Vec::new());
-
-        let mut entry = Record::new(&schema).unwrap();
-        entry.put("status", Value::Int(1)); // ADDED
-        entry.put("snapshot_id", Value::Long(3_051_729_675_574_597_005));
-        entry.put(
-            "sequence_number",
-            Value::Union(1, Box::new(Value::Long(34))),
-        );
-        entry.put(
-            "file_sequence_number",
-            Value::Union(1, Box::new(Value::Long(2))),
-        );
-
-        let data_file = Value::Record(vec![
+        Value::Record(vec![
             ("content".into(), Value::Int(0)), // DATA
             (
                 "file_path".into(),
@@ -1681,8 +1934,32 @@ mod tests {
                 "sort_order_id".into(),
                 Value::Union(0, Box::new(Value::Null)),
             ),
-        ]);
-        entry.put("data_file", data_file);
+        ])
+    }
+
+    /// TDD anchor (M1 slice 6): a manifest Avro (embedded writer schema,
+    /// per-table partition struct) parses into `ManifestEntry` records with
+    /// data-file stats — the inputs to scan planning (doc 06 §2).
+    #[test]
+    fn parses_manifest_avro_entries() {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema as AvroSchema, Writer};
+        let schema = AvroSchema::parse_str(MANIFEST_ENTRY_SCHEMA_V2).unwrap();
+        let mut writer = Writer::new(&schema, Vec::new());
+
+        let mut entry = Record::new(&schema).unwrap();
+        entry.put("status", Value::Int(1)); // ADDED
+        entry.put("snapshot_id", Value::Long(3_051_729_675_574_597_005));
+        entry.put(
+            "sequence_number",
+            Value::Union(1, Box::new(Value::Long(34))),
+        );
+        entry.put(
+            "file_sequence_number",
+            Value::Union(1, Box::new(Value::Long(2))),
+        );
+
+        entry.put("data_file", events_data_file());
 
         writer.append(entry).unwrap();
         let avro_bytes = writer.into_inner().unwrap();
@@ -1703,6 +1980,111 @@ mod tests {
         assert_eq!(e.data_file.column_sizes.get(&1), Some(&1024));
         assert_eq!(e.data_file.null_value_counts.get(&2), Some(&3));
         assert_eq!(e.data_file.split_offsets, Some(vec![4]));
+    }
+
+    /// A data file with no partition value, metrics, key or offsets.
+    fn bare_data_file() -> apache_avro::types::Value {
+        use apache_avro::types::Value;
+        Value::Record(vec![
+            ("content".into(), Value::Int(0)),
+            (
+                "file_path".into(),
+                Value::String("file:///t/a.parquet".into()),
+            ),
+            ("file_format".into(), Value::String("parquet".into())),
+            (
+                "partition".into(),
+                Value::Union(1, Box::new(Value::Record(vec![]))),
+            ),
+            ("record_count".into(), Value::Long(1)),
+            ("file_size_in_bytes".into(), Value::Long(64)),
+            (
+                "column_sizes".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "value_counts".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "null_value_counts".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "nan_value_counts".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "lower_bounds".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "upper_bounds".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "key_metadata".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "split_offsets".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "equality_ids".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "sort_order_id".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+        ])
+    }
+
+    /// A v1 manifest has no container fallback for a null `snapshot_id`.
+    fn assert_v1_requires_explicit_snapshot_ids(
+        schema_str: &str,
+        list_entry: ManifestListEntry,
+        partition_spec: &PartitionSpec,
+    ) {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema as AvroSchema, Writer};
+
+        // V1 requires explicit IDs. The legacy reader also rejects the null
+        // here because this container has no added-snapshot-id metadata.
+        let schema2 = AvroSchema::parse_str(schema_str).unwrap();
+        let mut writer2 = Writer::new(&schema2, Vec::new());
+        writer2
+            .add_user_metadata("format-version".into(), b"1")
+            .unwrap();
+        let mut entry2 = Record::new(&schema2).unwrap();
+        entry2.put("status", Value::Int(1));
+        entry2.put("snapshot_id", Value::Union(0, Box::new(Value::Null)));
+        entry2.put("sequence_number", Value::Union(0, Box::new(Value::Null)));
+        entry2.put(
+            "file_sequence_number",
+            Value::Union(0, Box::new(Value::Null)),
+        );
+        entry2.put("data_file", bare_data_file());
+        writer2.append(entry2).unwrap();
+        let avro_bytes = writer2.into_inner().unwrap();
+        let err = parse_manifest(&avro_bytes).unwrap_err();
+        assert!(
+            matches!(err, StorageError::Decode(_)),
+            "null snapshot_id with no added-snapshot-id metadata must be a loud decode error: {err}"
+        );
+        // Isolate the missing snapshot ID from the v1 sequence check.
+        let v1_list_entry = ManifestListEntry {
+            sequence_number: Some(0),
+            min_sequence_number: Some(0),
+            ..list_entry
+        };
+        let err = ManifestReadProfile::new(FormatVersion::V3, true)
+            .entries(&avro_bytes, &v1_list_entry, partition_spec)
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::Decode(message) if message.contains("snapshot_id is null"))
+        );
     }
 
     /// 13-review #5: manifest entries written with a NULL `snapshot_id` are
@@ -1738,63 +2120,7 @@ mod tests {
             "file_sequence_number",
             Value::Union(0, Box::new(Value::Null)),
         );
-        entry.put(
-            "data_file",
-            Value::Record(vec![
-                ("content".into(), Value::Int(0)),
-                (
-                    "file_path".into(),
-                    Value::String("file:///t/a.parquet".into()),
-                ),
-                ("file_format".into(), Value::String("parquet".into())),
-                (
-                    "partition".into(),
-                    Value::Union(1, Box::new(Value::Record(vec![]))),
-                ),
-                ("record_count".into(), Value::Long(1)),
-                ("file_size_in_bytes".into(), Value::Long(64)),
-                (
-                    "column_sizes".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "value_counts".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "null_value_counts".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "nan_value_counts".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "lower_bounds".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "upper_bounds".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "key_metadata".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "split_offsets".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "equality_ids".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "sort_order_id".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-            ]),
-        );
+        entry.put("data_file", bare_data_file());
         writer.append(entry).unwrap();
         let avro_bytes = writer.into_inner().unwrap();
 
@@ -1841,97 +2167,7 @@ mod tests {
             11
         );
 
-        // V1 requires explicit IDs. The legacy reader also rejects the null
-        // here because this container has no added-snapshot-id metadata.
-        let schema2 = AvroSchema::parse_str(&schema_str).unwrap();
-        let mut writer2 = Writer::new(&schema2, Vec::new());
-        writer2
-            .add_user_metadata("format-version".into(), b"1")
-            .unwrap();
-        let mut entry2 = Record::new(&schema2).unwrap();
-        entry2.put("status", Value::Int(1));
-        entry2.put("snapshot_id", Value::Union(0, Box::new(Value::Null)));
-        entry2.put("sequence_number", Value::Union(0, Box::new(Value::Null)));
-        entry2.put(
-            "file_sequence_number",
-            Value::Union(0, Box::new(Value::Null)),
-        );
-        entry2.put(
-            "data_file",
-            Value::Record(vec![
-                ("content".into(), Value::Int(0)),
-                (
-                    "file_path".into(),
-                    Value::String("file:///t/a.parquet".into()),
-                ),
-                ("file_format".into(), Value::String("parquet".into())),
-                (
-                    "partition".into(),
-                    Value::Union(1, Box::new(Value::Record(vec![]))),
-                ),
-                ("record_count".into(), Value::Long(1)),
-                ("file_size_in_bytes".into(), Value::Long(64)),
-                (
-                    "column_sizes".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "value_counts".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "null_value_counts".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "nan_value_counts".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "lower_bounds".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "upper_bounds".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "key_metadata".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "split_offsets".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "equality_ids".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "sort_order_id".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-            ]),
-        );
-        writer2.append(entry2).unwrap();
-        let avro_bytes = writer2.into_inner().unwrap();
-        let err = parse_manifest(&avro_bytes).unwrap_err();
-        assert!(
-            matches!(err, StorageError::Decode(_)),
-            "null snapshot_id with no added-snapshot-id metadata must be a loud decode error: {err}"
-        );
-        // Isolate the missing snapshot ID from the v1 sequence check.
-        let v1_list_entry = ManifestListEntry {
-            sequence_number: Some(0),
-            min_sequence_number: Some(0),
-            ..list_entry
-        };
-        let err = ManifestReadProfile::new(FormatVersion::V3, true)
-            .entries(&avro_bytes, &v1_list_entry, &partition_spec)
-            .unwrap_err();
-        assert!(
-            matches!(err, StorageError::Decode(message) if message.contains("snapshot_id is null"))
-        );
+        assert_v1_requires_explicit_snapshot_ids(&schema_str, list_entry, &partition_spec);
     }
 
     /// Interop regression (slice 12): `PyIceberg` 0.12 writes manifest-list
@@ -1969,24 +2205,10 @@ mod tests {
         assert_eq!(entries[0].added_files_count, Some(1));
         assert_eq!(entries[0].added_rows_count, Some(100));
     }
-    #[test]
-    fn debug_union_decode() {
-        use apache_avro::types::{Record, Value};
-        use apache_avro::{Schema as AvroSchema, Writer};
-        let schema = AvroSchema::parse_str(MANIFEST_ENTRY_SCHEMA_V2).unwrap();
-        let mut writer = Writer::new(&schema, Vec::new());
-        let mut entry = Record::new(&schema).unwrap();
-        entry.put("status", Value::Int(1));
-        entry.put("snapshot_id", Value::Long(42));
-        entry.put(
-            "sequence_number",
-            Value::Union(1, Box::new(Value::Long(34))),
-        );
-        entry.put(
-            "file_sequence_number",
-            Value::Union(1, Box::new(Value::Long(2))),
-        );
-        let data_file = Value::Record(vec![
+    /// A data file whose every metric holds one pair for field 1.
+    fn data_file_with_one_metric_each() -> apache_avro::types::Value {
+        use apache_avro::types::Value;
+        Value::Record(vec![
             ("content".into(), Value::Int(0)),
             ("file_path".into(), Value::String("p".into())),
             ("file_format".into(), Value::String("parquet".into())),
@@ -2066,8 +2288,26 @@ mod tests {
                 "sort_order_id".into(),
                 Value::Union(0, Box::new(Value::Null)),
             ),
-        ]);
-        entry.put("data_file", data_file);
+        ])
+    }
+    #[test]
+    fn debug_union_decode() {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema as AvroSchema, Writer};
+        let schema = AvroSchema::parse_str(MANIFEST_ENTRY_SCHEMA_V2).unwrap();
+        let mut writer = Writer::new(&schema, Vec::new());
+        let mut entry = Record::new(&schema).unwrap();
+        entry.put("status", Value::Int(1));
+        entry.put("snapshot_id", Value::Long(42));
+        entry.put(
+            "sequence_number",
+            Value::Union(1, Box::new(Value::Long(34))),
+        );
+        entry.put(
+            "file_sequence_number",
+            Value::Union(1, Box::new(Value::Long(2))),
+        );
+        entry.put("data_file", data_file_with_one_metric_each());
         writer.append(entry).unwrap();
         let bytes = writer.into_inner().unwrap();
         let entries = parse_manifest(&bytes).unwrap();
