@@ -523,7 +523,7 @@ impl PublicationCatalog for FixtureCatalog<'_> {
         for member in members {
             let payload: Vec<[i64; 1]> = serde_json::from_slice(&member.payload)
                 .map_err(|error| StorageError::Decode(error.to_string()))?;
-            if payload.len() != member.row_count as usize {
+            if usize::try_from(member.row_count) != Ok(payload.len()) {
                 return Err(StorageError::Decode("fixture row count mismatch".into()));
             }
             rows.extend(payload);

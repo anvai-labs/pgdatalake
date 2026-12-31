@@ -184,12 +184,12 @@ fn check_read_policy(profile: ReadPreferences, call: ReadPreferences, interrupti
             call.parallel_small_ranges.unwrap_or(false),
             call.range_prefetch_concurrency.unwrap().clamp(1, 16),
             if (0..=65_536).contains(&gap) {
-                gap as u64
+                u64::try_from(gap).unwrap()
             } else {
                 0
             },
             if (0..=10_000).contains(&threshold) {
-                threshold as u64
+                u64::try_from(threshold).unwrap()
             } else {
                 10_000
             },

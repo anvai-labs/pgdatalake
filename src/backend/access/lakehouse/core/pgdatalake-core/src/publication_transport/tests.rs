@@ -712,7 +712,10 @@ fn every_captured_row_reaches_a_file_the_snapshot_names() {
         for entry in crate::manifest::parse_manifest(&object(&manifest.manifest_path)).unwrap() {
             named += 1;
             let bytes = object(&entry.data_file.file_path);
-            assert_eq!(entry.data_file.file_size_in_bytes, bytes.len() as i64);
+            assert_eq!(
+                entry.data_file.file_size_in_bytes,
+                i64::try_from(bytes.len()).unwrap()
+            );
             let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
             let before = rows.len();
             for row in file.get_row_iter(None).unwrap() {
@@ -720,7 +723,10 @@ fn every_captured_row_reaches_a_file_the_snapshot_names() {
                 assert_eq!(row.get_long(0).unwrap(), row.get_long(9).unwrap());
                 rows.push(row.get_long(0).unwrap());
             }
-            assert_eq!(entry.data_file.record_count, (rows.len() - before) as i64);
+            assert_eq!(
+                entry.data_file.record_count,
+                i64::try_from(rows.len() - before).unwrap()
+            );
         }
     }
     assert!(named > 2, "only {named} files: this must split");
@@ -1545,11 +1551,11 @@ fn chained(summaries: &[Option<Value>; 3]) -> TableMetadata {
         "last-sequence-number": 3, "current-snapshot-id": 44,
         "snapshots": (0..3).map(|index| {
             let mut snapshot = json!({
-                "snapshot-id": 44 - index as i64, "timestamp-ms": index, "sequence-number": 3 - index,
-                "manifest-list": format!("s3://w/t/metadata/snap-{}.avro", 44 - index as i64),
+                "snapshot-id": 44 - i64::try_from(index).unwrap(), "timestamp-ms": index, "sequence-number": 3 - index,
+                "manifest-list": format!("s3://w/t/metadata/snap-{}.avro", 44 - i64::try_from(index).unwrap()),
             });
             if index < 2 {
-                snapshot["parent-snapshot-id"] = json!(43 - index as i64);
+                snapshot["parent-snapshot-id"] = json!(43 - i64::try_from(index).unwrap());
             }
             if let Some(summary) = &summaries[index] {
                 snapshot["summary"] = summary.clone();

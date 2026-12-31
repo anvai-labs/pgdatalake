@@ -17,7 +17,7 @@ fn evidence() -> S3DataValidators {
         generation: 2,
         storage_endpoint: "https://store".into(),
         signing_region: "région".into(),
-        table_uuid: uuid::Uuid::from_bytes(std::array::from_fn(|i| i as u8)),
+        table_uuid: uuid::Uuid::from_bytes(std::array::from_fn(|i| u8::try_from(i).unwrap())),
         snapshot_id: 9,
         schema_id: 0,
         manifest_list_sha256: "a".repeat(64),

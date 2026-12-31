@@ -161,10 +161,12 @@ impl Table {
         let bytes = build_manifest_bytes_entries(entries).unwrap();
         let name = format!("metadata/{}-other.avro", Uuid::new_v4());
         self.io.put_bytes_new(&name, bytes.clone()).unwrap();
-        let count = |s: Status| Some(entries.iter().filter(|e| e.status == s).count() as i64);
+        let count = |s: Status| {
+            Some(i64::try_from(entries.iter().filter(|e| e.status == s).count()).unwrap())
+        };
         ManifestListEntry {
             manifest_path: format!("{}/{name}", self.location),
-            manifest_length: bytes.len() as i64,
+            manifest_length: i64::try_from(bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: 1000 + sequence,
@@ -213,7 +215,7 @@ impl Table {
         let mut list = self.list();
         list.push(ManifestListEntry {
             manifest_path: format!("{}/metadata/tombstone.avro", self.location),
-            manifest_length: bytes.len() as i64,
+            manifest_length: i64::try_from(bytes.len()).unwrap(),
             added_snapshot_id: snapshot_id,
             added_files_count: Some(0),
             existing_files_count: Some(0),
@@ -347,7 +349,8 @@ fn appends_keep_the_count_bounded_and_lose_nothing() {
     let mut seen = 0;
     for manifest in t.list() {
         let entries = t.entries(&manifest);
-        let live = |s: Status| entries.iter().filter(|e| e.status == s).count() as i64;
+        let live =
+            |s: Status| i64::try_from(entries.iter().filter(|e| e.status == s).count()).unwrap();
         assert_eq!(manifest.added_files_count, Some(live(Status::Added)));
         assert_eq!(manifest.existing_files_count, Some(live(Status::Existing)));
         assert_eq!(manifest.deleted_files_count, Some(0));
@@ -357,7 +360,7 @@ fn appends_keep_the_count_bounded_and_lose_nothing() {
         );
         for e in entries {
             let path = e.data_file.file_path;
-            let n = names.iter().position(|n| t.path(n) == path).unwrap() as i64;
+            let n = i64::try_from(names.iter().position(|n| t.path(n) == path).unwrap()).unwrap();
             assert_eq!(e.sequence_number, Some(n + 1));
             assert_eq!(e.file_sequence_number, Some(n + 1));
             assert_eq!(e.snapshot_id, 1001 + n);
@@ -619,7 +622,10 @@ fn other_kinds_of_manifests_are_not_merged() {
         ),
         (7, Some(2), Some(2))
     );
-    assert_eq!(final_entry.manifest_length, merged.bytes.len() as i64);
+    assert_eq!(
+        final_entry.manifest_length,
+        i64::try_from(merged.bytes.len()).unwrap()
+    );
     // Other engines need the table's schema and spec in it.
     let avro = apache_avro::Reader::new(&merged.bytes[..]).unwrap();
     assert_eq!(avro.user_metadata()["partition-spec-id"], b"0");
@@ -853,7 +859,7 @@ fn a_read_out_of_time_has_no_answer() {
     let list = t.list();
     let object = (
         t.key(&list[0].manifest_path),
-        list[0].manifest_length as u64,
+        u64::try_from(list[0].manifest_length).unwrap(),
     );
     let read = |objects: &[(String, u64)], budget| {
         t.io.read_many(objects, 2, budget, |i, bytes| (i, bytes.len() as u64))
@@ -879,7 +885,12 @@ fn the_end_of_the_time_is_never_an_error() {
     let slow = slow_copy(&t, &list, Duration::from_millis(20));
     let objects: Vec<_> = list
         .iter()
-        .map(|m| (t.key(&m.manifest_path), m.manifest_length as u64))
+        .map(|m| {
+            (
+                t.key(&m.manifest_path),
+                u64::try_from(m.manifest_length).unwrap(),
+            )
+        })
         .collect();
     for n in 0..60 {
         let left = Duration::from_micros(n * 25);
@@ -1135,7 +1146,7 @@ fn the_limit_holds_as_a_formula() {
                         if list.is_empty() {
                             break;
                         }
-                        set.insert((next() as usize) % list.len());
+                        set.insert(usize::try_from(next()).unwrap() % list.len());
                     }
                 }
                 // A manifest written again is often smaller afterwards.
@@ -1388,7 +1399,7 @@ fn manifest_length_on_overwrite_reread() {
     walk.bodies = crate::snapshot_write::overwrite::Bodies::default();
     let item = &walk.list[0];
     let shorter = build_manifest_bytes_entries(&t.entries(item)[..1]).unwrap();
-    assert!((shorter.len() as i64) < item.manifest_length);
+    assert!(i64::try_from(shorter.len()).unwrap() < item.manifest_length);
     std::fs::write(t.dir.path().join(t.key(&item.manifest_path)), shorter).unwrap();
     let outcome = write_table_snapshot(
         &t.io,

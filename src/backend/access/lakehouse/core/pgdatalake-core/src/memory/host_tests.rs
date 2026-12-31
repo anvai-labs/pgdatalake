@@ -265,7 +265,7 @@ fn at_table_capacity_nothing_is_overbooked_and_the_drain_slot_stays_free() {
     let mut bytes = table();
     let mut owner = attach(&mut bytes, 7);
     let retention_limit = SLOTS - 2;
-    for key in 1..=retention_limit as u32 {
+    for key in 1..=u32::try_from(retention_limit).unwrap() {
         owner
             .reserve(
                 Holder::Backend(backend(42, 100)),
@@ -859,8 +859,13 @@ fn grants_and_releases_stay_fast_at_near_full_occupancy() {
     let empty = rate(&mut host, holder, 20_000);
     // All but the drain's record taken.
     for key in 0..slots - 2 {
-        host.reserve(holder, Class::Execution, sized(8), 100_000 + key as u32)
-            .unwrap();
+        host.reserve(
+            holder,
+            Class::Execution,
+            sized(8),
+            100_000 + u32::try_from(key).unwrap(),
+        )
+        .unwrap();
     }
     assert_eq!(host.records(), slots - 2);
     assert!(host.drain_free(), "the drain's record stays free");

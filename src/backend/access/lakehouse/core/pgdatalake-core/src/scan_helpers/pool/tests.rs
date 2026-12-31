@@ -84,7 +84,7 @@ fn a_converted_batch_is_charged_for_its_columns_once() {
             &b.data,
             0..1,
             &["n".into()],
-            &(0..b.data.num_rows() as u32).collect::<Vec<_>>(),
+            &(0..u32::try_from(b.data.num_rows()).unwrap()).collect::<Vec<_>>(),
         );
         Some(ColumnViews::new(cols.unwrap()))
     };
@@ -192,7 +192,7 @@ fn shuffled_file_completions_preserve_coverage_even_with_empty_files() {
             ReadCancellation::default(),
             limits(4),
             move |file, emit| {
-                recv[file as usize]
+                recv[usize::try_from(file).unwrap()]
                     .lock()
                     .unwrap()
                     .recv_timeout(TIMEOUT)
@@ -688,14 +688,14 @@ fn host_capacity_tracks_the_number_of_started_helpers() {
     ] {
         let grant = requested.min(pg_datalake_scan_helpers_capacity(files, batches, bytes));
         let pool = ScanPool::launch(
-            files as usize,
+            usize::try_from(files).unwrap(),
             ReadCancellation::default(),
             Limits {
                 // A zero grant skips launch in the host. Observe the actual
                 // empty inventory behavior using a positive requested count.
                 workers: requested as usize,
                 batches: batches as usize,
-                bytes: bytes as usize,
+                bytes: usize::try_from(bytes).unwrap(),
                 ..limits(1)
             },
             |_, _| Ok(()),
@@ -1162,7 +1162,7 @@ fn opening_after(sent: &'static [u64], room: usize, after: fn(u64) -> u64) -> Sc
                 thread::sleep(Duration::from_millis(1));
             }
             opened(RowGroupStats::default(), 0, 0);
-            for start in 0..sent[file as usize] {
+            for start in 0..sent[usize::try_from(file).unwrap()] {
                 emit(batch(file, start))?;
             }
             finished.fetch_max(file + 1, Ordering::SeqCst);
@@ -1452,7 +1452,10 @@ fn a_backend_holds_a_permit_for_each_open_and_none_beyond_its_workers() {
         for full in [0, 400] {
             let seen = pull_like_a_backend(workers, permits, full, usize::MAX);
             assert_eq!(seen.opened, 400);
-            assert!(seen.most_held <= workers as u32, "{workers}: {seen:?}");
+            assert!(
+                seen.most_held <= u32::try_from(workers).unwrap(),
+                "{workers}: {seen:?}"
+            );
             assert!(seen.most_opening <= permits.into(), "{permits}: {seen:?}");
         }
     }
@@ -1526,7 +1529,7 @@ fn an_idle_worker_gets_a_file_while_the_caller_waits_for_another() {
     let gates = [Mutex::new(one), Mutex::new(two)];
     let mut pool = permitted(4, 2, move |file, emit| {
         if let 1 | 2 = file {
-            gates[file as usize - 1]
+            gates[usize::try_from(file).unwrap() - 1]
                 .lock()
                 .unwrap()
                 .recv_timeout(4 * TIMEOUT)
@@ -1569,7 +1572,7 @@ fn a_worker_that_goes_idle_wakes_a_waiting_caller() {
     let gates = [Mutex::new(one), Mutex::new(two)];
     let mut pool = permitted(4, 2, move |file, emit| {
         if let 1 | 2 = file {
-            gates[file as usize - 1]
+            gates[usize::try_from(file).unwrap() - 1]
                 .lock()
                 .unwrap()
                 .recv_timeout(4 * TIMEOUT)
