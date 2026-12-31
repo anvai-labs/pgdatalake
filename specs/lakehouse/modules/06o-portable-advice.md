@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [SIMD adapter checks](06o-grouped-controls.md#simd-visibility-checks)
+compare ordered witnesses before and after deletes and across the
+PostgreSQL batch view. No live SQL execution uses the reducer.
+
 2026-12-31 · [Vector comparisons](06o-grouped-controls.md#simd-for-ordered-membership)
 pack adjacent differences in the shared Reader test build. Host
 eligibility, selection order and funding stay unchanged.

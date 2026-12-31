@@ -313,6 +313,17 @@ The [position tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/
 exercise slices, both directions, all width pairs, differences above bit
 31, late reversals, insufficient credit and cancellation during a scan.
 
+### SIMD visibility checks
+
+The [file check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/direct.rs)
+compares exact ordered positions in a direct Parquet batch and its
+compacted Iceberg view after a position delete and an equality delete
+on a hidden field. Keys span 30,001 possible integers. Only the output
+positions fit the budget. The [batch handle check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/membership_shadow.rs)
+compares the control and SIMD selection on ordered and interleaved
+inputs. It verifies the qualifying keys and every outer identity
+through the Rust owners of the PostgreSQL batch buffers.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership

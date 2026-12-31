@@ -1,6 +1,6 @@
 //! Compare the same physical files before and after Iceberg v2 deletes.
 //! The fixture supplies applicable deletes, as the table planner would.
-use super::reduce;
+use super::{adaptive::reduce_simd, reduce};
 use crate::memory::read::ReadBudget;
 use crate::parquet::{
     CellValue, DecodeBatchRows, DirectFilePin, DirectParquet, EqDeleteMatch, ParquetRows,
@@ -35,6 +35,21 @@ fn encode(rows: &[Row]) -> Vec<u8> {
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.into_inner().unwrap()
+}
+
+fn open_direct(bytes: Vec<u8>, projection: &[&str]) -> DirectParquet {
+    let pin = DirectFilePin {
+        length: bytes.len() as u64,
+        sha256: crate::catalog::digest::sha256(&bytes),
+    };
+    DirectParquet::open(
+        bytes,
+        pin,
+        projection,
+        DecodeBatchRows::default(),
+        ReadCancellation::default(),
+    )
+    .unwrap()
 }
 
 #[derive(Default)]
@@ -105,18 +120,7 @@ fn combine_across_files_and_batches_only_after_visibility() {
     for (file, rows) in [("east.parquet", first), ("west.parquet", second)] {
         let bytes = encode(&rows);
         std::fs::write(dir.path().join(file), &bytes).unwrap();
-        let pin = DirectFilePin {
-            length: bytes.len() as u64,
-            sha256: crate::catalog::digest::sha256(&bytes),
-        };
-        let direct = DirectParquet::open(
-            bytes,
-            pin,
-            &projection,
-            DecodeBatchRows::default(),
-            ReadCancellation::default(),
-        )
-        .unwrap();
+        let direct = open_direct(bytes, &projection);
         let schema = direct.schema().clone();
         for batch in direct {
             raw.observe(&batch.unwrap());
@@ -141,4 +145,54 @@ fn combine_across_files_and_batches_only_after_visibility() {
     assert!(raw.selected < raw.input && visible.selected < visible.input);
     assert_eq!(raw.qualifying(), [1, 2, 3, 5]);
     assert_eq!(visible.qualifying(), [1, 5]);
+}
+
+#[test]
+fn ordered_witnesses_follow_compacted_positions_after_deletes() {
+    let mut rows = (0..512)
+        .map(|i| (Some(i / 128 * 10_000), Some(7), 0))
+        .collect::<Vec<Row>>();
+    for i in [111, 128, 270] {
+        rows[i].1 = Some(7 + (1_i64 << 32));
+    }
+    rows[128].2 = 41;
+    let bytes = encode(&rows);
+    test_allow_local_stores();
+    let dir = tempfile::tempdir().unwrap();
+    let location = parse_location(&format!("file://{}", dir.path().display())).unwrap();
+    let io = StorageIo::open(&location, None).unwrap();
+    std::fs::write(dir.path().join("ordered.parquet"), &bytes).unwrap();
+    let projection = ["route", "zone"];
+    let mut direct = open_direct(bytes, &projection);
+    let schema = direct.schema().clone();
+    // Positions alone fit. Neither a hash table nor a direct index fits.
+    let check = |batch: &RecordBatch, expected: &[u32]| {
+        let budget = ReadBudget::for_test(4 * 512);
+        let selected = reduce_simd(batch, 1, 0, None, &budget, &ReadCancellation::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.indices(), expected);
+        drop(selected);
+        assert_eq!(budget.free(), 4 * 512);
+    };
+    check(
+        &direct.next().unwrap().unwrap(),
+        &[0, 111, 128, 129, 256, 270, 384],
+    );
+    assert!(direct.next().is_none());
+
+    let mut deletes = RowDeletes::default();
+    deletes.positions.insert(111);
+    deletes.equality.push(EqDeleteMatch {
+        columns: vec!["ticket".into()],
+        values: vec![CellValue::Int64(41)],
+        sequence_number: 2,
+    });
+    let mut table =
+        ParquetRows::open_with_deletes(&io, "ordered.parquet", &projection, deletes, None).unwrap();
+    check(
+        &table.next_visible_batch(&schema).unwrap().unwrap(),
+        &[0, 127, 254, 268, 382],
+    );
+    assert!(table.next_visible_batch(&schema).unwrap().is_none());
 }

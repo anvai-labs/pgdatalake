@@ -3,7 +3,10 @@
 use super::{PgDatalakeReadStatus, RowsHandle};
 use crate::memory::read::ReadBudget;
 use crate::parquet::{CellValue, EqDeleteMatch, ParquetRows, RowDeletes};
-use crate::shadow::membership::{adaptive::reduce, Selection};
+use crate::shadow::membership::{
+    adaptive::{reduce, reduce_simd},
+    Selection,
+};
 use crate::storage::{parse_location, test_allow_local_stores, ReadCancellation, StorageIo};
 use arrow::array::{ArrayRef, Int32Array, Int64Array};
 use arrow::record_batch::RecordBatch;
@@ -74,8 +77,19 @@ fn qualifying(rows: &[Row]) -> BTreeSet<i64> {
 
 #[test]
 fn witnesses_preserve_post_delete_membership_and_outer_multiplicity() {
+    check_witnesses((0..1024).map(|i| (i % 4, 0, 7)).collect(), &[0, 1, 2, 3]);
+}
+
+#[test]
+fn ordered_witnesses_match_the_adaptive_batch_view() {
+    check_witnesses(
+        (0..1024).map(|i| (i / 256, 0, 7)).collect(),
+        &[0, 256, 512, 768],
+    );
+}
+
+fn check_witnesses(mut input: Vec<(i32, i64, i64)>, first: &[u32]) {
     let wide = 7 + (1_i64 << 32);
-    let mut input = (0..1024).map(|i| (i % 4, 0, 7)).collect::<Vec<_>>();
     input.extend([
         (0, 0, wide),
         (1, 0, wide),  // position delete
@@ -92,20 +106,26 @@ fn witnesses_preserve_post_delete_membership_and_outer_multiplicity() {
     while let Some(raw) = handle.advance_batch().unwrap() {
         let view = handle.current_batch.as_ref().unwrap();
         let (batch, projection) = handle.rows.observed_projection().unwrap();
-        let selection = reduce(
-            batch,
-            projection[1],
-            projection[0],
-            Some(&view.live_idx),
-            &budget,
-            &ReadCancellation::default(),
-        )
-        .unwrap();
+        let [control, selection] = [reduce, reduce_simd].map(|reducer| {
+            reducer(
+                batch,
+                projection[1],
+                projection[0],
+                Some(&view.live_idx),
+                &budget,
+                &ReadCancellation::default(),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            selection.as_ref().map(Selection::indices),
+            control.as_ref().map(Selection::indices)
+        );
         let indices = selection
             .as_ref()
             .map_or(view.live_idx.as_slice(), Selection::indices);
         if raw.start_abs == 0 {
-            assert_eq!(indices, [0, 1, 2, 3]);
+            assert_eq!(indices, first);
         } else {
             assert_eq!(view.live_idx, [0, 3, 4]);
         }
