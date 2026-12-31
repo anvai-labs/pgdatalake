@@ -5286,7 +5286,16 @@ impl ParquetRows {
 
     /// Rows of `mask`, or of the whole batch, that no delete covers. Room is
     /// always reserved for every physical row, as it was paid for.
-    fn live_indices(&mut self, mask: Option<&arrow::buffer::BooleanBuffer>) -> Vec<u32> {
+    fn live_indices(
+        &mut self,
+        mask: Option<&arrow::buffer::BooleanBuffer>,
+    ) -> Result<Vec<u32>, StorageError> {
+        // A batch has at most `decode_batch_rows` rows, far below this limit.
+        let narrow = |row: usize| {
+            u32::try_from(row)
+                .map_err(|_| StorageError::Decode("Parquet batch row exceeds 32 bits".into()))
+        };
+        let rows = narrow(self.num_rows_in_current)?;
         let mut indices = Vec::with_capacity(self.num_rows_in_current);
         let no_deletes = self.deletes.positions.is_empty()
             && self.deletes.deletion_vector.is_none()
@@ -5296,22 +5305,26 @@ impl ParquetRows {
             // Only the final mask counts. Without deletes the output length
             // already gives its population, avoiding another bitmap pass.
             let kept = if no_deletes {
-                indices.extend(mask.set_indices().map(|row| row as u32));
+                for row in mask.set_indices() {
+                    indices.push(narrow(row)?);
+                }
                 indices.len()
             } else {
                 let kept = mask.count_set_bits();
-                indices.extend(mask.set_indices().filter(live).map(|row| row as u32));
+                for row in mask.set_indices().filter(live) {
+                    indices.push(narrow(row)?);
+                }
                 kept
             };
             self.mask_examined += mask.len() as u64;
             self.mask_rejected += (mask.len() - kept) as u64;
         } else if no_deletes {
-            indices.extend((0..self.num_rows_in_current).map(|row| row as u32));
+            indices.extend(0..rows);
         } else {
-            let rows = 0..self.num_rows_in_current;
-            indices.extend(rows.filter(live).map(|row| row as u32));
+            let places = (0..self.num_rows_in_current).zip(0..rows);
+            indices.extend(places.filter(|(row, _)| live(row)).map(|(_, index)| index));
         }
-        indices
+        Ok(indices)
     }
 
     fn visible_projection(&mut self, width: usize) -> (&[usize], &[usize]) {
@@ -5343,7 +5356,9 @@ impl ParquetRows {
         if !self.advance_batch()? {
             return Ok(None);
         }
-        let live = self.live_indices(None);
+        let live = self
+            .live_indices(None)
+            .map_err(|error| self.stop_after_error(error))?;
         let batch = self.current.take().expect("just set");
         if schema.fields().len() != self.projection_len
             || schema
@@ -5414,7 +5429,9 @@ impl ParquetRows {
             // The vector reserves one slot per physical row before deletes.
             let credit =
                 reserve(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
-            let live_idx = self.live_indices(self.filter_mask().as_ref());
+            let live_idx = self
+                .live_indices(self.filter_mask().as_ref())
+                .map_err(|error| self.stop_after_error(error))?;
             // Hand a batch over even without rows, so that the host can poll
             // between batches, unless deletes cover it all.
             let mut rows = 0..self.num_rows_in_current;
