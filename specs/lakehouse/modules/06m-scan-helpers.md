@@ -857,6 +857,17 @@ last cross-thread drop, on both idle and full ledgers. This
 observes connections to this owner, not failed local attempts
 or calls to other services.
 
+**2026-12-31 · Unbudgeted worker connections.** Share
+the caller registration control with the funded test. Require
+the successful registration and the next status read to add
+two connections without changing the idle ledger. With the
+budget off, give a separate worker the address and client.
+Check that lookup, registration, reservation and release all
+decline. Observe completion on that worker. The caller's final
+status must be the only new connection and report the original
+balances. Keep the task free of cache reads so that permitted
+cache traffic stays outside this check.
+
 ### Caller column views in funded pools (S4i)
 
 Before starting a funded pool, set aside part of its execution grant for

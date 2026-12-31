@@ -489,6 +489,10 @@ values still equal the expected scores.
 check relative Markdown links in each packaged guide against
 that archive alone. Source checkout files cannot satisfy them.
 
+2026-12-31 UTC · The [Linux worker check](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+counts owner connections in a cache-free task even with budgeting
+off. The caller can register but the worker cannot use its client.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

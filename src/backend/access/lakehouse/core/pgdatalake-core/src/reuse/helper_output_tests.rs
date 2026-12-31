@@ -429,6 +429,17 @@ fn helper_vector() -> HelperVector {
     v
 }
 
+fn register_with_trace(server: &Server, client: &super::Client) -> (serde_json::Value, usize) {
+    // An extra connection is visible even if it changes no balance.
+    let (initial, start) = server.memory_trace();
+    assert_eq!(client.register(), Some(super::Budget::On));
+    let (idle, registered) = server.memory_trace();
+    assert_eq!(initial, idle);
+    assert_eq!(idle["records"], 0);
+    assert_eq!(registered, start + 2); // Registration and status.
+    (idle, registered)
+}
+
 #[test]
 fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
     use crate::memory::front::{acquire, Credit, ExecutionPermit};
@@ -436,12 +447,7 @@ fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
     let v = helper_vector();
     let server = owner(v.ledger_capacity_bytes);
     let client = super::super::owner_client().unwrap();
-    // An extra connection is visible even if it changes no balance.
-    let (initial, start) = server.memory_trace();
-    assert_eq!(client.register(), Some(super::Budget::On));
-    let (idle, registered) = server.memory_trace();
-    assert_eq!(initial, idle);
-    assert_eq!(registered, start + 2); // Registration and status.
+    let (idle, _) = register_with_trace(&server, &client);
     let backend = std::thread::current().id();
     let (send, recv) = std::sync::mpsc::channel();
     let mut funded = None;
@@ -636,15 +642,24 @@ fn scan_helpers_keep_owner_transport_off_even_without_budgeting() {
     let server = owner(64);
     set_enabled(false);
     let client = server.client();
-    assert!(client.register().is_some());
+    let (idle, registered) = register_with_trace(&server, &client);
+    let backend = std::thread::current().id();
+    let (send, recv) = std::sync::mpsc::channel();
     let mut pool = super::helper(0, move || {
         assert!(!crate::memory::front::enabled());
+        super::super::set_owner(client.path.as_deref());
+        assert!(super::super::owner_client().is_none());
         assert!(client.register().is_none());
         assert!(client.reserve(super::GrantClass::Execution, 1).is_none());
         assert!(client.release(0).is_none());
+        send.send(std::thread::current().id()).unwrap();
     });
     assert!(pool.next().unwrap().is_none());
-    assert_eq!(server.memory()["records"], 0);
+    assert_ne!(recv.try_recv().unwrap(), backend);
+    let (after, at_join) = server.memory_trace();
+    assert_eq!(after, idle);
+    // No cache reads in this task. Only the caller's status opens a connection.
+    assert_eq!(at_join, registered + 1);
 }
 
 fn descriptors() -> usize {

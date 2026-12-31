@@ -1101,6 +1101,10 @@ the deleted row leaves the result unchanged.
 [Reader kit](reader-conformance.md) must contain the local targets
 of the guide's relative Markdown links.
 
+**2026-12-31 · Unbudgeted workers.** The [F5 test][hold06o] checks
+owner exclusion with a worker that reads no cache data. An
+unbudgeted worker still has its existing cache permissions.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
