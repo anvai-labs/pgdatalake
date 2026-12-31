@@ -1115,6 +1115,39 @@ including when there are no physical releases to acknowledge.
 Check delivery and drain the books. This control changes the release
 schedule outside the pilot. It cannot assign time to a stage.
 
+### Warm copy at equal occupancy
+
+**2026-12-31 · C2v, untimed.** A warm request starts after the
+reader has its own entry. Candidate selection and any swap happened
+during setup. The [warm test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/fixture/warm.rs)
+uses limit two. For one linked control only, hold a synthetic
+four-byte retention reservation in the physical book. It adds no
+file, payload, grant of access or logical credit.
+
+```text
+  Before lookup           logical records / bytes   physical records / bytes
+  Unrelated                         6 / 4104                6 / 4104
+  Matching, linked                  6 / 4104                5 / 4100
+  Matching, linked + reservation    6 / 4104                6 / 4104
+
+  lookup -> pin -> prepare -> finish -> drop extra reservation -> drain
+              |        |         |
+              +--------+         +-- original retention receipts
+               one copy slot
+               one part and four output bytes in each execution budget
+```
+
+Only the body may be shared. The reader pins its own scoped payload.
+Check vector capacities, credit through preparation, returned bytes
+and the original receipt identities after delivery. The last arm
+matches the unrelated arm's record count and retained bytes. It does
+not reproduce the same allocation history, table layout or scheduler
+state. Never pad a serving book or infer timing equality from this
+control.
+
+Run both controls with `cargo test -p pgdatalake-core --lib experiment::paired::fixture`,
+then repeat with `--no-default-features` before the filter.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

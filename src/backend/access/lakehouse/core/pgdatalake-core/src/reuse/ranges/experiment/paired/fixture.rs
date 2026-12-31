@@ -5,6 +5,7 @@ use super::{Demand, Peer};
 use std::sync::Arc;
 
 mod cold;
+mod warm;
 
 const READER: u8 = 1;
 const PEER: u8 = 2;
