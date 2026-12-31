@@ -1014,9 +1014,11 @@ pub(crate) fn plan_snapshot(
     authority: &crate::reuse::authority::ReadAuthority,
 ) -> Result<ScanPlan, StorageError> {
     walk_snapshot(
-        md,
-        snapshot,
-        schema,
+        PinnedSnapshot {
+            md,
+            snapshot,
+            schema,
+        },
         s3,
         predicate,
         scope,
@@ -1026,12 +1028,18 @@ pub(crate) fn plan_snapshot(
     )
 }
 
+/// The table state one walk plans from: the metadata, the snapshot chosen in
+/// it and the schema that snapshot is read with.
+#[derive(Clone, Copy)]
+pub(crate) struct PinnedSnapshot<'a> {
+    pub(crate) md: &'a TableMetadata,
+    pub(crate) snapshot: &'a Snapshot,
+    pub(crate) schema: Option<&'a Schema>,
+}
+
 // Keep the commit witness out of ScanPlan and all exported worker state.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn walk_snapshot(
-    md: &TableMetadata,
-    snapshot: &Snapshot,
-    schema: Option<&Schema>,
+    pinned: PinnedSnapshot<'_>,
     s3: Option<&S3Options>,
     predicate: Option<&ScanPredicate>,
     scope: SnapshotScope<'_>,
@@ -1040,6 +1048,11 @@ pub(crate) fn walk_snapshot(
         &mut crate::snapshot_write::Overwrite<'_>,
     >,
 ) -> Result<ScanPlan, StorageError> {
+    let PinnedSnapshot {
+        md,
+        snapshot,
+        schema,
+    } = pinned;
     let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
     let (bound_root, manifest_sha256, inventory) = match scope {
         SnapshotScope::Bound {
