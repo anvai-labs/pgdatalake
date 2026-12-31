@@ -1775,6 +1775,77 @@ mod tests {
         assert_eq!(inherited.snapshot_id, 11);
     }
 
+    /// A manifest read for a replacement holds data files and names the
+    /// spec of its list entry in its header; one written for another spec is
+    /// a conflict.
+    #[test]
+    fn a_replacement_manifest_header_must_agree_with_its_list_entry() {
+        let schema: anvai_io_contracts::metadata::Schema =
+            serde_json::from_value(serde_json::json!({
+                "type": "struct", "schema-id": 0, "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"}
+                ]
+            }))
+            .unwrap();
+        let file = encode::NewDataFile {
+            file_path: "s3://bucket/t/d.parquet".into(),
+            record_count: 2,
+            file_size_in_bytes: 9,
+            ..Default::default()
+        };
+        let written = |spec_id| {
+            encode::build_manifest_bytes_with_header(
+                std::slice::from_ref(&file),
+                &[],
+                7,
+                3,
+                Some(encode::ManifestHeader {
+                    schema: &schema,
+                    spec_id,
+                }),
+            )
+            .unwrap()
+        };
+        let list_entry = ManifestListEntry {
+            manifest_path: "s3://bucket/t/m.avro".into(),
+            manifest_length: 1,
+            partition_spec_id: 0,
+            content: Some(0),
+            added_snapshot_id: 7,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(2),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(3),
+            min_sequence_number: Some(3),
+        };
+        let partition_spec = PartitionSpec {
+            spec_id: 0,
+            fields: vec![],
+        };
+        let read = |bytes: &[u8]| {
+            parse_manifest_impl(
+                bytes,
+                Some(FormatVersion::V2),
+                Some(ManifestContext {
+                    list_entry: &list_entry,
+                    partition_spec: &partition_spec,
+                    scoped: false,
+                    replacement: true,
+                }),
+            )
+        };
+        let (entries, _) = read(&written(0)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data_file.file_path, "s3://bucket/t/d.parquet");
+        assert!(matches!(
+            read(&written(1)),
+            Err(StorageError::Conflict(said)) if said == "inconsistent replacement manifest header"
+        ));
+    }
+
     /// TDD anchor (M1 slice 5): an Avro file written with the Iceberg
     /// manifest-list schema parses into `ManifestListEntry` records. The
     /// fixture is written with the same schema the spec mandates (v2 shape:
