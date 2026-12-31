@@ -3,6 +3,8 @@
 use super::{BTreeMap, Binding, Error, Extent, Owner};
 use std::ops::Range;
 
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+mod churn;
 mod funded;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
 pub(super) use funded::FundedFlat;
@@ -48,6 +50,19 @@ impl Flat {
         slots.checked_mul(size_of::<(u64, Extent)>())
     }
 
+    // Only take ownership of the value after checking the slot. A
+    // caller with an already funded value can keep it on refusal.
+    fn add_with(&mut self, start: u64, take: impl FnOnce() -> Extent) -> Result<(), Error> {
+        let Err(i) = self.0.binary_search_by_key(&start, |(k, _)| *k) else {
+            return Err(Error::Covered);
+        };
+        if self.0.len() == self.0.capacity() {
+            return Err(Error::Full);
+        }
+        self.0.insert(i, (start, take()));
+        Ok(())
+    }
+
     fn new(slots: usize, budget: usize) -> Option<Self> {
         if Self::bytes(slots)? > budget {
             return None;
@@ -72,14 +87,7 @@ impl RangeIndex for Flat {
             .map(|(k, e)| (*k, e))
     }
     fn add_gap(&mut self, start: u64, extent: Extent) -> Result<(), Error> {
-        let Err(i) = self.0.binary_search_by_key(&start, |(k, _)| *k) else {
-            return Err(Error::Covered);
-        };
-        if self.0.len() == self.0.capacity() {
-            return Err(Error::Full);
-        }
-        self.0.insert(i, (start, extent));
-        Ok(())
+        self.add_with(start, || extent)
     }
     fn retire_at(&mut self, start: u64) -> Option<Extent> {
         let i = self.0.binary_search_by_key(&start, |(k, _)| *k).ok()?;

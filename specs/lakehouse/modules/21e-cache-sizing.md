@@ -790,6 +790,42 @@ and retention occupying every slot. The bounded check is O(S log S)
 and leaves no persistent index. It does not bound the host's own
 maps or replace its mutation, replay or fencing protocol.
 
+### Fixed capacity under the same churn
+
+**2026-12-31 · C2k.** Repeat both [tree schedules](#growth-between-steady-states)
+using a [sorted vector](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/index/churn.rs)
+with 128 funded slots. Stage the payloads and reference tree
+separately. Fund the backing layout before construction. Check for
+a duplicate or a full vector before taking ownership of a staged
+value. On both initial fill and refill, refusal at the 129th key
+must leave the value with the caller and preserve every lookup.
+
+| Checkpoint | Tree, contiguous removals | Tree, even removals | Fixed vector, either |
+|---|---:|---:|---:|
+| 128 inserted | 13,560 | 13,560 | 7,168 |
+| 64 remaining | 6,416 | 6,416 | 7,168 |
+| 128 restored | 14,192 | 12,928 | 7,168 |
+| 0 remaining | 632 | 632 | 7,168 |
+
+These are requested layout bytes in the Linux test build. Each
+vector requested 128 × 56 bytes once. Subsequent mutations and
+lookups issued zero allocation requests. Compare all 129 predecessor
+positions and all 8,385 nonempty intervals in a 129-byte file with
+the tree after each phase. Keep the capacity charge until the
+backing drops, even after returning all payload receipts.
+
+Use this as a bounded baseline. A fixed vector pays for unused slots,
+moves entries and needs explicit replacement to grow. The tree still
+serves live reads. No new operator limit, workload timing or production
+adoption follows from this trace.
+
+From the Reader workspace on Linux run the C2k controls with
+
+```sh
+cargo test --locked --offline -p pgdatalake-core --lib -- \
+  index::churn recovery_cost::bounded combined_recovery::contenders --nocapture
+```
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
