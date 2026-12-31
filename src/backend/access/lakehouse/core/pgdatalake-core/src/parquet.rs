@@ -5004,7 +5004,7 @@ impl ParquetRows {
     ///
     /// # Errors
     ///
-    /// Fails as [`Self::next`] does, and with `StorageError::Decode` when a
+    /// Fails as [`Self::advance`] does, and with `StorageError::Decode` when a
     /// column of the batch cannot be presented as its typed view.
     pub fn next_batch(&mut self) -> Result<Option<BatchView>, StorageError> {
         let Some(LiveIndices { rows, credit: () }) = self.next_live_indices(|_| Ok(()))? else {
