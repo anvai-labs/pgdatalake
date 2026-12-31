@@ -642,6 +642,23 @@ The first batch from the canceled pool must keep its live positions
 and values through teardown. These are Rust checks without the
 PostgreSQL memory budget or the backend permit allocator.
 
+**2026-12-31 · F6 range refund.** Use
+`reader-f6-refund-v1.json` with four workers and one range slot.
+After delivering the first batch, grant one of three pending
+opens and cancel with a request held on the second file. Before
+the response, reacquire the entire 1 MiB immediately. While that
+reservation is live even a zero-byte request must wait for a
+slot. Drop the reservation. Retry all files on the same owner,
+check live row counts by file and verify both scores of 20 in
+the original output after dropping the cancelled pool. This
+checks a Rust fixture with no real budgeted helper startup.
+
+**2026-12-31 · F6 retained score validity.** At both positions in
+`first_live_idx`, require a valid score matching `first_scores`.
+Hold the physical values fixed and move a null from the deleted
+row to each surviving row in turn. Only the deleted-row null may
+pass. This control checks the retained batch after cancellation.
+
 ### Memory credit across helper lifetimes (S4d)
 
 The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
@@ -803,6 +820,42 @@ check funding at spawn, competing debits, cancellation on a full queue,
 partial startup and final release across pools. Keep real budgeted plans
 and budgeted SQL helpers disabled. Public Reader output stays under
 `ReaderAdmission`.
+
+**2026-12-31 · F5 backend grant.** In the scripted
+Linux pool, replay `reader-f5-helper-v1.json`. A 128-byte
+owner must show one 72-byte backend grant before worker startup.
+The queue limit is 64. Give the helper a known owner address
+and the same client that the caller registered successfully.
+Require owner operations to decline. After a 40-byte local
+debit the worker must refuse 33 even though the backend has 56
+bytes free. Spend the remaining 32, then release and reuse 40.
+
+After join the backend still owes one release. Flush it and
+require all 128 bytes available. A 71-byte owner must refuse
+startup with a single refusal, no worker and no pending release.
+This test does not enable budgeted scans.
+
+**2026-12-31 · F6 caller probe.** In the Rust FFI
+fixture use `reader-f6-probe-v1.json`. Before the grant,
+request an open without reading. Hold the read and cancel on
+the second caller probe that sees it held. Check for no probe
+on another thread. The failed open reports cancellation.
+Two pairs of cell reads and pulls must return the same error
+without polling again or sending another request. Check that
+stop releases the pool and a new begin still sees interruption.
+This verifies handle behavior. Range credit has its own test.
+
+**2026-12-31 · Count owner connections.** Have the Linux
+test owner count each accepted socket, including status reads.
+After a synchronous status reply, get the count on a separate
+test channel between service calls. Verify that registration
+and another status read add two connections even with unchanged
+balances. Between the pre-spawn check and the post-join check
+require only the latter status connection. Require the same
+between consecutive checks of retained output, including the
+last cross-thread drop, on both idle and full ledgers. This
+observes connections to this owner, not failed local attempts
+or calls to other services.
 
 ### Caller column views in funded pools (S4i)
 

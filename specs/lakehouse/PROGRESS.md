@@ -445,6 +445,46 @@ against both source archives.
 includes the sort, copy and nested pull procedures. Consumers
 can read the instructions without opening repository-only specs.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md)
+checks every registered Reader input against both source archives
+before writing a candidate. A one-byte mismatch stops the build.
+
+2026-12-31 UTC · The [Linux local binding][ftile06p] refuses an
+entered runtime before the grant or directory callback. A fresh
+attempt exercises both callbacks with the original output held.
+
+2026-12-31 UTC · The [F5 Linux control][ftile06p] keeps a padded
+output allocation charged through the last slice without changing
+the idle or full instance ledger. A real probe checks both states.
+
+2026-12-31 UTC · Seven [F2 binding cases](modules/06h-lake-io-frame.md#reader-vectors)
+exercise evidence, pinned schema, inventory, witness and tile
+cuts after the test host accepts each message and grant.
+
+2026-12-31 UTC · The [Linux helper test](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+separates its 64-byte queue from a 72-byte execution grant.
+A 71-byte owner refuses the pool before spawning a worker.
+
+2026-12-31 UTC · The [FFI fixture](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+counts interrupt probes during a held read, checks the thread
+and repeats terminal calls without new fixture requests.
+
+2026-12-31 UTC · The [partial helper grant](modules/06m-scan-helpers.md#file-opens-and-outstanding-helper-requests-s4c)
+test reacquires the full range budget before releasing the
+held response. It retries the four files with the first output live.
+
+2026-12-31 UTC · The [Linux owner fixture](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+records accepted connections. The tests can detect an extra
+owner request even when the ledger balances stay unchanged.
+
+2026-12-31 UTC · The [detached guide](modules/reader-conformance.md)
+adds five inputs and the host steps for replaying approved
+assignments, output isolation, helper funding and cancellation.
+
+2026-12-31 UTC · The [retained F6 batch](modules/06m-scan-helpers.md#file-opens-and-outstanding-helper-requests-s4c)
+check rejects nulls at either live position even when the backing
+values still equal the expected scores.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

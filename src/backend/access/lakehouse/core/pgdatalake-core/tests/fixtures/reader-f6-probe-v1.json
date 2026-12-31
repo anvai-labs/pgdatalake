@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "projection": ["score"],
+  "cancel_on_held_poll": 2,
+  "terminal_pulls": 2
+}

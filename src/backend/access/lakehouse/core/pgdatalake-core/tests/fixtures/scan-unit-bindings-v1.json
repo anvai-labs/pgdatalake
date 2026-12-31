@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "changed_evidence", "field_ids": [17], "max_files": 1, "later_sequence": 2,
+      "predicate": "{\"and\":[{\"field\":\"prefix\",\"type\":\"long\",\"op\":\"eq\",\"value\":12}]}",
+      "evidence": "{\"and\":[{\"field\":\"prefix\",\"type\":\"long\",\"op\":\"eq\",\"value\":12}]} ",
+      "result": "evidence_mismatch", "ends": []
+    },
+    {
+      "id": "unbound_evidence", "field_ids": [17], "max_files": 1, "later_sequence": 2,
+      "predicate": "{\"and\":[{\"field\":\"extra\",\"type\":\"long\",\"op\":\"eq\",\"value\":12}]}",
+      "evidence": "{\"and\":[{\"field\":\"extra\",\"type\":\"long\",\"op\":\"eq\",\"value\":12}]}",
+      "result": "projection_mismatch", "ends": []
+    },
+    {
+      "id": "unbound_projection", "field_ids": [17, 19], "max_files": 1, "later_sequence": 2,
+      "result": "projection_mismatch", "ends": []
+    },
+    {
+      "id": "changed_witness", "field_ids": [17], "max_files": 1, "later_sequence": 2,
+      "witness": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "result": "pin_mismatch", "ends": []
+    },
+    {
+      "id": "changed_inventory", "field_ids": [17], "max_files": 1, "later_sequence": 1,
+      "result": "inventory_mismatch", "ends": []
+    },
+    {
+      "id": "invalid_cut", "field_ids": [17], "max_files": 2, "later_sequence": 2,
+      "predicate": "{\"and\":[{\"field\":\"prefix\",\"type\":\"long\",\"op\":\"eq\",\"value\":12}]}",
+      "evidence": "{\"and\":[{\"field\":\"prefix\",\"type\":\"long\",\"op\":\"eq\",\"value\":12}]}",
+      "result": "misaligned_interval", "ends": [2]
+    },
+    {
+      "id": "matching_evidence", "field_ids": [17], "max_files": 1, "later_sequence": 2,
+      "predicate": "{\"and\":[{\"field\":\"prefix\",\"type\":\"long\",\"op\":\"eq\",\"value\":12}]}",
+      "evidence": "{\"and\":[{\"field\":\"prefix\",\"type\":\"long\",\"op\":\"eq\",\"value\":12}]}",
+      "result": "ok", "ends": [1]
+    }
+  ]
+}

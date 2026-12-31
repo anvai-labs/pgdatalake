@@ -696,6 +696,61 @@ fn a_held_open_keeps_its_grant_until_the_caller_cancels_and_joins() {
     assert!(pool.next().unwrap().is_none());
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefundVector {
+    version: u8,
+    projection: [String; 1],
+    workers: usize,
+    open_grant: u32,
+    range_slots: usize,
+    range_bytes: usize,
+    first_live_idx: [u32; 2],
+    first_scores: [i64; 2],
+    retry_file_rows: [(u64, usize); 4],
+}
+
+impl RefundVector {
+    fn matches_scores(&self, scores: &Int64Array) -> bool {
+        use arrow::array::Array as _;
+
+        self.first_live_idx
+            .into_iter()
+            .zip(self.first_scores)
+            .all(|(row, expected)| {
+                let index = usize::try_from(row).unwrap();
+                scores.is_valid(index) && scores.value(index) == expected
+            })
+    }
+}
+
+#[test]
+fn refund_scores_reject_nulls_with_the_expected_backing_values() {
+    let case = refund_vector();
+    assert_eq!(case.first_live_idx, [1, 2]);
+    let [a, b] = case.first_scores;
+    // All three arrays have identical physical values. Only row zero is deleted.
+    for (valid, matches) in [
+        ([false, true, true], true),
+        ([true, false, true], false),
+        ([true, true, false], false),
+    ] {
+        let scores = Int64Array::new(vec![0, a, b].into(), Some(valid.to_vec().into()));
+        assert_eq!(case.matches_scores(&scores), matches, "{valid:?}");
+    }
+}
+
+fn refund_vector() -> RefundVector {
+    let json = include_str!("../../tests/fixtures/reader-f6-refund-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let case: RefundVector = serde_json::from_str(json).unwrap();
+    assert_eq!(case.version, 1);
+    assert_eq!(case.projection, ["score"]);
+    assert_eq!((case.workers, case.open_grant), (4, 1));
+    assert_eq!((case.range_slots, case.range_bytes), (1, BYTE_BUDGET));
+    case
+}
+
 /// Reads a pool to its end, opening whatever it asks for, and returns each
 /// batch's file and live row count in file order.
 fn drained_files(retry: &mut crate::scan_helpers::ScanPool) -> Vec<(u64, usize)> {
@@ -715,11 +770,41 @@ fn drained_files(retry: &mut crate::scan_helpers::ScanPool) -> Vec<(u64, usize)>
     files
 }
 
+fn refund_pool(
+    case: &RefundVector,
+    fixture: &SignedFixture,
+    owner: &crate::published_reader::RangeAdmission,
+) -> crate::scan_helpers::ScanPool {
+    use crate::scan_helpers::{Limits, ScanPool};
+
+    let token = ReadCancellation::for_helpers(case.range_slots)
+        .unwrap()
+        .with_range_admission(owner);
+    ScanPool::start(
+        unit(
+            fixture,
+            &case.projection.each_ref().map(String::as_str),
+            ReadTaskOptions::default(),
+            token,
+        ),
+        Limits {
+            workers: case.workers,
+            batches: case.workers,
+            bytes: BYTE_BUDGET,
+            caller_bytes: 0,
+            execution_bytes: 0,
+        },
+    )
+    .unwrap()
+}
+
 #[test]
 fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens() {
     use crate::published_reader::RangeAdmission;
-    use crate::scan_helpers::{Limits, Pull, ScanPool};
+    use crate::scan_helpers::Pull;
+    use futures_util::FutureExt;
 
+    let case = refund_vector();
     let started = ReadCancellation::default();
     let (release, held) = mpsc::channel();
     let fixture = SignedFixture::new(
@@ -730,24 +815,8 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
             release: Some(held),
         },
     );
-    let owner = RangeAdmission::new(1, BYTE_BUDGET).unwrap();
-    let begin = || {
-        let token = ReadCancellation::for_helpers(1)
-            .unwrap()
-            .with_range_admission(&owner);
-        ScanPool::start(
-            unit(&fixture, &["score"], ReadTaskOptions::default(), token),
-            Limits {
-                workers: 4,
-                batches: 4,
-                bytes: BYTE_BUDGET,
-                caller_bytes: 0,
-                execution_bytes: 0,
-            },
-        )
-        .unwrap()
-    };
-    let mut pool = begin();
+    let owner = RangeAdmission::new(case.range_slots, case.range_bytes).unwrap();
+    let mut pool = refund_pool(&case, &fixture, &owner);
     let first = pool.next().unwrap().unwrap();
     assert_eq!(first.file, 0);
     // Even if the first worker is still busy, three workers are idle.
@@ -759,7 +828,7 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
     let admitted = owner.stats().admitted;
     let mut refused = false;
     let result = pool.open_with(
-        1,
+        case.open_grant,
         || {
             if !started.is_cancelled() {
                 return false;
@@ -797,25 +866,40 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
     assert!(pool.next().unwrap().is_none());
     assert_eq!(owner.stats(), stopped);
     assert_eq!(fixture.requests(), requests);
+
+    // Zero counters alone cannot prove the semaphores returned their permits.
+    let full = owner
+        .acquire(owner.max_bytes())
+        .now_or_never()
+        .expect("range slot or bytes still held after cancellation")
+        .unwrap();
+    assert!(owner.acquire(0).now_or_never().is_none());
+    let recovered = owner.stats();
+    assert_eq!(recovered.admitted, stopped.admitted + 1);
+    assert_eq!(
+        (recovered.active_requests, recovered.active_bytes),
+        (1, case.range_bytes)
+    );
+    drop(full);
     release.send(()).unwrap();
 
     // A fresh attempt reuses the same capacity while the old pool still exists.
-    let mut retry = begin();
+    let mut retry = refund_pool(&case, &fixture, &owner);
     for file in [LOOKAHEAD, LAST] {
         assert_eq!(object_requests(&fixture, 0, file), []);
     }
-    let files = drained_files(&mut retry);
-    assert_eq!(files, [(0, 2), (1, 3), (2, 3), (3, 3)]);
+    assert_eq!(drained_files(&mut retry), case.retry_file_rows);
     let after = owner.stats();
-    assert!(after.admitted > stopped.admitted);
+    assert!(after.admitted > recovered.admitted);
     assert_eq!((after.active_requests, after.active_bytes), (0, 0));
     drop(pool);
-    assert_eq!(first.live_idx, [1, 2]);
+    assert_eq!(first.live_idx, case.first_live_idx);
     let scores = first.columns[0]
         .as_any()
         .downcast_ref::<Int64Array>()
         .unwrap();
-    assert_eq!(&scores.values()[1..], &[20, 20]);
+    assert_eq!(scores.len(), 3);
+    assert!(case.matches_scores(scores));
 }
 
 #[test]

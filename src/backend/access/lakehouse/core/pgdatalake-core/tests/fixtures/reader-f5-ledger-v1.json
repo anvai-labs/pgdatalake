@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "ledger_capacity_bytes": 1048576,
+  "probe_bytes": 1,
+  "input_keys": [11, 22],
+  "input_capacity_bytes": 64,
+  "slice_index": 1,
+  "slice_key": 22
+}

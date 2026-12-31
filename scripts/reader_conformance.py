@@ -29,6 +29,11 @@ PORT_VECTORS = {
         ("anvai-io-contracts", "scan-unit-checks-v1.json"),
         ("pgdatalake-core", "scan-unit-dispatch-v1.json"),
         ("pgdatalake-core", "scan-unit-host-v1.json"),
+        ("pgdatalake-core", "scan-unit-bindings-v1.json"),
+        ("pgdatalake-core", "reader-f5-ledger-v1.json"),
+        ("pgdatalake-core", "reader-f5-helper-v1.json"),
+        ("pgdatalake-core", "reader-f6-probe-v1.json"),
+        ("pgdatalake-core", "reader-f6-refund-v1.json"),
         ("pgdatalake-core", "reader-f5-output-v1.json"),
         ("pgdatalake-core", "reader-f6-nested-v1.json"),
         ("pgdatalake-core", "reader-f5-v1.json"),
@@ -103,12 +108,15 @@ def source_zip(commit, paths, *, rename=None):
     return output.getvalue()
 
 
-def check_vectors(reader, stock):
+def check_vectors(reader, source):
     for name in WIRE:
-        if reader.read(f"{VECTORS}/{name}") != stock.read(
+        if reader.read(f"{VECTORS}/{name}") != source.read(
             f"{LAKE}/core/pgdatalake-core/tests/fixtures/{name}"
         ):
             raise ValueError(f"crate copy differs from specification for {name}")
+    for crate_path, kit_path in PORT_VECTORS.items():
+        if reader.read(kit_path) != source.read(crate_path):
+            raise ValueError(f"portable input differs from crate copy for {kit_path}")
 
 
 def build(output):
@@ -118,8 +126,10 @@ def build(output):
         key: source_zip(commit, paths, rename=PORT_VECTORS if key == "reader" else None)
         for key, paths in INPUTS.items()
     }
-    with ZipFile(BytesIO(archives["reader"])) as reader, ZipFile(BytesIO(archives["stock"])) as stock:
-        check_vectors(reader, stock)
+    with ZipFile(BytesIO(archives["reader"])) as reader:
+        for component in ("workspace", "stock"):
+            with ZipFile(BytesIO(archives[component])) as source:
+                check_vectors(reader, source)
 
     manifest = {
         "version": 1,

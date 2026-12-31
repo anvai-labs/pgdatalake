@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries ten JSON examples under `specs/lakehouse/modules/fixtures`.
+carries fifteen JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -88,6 +88,63 @@ Tokio and once after leaving. Expect the same unsupported error
 on each pull, no completion observation, no additional grants
 or requests and no outstanding stream, range or output charges.
 Reopen outside Tokio and compare all five `retry_keys`.
+
+**2026-12-31 · Host cases.** The following examples use
+Rust host integration in the workspace. They use local test
+owners and recorded or scripted reads. They do not start a
+PostgreSQL server or qualify any deployment.
+
+For `scan-unit-bindings-v1.json`, use the same two files and
+`current` host case as in `scan-unit-host-v1.json`. Pin schema 0
+and add field 19 named `extra` only to schema 1. Mint the interval
+from zero up to but excluding one. Use the supplied field IDs,
+file limit and second data sequence. Use the manifest list
+witness unless the case supplies a replacement. Digest the exact
+UTF-8 bytes of `predicate` when present. Approve each resulting
+message independently. Check `evidence` against that digest
+and bind it and the projection on schema 0. Compare `result`
+and the planner `ends` consumed. Even the matching evidence
+control stops before delete and data reads. Only the original
+assignment with no predicate proceeds to read its tile.
+
+On Linux run both owner fixtures.
+
+- For `reader-f5-ledger-v1.json`, fill a 1 MiB ledger with
+  execution credit. Refuse one more byte. Retain a 64-byte
+  array with keys 11 and 22. Keep a slice of 22, drop the
+  wrapper and release the last slice on another thread.
+  The output charge must fall from 64 to zero without affecting
+  ledger status. Repeat with the ledger idle and verify that
+  the original one-byte request now succeeds.
+- For `reader-f5-helper-v1.json`, use one worker, one batch
+  and a 64-byte queue. Require one 72-byte execution grant
+  before spawn. The worker must decline direct owner calls.
+  Spend 40 locally, refuse 33, spend 32 and release and reuse
+  40. Require one pending release after join. Flush it on the
+  caller and reacquire all 128 bytes. With 71 bytes refuse
+  startup before dispatch.
+
+For `reader-f6-probe-v1.json`, project `score`. Interrupt
+on the caller's second poll while the read is held. Require
+zero probe calls on helper threads. Two subsequent pulls and
+cell reads must repeat the cancellation without further reads.
+Stop the handle and refuse a new one while still interrupted.
+
+For `reader-f6-refund-v1.json`, start four workers with one
+range slot and keep the first batch. Grant one of the three
+pending opens. Cancel with a range on the second file still
+waiting. Reacquire the full 1 MiB before releasing the reply.
+Retry all four files and compare the file and live row count
+pairs with `retry_file_rows`. Check the first batch's live
+positions and require both scores to be non-null and equal to
+20 after the cancelled pool is gone.
+
+**2026-12-31 · Archive consistency.** Before writing a
+candidate, the producer compares the four wire examples and
+all registered portable Reader inputs with the crate copies in
+both the workspace and PostgreSQL source ZIPs. Even a difference
+in whitespace fails this check. This verifies consistency within
+one build. Obtain the trusted manifest digest separately.
 
 ## Prepare one source candidate
 

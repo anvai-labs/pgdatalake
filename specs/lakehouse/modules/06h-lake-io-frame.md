@@ -1045,6 +1045,23 @@ host integration and synthetic authority. The test supplies no
 production verifier, live grant, cross-executor proof or general
 ScanUnit execution. The recorded Reader path stays unchanged.
 
+**2026-12-31 · F2 bindings after approval.** Use
+`scan-unit-bindings-v1.json` with the local test host. Keep
+schema 0 pinned. Add field 19 only to the latest schema. Check
+that a hint and projection using that field bind there, then
+refuse both against the pin. Changing just the whitespace of
+the evidence must fail the digest check. Refuse a stale witness
+or a changed data sequence before taking a tile end.
+
+For each case, approve its exact message independently and use
+the current grant. Use the unit's limits to plan tile ends.
+With two files per tile, the first end is two and a cut at one
+fails. With one file per tile, matching evidence and the same
+cut pass after one end. Check the recorder after every case.
+Only the existing read control proceeds to load deletes and
+read its assigned tile. This exercises the Rust fixture host
+without changing the recorded Reader or activating an executor.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,
@@ -1501,6 +1518,27 @@ and once after leaving. Require the same unsupported error each
 time, no completion, no more grants, requests or range charges
 and no surviving stream or output charge. A new stream must
 return all five keys. This exercises Rust host integration only.
+
+**2026-12-31 · Local F6 admission.** On Linux in both
+Rust profiles, hold one 11-byte output reservation and open
+a local assignment in an entered Tokio runtime. Require the
+unsupported error without calling the host for a grant or
+directory. Leave the runtime and retry. The grant callback
+sees no stream. The directory callback sees one, then returns
+a controlled failure. The original output reservation must
+survive both refusals. Drop it and check the final balance.
+No directory or table access is needed.
+
+**2026-12-31 · F5 ledger exclusion.** In the Linux host
+test, use `reader-f5-ledger-v1.json`. Fill the 1 MiB instance
+ledger with one execution grant and refuse a one-byte probe.
+Separately retain two keys backed by 64 bytes. Keep the second
+key in a slice after dropping its container. Check the entire
+output charge until another thread drops the slice. Require
+zero retained bytes and a peak of 64. Check identical ledger
+status through the output operations. Release the execution
+grant and repeat on an idle ledger. The one-byte probe must
+now succeed and its release must restore the idle balance.
 
 **2026-12-29 · F5 and F6 together.** With host integration enabled,
 `reader-f5-f6-v1.json` extends the F6 case to two batch slots.
