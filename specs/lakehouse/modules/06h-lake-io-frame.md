@@ -761,6 +761,19 @@ Whether a helper may exchange data with the instance cache is a question
 of reuse and not of credit. The instance client decides it and
 `CreditOwner` does not.
 
+**2026-12-31 · Required generations at the admission limit.**
+With host integration enabled, exercise the Rust range reader
+with zero cache capacity and with 4,096 optional admissions.
+In both cases the next optional task gets no lease. Require
+a supplied validator even then. Reject mismatched authority
+before I/O. For two tasks from one handle on the same key and
+snapshot, require the first to fail when the object differs.
+Restore the expected object and require the second to succeed.
+A clone of the first must repeat its refusal without another
+request. Check exactly two conditional reads of bytes 4 through
+11, returning 412 and 206 in order. This leaves host integration
+qualification open.
+
 ### ScanUnit execution versions
 
 **2026-12-29 · Design approved.** To admit a request, require the

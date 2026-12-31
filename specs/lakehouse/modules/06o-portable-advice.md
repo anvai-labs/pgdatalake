@@ -967,6 +967,10 @@ preferences or 08d gates.
 the host's supplied tag decision and exercise decoding. No new
 execution profile, 06l evidence, preference or 08d qualification.
 
+**2026-12-31 · Required generations.** The [lease fixture](06h-lake-io-frame.md#internal-ports)
+keeps conditional reads under cache pressure. No change in
+reuse policy, 06l evidence, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
