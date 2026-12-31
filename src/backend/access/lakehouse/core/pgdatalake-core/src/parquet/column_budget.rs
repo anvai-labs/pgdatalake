@@ -3,7 +3,7 @@
 use super::{decimal128_len, BatchColumnView, BatchSpan};
 use crate::memory::front::{self, ExecutionPermit};
 use crate::storage::StorageError;
-use arrow::array::Decimal128Array;
+use arrow::array::{ArrayRef, Decimal128Array};
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use std::alloc::Layout;
@@ -24,17 +24,17 @@ impl Required {
     }
 }
 
-// Keep in step with ParquetRows::batch_columns. Unknown renderers have
+// Keep in step with ParquetRows::array_columns. Unknown renderers have
 // no bound yet. Never construct a temporary view to measure its size.
 pub(crate) fn required(
-    batch: &RecordBatch,
+    columns: &[ArrayRef],
     indices: impl ExactSizeIterator<Item = usize>,
 ) -> Option<usize> {
     let mut bytes = Required::default();
     bytes.add::<BatchColumnView>(indices.len())?;
-    let rows = batch.num_rows();
     for index in indices {
-        let col = batch.columns().get(index)?;
+        let col = columns.get(index)?;
+        let rows = col.len();
         bytes.add::<u8>(rows)?; // per-row null flags, including deleted rows
         match col.data_type() {
             DataType::Int64 | DataType::Date64 | DataType::Float64 => {}
@@ -74,7 +74,7 @@ pub(super) fn worker(
     if !front::on_helper() || !front::enabled() {
         return Ok(ExecutionPermit::Free);
     }
-    let bytes = required(batch, indices.iter().copied())
+    let bytes = required(batch.columns(), indices.iter().copied())
         .and_then(|n| u64::try_from(n).ok())
         .ok_or_else(|| StorageError::MemoryBudgetExhausted("unknown helper view size".into()))?;
     ExecutionPermit::take(bytes)

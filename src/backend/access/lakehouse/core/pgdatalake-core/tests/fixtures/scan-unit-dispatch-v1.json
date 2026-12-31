@@ -1,0 +1,66 @@
+[
+  {
+    "id": "reverse_aligned",
+    "units": [
+      {"partition": "18446744073709551615", "start": "4", "end": "14"},
+      {"partition": "0", "start": "0", "end": "4"}
+    ],
+    "coverage": "ok", "tiled": "ok", "ends_read": 11
+  },
+  {
+    "id": "interior_gap",
+    "units": [
+      {"partition": "0", "start": "0", "end": "4"},
+      {"partition": "7", "start": "5", "end": "14"}
+    ],
+    "coverage": "coverage_gap", "tiled": "coverage_gap", "ends_read": 0
+  },
+  {
+    "id": "missing_suffix",
+    "units": [
+      {"partition": "0", "start": "0", "end": "12"}
+    ],
+    "coverage": "coverage_gap", "tiled": "coverage_gap", "ends_read": 0
+  },
+  {
+    "id": "overlap",
+    "units": [
+      {"partition": "0", "start": "0", "end": "5"},
+      {"partition": "7", "start": "4", "end": "14"}
+    ],
+    "coverage": "coverage_overlap", "tiled": "coverage_overlap", "ends_read": 0
+  },
+  {
+    "id": "repeated_interval",
+    "units": [
+      {"partition": "0", "start": "0", "end": "14"},
+      {"partition": "7", "start": "0", "end": "14"}
+    ],
+    "coverage": "coverage_overlap", "tiled": "coverage_overlap", "ends_read": 0
+  },
+  {
+    "id": "duplicate_partition",
+    "units": [
+      {"partition": "0", "start": "0", "end": "4"},
+      {"partition": "7", "start": "4", "end": "5"},
+      {"partition": "0", "start": "5", "end": "14"}
+    ],
+    "coverage": "duplicate_partition", "tiled": "duplicate_partition", "ends_read": 0
+  },
+  {
+    "id": "mixed_epochs",
+    "units": [
+      {"partition": "0", "start": "0", "end": "4"},
+      {"partition": "7", "start": "4", "end": "14", "epoch": "18446744073709551614"}
+    ],
+    "coverage": "mixed_units", "tiled": "mixed_units", "ends_read": 0
+  },
+  {
+    "id": "inside_tile",
+    "units": [
+      {"partition": "0", "start": "0", "end": "3"},
+      {"partition": "7", "start": "3", "end": "14"}
+    ],
+    "coverage": "ok", "tiled": "misaligned_interval", "ends_read": 2
+  }
+]

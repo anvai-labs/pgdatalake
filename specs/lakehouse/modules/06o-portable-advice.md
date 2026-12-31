@@ -1017,6 +1017,41 @@ preferences and 08d gates.
 follow cloned metadata past the last field or schema. Keep
 host limits, 06l facts, preferences and 08d gates unchanged.
 
+**2026-12-31 · Evidence order.** The [F2 replay][grant06o] holds
+inventory facts fixed while the record changes. Its synthetic tile
+ends add no planning evidence or host execution support.
+
+**2026-12-31 · Retained output.** The [F5 sort and copy][hold06o]
+distinguish shared input storage from a separately funded host copy.
+Host limits and planning policy stay local.
+
+**2026-12-31 · Private transport.** The PostgreSQL helper takes
+typed columns and physical row count after projection. Live indices
+still control access. No new public output, 06l fact or 08d gate.
+
+**2026-12-31 · Dispatch cases.** Compare the [F2 checks][grant06o]
+with local planner ends. The host still owns submission, scheduling
+and costing. No executor is enabled.
+
+**2026-12-31 · Runtime refusal.** The [Rust fixture][hold06o]
+checks admission, repeated refusal, release and a fresh read on
+direct and REST opens. Scheduling stays in the host.
+
+**2026-12-31 · Helper parity.** The PostgreSQL adapter tests
+distinguish physical offsets and counts from live row counts
+without changing visibility, costing or scheduling.
+
+**2026-12-31 · Test host.** The [F2 fixture][grant06o] supplies
+synthetic authority answers and replays one approved tile with the
+existing plan API. This adds no execution profile or planning fact.
+
+**2026-12-31 · Reader examples.** The [kit](reader-conformance.md)
+adds record checks, dispatch, local authority, output funding
+and nested pulls. No new 06l input, preference or 08d qualification.
+
+**2026-12-31 · Detached checks.** Include the [replay steps](reader-conformance.md)
+in each archive. Fixture expectations and host policy stay unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

@@ -159,6 +159,77 @@ fn replay_portable_scan_unit_refusals() {
     );
 }
 
+/// Replay the record checks in steps 4–6, holding the trusted inventory
+/// fixed at the independent seed. The supplied tile ends are synthetic.
+#[test]
+fn replay_portable_scan_unit_checks() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Case {
+        id: String,
+        replace: Vec<[String; 2]>,
+        evidence: Option<String>,
+        ends: Vec<u64>,
+        result: String,
+        consumed: usize,
+    }
+
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("fixtures/scan-unit-checks-v1.json")).unwrap();
+    let seed = fixture("unit");
+    let input = input();
+    let trusted = TrustedInventory {
+        table_uuid: input.table_uuid,
+        snapshot_id: 9_007_199_254_740_993,
+        schema_id: 2,
+        metadata_identity: input.metadata_identity.as_ref().unwrap(),
+        sha256: digest("inventory_sha256"),
+        tasks: 3,
+    };
+    let mut replayed = Vec::new();
+    for case in cases {
+        let mut json = seed.clone();
+        for [from, to] in case.replace {
+            json = edit(&json, &from, &to);
+        }
+        let opened = open(&json).unwrap();
+        let mut ends = case.ends.iter().copied();
+        let checked = opened
+            .check_evidence(case.evidence.as_deref().map(digest))
+            .and_then(|()| opened.check_inventory(&trusted, &mut ends));
+        let result = checked.err().map_or("ok", Refusal::code);
+        assert_eq!(result, case.result, "{}", case.id);
+        assert_eq!(case.ends.len() - ends.len(), case.consumed, "{}", case.id);
+        replayed.push(case.id);
+    }
+    assert_eq!(
+        replayed,
+        [
+            "valid_prefix",
+            "valid_without_predicate",
+            "missing_evidence",
+            "unexpected_evidence",
+            "changed_evidence",
+            "evidence_before_binding",
+            "changed_table",
+            "changed_snapshot",
+            "changed_schema",
+            "changed_witness",
+            "changed_inventory",
+            "changed_tasks",
+            "binding_before_pin_and_inventory",
+            "pin_before_inventory",
+            "zero_end",
+            "repeated_end",
+            "reversed_end",
+            "over_file_limit",
+            "skipped_start",
+            "skipped_end",
+            "incomplete",
+        ]
+    );
+}
+
 #[test]
 fn a_unit_is_written_and_read_byte_for_byte() {
     let json = fixture("unit");

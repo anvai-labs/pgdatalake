@@ -304,6 +304,60 @@ fn helper_text_follows_the_current_live_batch_without_advancing() {
 }
 
 #[test]
+fn projected_and_count_only_handles_match_serial_physical_batches() {
+    // The first fixture deletes row zero. The second crosses two batch
+    // boundaries and ends in a short tail. Both use label as a delete key.
+    for wide in [false, true] {
+        let (read, _server) = ffi_fixture(wide, None);
+        let session = ScanSession::from_read_plan(read);
+        let mut err = Error::default();
+        let projected = err.begin(&session, c"[\"score\",\"label\",\"score\"]", None);
+        assert_ne!(projected, 0, "{}", err.text());
+        let count = err.begin(&session, c"[]", None);
+        assert_ne!(count, 0, "{}", err.text());
+
+        for file in 0..session.file_paths.len() as u64 {
+            let mut serial = session
+                .read
+                .open_task(file, &["score", "label"], session.read_options(None, None))
+                .unwrap();
+            while let Some(expected) = serial.next_batch().unwrap() {
+                for (id, width) in [(count, 0), (projected, 3)] {
+                    let (actual, batch) = err.next(id).unwrap();
+                    assert_eq!((actual, batch.start_abs), (file, expected.start_abs));
+                    assert_eq!(batch.n_cols, width);
+                    assert_eq!(batch.rows, expected.rows as u64);
+                    assert_eq!(batch.live_count, expected.live_idx.len() as u64);
+                }
+                let last = *expected.live_idx.last().unwrap();
+                assert_eq!(
+                    err.cell(count, 0, last.into()).unwrap_err(),
+                    "column out of range"
+                );
+                assert_eq!(
+                    err.cell(projected, 0, expected.rows as u64).unwrap_err(),
+                    "batch row out of range"
+                );
+                assert_eq!(err.cell(projected, 1, last.into()).unwrap(), "keep");
+                let scores = &expected.cols[0];
+                for col in [0, 2] {
+                    let value = err.cell(projected, col, last.into());
+                    if scores.nulls[last as usize] == 0 {
+                        assert_eq!(value.unwrap(), scores.i64s[last as usize].to_string());
+                    } else {
+                        assert_eq!(value.unwrap_err(), "batch cell is NULL");
+                    }
+                }
+            }
+        }
+        for id in [count, projected] {
+            assert!(matches!(err.next(id), Err(1)));
+            assert_eq!(err.stop(id), 0);
+        }
+    }
+}
+
+#[test]
 fn helper_text_is_borrowed_per_handle() {
     let (read, _server) = ffi_fixture(false, None);
     let session = ScanSession::from_read_plan(read);

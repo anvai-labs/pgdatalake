@@ -710,6 +710,101 @@ fn host_capacity_tracks_the_number_of_started_helpers() {
 }
 
 #[test]
+fn helper_output_releases_schema_and_keeps_worker_spans() {
+    use crate::parquet::ParquetRows;
+    use arrow::array::StringArray;
+
+    let text = Arc::new(StringArray::from(vec!["é"])) as ArrayRef;
+    let data = RecordBatch::try_from_iter([("physical", text)]).unwrap();
+    let mut cursor = ParquetRows::from_test_batches(std::iter::once(Ok(data)));
+    let pending = FileBatch::next(&mut cursor, 0).unwrap().unwrap();
+    drop(cursor);
+    let schema = Arc::downgrade(pending.data.schema_ref());
+    let slots = pending.data.columns().as_ptr();
+    let (output, _) = pending.transfer(0).unwrap();
+    assert!(schema.upgrade().is_none(), "worker view retained schema");
+    assert_eq!(slots, output.columns.as_ptr());
+    let view = output.view.unwrap().into_inner();
+    assert_eq!(crate::ffi::text_at(&view[0], 0), "é");
+}
+
+#[test]
+fn helper_output_releases_schema_before_queueing() {
+    use crate::memory::{front, read::ReadBudget};
+    use arrow::array::StringArray;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use std::collections::HashMap;
+
+    thread::spawn(|| {
+        let credit = ReadBudget::for_test(4096);
+        front::install_helper(Some(credit.clone()));
+        for projection in [&[1, 0, 1][..], &[]] {
+            let field = Field::new("physical", DataType::Utf8, true)
+                .with_metadata(HashMap::from([("PARQUET:field_id".into(), "17".into())]));
+            let schema = Schema::new_with_metadata(
+                vec![Field::new("n", DataType::Int64, false), field],
+                HashMap::from([("note".into(), "x".repeat(8192))]),
+            );
+            let mut pending = batch(3, 7);
+            pending.live_idx = vec![0, 2];
+            pending.data = RecordBatch::try_new(
+                Arc::new(schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![31, 32, 33])),
+                    Arc::new(StringArray::from(vec![Some("ok"), Some("bad\0text"), None])),
+                ],
+            )
+            .unwrap()
+            .project(projection)
+            .unwrap();
+            let source = Arc::downgrade(pending.data.schema_ref());
+            let field = pending
+                .data
+                .schema_ref()
+                .fields()
+                .first()
+                .map(Arc::downgrade);
+            let schema_map = Arc::downgrade(pending.data.schema_ref().metadata().as_arc().unwrap());
+            let field_map = pending
+                .data
+                .schema_ref()
+                .fields()
+                .first()
+                .map(|f| Arc::downgrade(f.metadata().as_arc().unwrap()));
+            let (output, _) = pending.transfer(4096).unwrap();
+            assert!(source.upgrade().is_none(), "queued output retained schema");
+            assert!(field.is_none_or(|field| field.upgrade().is_none()));
+            assert!(schema_map.upgrade().is_none());
+            assert!(field_map.is_none_or(|map| map.upgrade().is_none()));
+            assert_eq!((output.file, output.start_abs), (3, 7));
+            assert_eq!(output.live_idx, [0, 2]);
+            assert_eq!(output.rows, 3);
+            assert_eq!(output.columns.len(), projection.len());
+            if !projection.is_empty() {
+                use crate::parquet::ParquetRows;
+                let columns = &output.columns;
+                assert!(Arc::ptr_eq(&columns[0], &columns[2]));
+                let names = ["clé".into(), "n".into(), "alias".into()];
+                let convert =
+                    |live: &[u32]| ParquetRows::array_columns(columns, 0..3, &names, live);
+                let views = convert(&output.live_idx).unwrap();
+                for index in [0, 2] {
+                    assert_eq!(crate::ffi::text_at(&views[index], 0), "ok");
+                    assert_eq!(views[index].nulls[2], 1);
+                }
+                assert_eq!(views[1].i64s[2], 33);
+                let error = convert(&[1]).unwrap_err();
+                assert!(error.to_string().contains("column \"clé\""));
+            }
+            drop(output);
+            assert_eq!(credit.free(), 4096);
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn helper_field_outlives_both_detached_slices() {
     use crate::memory::{front, read::ReadBudget};
     use crate::parquet::ParquetRows;
@@ -735,17 +830,17 @@ fn helper_field_outlives_both_detached_slices() {
 
         for index_last in [true, false] {
             let batch = pending().unwrap().unwrap();
-            let source = Arc::downgrade(&batch.data.schema_ref().fields()[0]);
+            // A consumer that cloned the field before transfer still owns it.
+            let schema = Arc::downgrade(batch.data.schema_ref());
+            let field = batch.data.schema_ref().fields()[0].clone();
+            let source = Arc::downgrade(&field);
             let (output, charge) = batch.transfer(BYTES).unwrap();
             assert_eq!(charge, BYTES);
-            let schema = Arc::downgrade(output.data.schema_ref());
-            let field = output.data.schema_ref().fields()[0].clone();
-            assert!(source.ptr_eq(&Arc::downgrade(&field)));
-            let mut array = Some(output.data.column(0).slice(127, 1));
-            let mut index = Some(output.live_idx.slice(127, 1));
-            drop(output);
             assert!(schema.upgrade().is_none());
             assert_eq!(Arc::strong_count(&field), 1);
+            let mut array = Some(output.columns[0].slice(127, 1));
+            let mut index = Some(output.live_idx.slice(127, 1));
+            drop(output);
 
             if index_last {
                 drop(array.take());
@@ -846,7 +941,7 @@ fn helper_live_index_credit_follows_the_last_retained_buffer() {
 
         let (output, charge) = pending().transfer(1536).unwrap();
         assert_eq!(charge, 1536);
-        let last = output.data.column(0).slice(127, 1);
+        let last = output.columns[0].slice(127, 1);
         drop(output);
         assert_eq!(credit.free(), 0);
         drop(last);

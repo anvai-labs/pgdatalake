@@ -1901,6 +1901,32 @@ different thread and spend the full credit again while the original
 field name and field ID remain readable. The payload grant cannot
 bound this separate field lifetime. Real budgeted helpers stay off.
 
+**2026-12-31 · Private queue transfer.** After projection and
+the existing funding checks, split the batch into its columns and
+physical row count. Drop the queue's top-level schema reference
+before enqueueing. Use plan names and the same conversion over
+typed arrays on both paths. A worker view still borrows from its
+original arrays. For funded copies, discard the old view and check
+the caller's conversion allowance before rebuilding it. The live
+index still selects the rows, including when there are no columns.
+
+The field lifetime test above now takes the field alias *before*
+transfer. Check that a schema without another owner dies at
+transfer and the last independent slice still holds the grant.
+This bounds neither preexisting aliases nor metadata held by the
+arrays themselves, such as a timestamp's time zone or nested field
+references. Funded output still refuses nested arrays. The public
+Reader keeps its batch schema. Both real budgeted helper refusals
+stay in force.
+
+**2026-12-31 · Helper handle parity.** Compare two helper
+handles with a serial cursor over deletes and across multiple
+batches. Request no columns on one handle and a reordered
+projection with a repeated score on the other. Compare file,
+physical start, row count and live count through the tail.
+Check the last live row, invalid column and past-end access.
+These use the Rust FFI test fixture without a running backend.
+
 **2026-12-31 · INT96 timestamp buffers.** Keep one scalar
 decoder for both the ordinary Arrow builder and the funded
 helper. On a funded helper, take execution credit before advancing

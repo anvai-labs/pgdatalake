@@ -135,7 +135,7 @@ impl Scan {
         let col = usize::try_from(col).map_err(|_| "column out of range")?;
         let column = self.view.get(col).ok_or("column out of range")?;
         let row = u32::try_from(batch_row).map_err(|_| "batch row out of range")?;
-        if row as usize >= output.data.num_rows() {
+        if row as usize >= output.rows {
             return Err("batch row out of range".into());
         }
         if output.live_idx.binary_search(&row).is_err() {
@@ -170,16 +170,16 @@ impl Scan {
     fn present(&mut self, mut batch: OutputBatch) -> Result<(u64, PgDatalakeRowBatch), String> {
         let converted = batch.view.take();
         let output = self.output.insert(batch);
-        let arrays = &output.data;
+        let arrays = &output.columns;
         if let Some(limit) = self.pool.caller_limit() {
             super::column_budget::admit(arrays, limit)?;
-            self.columns = Vec::with_capacity(arrays.num_columns());
+            self.columns = Vec::with_capacity(arrays.len());
         }
         self.view = match converted {
             Some(view) => view.into_inner(),
-            None => ParquetRows::batch_columns(
+            None => ParquetRows::array_columns(
                 arrays,
-                0..arrays.num_columns(),
+                0..arrays.len(),
                 self.pool.projection(),
                 &output.live_idx,
             )
@@ -188,7 +188,7 @@ impl Scan {
         Ok((
             output.file,
             batch_parts_for_c(
-                arrays.num_rows(),
+                output.rows,
                 output.start_abs,
                 &output.live_idx,
                 &self.view,
@@ -726,8 +726,7 @@ pub(super) fn check_caller_storage(id: u64, live: bool) {
 
 #[test]
 fn caller_conversion_names_the_original_escaped_field_after_input_release() {
-    use arrow::array::{ArrayRef, StringArray};
-    use arrow::record_batch::RecordBatch;
+    use arrow::array::StringArray;
     use std::ffi::CString;
     use std::sync::Arc;
 
@@ -760,14 +759,11 @@ fn caller_conversion_names_the_original_escaped_field_after_input_release() {
         file: 0,
         start_abs: 0,
         live_idx: live.into(),
-        data: RecordBatch::try_from_iter([
-            ("a", Arc::new(StringArray::from(vec!["ok"; 2])) as ArrayRef),
-            (
-                "b",
-                Arc::new(StringArray::from(vec!["good", "bad\0text"])) as ArrayRef,
-            ),
-        ])
-        .unwrap(),
+        rows: 2,
+        columns: vec![
+            Arc::new(StringArray::from(vec!["ok"; 2])),
+            Arc::new(StringArray::from(vec!["good", "bad\0text"])),
+        ],
     };
     // Bad text in a row the scan excluded raises nothing here either.
     assert!(scan.present(batch(vec![0])).is_ok());

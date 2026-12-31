@@ -3,6 +3,7 @@ use super::{ColumnViews, FileBatch, UnitError};
 use crate::memory::front::{self, ExecutionPermit};
 use crate::retained_batch::{retain_indexed, RetainedBatchError};
 use crate::storage::StorageError;
+use arrow::array::ArrayRef;
 use arrow::buffer::ScalarBuffer;
 use std::sync::Arc;
 
@@ -11,7 +12,10 @@ pub(crate) struct OutputBatch {
     pub(crate) file: u64,
     pub(crate) start_abs: u64,
     pub(crate) live_idx: ScalarBuffer<u32>,
-    pub(crate) data: arrow::record_batch::RecordBatch,
+    /// Physical rows, including those omitted from `live_idx`. Keep the
+    /// count even when the projection has no columns.
+    pub(crate) rows: usize,
+    pub(crate) columns: Vec<ArrayRef>,
     pub(crate) view: Option<ColumnViews>,
 }
 
@@ -74,12 +78,16 @@ impl FileBatch {
             let bytes = self.charge()?;
             (self.data, self.live_idx.into(), bytes)
         };
+        // Conversion gets names from the plan. Keep the typed arrays that
+        // back the views, without carrying the source schema into the queue.
+        let (_, columns, rows) = data.into_parts();
         Ok((
             OutputBatch {
                 file: self.file,
                 start_abs: self.start_abs,
                 live_idx,
-                data,
+                columns,
+                rows,
                 view: self.view,
             },
             bytes,

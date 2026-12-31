@@ -564,6 +564,17 @@ rows. After dropping that batch, check the metadata survives
 alone and disappears with its last clone. Payload credit does
 not cover this separate lifetime. Keep host schema limits.
 
+**2026-12-31 · F5 sort and copy.** Replay
+`reader-f5-output-v1.json` with 16 one-key batches. Verify the
+original buffer addresses on retention. Sorting holds 4,352
+bytes in Reader charges plus an equal host charge for the same
+storage. The next byte must fail. Separately keep a slice of
+one 16-byte input and retain a second. A third plan still has
+a batch slot but no host funds. Refuse it and the attempted copy
+reservation. Drop the second input, reserve 16 bytes for the copy,
+then copy the key. Only that reservation survives the last slice.
+These peaks cover the stated charges, not process memory.
+
 ## Group 3 contracts crate, first part (2026-12-22)
 
 [anvai-io-contracts](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/lib.rs)
@@ -999,6 +1010,40 @@ with the tag accepted. Exercise both signed snapshot overflows,
 a numeric snapshot and an overflowing epoch. Replay each against
 the original bytes. This fixture assigns the host's answer and
 tests no clock, live grant or object request.
+
+**2026-12-31 · F2 record checks.** The 21 cases in
+`scan-unit-checks-v1.json` test steps 4–6 on the v1 example with
+an accepted tag. Keep the trusted inventory fixed and supply
+evidence separately. Check the first refusal and the exact number
+of synthetic tile ends read from task zero. Even the successful
+prefix leaves the next end unread. This test has no live grant
+check, planner, dispatcher or object access.
+
+**2026-12-31 · F2 dispatch sets.** Replay
+`scan-unit-dispatch-v1.json` against the 14-file example.
+Recompute the inventory and all 11 tile ends. A reversed but
+aligned assignment consumes every end. Reject gaps, overlaps,
+reused partitions and mixed epochs before taking any end.
+Splitting at task three passes coverage and fails alignment on
+the second end. These are local checks before dispatch.
+
+**2026-12-31 · F2 test host.** Use `scan-unit-host-v1.json`
+with the two-file manifest fixture and one file per tile. The
+fixture host remembers the exact tagged message of partition zero.
+Even a wider interval aligned at both ends and a changed projection
+that binds to the schema must fail the original tag check. Also
+reject a changed tag, another enrollment, a newer attempt, expiry,
+revocation, unavailable authority and a changed grant generation.
+Check the origin record after each case. Planning has read metadata
+and manifests. No delete or data request may appear yet.
+
+Only the accepted case proceeds to ordinary visible preparation
+and one matching tile. On two fresh plans read the equality delete
+and the first file, check keys 11 and 12 and exclude requests for
+the second file. These are two runs in one Rust test process with
+host integration and synthetic authority. The test supplies no
+production verifier, live grant, cross-executor proof or general
+ScanUnit execution. The recorded Reader path stays unchanged.
 
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
@@ -1447,6 +1492,15 @@ Both are version 1 test inputs. They advertise no runtime capability.
   interrupted and release capacity before the reply. A fresh attempt
   must read both files and return the expected keys. Check catalog
   traffic separately on each route.
+
+**2026-12-31 · Nested F6 calls.** On the recorded direct
+and REST bindings, refuse admission inside Tokio before calling
+the grant provider. Open a stream outside Tokio. Use
+`reader-f6-nested-v1.json` to pull twice inside the runtime
+and once after leaving. Require the same unsupported error each
+time, no completion, no more grants, requests or range charges
+and no surviving stream or output charge. A new stream must
+return all five keys. This exercises Rust host integration only.
 
 **2026-12-29 · F5 and F6 together.** With host integration enabled,
 `reader-f5-f6-v1.json` extends the F6 case to two batch slots.

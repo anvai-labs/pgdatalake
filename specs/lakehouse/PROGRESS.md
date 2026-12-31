@@ -400,6 +400,43 @@ width to restore the columns after admission.
 can release its credit while cloned Arrow metadata survives.
 The same applies to a count-only batch slot.
 
+2026-12-31 UTC · The [Reader vectors](modules/06h-lake-io-frame.md#reader-vectors)
+add 21 portable evidence, inventory and interval cases. The replay
+checks the first refusal and how many tile ends it reads.
+
+2026-12-31 UTC · Two [F5 scenarios][ftile06p] now specify the input
+capacities, key order, output peak and separate host charges. The
+Rust replay compares buffer addresses before and after retention.
+
+2026-12-31 UTC · The [private helper queue](modules/06m-scan-helpers.md#transfer-the-projected-batch)
+drops its top-level Arrow schema reference when taking the columns.
+The host still uses plan names and a separate live index. Real
+budgeted helpers remain disabled.
+
+2026-12-31 UTC · Eight [dispatch cases](modules/06h-lake-io-frame.md#reader-vectors)
+compare coverage with the planner's tile boundaries. Complete
+coverage alone can still split one tile.
+
+2026-12-31 UTC · The [F6 cases][ftile06p] check nested pulls on
+both recorded routes. Refusal sticks after leaving Tokio. Neither
+route can request more grants or bytes on that stream.
+
+2026-12-31 UTC · The [helper adapter](modules/06m-scan-helpers.md#transfer-the-projected-batch)
+checks repeated, reordered and empty projections against a serial
+cursor through the last partial batch.
+
+2026-12-31 UTC · A [local F2 host](modules/06h-lake-io-frame.md#reader-vectors)
+tests nine refusals against a loopback request recorder. Two fresh
+plans read the first authorized tile with deletes applied.
+
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md)
+now ships ten portable inputs. Check every file byte for byte
+against both source archives.
+
+2026-12-31 UTC · The [detached guide](modules/reader-conformance.md)
+includes the sort, copy and nested pull procedures. Consumers
+can read the instructions without opening repository-only specs.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

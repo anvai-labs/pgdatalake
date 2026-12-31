@@ -293,6 +293,11 @@ class Distribution(unittest.TestCase):
                 for crate, name in (
                     ("anvai-io-contracts", "scan-unit-v1.json"),
                     ("anvai-io-contracts", "scan-unit-refusals-v1.json"),
+                    ("anvai-io-contracts", "scan-unit-checks-v1.json"),
+                    ("pgdatalake-core", "scan-unit-dispatch-v1.json"),
+                    ("pgdatalake-core", "scan-unit-host-v1.json"),
+                    ("pgdatalake-core", "reader-f5-output-v1.json"),
+                    ("pgdatalake-core", "reader-f6-nested-v1.json"),
                     ("pgdatalake-core", "reader-f5-v1.json"),
                     ("pgdatalake-core", "reader-f6-v1.json"),
                     ("pgdatalake-core", "reader-f5-f6-v1.json"),

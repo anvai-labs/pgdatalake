@@ -5419,6 +5419,16 @@ impl ParquetRows {
         names: &[String],
         live: &[u32],
     ) -> Result<Vec<BatchColumnView>, StorageError> {
+        Self::array_columns(batch.columns(), indices, names, live)
+    }
+
+    /// The helper queue keeps the validated batch's arrays without its schema.
+    pub(crate) fn array_columns(
+        columns: &[ArrayRef],
+        indices: impl ExactSizeIterator<Item = usize>,
+        names: &[String],
+        live: &[u32],
+    ) -> Result<Vec<BatchColumnView>, StorageError> {
         use arrow::array::Array as _;
         use arrow::array::{
             TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
@@ -5428,9 +5438,9 @@ impl ParquetRows {
         #[cfg(test)]
         CONVERTED.set(CONVERTED.get() + 1);
         let mut cols = Vec::with_capacity(indices.len());
-        let nrows = batch.num_rows();
         for (c, arr_idx) in indices.enumerate() {
-            let col = batch.column(arr_idx);
+            let col = &columns[arr_idx];
+            let nrows = col.len();
             let nulls = if col.null_count() == 0 {
                 vec![0u8; nrows]
             } else {

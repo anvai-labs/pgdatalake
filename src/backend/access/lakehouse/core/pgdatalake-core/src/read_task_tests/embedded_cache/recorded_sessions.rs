@@ -766,34 +766,39 @@ fn read_until_interrupted(f: &Fixture, retain: Option<&RetainFirst>) -> Option<(
     retained
 }
 
-// Both cases replay the same F6 publication. The F5 extension holds a
-// slice from the first file and cancels a cold range on the second.
-fn cancel_during_fill(retain: Option<&RetainFirst>) {
-    use crate::published_reader::{RangeAdmission, ReaderIoRuntime};
-    use crate::read_task_tests::embedded_cache::finite_tiles::assert_ranges_returned;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct F6Publication {
+    version: u8,
+    bindings: [String; 2],
+    table_uuid: String,
+    snapshot_id: String,
+    field_ids: [i64; 2],
+    retry_keys: [i64; 5],
+}
 
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct HeldFill {
-        version: u8,
-        bindings: [String; 2],
-        table_uuid: String,
-        snapshot_id: String,
-        field_ids: [i64; 2],
-        retry_keys: [i64; 5],
-    }
-
+fn f6_publication() -> (F6Publication, Fixture) {
     let json = include_str!("../../../tests/fixtures/reader-f6-v1.json");
     assert!(json.trim_start().starts_with('{'));
-    let case: HeldFill = serde_json::from_str(json).unwrap();
+    let case: F6Publication = serde_json::from_str(json).unwrap();
     assert_eq!(case.version, 1);
     assert_eq!(case.bindings, ["direct", "rest"]);
     assert_eq!(case.table_uuid, UUID);
     assert_eq!(case.snapshot_id, PIN.to_string());
 
     // Reuse the exact manifest witness and data generations on both routes.
-    let mut f = verified_fixture(false, 1 << 20);
+    let f = verified_fixture(false, 1 << 20);
     assert_eq!(case.field_ids, f.fields.as_slice());
+    (case, f)
+}
+
+// Both cases replay the same F6 publication. The F5 extension holds a
+// slice from the first file and cancels a cold range on the second.
+fn cancel_during_fill(retain: Option<&RetainFirst>) {
+    use crate::published_reader::{RangeAdmission, ReaderIoRuntime};
+    use crate::read_task_tests::embedded_cache::finite_tiles::assert_ranges_returned;
+
+    let (case, mut f) = f6_publication();
     let path = if let Some(v) = retain {
         assert_eq!(v.first_keys, case.retry_keys[..2]);
         f.max_outstanding_batches = v.max_outstanding_batches;
@@ -890,8 +895,10 @@ fn host_runtime_refuses_nested_admission_and_last_drop_is_safe() {
         .enable_all()
         .build()
         .unwrap();
-    for rest in [false, true] {
-        let mut f = verified_fixture(rest, 1 << 20);
+    let (case, mut f) = f6_publication();
+    for binding in case.bindings {
+        f.rest = binding == "rest";
+        let pool = f.admission.as_ref().unwrap().clone();
         f.runtime = Some(
             ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap(),
         );
@@ -902,6 +909,8 @@ fn host_runtime_refuses_nested_admission_and_last_drop_is_safe() {
                 Err(VisibleReadError::Unsupported(_))
             ));
             assert_eq!(before, f.origin.mark());
+            assert_eq!(pool.active_streams(), 0);
+            assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
             drop(f.runtime.take());
         });
     }
@@ -909,40 +918,89 @@ fn host_runtime_refuses_nested_admission_and_last_drop_is_safe() {
 
 #[test]
 fn host_runtime_nested_pull_refuses_before_grant_and_closes_stream() {
-    use crate::published_reader::ReaderIoRuntime;
-    let mut f = verified_fixture(false, 1 << 20);
+    use crate::published_reader::{RangeAdmission, ReaderIoRuntime};
+    use crate::read_task_tests::embedded_cache::finite_tiles::assert_ranges_returned;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RuntimeVector {
+        version: u8,
+        nested_pulls: usize,
+        outside_pulls: usize,
+    }
+
+    let json = include_str!("../../../tests/fixtures/reader-f6-nested-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let pulls: RuntimeVector = serde_json::from_str(json).unwrap();
+    assert_eq!(pulls.version, 1);
+    assert_eq!((pulls.nested_pulls, pulls.outside_pulls), (2, 1));
+
+    let (case, mut f) = f6_publication();
     let host = ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap();
     f.runtime = Some(host.clone());
-    f.with_stream(
-        f.key,
-        &f.token,
-        &S3RequestMeter::default(),
-        || {
+    let ranges = RangeAdmission::new(2, 1 << 20).unwrap();
+    let pool = f.admission.take().unwrap().with_range_admission(&ranges);
+    f.admission = Some(pool.clone());
+    for binding in case.bindings {
+        f.rest = binding == "rest";
+        let start = f.origin.mark();
+        let grants = std::cell::Cell::new(0);
+        let meter = S3RequestMeter::default();
+        let authorize = || {
             assert!(
                 tokio::runtime::Handle::try_current().is_err(),
                 "nested grant"
             );
+            grants.set(grants.get() + 1);
             grant(true)
-        },
-        |stream| {
+        };
+        f.with_stream(f.key, &f.token, &meter, authorize, |stream| {
+            let calls = f.origin.since(start);
+            assert_eq!(calls.iter().any(|r| r.path == CATALOG), f.rest);
+            assert_eq!(pool.active_streams(), 1);
+            let checked = grants.get();
+            assert!(checked > 0);
             let before = f.origin.mark();
+            let attempts = meter.snapshot();
+            let admissions = ranges.stats();
+            let mut refusal = None;
+            let mut refuse = || {
+                let error = stream.next_batch().unwrap_err();
+                let VisibleReadError::Unsupported(detail) = error else {
+                    panic!("unexpected error {error:?}");
+                };
+                assert_eq!(&detail, refusal.get_or_insert_with(|| detail.clone()));
+                assert!(stream.completed_observation().is_none());
+                assert_eq!(grants.get(), checked);
+                assert_eq!(f.origin.mark(), before);
+                assert_eq!(meter.snapshot(), attempts);
+                assert_eq!(ranges.stats(), admissions);
+                assert_eq!(pool.active_streams(), 0);
+                assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+            };
             host.runtime().block_on(async {
-                assert!(matches!(
-                    stream.next_batch(),
-                    Err(VisibleReadError::Unsupported(_))
-                ));
+                for _ in 0..pulls.nested_pulls {
+                    refuse();
+                }
             });
-            assert!(matches!(
-                stream.next_batch(),
-                Err(VisibleReadError::Unsupported(_))
-            ));
-            assert!(stream.completed_observation().is_none());
-            assert_eq!(f.origin.mark(), before);
-            assert_eq!(f.admission.as_ref().unwrap().active_streams(), 0);
+            // The refusal survives leaving Tokio on this stream.
+            for _ in 0..pulls.outside_pulls {
+                refuse();
+            }
             Ok(())
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
+        assert_ranges_returned(&ranges, 2);
+        let retry = f.origin.mark();
+        assert_eq!(f.read().unwrap().0, case.retry_keys);
+        assert_eq!(
+            f.origin.since(retry).iter().any(|r| r.path == CATALOG),
+            f.rest
+        );
+        assert_eq!(pool.active_streams(), 0);
+        assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+        assert_ranges_returned(&ranges, 2);
+    }
 }
 
 #[test]
