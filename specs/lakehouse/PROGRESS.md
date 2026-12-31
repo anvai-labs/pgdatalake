@@ -89,6 +89,14 @@ compare three epochs, interrupted probes and overlapping grants.
 The external ledger, real process probes and durable publication
 remain outside the measured bound. No change to serving or settings.
 
+**C2n · 2026-12-31.** The Linux test ledger uses
+[spare queue capacity](modules/21e-cache-sizing.md#confirmation-flags-in-spare-slots)
+for confirmations. [Pressure and freeze checks](modules/21d-payload-tests.md#admission-and-recovery-freezes)
+compare fresh decisions with the admission ledger. An
+[in-process restart](modules/21d-payload-tests.md#publication-interruptions-and-the-next-identifier)
+preserves consumed IDs across interrupted grants and releases. Host
+retry, IPC and takeover qualification remain open. No serving change.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)

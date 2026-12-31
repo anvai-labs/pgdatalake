@@ -31,7 +31,7 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | C0 Scope | 21a, 21b, 23, 06e | Separate access from immutable retention and quantify the limits of the churn example | Design only. No approved domain |
 | C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | [Offline fixture](fixtures/range-payloads/README.md) covers synthetic single-interval cases. Eighteen tests include three-grant removal orders, pressure and a changing reference limit, and retirement with live copies. Five more [sizing cases](fixtures/range-payloads/sizing.rs) check arithmetic only. [Drain replay](21e-cache-sizing.md#where-headroom-stops-today) remains a host concern. See C1b below for multi-extent checks. Real provider and host controls remain open |
 | C2a Scoped publication | C1 cases and 21a | [One charge calculation](21c-range-payloads.md#c2a--pricing-a-scoped-fill) for estimate and commit. Preserve independent file ownership and provider behavior | [Rust owner cases](21d-payload-tests.md#c2a-partitioned-owner-cases) cover maximum offset, competing fills, every interval in a small byte map and malformed input |
-| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e, C2f, C2g, C2h, C2i, C2j, C2k, C2l, C2m | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
+| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e, C2f, C2g, C2h, C2i, C2j, C2k, C2l, C2m, C2n | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
 | C3 PostgreSQL shadow | C2, 03b, 03c, 06b, 06c, 06e | Establish trusted scope and private protocol, qualify owner service limits and compare fork and stock adapters with observation off. A1–A9, R1–R6 and H1–H4 | Open, requires approved observation scope |
 | C4 RAM decision | C3, 06a | Require explicit domain, privacy and revocation decisions, provider proof, measured net benefit, rollback and independent authorization for any serving trial | Blocked |
 | Disk | C4, R7–R8 | Qualify scoped spill first, then any new durable format and crash recovery separately | Deferred |
@@ -62,6 +62,7 @@ ProximaDB behind separate restarts and pins.
                         -> C2k fixed churn, record checks and competing grants
                         -> C2l persistent lookups and free slots under one grant
                         -> C2m booked balances and liveness in those buffers
+                        -> C2n admission, recovery freezes and publication edges
                         -> C3 PostgreSQL shadow -> C4 RAM decision
                                                    |
                                                    +--> disk decision
@@ -91,6 +92,7 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 | C2k · Isolated | After C2j, bound [read-only record checks](21e-cache-sizing.md#bounded-record-checks-before-recovery) and [fixed index churn](21e-cache-sizing.md#fixed-capacity-under-the-same-churn). Overlap [recovery grants](21d-payload-tests.md#competing-recovery-grants) on separate images | No growing index or complete host bound. Keep the serving tree and host protocol |
 | C2l · Isolated | After C2k, [fund persistent lookups](21e-cache-sizing.md#persistent-lookups-within-one-grant) before replay. Compare [free slots, mutation and refunds](21d-payload-tests.md#replay-lookup-and-free-slot-controls) with the existing host and ledger | The table, ledger and takeover scratch remain separate. Keep production lookups unchanged |
 | C2m · Isolated | After C2l, [reuse indexed rows](21e-cache-sizing.md#balances-and-liveness-within-the-lookup-grant) for booked balances. Test [takeover and interrupted probes](21d-payload-tests.md#takeover-balances-and-probe-failure) under overlapping grants | The host still admits new reservations and publishes changes. No production ledger or takeover bound |
+| C2n · Isolated | After C2m, compare [fresh admissions and freezes](21d-payload-tests.md#admission-and-recovery-freezes) with the ledger. Reopen at [four publication edges](21d-payload-tests.md#publication-interruptions-and-the-next-identifier) | [Confirmation flags](21e-cache-sizing.md#confirmation-flags-in-spare-slots) reuse queue space. The production host still owns admission and publication |
 | C3 · Open | Shadow only after approval. Compare with observation disabled and verify [each adapter](21c-range-payloads.md#one-implementation-in-anvai-lake-io) separately, including negative controls. Exercise ledger loss, peer authentication, revocation and cancellation | Preserve the current owner protocol for unsupported peers. No serving from shadow results |
 
 **2026-12-31 · Next C2 checks.** Keep the experiment test-only.
@@ -116,10 +118,12 @@ C2j allowances. C2l holds the record vector, both lookup indexes
 and the free queue under one grant across replay and mutation.
 C2m uses those buffers for booked balances and observed exits,
 including shrink and delayed acknowledgements across two images.
-Next compare admission under byte and slot pressure, stale epochs,
-recovery freezes and identifier exhaustion with the real ledger.
-Check interrupted publication and restart separately from probe
-failure before considering a change to the host. Verify
+C2n compares byte and slot pressure, stale epochs, freezes and
+identifier exhaustion with the real ledger. It stops an in-process
+writer before and after publication. Next exercise host-level retry
+and drain decisions alongside the bounded book. Tie R5 and R6 to
+one interrupted transfer with a held receiver, lost replies and
+independent authorization after owner replacement. Verify
 live host registration and cancellation. Qualify PostgreSQL takeover
 and observable privacy including status, traffic and timing. Require the
 [remaining A and R controls](21d-payload-tests.md#authority-and-equality)

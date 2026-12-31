@@ -1,7 +1,7 @@
 //! Fixed-capacity shadow of the two host indexes and FIFO. Consume
 //! committed records only. Admission and publication stay with the host.
 use super::*;
-use crate::memory::admission::{Debt, Limits};
+use crate::memory::admission::{AdmissionError, Debt, Limits};
 use crate::memory::host::tests::{
     attach, backend, limits, sized, table, BackendGeneration, NonZeroUsize, ReservationId,
 };
@@ -143,16 +143,18 @@ impl Lookup {
         Ok(())
     }
 
-    fn remove(&mut self, holder: Holder, id: ReservationId) -> Result<bool, Failure> {
+    fn remove(&mut self, holder: Holder, id: ReservationId) -> Result<bool, AdmissionError> {
         let Ok(at) = self.position(id.get()) else {
             return Ok(false);
         };
         let slot = self.by_id[at];
         let row = self.rows[slot];
         if row.holder != holder {
-            return Err(Failure::Records);
+            return Err(AdmissionError::WrongHolder);
         }
-        let identity = self.replay(key(row)).map_err(|_| Failure::Records)?;
+        let identity = self
+            .replay(key(row))
+            .map_err(|_| AdmissionError::Inconsistent)?;
         self.by_key.remove(identity);
         self.by_id.remove(at);
         self.clear_slot(slot);
@@ -260,7 +262,10 @@ fn failed_updates_preserve_the_slot_and_both_lookups() {
             assert_eq!(index.insert(invalid), Err(Failure::Records));
         }
         assert_eq!(index.abort_grant(2), Err(Failure::Records));
-        assert_eq!(index.remove(Holder::Owner, id), Err(Failure::Records));
+        assert_eq!(
+            index.remove(Holder::Owner, id),
+            Err(AdmissionError::WrongHolder)
+        );
         assert_eq!(index.len(), 1);
         assert_eq!(index.free.len(), 7);
         assert_eq!(index.get(id).unwrap().bytes, 9);
@@ -318,3 +323,6 @@ mod overlap;
 mod settle;
 #[path = "lookup/takeover.rs"]
 mod takeover;
+
+#[path = "lookup/admission.rs"]
+mod admission;
