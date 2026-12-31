@@ -68,7 +68,7 @@ impl Physical {
     }
 }
 
-#[derive(Hash, Eq, PartialEq)]
+#[derive(Clone, Hash, Eq, PartialEq)]
 enum Scope {
     // Range admission already partitions by authority, table, schema,
     // snapshot and object. Also separate accepted strong validators.
@@ -80,13 +80,21 @@ enum Scope {
 
 #[derive(Hash, Eq, PartialEq)]
 struct Key {
-    scope: Scope,
-    len: u64,
+    identity: OpenIdentity,
     section: Option<Section>,
 }
 
-impl Key {
-    fn new(io: &StorageIo, path: &str, len: u64) -> Option<Self> {
+/// Only the lookup scope is invariant for an admitted reader and its
+/// clones. No entry, grant, epoch or eligibility decision lives here.
+#[derive(Clone, Hash, Eq, PartialEq)]
+pub(crate) struct OpenIdentity {
+    scope: Scope,
+    len: u64,
+}
+
+impl OpenIdentity {
+    pub(crate) fn new(io: &StorageIo, path: &str, len: u64) -> Option<Self> {
+        observe_metadata(|work| work.identities += 1);
         let scope = match &io.data_lease {
             Some(lease) => {
                 let (id, tag) = lease.descriptor_identity(path, len)?;
@@ -94,15 +102,13 @@ impl Key {
             }
             None => Scope::Handle(io.scope_id.clone(), fingerprint(&[path])),
         };
-        Some(Self {
-            scope,
-            len,
-            section: None,
-        })
+        Some(Self { scope, len })
     }
+}
 
+impl Key {
     fn cost(&self, bytes: usize, heap: usize) -> Option<u64> {
-        let scope = match &self.scope {
+        let scope = match &self.identity.scope {
             Scope::Handle(name, _) => name.len(),
             Scope::Lease(..) => 0,
         };
@@ -260,7 +266,7 @@ impl Directory {
 
     fn evict(&mut self, key: &Key) -> Arc<Entry> {
         let entry = self.map(key).remove(key).expect("selected under the lock");
-        if let Scope::Handle(name, _) = &key.scope {
+        if let Scope::Handle(name, _) = &key.identity.scope {
             if let Some(keys) = self.scopes.get_mut(name) {
                 keys.remove(key);
                 if keys.is_empty() {
@@ -323,6 +329,7 @@ impl BlockCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup_footer(
         &self,
         io: &StorageIo,
@@ -330,14 +337,12 @@ impl BlockCache {
         len: u64,
         bytes: &[u8],
     ) -> Lookup {
-        self.lookup_descriptor(io, path, len, bytes, None)
+        self.lookup_descriptor(|| OpenIdentity::new(io, path, len), bytes, None)
     }
 
     pub(crate) fn lookup_descriptor(
         &self,
-        io: &StorageIo,
-        path: &str,
-        len: u64,
+        identity: impl FnOnce() -> Option<OpenIdentity>,
         bytes: &[u8],
         section: Option<Section>,
     ) -> Lookup {
@@ -346,11 +351,12 @@ impl BlockCache {
         {
             return Lookup::Parse;
         }
-        let Some(mut key) = Key::new(io, path, len) else {
+        let Some(identity) = identity() else {
             observe_metadata(|work| work.bypasses += 1);
             return Lookup::Parse;
         };
         let mut inner = self.lock();
+        observe_metadata(|work| work.lookup_locks += 1);
         if inner.metadata_limit() == 0 {
             return Lookup::Parse;
         }
@@ -359,7 +365,7 @@ impl BlockCache {
         if mode == MetadataMode::Off || (section.is_some() && mode != MetadataMode::Full) {
             return Lookup::Parse;
         }
-        key.section = section;
+        let key = Key { identity, section };
         let Some(entry) = d.map(&key).peek(&key).cloned() else {
             return Lookup::Load(Miss {
                 key,
@@ -376,7 +382,12 @@ impl BlockCache {
         // Do not promote an inconsistent input. Compare large footers
         // outside the lock, then confirm the exact allocation is still
         // resident. A reset can republish the same key in the meantime.
-        if !super::enabled() || !self.lock().metadata.confirm(&key, &entry) {
+        let confirmed = super::enabled() && {
+            let mut inner = self.lock();
+            observe_metadata(|work| work.lookup_locks += 1);
+            inner.metadata.confirm(&key, &entry)
+        };
+        if !confirmed {
             observe_metadata(|work| work.bypasses += 1);
             return Lookup::Parse;
         }
@@ -423,6 +434,7 @@ impl BlockCache {
         physical: Physical,
         acquire: impl FnOnce(u64) -> Credit,
     ) -> Option<Arc<Entry>> {
+        observe_metadata(|work| work.sizing_attempts += 1);
         let cost = miss.key.cost(bytes.len(), physical.heap(bytes.len())?)?;
         {
             let mut inner = self.lock();
@@ -439,6 +451,7 @@ impl BlockCache {
         // Copy only parser input. A suffix may share a much larger backing
         // allocation containing data from unrelated projected columns.
         let input = Box::from(bytes);
+        observe_metadata(|work| work.input_copy_bytes += bytes.len() as u64);
         let key = Arc::new(miss.key);
         let mut inner = self.lock();
         let cap = inner.metadata_limit();
@@ -470,7 +483,7 @@ impl BlockCache {
             physical,
             charge,
         });
-        if let Scope::Handle(name, _) = &key.scope {
+        if let Scope::Handle(name, _) = &key.identity.scope {
             d.scopes
                 .entry(name.clone())
                 .or_default()

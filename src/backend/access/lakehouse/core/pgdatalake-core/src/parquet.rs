@@ -190,6 +190,9 @@ struct ProjectedChunk {
 
 #[derive(Default)]
 struct ReadAhead {
+    // One immutable (handle, key, length) per RangedReader::new. A new
+    // open always starts empty, even for the same path on the same lease.
+    descriptor: OnceLock<Option<crate::cache::descriptors::OpenIdentity>>,
     projected_chunks: OnceLock<Vec<Range<u64>>>,
     chunk_groups: OnceLock<Vec<usize>>,
     ordered_groups: OnceLock<bool>,
@@ -541,6 +544,15 @@ impl RangedReader {
         self.read_budget.is_none() && self.io.declared_len() == Some(self.len)
     }
 
+    fn descriptor_identity(&self) -> Option<crate::cache::descriptors::OpenIdentity> {
+        self.ahead
+            .descriptor
+            .get_or_init(|| {
+                crate::cache::descriptors::OpenIdentity::new(&self.io, &self.key, self.len)
+            })
+            .clone()
+    }
+
     fn section<T>(
         &self,
         section: crate::cache::descriptors::Section,
@@ -551,7 +563,7 @@ impl RangedReader {
         use crate::cache::descriptors::Lookup;
         let lookup = if self.cache.retain_sections() && self.descriptor_scope() {
             self.cache
-                .lookup_descriptor(&self.io, &self.key, self.len, bytes, Some(section))
+                .lookup_descriptor(|| self.descriptor_identity(), bytes, Some(section))
         } else {
             Lookup::Parse
         };
@@ -3980,7 +3992,7 @@ impl ParquetRows {
             });
             ranged
                 .cache
-                .lookup_footer(&ranged.io, &ranged.key, footer.file_len, &footer.bytes)
+                .lookup_descriptor(|| ranged.descriptor_identity(), &footer.bytes, None)
         } else {
             Lookup::Parse
         };

@@ -124,6 +124,89 @@ class SampleCapTest(unittest.TestCase):
         run = self.parse(script, *args, "--timed", stop=True)
         self.assertEqual(run.returncode, 77, run.stderr)
 
+    def test_same_build_cap(self):
+        script = "scripts/perf/parquet_descriptor_check.py"
+        args = ("--candidate", ".", "--source", ".", "--same-build")
+        # The launch clock covers setup, including a stopped or failed run.
+        for extra in ((), ("--timed", "--cost", os.devnull, "--rounds", "3")):
+            run = self.parse(script, *args, *extra, stop=True)
+            self.assertEqual(run.returncode, 77, run.stderr)
+        for extra, message in (
+                (("--rounds", "4"), "invalid choice"),
+                (("--baseline", "."), "not allowed"),
+                (("--full-pair",), "not allowed"),
+                (("--timed",), "--cost"),
+                (("--cost", "OUTPUT"), "--timed")):
+            self.refuse(script, *args, *extra, message=message, stop=True)
+
+    def test_same_build_controls(self):
+        from parquet_descriptor_summary import check_controls
+
+        wave = dict(layout="constrained", mode="footer", ttl_sec=0, block_kb=256,
+                    build="a"*64, clients=1, turn=2, counts=dict(GET=11, HEAD=0, LIST=0, catalog=1),
+                    work=[dict(opens=8, hits=0, parses=8, parsed=8, evictions=8, matches=0)],
+                    memory=[dict(charged=32000, pinned=0)])
+        check_controls(wave, wave["build"])
+        with self.assertRaises(ValueError):
+            check_controls(wave | dict(layout="overlap", mode="shadow", block_kb=32768), wave["build"])
+        for change in (dict(build="b"*64), dict(ttl_sec=1), dict(block_kb=32768),
+                       dict(work=[dict(wave["work"][0], evictions=0)]),
+                       dict(memory=[dict(charged=35000, pinned=0)]),
+                       dict(memory=[dict(charged=32000, pinned=1)])):
+            with self.assertRaises(ValueError):
+                check_controls(wave | change, wave["build"])
+
+    def test_same_build_receipt(self):
+        from aws_cost import estimate
+        from parquet_descriptor_summary import summarize
+
+        stem = ROOT / "scripts/perf/parquet_descriptor_same_20261231"
+        raw = stem.with_suffix(".jsonl").read_bytes()
+        records = [json.loads(line) for line in raw.splitlines()]
+        self.assertEqual(len(records), 216)
+        before = stem.with_suffix(".before.jsonl").read_text().splitlines()
+        self.assertEqual(len(list(summarize(before))), 48)
+        first_round = (r for r in records if r["round"] == 0)
+        for old, new in zip(map(json.loads, before), first_round, strict=True):
+            for name in ("layout", "clients", "mode", "turn", "counts", "bytes", "probes", "memory", "rows"):
+                self.assertEqual(old[name], new[name])
+            for prior, current in zip(old["work"], new["work"], strict=True):
+                extra = (2 * prior["predicate_groups"] if old["mode"] == "full" else 0)
+                self.assertEqual(prior, dict(current, identities=current["identities"] + extra))
+        summary = subprocess.run([sys.executable, "-B", str(stem.parent / "parquet_descriptor_summary.py")],
+                                 input=raw, check=True, capture_output=True)
+        self.assertEqual(summary.stdout, stem.with_suffix(".csv").read_bytes())
+        cost = json.loads(stem.with_suffix(".cost.json").read_text())
+        self.assertEqual(cost.pop("shape_basis"), "reference_only")
+        self.assertEqual(cost, estimate(cost["measured_ns"], cost["blocks"], profile=cost["profile"]))
+        self.assertEqual(len(cost["blocks"]), 72)
+        for i, block in enumerate(cost["blocks"]):
+            cold, warm, diagnostic = group = records[i*3:i*3+3]
+            n = cold["clients"]
+            self.assertEqual(block["q"], f"{cold['layout']}/{n}/{cold['round']}")
+            self.assertEqual(block["arm"], cold["mode"])
+            self.assertEqual(block["status"], "ok")
+            for op in ("GET", "HEAD", "LIST"):
+                self.assertEqual(block[op.lower()], sum(r["counts"][op] for r in group))
+            sorted_input = cold["layout"] == "sorted"
+            self.assertEqual(cold["counts"], dict(GET=(21 if sorted_input else 50)*n,
+                                                  catalog=2*n, HEAD=0, LIST=0))
+            self.assertEqual(cold["bytes"], (62498 if sorted_input else 2138374)*n)
+            for r in (warm, diagnostic):
+                self.assertEqual(r["counts"], dict(GET=11*n, catalog=n, HEAD=0, LIST=0))
+                self.assertEqual(r["bytes"], 11*n)
+                self.assertEqual(r["probes"], 11*n)
+            for r in (cold, warm):
+                self.assertTrue(0 < r["first_ms"] <= r["complete_ms"] <= r["wave_ms"])
+                self.assertGreater(r["cpu_ms"], 0)
+                self.assertGreater(r["rss"], 0)
+            for w in diagnostic["work"]:
+                self.assertEqual(w["identities"], 0 if cold["mode"] == "off" else 8)
+                self.assertEqual(w["predicate_groups"], 1 if cold["layout"] == "sorted" else 32)
+                self.assertEqual(w["page_columns_built"], 16 * w["predicate_groups"])
+                self.assertEqual(w["offset_locations_copied"],
+                                 w["page_columns_built"] if cold["mode"] == "full" else 0)
+
     def test_full_pair_summary(self):
         from parquet_descriptor_summary import summarize
 

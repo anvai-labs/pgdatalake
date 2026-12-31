@@ -127,6 +127,27 @@ decodes. The generic Arrow builder, HEAD-derived lookahead and discarded
 speculation are outside this scope. The same manifest-length gate covers
 serial and speculative consumers, including optional sections. Reset with the read profile where available.
 
+### Work per open
+
+With profiling enabled the same privileged diagnostic also counts
+identity construction attempts (`identities`), directory acquisitions
+for probe and confirmation (`lookup_locks`), publication sizing attempts
+(`sizing_attempts`) and parser input copied after funding
+(`input_copy_bytes`). A later publication race can still lose. Exclude
+locks for publication, raw blocks and statistics. No wait time is inferred.
+
+For page decisions, `offset_locations_copied` counts validated locations
+cloned for the decoder, including on a miss that tries retention.
+`page_columns_built` counts accepted per-page statistics records,
+`predicate_groups` counts groups reaching the page predicate and
+`decoder_group_copies` counts row groups copied into a file descriptor
+to attach a private page index. These page counters cover the page
+decision path even with retention off. They measure work attempted
+even if selection later declines. They do not count all allocations.
+
+The [same-build study](../parquet-descriptor-study.md#same-build-and-constrained-retention)
+keeps the strict controls and the existing 13% admission ceiling.
+
 ### Experimental physical descriptors
 
 `lakehouse.parquet_metadata_cache` defaults to `off`. With `shadow` the

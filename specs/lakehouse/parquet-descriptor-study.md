@@ -260,3 +260,144 @@ A single layout cannot determine an optimal capacity. Broader workload
 coverage, production memory and cost evidence and provider-specific
 concurrent write qualification remain open. Keep the existing strict
 default and all mandatory validation.
+
+## Same build and constrained retention
+
+**2026-12-31 UTC · PM9–PM14.** Keep the default off, with a 13% ceiling
+when enabled. On the shuffled projection every warm full-mode client
+reused eight footers and 32 index pairs. It still made 11 validation GETs,
+took 144 descriptor lookup locks and built 512 page statistics records.
+With a 256 KiB block budget it reparsed all eight footers. The measured
+latency ranges do not support rollout.
+
+[Untimed profile before optimization](../../scripts/perf/parquet_descriptor_same_20261231.before.jsonl) ·
+[All waves after optimization](../../scripts/perf/parquet_descriptor_same_20261231.jsonl) ·
+[48 cells](../../scripts/perf/parquet_descriptor_same_20261231.csv) ·
+[One modeled launch](../../scripts/perf/parquet_descriptor_same_20261231.cost.json)
+
+### Where the work went
+
+The first build added the [21b counters](modules/21b-parquet-metadata.md#work-per-open)
+to `dc211ba8dac5bc83f6d750268bf58c4e3883eecb`. It still constructed a
+key from the handle or lease on each lookup and cloned the whole column
+chunk for each page. The second also uses an open-local identity and
+builds page statistics with the shared physical column descriptor.
+The timed source is the original PR revision
+`102a47c9a38deea05613ea71df47f6cd5d995e86`. To reproduce it after
+integration, apply the reader changes from this slice to the base above.
+Later integration changes are outside the measurement.
+Both ran the same fixture. Compare the first untimed round with the
+corresponding new diagnostic scans. The same-build timing comparison
+uses **only the second build**. There is no before/after speed estimate.
+
+| Warm full, per client | Identity builds before → after | Lookup locks | Offset locations copied | Groups tested at page level | Group copies for decoder | Sizing attempts | Input bytes copied |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Sorted | 10 → 8 | 20 | 16 | 1 | 4 | 0 | 0 |
+| Shuffled | 72 → 8 | 144 | 512 | 32 | 0 | 0 | 0 |
+| Shuffled, constrained | 72 → 8 | 72 | 512 | 32 | 0 | 72 | 4,904 |
+
+An exact match needs two lock acquisitions separated by a byte
+comparison. These counts measure frequency only. Independent PostgreSQL
+backends have private directories. This experiment cannot estimate mutex
+waits between helpers. Even off mode tested the same groups and built
+the same 16 or 512 page records. Shuffled bounds left too many rows for
+the page cut, so that work bought no decoder selection. The decoder
+still needs owned offset vectors when a cut pays. Under pressure only
+the eight footers received new charges, with eight evictions per reader.
+Full mode still copied offset vectors before knowing whether admission
+or selection would succeed. That is a candidate for further profiling.
+
+A separate Valgrind 3.22 Callgrind pass counted instructions across
+the 16 calls to `check_indexed_values` in the standalone nested predicate
+test, including row checks and per-open memory snapshots. Each build
+ran the test once. Use Rust 1.100.0, the locked release library tests
+with `--no-default-features` and the test executable from Cargo.
+
+```sh
+valgrind --tool=callgrind --collect-atstart=no --toggle-collect='*check_indexed_values*' \
+  --callgrind-out-file=reader.cg "$TEST_BINARY" nested_disjunction_rebinds --test-threads=1
+callgrind_annotate --inclusive=yes --threshold=100 reader.cg
+callgrind_annotate --tree=calling --threshold=100 reader.cg
+```
+
+| Standalone observation | Counters only | Optimized |
+|---|---:|---:|
+| Total instructions | 5,139,871 | 5,022,882 |
+| Batch pulls, inclusive | 3,083,557 | 3,085,758 |
+| Footer parser `try_parse_sized`, inclusive | 108,405 | 108,641 |
+| `column_pages`, inclusive | 367,721 | 259,313 |
+| Fingerprint calls | 20 | 12 |
+| libc malloc / calloc / realloc calls | 6,150 / 74 / 300 | 6,142 / 74 / 300 |
+
+Inclusive counts overlap. The test uses local handles, one group and
+20 pages per open, with ten physical parses across all modes. Each
+avoided local fingerprint eliminates a temporary string. A leased open
+also fingerprints the validator. This small test isolates repeated
+work but cannot apportion PostgreSQL wall time or establish the cause
+of any particular outlier.
+
+### PostgreSQL comparison
+
+The owner granted a shared Linux workspace window of up to 30 minutes.
+It started at 00:59:01 and ended at 01:05:28 UTC. Other PostgreSQL,
+Cargo, compiler, Python and browser processes were present. Builds and
+tests overlapped the window. One-minute load at timed-run wave boundaries
+ranged from 16.33 to 18.92. No dedicated allocation. The timing pass
+ran from 01:04:47 through 01:05:18 UTC. Use the fork build recipe above
+with GCC 14.2.0, Python 3.12.2, PyArrow 20.0.0, Avro 1.10.2,
+psycopg 3.3.9 and psutil 5.9.0. The build field is SHA-256 over the
+concatenated binary SHA-256 digests of postgres and lakehouse.so, in order.
+
+```sh
+python3 -B scripts/perf/parquet_descriptor_check.py --same-build \
+  --candidate "$PREFIX/bin" --source "$SF10/web_sales/data.parquet" \
+  --timed --rounds 3 --cost launch.json > waves.jsonl
+python3 -B scripts/perf/parquet_descriptor_summary.py < waves.jsonl > cells.csv
+```
+
+Omit `--timed --rounds 3 --cost launch.json` for one untimed pass.
+Use the same pinned extract, 262,144-row projection, interval,
+strict validation, private ranges and file permits as above. The third
+layout repeats the shuffled input at 256 KiB instead of 32 MiB. This
+pressures the block and descriptor budgets only. One fresh server per
+layout serves all four modes with fresh connections per arm. Reverse
+order in round two. Of 216 waves, 144 were timed and 72 were separate
+diagnostics. All 540 client executions returned the expected 266 values
+including duplicates. Use the earlier wave definitions, except CPU now
+sums Linux process CPU clocks across participating backends including
+their threads. RSS is still the largest post-scan backend snapshot.
+
+Warm shuffled, four clients, 32 MiB. Each cell gives the median
+[min–max] of three waves.
+
+| Mode | First row ms | Completion ms | Queries/s | Backend CPU ms |
+|---|---:|---:|---:|---:|
+| off | 25.237 [13.802–61.439] | 44.375 [38.809–121.256] | 89.953 [32.960–102.827] | 32.291 [29.595–41.673] |
+| shadow | 17.151 [16.371–76.921] | 35.936 [33.509–101.243] | 111.039 [39.222–118.878] | 32.890 [31.028–39.472] |
+| footer | 17.450 [14.169–30.198] | 40.794 [30.499–72.852] | 97.864 [54.869–130.700] | 32.274 [29.610–36.476] |
+| full | 16.992 [15.901–23.695] | 41.329 [39.415–51.699] | 96.552 [77.371–101.372] | 32.623 [31.568–33.777] |
+
+The comparable sorted warm completion was 29.392 [29.005–35.126] ms
+off and 52.904 [31.552–119.922] ms full. Even shadow, which always
+parses, sometimes finished sooner than either serving mode. On shuffled
+data the warm charge rose from 43,696 bytes per backend for footer to
+600,376 for full. Under constraint both held 32,772. Neither latency
+nor RSS isolates the cost of a parsed descriptor.
+
+All modes made 21 storage GETs for 62,498 body bytes per cold sorted
+reader and 50 for 2,138,374 on both shuffled cases. Every warm reader
+made 11 one-byte GETs. Across the pass including diagnostics the loopback
+origin served 11,220 GETs, zero HEADs or LISTs and 260,358,720 body bytes.
+The 720 catalog requests are separate.
+
+The [reference model](../../scripts/perf/aws-cost.md) covers one
+29.777979742-second pass, including setup, diagnostics and teardown,
+billed once at the 60-second minimum. Of that measured interval
+16.786695902 seconds were outside arm blocks. Using the archived
+US East r8id.4xlarge rates and same-region gateway assumption gives
+partial totals of USD 0.012281 Spot or 0.026723 On-Demand, each including
+USD 0.004488 for modeled requests and a 32 GiB OS volume. No matching
+machine allocation, live provider, priced object footprint, catalog,
+external network or production cost evidence. No savings inference.
+Repeat on broader pinned workloads and qualify live concurrent writes,
+errors and host memory pressure before reconsidering deployment.

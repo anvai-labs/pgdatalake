@@ -7,7 +7,7 @@ use super::{
     StorageError,
 };
 use crate::cache::descriptors::{Kind, Physical, Section};
-use crate::read_profile::ParquetRangePath;
+use crate::read_profile::{observe_metadata, ParquetRangePath};
 use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
@@ -346,9 +346,9 @@ fn column_pages(
         };
         pages.push(Page {
             rows: rows.clone(),
-            column: column
-                .clone()
-                .into_builder()
+            // Page predicates use the physical type and page statistics.
+            // Leave chunk offsets, histograms and encoding data in the footer.
+            column: ColumnChunkMetaData::builder(column.column_descr_ptr())
                 .set_statistics(statistics)
                 .build()
                 .ok()?,
@@ -529,6 +529,9 @@ impl<'a> Question<'a> {
                                 return None;
                             };
                             let rows = page_rows(places, column, count)?;
+                            observe_metadata(|work| {
+                                work.offset_locations_copied += rows.len() as u64;
+                            });
                             Some((places.clone(), rows))
                         },
                     )?
@@ -557,11 +560,13 @@ impl<'a> Question<'a> {
                             .and_then(|index| column_pages(&index, &rows, column))
                     };
                     if let Some(found) = found {
+                        observe_metadata(|work| work.page_columns_built += found.len() as u64);
                         pages.insert(leaf, found);
                     }
                 }
                 places.insert(leaf, (places_of, rows));
             }
+            observe_metadata(|work| work.predicate_groups += 1);
             let rows = conjunction(self.predicates.iter(), self.names, &pages, count);
             if rows.is_empty() {
                 continue;
@@ -594,6 +599,7 @@ impl<'a> Question<'a> {
         if kept.checked_mul(2)? > total {
             return None;
         }
+        observe_metadata(|work| work.decoder_group_copies += md.num_row_groups() as u64);
         let metadata = ParquetMetaData::clone(md)
             .into_builder()
             .set_page_index(Some(Arc::new(index.build())))
@@ -1369,7 +1375,20 @@ mod tests {
             column_pages(&index(pages), &rows, &column(Type::INT64, statistics)).is_some()
         };
         let good = [(false, 1, 4, 2), (true, 0, 0, 10), (false, 3, 9, 0)];
-        assert!(used(&good, whole(Some(1), Some(9), Some(12))));
+        let chunk = column(Type::INT64, whole(Some(1), Some(9), Some(12)));
+        let pages = column_pages(&index(&good), &rows, &chunk).unwrap();
+        for page in &pages {
+            // Bind type and per-page statistics without copying chunk locations.
+            assert!(Arc::ptr_eq(
+                &page.column.column_descr_ptr(),
+                &chunk.column_descr_ptr()
+            ));
+            assert_eq!(page.column.dictionary_page_offset(), None);
+        }
+        assert_eq!(
+            pages[0].column.statistics(),
+            Some(&whole(Some(1), Some(4), Some(2)))
+        );
         // Of the footer: other bounds, other or no counts, none at all.
         assert!(!used(&good, whole(Some(0), Some(9), Some(12))));
         assert!(!used(&good, whole(Some(1), Some(10), Some(12))));
@@ -1893,6 +1912,19 @@ mod tests {
                 assert_eq!(work.matches, warm * warm_matches);
                 assert_eq!(work.hits, warm * warm_hits);
                 assert_eq!(work.parses, 1 - work.hits);
+                let profile = serde_json::to_value(work).unwrap();
+                let lookups = warm_matches + 2 * warm_indexes;
+                assert_eq!(profile["identities"], warm_matches);
+                assert_eq!(profile["lookup_locks"], lookups * (1 + warm));
+                assert_eq!(profile["sizing_attempts"], lookups * (1 - warm));
+                assert_eq!(
+                    profile["input_copy_bytes"].as_u64().unwrap() > 0,
+                    scan == 0 && lookups > 0
+                );
+                assert_eq!(profile["offset_locations_copied"], 20 * warm_indexes);
+                assert_eq!(profile["page_columns_built"], 20);
+                assert_eq!(profile["predicate_groups"], 1);
+                assert_eq!(profile["decoder_group_copies"], 1);
                 assert_eq!(work.offset_hits, warm * warm_indexes);
                 assert_eq!(work.column_hits, warm * warm_indexes);
                 assert_eq!(cache.metadata_stats().pinned, 0);
