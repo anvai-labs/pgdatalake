@@ -68,3 +68,6 @@ fn recovery_costs_depend_on_slots_and_survive_zero_booked_bytes() {
         assert!(retired.peak > empty.peak);
     }
 }
+
+#[path = "recovery_cost/bounded.rs"]
+mod bounded;

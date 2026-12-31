@@ -751,6 +751,45 @@ differed by 1,264 bytes at identical occupancy. Count capacity
 through removal and splits. A high-water mark alone can hide later
 requests. No allocation rate or latency inference follows.
 
+### Bounded record checks before recovery
+
+**2026-12-31 · C2k, Linux test only.** A read-only [record scan](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded.rs)
+isolates one part of recovery. Start with a stable image in the
+current format. The host remains responsible for header validation,
+exclusive ownership, epoch, fencing, liveness and publication.
+The test never uses a successful scan to grant access or serve data.
+
+```text
+  1  check slot count S and exact table length
+  2  reserve S × size_of(Record) in a separate admission ledger
+                 | denied -> leave image untouched
+  3  allocate one fixed vector -> read effective rows at commit
+  4  check sizes, identifier range, total overflow and execution room
+  5  sort in place by (holder, generation, key) -> reject duplicates
+  6  sort the same rows by reservation ID      -> reject duplicates
+  7  drop scratch -> return credit -> compare with host on a copy
+```
+
+Reuse the Reader's actual `Record::read` interpretation of published
+and interrupted changes. Bound the vector to one row per slot,
+including drain. The two sorts avoid allocating either lookup map.
+The caller supplies the table. Each successful allocation must have
+one requested layout at the reserved size and zero live scratch on
+return, including malformed-record refusals. At 64 bytes per record on the
+sampled x86-64 Linux build, the largest scratch request is 65,536
+bytes. Reserving a ninth record against an eight-row allowance
+raises the observed layout from 512 to 576 bytes. Deny one byte short.
+The probe excludes the external ledger, stack, image and oracle.
+
+Compare record count and retention and execution bytes with a
+same-epoch attach before any owner cleanup. Exercise empty, full
+and partially released images at 1, 8, 64 and 1,024 slots. Include
+pending reserve and release at both edges, repeated backend IDs with
+distinct generations, duplicate identities, overflow, invalid state
+and retention occupying every slot. The bounded check is O(S log S)
+and leaves no persistent index. It does not bound the host's own
+maps or replace its mutation, replay or fencing protocol.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
