@@ -314,7 +314,7 @@ RELEASE_DRAFT = {'needs': ['majors', 'verify-artifacts', 'verify-attestations'],
            {'name': 'Create the draft release for the tag',
             'env': {'GH_TOKEN': '${{ github.token }}'},
             'run': 'cd "$RUNNER_TEMP/release" || exit 1\n'
-                   'at=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$GITHUB_REF_NAME" --jq .sha) \\\n'
+                   'at=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha) \\\n'
                    '    || { echo "FAIL: the commit of the tag $GITHUB_REF_NAME could not be read" >&2; exit 1; }\n'
                    '[ "$at" = "$GITHUB_SHA" ] \\\n'
                    '    || { echo "FAIL: the tag $GITHUB_REF_NAME names $at now, and the files are of $GITHUB_SHA" '
