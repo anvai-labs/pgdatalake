@@ -553,6 +553,16 @@ policy to the Reader.
   output and a reserved host copy. Check cancellation after funding and
   before delivery. No new caller setting or downstream pin follows.
 
+**2026-12-31 · Count-only stream lifetime.** Read the native
+recorded fixture with no projected fields, one stream slot, one
+batch slot and no byte credit. Keep a clone of the retained wrapper
+after dropping the original. Closing the partial stream first
+leaves a two-row batch and only the batch charge. Dropping both
+wrappers first leaves only the stream charge. Partial reads have
+no completed observation. Reopen and check batches of two and
+three rows, completion only at end of stream and no remaining
+charges. This does not exercise C Stream or cross-major delivery.
+
 **2026-12-31 · Metadata ownership.** A clone of Arrow
 `Metadata` can keep the original map alive after the last
 field or schema expires. Test the field ID map after the

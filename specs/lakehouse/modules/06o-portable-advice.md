@@ -1230,6 +1230,10 @@ and invalid cut.
 exceptions by name in both [test suites](01d-run-input-foundation.md#implementation-order-and-promotion).
 Every other case must reach both decoders.
 
+**2026-12-31 · Count-only delivery.** A [retained batch](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+can outlive a Rust stream with no buffers. Release the wrapper
+or the stream first and verify both slot counts.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

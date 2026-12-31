@@ -610,6 +610,10 @@ JSON inputs. Replay the same two scans from each archive.
 reject a swapped target even when the request and record totals
 are unchanged.
 
+2026-12-31 UTC · The [native stream test](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+keeps a zero-byte batch slot until the last wrapper drops.
+It checks both release orders and a fresh read to completion.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
