@@ -1191,7 +1191,7 @@ check](06m-scan-helpers.md) verifies that the first dispatched
 file still carries its original number on denial and recovery.
 
 **2026-12-31 · Second file and empty selection.** The [test
-host][hold06o] maps the remaining file to tile zero. An empty
+host][tiles06o] maps the remaining file to tile zero. An empty
 selection takes no assignment and rejects an invented end.
 
 **2026-12-31 · Validation after cancellation.** The [recorded
