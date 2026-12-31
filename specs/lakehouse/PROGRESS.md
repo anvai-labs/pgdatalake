@@ -66,6 +66,14 @@ credit through shrink. Host allowances are test inputs. Bounding
 actual growth before allocation remains open. No change to serving,
 defaults, the shared Arrow boundary or consumer qualification.
 
+**C2k · 2026-12-31.** The isolated Reader checks
+[one funded record vector](modules/21e-cache-sizing.md#bounded-record-checks-before-recovery)
+against the existing host and [fixed capacity](modules/21e-cache-sizing.md#fixed-capacity-under-the-same-churn)
+against the tree. Two [recovery attempts](modules/21d-payload-tests.md#competing-recovery-grants)
+compete for the same budget with distinct tables. The read-only scan
+and the fixed index have known requested layouts. Full host recovery
+and serving index growth remain open. No adapter or operator changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
