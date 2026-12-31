@@ -706,6 +706,40 @@ transfers the saved key and explicitly releases the undelivered grant.
 No automatic cursor migration, shared bytes across grants, provider
 authority or PostgreSQL takeover is implied.
 
+### Peer lifetime and a single registration
+
+**2026-12-31 · C2q, Linux Reader.** The
+[registration test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/registration.rs)
+uses a live child, a real accounting connection and two auxiliary
+Unix sockets. A trusted test host issues a grant. Only the kernel and
+the owner's process observation supply the peer PID and start time.
+Compare them with the ledger. Registration there accounts for four
+bytes and gives no file authority.
+
+```text
+  epoch 1  one slot, serial 1 -> pause -> observe EOF -> revoke
+           same peer, serial 2 -> reject serial 1 and late revoke
+           deny unknown liveness and the exact expiry boundary
+           serial 3, still current when the owner stops
+  epoch 2  shrink to 3 -> 4 charged -> 1 debt
+           reject epoch 1 even before expiry -> issue for epoch 2
+           reap child -> deny even with saved peer identity
+  epoch 3  reattach -> zero records
+```
+
+Keep the last serial when a slot empties within one owner lifetime.
+At the decision check the full approval, observed generation, live
+process and exclusive expiry. Reject a missing peer, changed start
+time, scope or file pin. A delayed revocation for an earlier serial
+must leave the newer registration usable.
+
+Run `cargo test -p pgdatalake-core --lib instance_tests::registration`.
+The parent explicitly revokes on EOF. The test uses successive owner
+threads, one table and synthetic policy, scope, pin and time. It
+does not send file bytes on the auxiliary sockets or install a live
+authorization protocol. A check of liveness alone cannot serialize
+revocation with delivery. Keep the combined interruption test open.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
