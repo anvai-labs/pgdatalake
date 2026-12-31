@@ -953,7 +953,7 @@ fn disk_promotion_attributes_only_the_first_read_to_disk() {
 }
 
 #[cfg(feature = "host-integration")]
-fn verified_handle(origin: &Origin, owner: &ReaderCache, domain: Id) -> StorageIo {
+fn recorded_handle(origin: &Origin, len: u64) -> (StorageIo, S3Options) {
     let s3 = S3Options {
         endpoint: Some(origin.endpoint.clone()),
         region: Some("us-east-1".into()),
@@ -965,10 +965,83 @@ fn verified_handle(origin: &Origin, owner: &ReaderCache, domain: Id) -> StorageI
         bucket: "fixture".into(),
         key: KEY.into(),
     };
-    let bytes = origin.object(DATA).unwrap();
-    let mut io = StorageIo::open_bound_s3(&loc, &s3)
+    let io = StorageIo::open_bound_s3(&loc, &s3)
         .unwrap()
-        .with_declared_len(bytes.len() as u64);
+        .with_declared_len(len);
+    (io, s3)
+}
+
+#[test]
+#[cfg(feature = "host-integration")]
+fn required_generations_survive_disabled_and_full_optional_admissions() {
+    let origin = source();
+    let bytes = [9; 32];
+    let tag = test_origin::etag(&bytes);
+    let uri = format!("s3://fixture/{KEY}");
+
+    for (capacity, slots) in [(0, 0), (65536, 4096)] {
+        let (base, s3) = recorded_handle(&origin, bytes.len() as u64);
+        let optional = RecordedData {
+            owner: ReaderCache::new(capacity, 0),
+            domain: [1; 32],
+            validators: None,
+        };
+        let task = |options: &S3Options, data: &RecordedData, snapshot| {
+            let mut io = base.clone();
+            let identity = (uuid::Uuid::from_u128(41), snapshot, 1);
+            bind_embedded(&mut io, options, KEY, identity, data, &uri).map(|()| io)
+        };
+        let mark = origin.mark();
+        for snapshot in 1..=slots {
+            assert!(task(&s3, &optional, snapshot).unwrap().data_lease.is_some());
+        }
+        let next = slots + 1;
+        assert!(task(&s3, &optional, next).unwrap().data_lease.is_none());
+
+        let required = RecordedData {
+            owner: optional.owner.clone(),
+            domain: optional.domain,
+            validators: Some(BTreeMap::from([(uri.clone(), tag.clone())])),
+        };
+        let mut other = s3.clone();
+        other.access_key_id = Some("other".into());
+        assert!(matches!(
+            task(&other, &required, next),
+            Err(StorageError::Precondition(_))
+        ));
+        assert_eq!(origin.mark(), mark);
+
+        // Each task needs its own first decision, shared only with its clones.
+        let first = task(&s3, &required, next).unwrap();
+        let clone = first.clone();
+        let second = task(&s3, &required, next).unwrap();
+        origin.replace(DATA, vec![7; bytes.len()]);
+        assert!(matches!(
+            first.get_range(KEY, 4, 8),
+            Err(StorageError::Precondition(_))
+        ));
+        origin.replace(DATA, bytes.to_vec());
+        assert_eq!(second.get_range(KEY, 4, 8).unwrap(), bytes[4..12]);
+        assert!(matches!(
+            clone.get_range(KEY, 4, 8),
+            Err(StorageError::Precondition(_))
+        ));
+
+        let requests = origin.since(mark);
+        assert_eq!(requests.len(), 2);
+        assert_eq!((requests[0].status, requests[1].status), (412, 206));
+        for request in requests {
+            assert_eq!(request.path, DATA);
+            assert_eq!(request.byte_range, Some((4, Some(11))));
+            assert_eq!(request.if_match.as_ref(), Some(&tag));
+        }
+    }
+}
+
+#[cfg(feature = "host-integration")]
+fn verified_handle(origin: &Origin, owner: &ReaderCache, domain: Id) -> StorageIo {
+    let bytes = origin.object(DATA).unwrap();
+    let (mut io, s3) = recorded_handle(origin, bytes.len() as u64);
     bind_embedded(
         &mut io,
         &s3,

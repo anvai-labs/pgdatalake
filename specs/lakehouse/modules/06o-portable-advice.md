@@ -972,6 +972,42 @@ Keep the same 06l evidence, preferences and 08d gates.
 funds timestamp values and validity before advancing its column.
 No change to host admission, 06l evidence, preferences or 08d gates.
 
+**2026-12-31 · Portable fixtures.** The [Reader kit](reader-conformance.md) carries
+the same ScanUnit, admission and cancellation examples as both
+source archives. No new 06l facts, preferences or 08d qualification.
+
+**2026-12-31 · Integer alternatives.** [Arrow filters][pred06o] trim
+the lookup after removing repeated integer keys. Keep the host
+residual, 06l evidence, preferences and 08d gates unchanged.
+
+**2026-12-31 · INT96 cursor.** [Cursor tests](06m-scan-helpers.md#transfer-the-projected-batch)
+compare a funded pair of timestamp columns to ordinary Arrow
+output and check refusal before index allocation. Check every
+read interval from open onward, including crossing reads. Keep host
+admission, 06l facts, preferences and 08d gates unchanged.
+
+**2026-12-31 · Deletion vector ranges.** The [F2 test][grant06o]
+checks two ranges in one shared Puffin file against a recorded
+manifest plan. No ScanUnit execution or change in 06l facts,
+preferences or 08d gates.
+
+**2026-12-31 · Portable refusals.** The [F2 examples][grant06o] use
+the host's supplied tag decision and exercise decoding. No new
+execution profile, 06l evidence, preference or 08d qualification.
+
+**2026-12-31 · Required generations.** The [lease fixture](06h-lake-io-frame.md#internal-ports)
+keeps conditional reads under cache pressure. No change in
+reuse policy, 06l evidence, preferences or 08d gates.
+
+**2026-12-31 · Repeated arrays.** Both [retention paths][slots06o]
+skip the identity map and order vector when every column is
+the same array. Keep the existing delivery charges, 06l facts,
+preferences and 08d gates.
+
+**2026-12-31 · Arrow metadata.** The [funding tests](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+follow cloned metadata past the last field or schema. Keep
+host limits, 06l facts, preferences and 08d gates unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

@@ -21,7 +21,8 @@ pub(super) struct Projection {
     schema: SchemaRef,
     rows: usize,
     arrays: Vec<ArrayData>,
-    // From the first repeat onward, each index names its first output slot.
+    // For mixed arrays each repeat and all later slots name their first
+    // output slot. A lone array fills the entire schema without an order.
     order: Vec<usize>,
     slots: Vec<ArrayRef>,
     backing: Backing,
@@ -43,14 +44,25 @@ impl Projection {
         let mut bytes = 0_usize;
         let mut delivered_bytes = 0_u64;
 
-        for (slot, column) in columns.iter().enumerate() {
-            let identity = Arc::as_ptr(column).cast::<()>();
-            if let Some(&index) = projections.get(&identity) {
-                if order.is_empty() {
-                    order.reserve_exact(columns.len() - slot);
+        // Stop at the first distinct array. If every slot shares one Arc,
+        // the schema alone records how many times to deliver it.
+        let sources = match columns.split_first() {
+            Some((first, rest)) if rest.iter().all(|other| Arc::ptr_eq(first, other)) => {
+                std::slice::from_ref(first)
+            }
+            _ => columns.as_slice(),
+        };
+        for (slot, column) in sources.iter().enumerate() {
+            if sources.len() > 1 {
+                let identity = Arc::as_ptr(column).cast::<()>();
+                let first = *projections.entry(identity).or_insert(slot);
+                if first != slot {
+                    if order.is_empty() {
+                        order.reserve_exact(columns.len() - slot);
+                    }
+                    order.push(first);
+                    continue;
                 }
-                order.push(index);
-                continue;
             }
 
             let data = column.to_data();
@@ -92,7 +104,6 @@ impl Projection {
                     .ok_or(RetainedBatchError::ByteCountOverflow)?;
             }
 
-            projections.insert(identity, slot);
             if !order.is_empty() {
                 order.push(slot);
             }
@@ -130,10 +141,11 @@ impl Projection {
     {
         let grant = Arc::new(reserve(self.bytes)?);
         let mut columns = self.slots;
-        columns.reserve_exact(self.schema.fields().len());
+        let width = self.schema.fields().len();
+        columns.reserve_exact(width);
         // Before the first repeat every column comes from the next array.
         // In the suffix, a slot naming itself consumes the next array.
-        let first_repeat = self.schema.fields().len() - self.order.len();
+        let first_repeat = width - self.order.len();
         let mut order = self.order.into_iter();
         for data in self.arrays {
             columns.push(make_array(retain_data(data, self.backing, &grant)?));
@@ -146,6 +158,9 @@ impl Projection {
                 }
                 columns.push(columns[first].clone());
             }
+        }
+        if columns.len() == 1 && width > 1 {
+            columns.resize(width, columns[0].clone());
         }
         let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
         let batch = RecordBatch::try_new_with_options(self.schema, columns, &options)
@@ -379,6 +394,49 @@ fn a_late_repeat_records_only_the_remaining_slots() {
         assert_eq!(output, batch);
         for (slot, first) in [(1024, 17), (1026, 0), (1027, 1025)] {
             assert!(Arc::ptr_eq(output.column(slot), output.column(first)));
+        }
+    }
+}
+
+#[test]
+fn a_single_array_needs_no_order_even_when_repeated() {
+    use arrow::array::Int64Array;
+
+    let values = Int64Array::from(vec![1, 2, 3]);
+    let capacity = values.values().inner().capacity();
+    let a = Arc::new(values.slice(0, 2)) as ArrayRef;
+    let b = Arc::new(values.slice(1, 2)) as ArrayRef;
+    let source = RecordBatch::try_from_iter([("a", a), ("b", b)]).unwrap();
+
+    for backing in [Backing::Compact, Backing::Detached] {
+        for indices in [&[][..], &[0], &[0, 0, 0], &[0, 0, 1, 0, 1]] {
+            let batch = source.project(indices).unwrap();
+            let plan = Projection::plan(batch.clone(), backing).unwrap();
+            let distinct = plan.arrays.len();
+            if indices.contains(&1) {
+                assert_eq!(distinct, 2);
+                assert_eq!(plan.order, [0, 2, 0, 2]);
+            } else {
+                assert_eq!(distinct, usize::from(!indices.is_empty()));
+                assert_eq!(plan.order.capacity(), 0);
+            }
+            let expected = match backing {
+                Backing::Compact => capacity * usize::from(distinct > 0),
+                Backing::Detached => 2 * size_of::<i64>() * distinct,
+            };
+            let (output, _) = plan
+                .fund(|bytes| {
+                    assert_eq!(bytes, expected);
+                    Ok::<_, RetainedBatchError>(())
+                })
+                .unwrap();
+            assert_eq!(output, batch);
+            assert_eq!(output.num_rows(), 2);
+            for (i, column) in output.columns().iter().enumerate() {
+                for (j, other) in output.columns().iter().enumerate() {
+                    assert_eq!(Arc::ptr_eq(column, other), indices[i] == indices[j]);
+                }
+            }
         }
     }
 }

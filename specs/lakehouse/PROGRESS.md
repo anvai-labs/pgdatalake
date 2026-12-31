@@ -351,6 +351,38 @@ credit. Funding that metadata remains open.
 timestamp output credit. Either the last value or validity
 slice keeps both buffers charged.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md) ships the
+ScanUnit and F5/F6 inputs directly from the same crate fixtures
+as the workspace and stock builds.
+
+2026-12-31 UTC · The shared [Arrow filter][pred06p] trims duplicate
+integer key storage after sorting. In the test 1,024 alternatives
+retain nine distinct keys.
+
+2026-12-31 UTC · A [two-column INT96 test][batch06p] checks full
+refund and terminal cursor failure when only the first column
+can be funded. Trace byte intervals including reads during open.
+
+2026-12-31 UTC · The [F2 fixture][sequence06p] binds both ranges in
+one Puffin file. A changed offset or length refuses before any
+payload request. The ordinary v3 read then applies both deletes.
+
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md)
+adds twelve portable cases for ScanUnit tag and content checks.
+The Rust replay checks the exact message, result and call count.
+
+2026-12-31 UTC · The [lease test](modules/06h-lake-io-frame.md#internal-ports)
+keeps required generations per task when optional reuse is
+disabled or full. A failed task stays failed through its clone.
+
+2026-12-31 UTC · A [retained projection](modules/06m-scan-helpers.md#sharing-retained-arrow-storage-with-the-reader-s4f)
+of one Arrow array repeated across every output uses the schema
+width to restore the columns after admission.
+
+2026-12-31 UTC · A [funded batch](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+can release its credit while cloned Arrow metadata survives.
+The same applies to a count-only batch slot.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

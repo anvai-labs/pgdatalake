@@ -731,11 +731,19 @@ registration, queue limits and the PostgreSQL ledger outside this operation.
 Keep the input column vector for the output only when its capacity
 equals the projection width. Clear source array references before
 requesting credit. Release oversized vectors at that point and
-allocate replacement slots only after admission. Store the first
-output index of each array in the existing identity map. Allocate
+allocate replacement slots only after admission. For mixed arrays,
+store each first output index in the identity map. Allocate
 an order vector only if an identity repeats. Build each funded array
 directly in its first output slot, then share that array at later
 occurrences. Equal values in different arrays are still distinct.
+
+**2026-12-31 · One array.** If every column points to one
+Arrow array, plan it once without filling the identity map or
+order vector. After admission, build the retained array once
+and share it across the full schema width. Stop the initial
+comparison at the first distinct array. Different slices of
+the same backing still get separate output arrays. Test zero,
+one, repeated and mixed columns under both charging policies.
 
 **2026-12-30 · Late repeats.** Store only the suffix starting at
 the first repeat. Keep absolute output indices. After 1,024 distinct
@@ -1824,6 +1832,15 @@ makes three. Check both edges, a second alternative and a NULL.
 The host still applies residuals. Compiled storage still needs
 bounds before budgeted helpers can run.
 
+**2026-12-31 · Repeated integer keys.** After sorting and
+deduplicating an OR group, request a trim of the retained lookup.
+Eight or fewer distinct keys still become separate comparisons.
+Test both sides of the threshold in one nested OR with 1,024
+alternatives per column. Check the retained vector capacity,
+reordered projection, NULLs and a late unprojected alternative
+in both Rust profiles. This leaves compilation scratch and rule
+funding open.
+
 **2026-12-31 · Filter text on a funded helper.** Before compiling
 the final Arrow filter, reserve local execution credit for the UTF-8
 contents of projected text comparisons. Count the base, join and
@@ -1900,6 +1917,24 @@ thread. Reject an invalid time of day and recover the credit.
 Check overflow and a retry across all-valid and all-null batches.
 Other decoder internals, filter evaluation scratch and escaping
 schema metadata still need bounds. Keep real budgeted helpers off.
+
+**2026-12-31 · Two INT96 columns.** A refusal on the second
+column ends the cursor even if the first column has advanced.
+In a Rust fixture with two groups of five and seven rows, pull
+nine rows and then three. Allow 147 bytes for the first pair
+of timestamp outputs. Require the first column's credit back
+before cursor teardown. Require no read of the second column,
+index reservation or partial batch. From open onward compare
+whole direct byte ranges and bytes consumed by stream reads
+against each column interval. A read starting in the preceding
+column can overlap the refused column. Both pull paths must repeat
+the error without further reads after credit returns.
+
+At 148 bytes, compare the resulting batches with the ordinary
+builder. Check each column's debit through a retained slice and
+the smaller debit for the three-row tail. Supply projection,
+scratch, index and conversion credit separately. This test uses
+a local cursor. Budgeted helper startup remains disabled.
 
 ### Decision evidence
 

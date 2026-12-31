@@ -553,6 +553,17 @@ policy to the Reader.
   output and a reserved host copy. Check cancellation after funding and
   before delivery. No new caller setting or downstream pin follows.
 
+**2026-12-31 · Metadata ownership.** A clone of Arrow
+`Metadata` can keep the original map alive after the last
+field or schema expires. Test the field ID map after the
+buffer reservation has been reused and released. Also project
+a batch with synthetic schema metadata to zero columns. Drop
+the retained wrapper and require the batch slot back without
+any call to reserve host bytes. The raw batch still reports two
+rows. After dropping that batch, check the metadata survives
+alone and disappears with its last clone. Payload credit does
+not cover this separate lifetime. Keep host schema limits.
+
 ## Group 3 contracts crate, first part (2026-12-22)
 
 [anvai-io-contracts](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/lib.rs)
@@ -761,6 +772,19 @@ Whether a helper may exchange data with the instance cache is a question
 of reuse and not of credit. The instance client decides it and
 `CreditOwner` does not.
 
+**2026-12-31 · Required generations at the admission limit.**
+With host integration enabled, exercise the Rust range reader
+with zero cache capacity and with 4,096 optional admissions.
+In both cases the next optional task gets no lease. Require
+a supplied validator even then. Reject mismatched authority
+before I/O. For two tasks from one handle on the same key and
+snapshot, require the first to fail when the object differs.
+Restore the expected object and require the second to succeed.
+A clone of the first must repeat its refusal without another
+request. Check exactly two conditional reads of bytes 4 through
+11, returning 412 and 206 in order. This leaves host integration
+qualification open.
+
 ### ScanUnit execution versions
 
 **2026-12-29 · Design approved.** To admit a request, require the
@@ -967,6 +991,15 @@ the December baseline. They leave host qualification open.
   with the UUID fixed and expects refusal before the manifest list.
   Check that published streams report metadata versions 2 and 3.
 
+**2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
+pairs the original ScanUnit v1 example with twelve cases for
+steps 1 and 2. Check the accepted example, empty tag, tag refusal
+before version, audience or syntax checks, and each of those checks
+with the tag accepted. Exercise both signed snapshot overflows,
+a numeric snapshot and an overflowing epoch. Replay each against
+the original bytes. This fixture assigns the host's answer and
+tests no clock, live grant or object request.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,
@@ -1094,6 +1127,18 @@ child. Against the live plan's witness, a unit for the other list
 must fail with `PinMismatch` before consuming a tile end. Check
 that the matching unit passes before the ordinary read loads the
 delete and returns five keys. This Rust host test runs no executor.
+
+**2026-12-31 · F2 shared Puffin file.** Plan a v3 snapshot
+with two data files and a vector for each in a single Puffin
+object. Build the expected inventory from the fixture inputs.
+Change only the second offset or only the first length in the
+record. Keep the witness, paths and counts fixed. Each stale
+record must return `InventoryMismatch` before consuming a tile
+end. The exact record consumes the end. Check the independent
+request recorder for metadata only through these checks. Then
+the ordinary Reader must apply both vectors and return keys
+10, 12 and 21. This tests the contract against a real plan.
+The embedded executor remains open.
 
 **2026-12-30 · F5 and F6 local acquisition.** In both Linux Rust
 profiles cancel a recorded open inside the directory callback while

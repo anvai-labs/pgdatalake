@@ -1,0 +1,62 @@
+[
+  {
+    "id": "valid", "replace": null,
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "ok", "calls": 1
+  },
+  {
+    "id": "empty_tag", "replace": null,
+    "audience": "reader-a", "tag": [], "accept": true,
+    "result": "invalid_tag", "calls": 0
+  },
+  {
+    "id": "tag_before_version", "replace": ["\"version\":1", "\"version\":2"],
+    "audience": "reader-a", "tag": [1], "accept": false,
+    "result": "invalid_tag", "calls": 1
+  },
+  {
+    "id": "unsupported_version", "replace": ["\"version\":1", "\"version\":2"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "unsupported_contract", "calls": 1
+  },
+  {
+    "id": "tag_before_audience", "replace": null,
+    "audience": "reader-b", "tag": [1], "accept": false,
+    "result": "invalid_tag", "calls": 1
+  },
+  {
+    "id": "wrong_audience", "replace": null,
+    "audience": "reader-b", "tag": [1], "accept": true,
+    "result": "wrong_audience", "calls": 1
+  },
+  {
+    "id": "tag_before_malformed", "replace": ["{\"version\"", "\"version\""],
+    "audience": "reader-a", "tag": [1], "accept": false,
+    "result": "invalid_tag", "calls": 1
+  },
+  {
+    "id": "malformed", "replace": ["{\"version\"", "\"version\""],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "snapshot_underflow", "replace": ["9007199254740993", "-9223372036854775809"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "snapshot_overflow", "replace": ["9007199254740993", "9223372036854775808"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "numeric_snapshot", "replace": ["\"9007199254740993\"", "9007199254740993"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "epoch_overflow", "replace": ["18446744073709551615", "18446744073709551616"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  }
+]

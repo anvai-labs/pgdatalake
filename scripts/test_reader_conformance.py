@@ -284,6 +284,28 @@ class Distribution(unittest.TestCase):
             kit.unpack(self.output, hashlib.sha256(data).hexdigest(), "reader", self.dest)
         self.assertFalse(self.dest.exists())
 
+    def test_reader_vectors_match_both_source_archives(self):
+        # A kit consumer can take the portable inputs without Rust or PostgreSQL.
+        kit.unpack(self.output, self.pin, "reader", self.dest)
+        inputs = self.dest / kit.VECTORS
+        for component in ("workspace", "stock"):
+            with ZipFile(self.output / kit.ARCHIVES[component]) as bundle:
+                for crate, name in (
+                    ("anvai-io-contracts", "scan-unit-v1.json"),
+                    ("anvai-io-contracts", "scan-unit-refusals-v1.json"),
+                    ("pgdatalake-core", "reader-f5-v1.json"),
+                    ("pgdatalake-core", "reader-f6-v1.json"),
+                    ("pgdatalake-core", "reader-f5-f6-v1.json"),
+                ):
+                    with self.subTest(name=name, component=component):
+                        source = f"{kit.LAKE}/core/{crate}/tests/fixtures/{name}"
+                        self.assertEqual((inputs / name).read_bytes(), bundle.read(source))
+        self.assertFalse((self.dest / kit.LAKE).exists())
+
+    def test_reject_duplicate_vector_destinations(self):
+        with self.assertRaisesRegex(ValueError, "duplicate archive path"):
+            kit.source_zip("HEAD", kit.COMMON, rename={kit.COMMON[0]: kit.COMMON[1]})
+
     def test_workspace_reproduces_signed_snapshot_boundaries(self):
         kit.unpack(self.output, self.pin, "workspace", self.dest)
         fixtures = self.dest / kit.LAKE / "core/anvai-io-contracts/tests/fixtures"

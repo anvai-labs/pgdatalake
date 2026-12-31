@@ -20,9 +20,20 @@ ARCHIVES = {
     "stock": "pgdatalake-pg19-fdw-source-v1.zip",
 }
 COMMON = ("COPYRIGHT", "specs/lakehouse/modules/reader-conformance.md")
+# Share the crate fixtures with a kit-only consumer without copying files in Git.
+PORT_VECTORS = {
+    f"{LAKE}/core/{crate}/tests/fixtures/{name}": f"{VECTORS}/{name}"
+    for crate, name in (
+        ("anvai-io-contracts", "scan-unit-v1.json"),
+        ("anvai-io-contracts", "scan-unit-refusals-v1.json"),
+        ("pgdatalake-core", "reader-f5-v1.json"),
+        ("pgdatalake-core", "reader-f6-v1.json"),
+        ("pgdatalake-core", "reader-f5-f6-v1.json"),
+    )
+}
 INPUTS = {
     "reader": (
-        *COMMON,
+        *COMMON, *PORT_VECTORS,
         *(f"{VECTORS}/{name}" for name in (
             *WIRE, "run-input-v1.schema.json", "embedded-reader-v1.json",
             "catalog-contract-v1.json", "catalog-table-definition-v1.schema.json",
@@ -46,9 +57,10 @@ def git(*args, data=None):
     return subprocess.check_output(["git", *args], cwd=ROOT, input=data)
 
 
-def source_zip(commit, paths):
+def source_zip(commit, paths, *, rename=None):
     """Read committed blobs without export filters, checkout conversions or local timestamps."""
     entries = []
+    destinations = set()
     missing = set(paths)
     tree = git("ls-tree", "-rz", commit, "--", *paths)
     for entry in tree.split(b"\0")[:-1]:
@@ -59,7 +71,11 @@ def source_zip(commit, paths):
             raise ValueError(f"expected regular source file: {name}")
         missing.discard(name)
         missing.difference_update(str(parent) for parent in Path(name).parents)
-        entries.append((name, mode, oid))
+        dest = rename.get(name, name) if rename else name
+        if dest in destinations:
+            raise ValueError(f"duplicate archive path: {dest}")
+        destinations.add(dest)
+        entries.append((dest, mode, oid))
     if missing:
         raise ValueError(f"missing candidate inputs: {sorted(missing)}")
 
@@ -94,7 +110,7 @@ def build(output):
     """Use immutable Git inputs even if the producer has local build outputs."""
     commit = git("rev-parse", "HEAD").decode().strip()
     archives = {
-        key: source_zip(commit, paths)
+        key: source_zip(commit, paths, rename=PORT_VECTORS if key == "reader" else None)
         for key, paths in INPUTS.items()
     }
     with ZipFile(BytesIO(archives["reader"])) as reader, ZipFile(BytesIO(archives["stock"])) as stock:

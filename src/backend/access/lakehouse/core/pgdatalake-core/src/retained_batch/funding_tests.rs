@@ -119,7 +119,13 @@ fn funded_slice_and_host_copy_have_independent_lifetimes() {
 
 #[test]
 fn retained_field_outlives_the_last_funded_buffer() {
-    let batch = sample();
+    use arrow::datatypes::{Field, Schema};
+
+    let field = Field::new("k", DataType::Int64, false).with_metadata(
+        std::collections::HashMap::from([("PARQUET:field_id".into(), "17".into())]),
+    );
+    let (_, columns, _) = sample().into_parts();
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), columns).unwrap();
     let n = batch.column(0).to_data().buffers()[0].capacity();
     let used = Arc::new(AtomicUsize::new(0));
     let owner = ReaderAdmission::funded(1, 1, n, funding(used.clone(), n));
@@ -148,10 +154,44 @@ fn retained_field_outlives_the_last_funded_buffer() {
     let retry = next.retain(sample()).unwrap();
     assert_eq!(used.load(SeqCst), n);
     assert_eq!(field.name(), "k");
+    // Cloning Metadata alone keeps the original map alive after the field expires.
+    let map = Arc::downgrade(field.metadata().as_arc().unwrap());
+    let metadata = field.metadata().clone();
     drop(field);
     assert!(lifetime.upgrade().is_none());
     drop(retry);
     assert_eq!(used.load(SeqCst), 0);
+    assert_eq!(map.strong_count(), 1);
+    assert_eq!(metadata["PARQUET:field_id"], "17");
+    drop(metadata);
+    assert!(map.upgrade().is_none());
+}
+
+#[test]
+fn count_only_metadata_outlives_the_wrapper_and_raw_batch() {
+    let owner = ReaderAdmission::funded(1, 1, 0, |_| -> Option<()> {
+        panic!("count-only output requested host bytes")
+    });
+    // Synthetic schema metadata survives Arrow projection even with no columns.
+    let mut source = sample();
+    source.schema_metadata_mut().insert("origin", "test");
+    let empty = source.project(&[]).unwrap();
+    drop(source);
+    let held = plan(&owner).retain(empty).unwrap();
+    let raw = held.record_batch().clone();
+    let schema = Arc::downgrade(raw.schema_ref());
+    let map = Arc::downgrade(raw.schema_ref().metadata().as_arc().unwrap());
+    let metadata = raw.schema_ref().metadata().clone();
+    assert_eq!((owner.retained_batches(), owner.retained_bytes()), (1, 0));
+    drop(held);
+    assert_eq!((owner.retained_batches(), owner.retained_bytes()), (0, 0));
+    assert_eq!((raw.num_columns(), raw.num_rows()), (0, 2));
+    drop(raw);
+    assert!(schema.upgrade().is_none());
+    assert_eq!(map.strong_count(), 1);
+    assert_eq!(metadata["origin"], "test");
+    drop(metadata);
+    assert!(map.upgrade().is_none());
 }
 
 #[test]
