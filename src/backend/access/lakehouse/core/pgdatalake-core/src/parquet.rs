@@ -4287,263 +4287,118 @@ impl ParquetRows {
             columns,
             guarded,
         } = read;
-        if deletes
-            .equality
-            .iter()
-            .any(|key| key.columns.len() != key.values.len())
-        {
-            return Err(StorageError::Decode(
-                "equality delete key width differs from its columns".into(),
-            ));
-        }
-        equality::prepare(&mut deletes.equality);
-        let last_position = deletes
-            .deletion_vector
-            .as_ref()
-            .and_then(|bitmap| bitmap.max())
-            .or_else(|| {
-                if deletes.check_position_bounds {
-                    deletes.positions.last().copied()
-                } else {
-                    None
-                }
-            });
-        if let Some(last_position) = last_position {
-            let record_count = builder.metadata().file_metadata().num_rows();
-            let record_count = u64::try_from(record_count).ok();
-            if record_count.is_none_or(|count| last_position >= count) {
-                return Err(StorageError::Decode(
-                    "delete position exceeds the Parquet row count".into(),
-                ));
-            }
-        }
+        prepare_deletes(&mut deletes, builder.metadata())?;
         let arrow_schema = builder.schema().clone();
-        // One borrowed name per Arrow root, even for omitted columns and
-        // unknown IDs. Declare the debit first so it drops last.
-        #[cfg(feature = "host-integration")]
-        let funded_helper = front::on_helper() && front::enabled();
-        #[cfg(feature = "host-integration")]
-        let logical_credit = if funded_helper {
-            let bytes = std::alloc::Layout::array::<&str>(arrow_schema.fields().len())
-                .ok()
-                .and_then(|layout| u64::try_from(layout.size()).ok())
-                .ok_or_else(|| {
-                    StorageError::MemoryBudgetExhausted("helper logical names too large".into())
-                })?;
-            ExecutionPermit::take(bytes)?
-        } else {
-            ExecutionPermit::Free
-        };
-        let mut logical_names =
-            logical_parquet_names(builder.parquet_schema(), &arrow_schema, binding)?;
-
-        // Internal read set — names and their arrow-schema positions, in
-        // read order, used for BOTH type validation and the reader's
-        // ProjectionMask: the projection's columns, then those of the
-        // equality-delete keys, each once. A column no field of the file
-        // carries is schema evolution's ordinary case — an optional field
-        // added after the file was written — and every row of the file
-        // reads NULL for it, or the schema's initial default, when its
-        // field IDs prove that; everything else absent is the schema-drift
-        // error it always was (#224).
-        let parquet_schema = builder.parquet_schema();
-        // Both temporary vectors drop before their credit on errors and
-        // unwind. Borrow the names from the projection and delete keys.
-        #[cfg(feature = "host-integration")]
-        let key_widths =
-            || equality::layouts(&deletes.equality).map(|group| group[0].columns.len());
-        #[cfg(feature = "host-integration")]
-        let (read_capacity, read_credit) = if funded_helper {
-            let (capacity, bytes) =
-                helper_read_set_layout(logical_names.len(), projection.len(), key_widths())
-                    .ok_or_else(|| {
-                        StorageError::MemoryBudgetExhausted("helper read set too large".into())
-                    })?;
-            (capacity, ExecutionPermit::take(bytes)?)
-        } else {
-            (projection.len(), ExecutionPermit::Free)
-        };
-        #[cfg(not(feature = "host-integration"))]
-        let read_capacity = projection.len();
-        let mut read_names: Vec<&str> = Vec::with_capacity(read_capacity);
-        let mut read_field_indices = Vec::with_capacity(read_capacity);
-        #[cfg(feature = "host-integration")]
-        let mut missing_credit = ExecutionPermit::Free;
-        let mut projected_missing = 0;
-        let mut missing: Vec<&str> = Vec::new();
-        let eq_names = equality::layouts(&deletes.equality)
-            .flat_map(|group| group[0].columns.iter().map(String::as_str));
-        let mut projected_fields = 0;
-        for (ordinal, name) in projection.iter().copied().chain(eq_names).enumerate() {
-            if let Some(index) = logical_field_index(name, &logical_names, parquet_schema, columns)?
-            {
-                if !read_names.contains(&name) {
-                    read_names.push(name);
-                    read_field_indices.push(index);
-                    if ordinal < projection.len() {
-                        projected_fields += 1;
-                    }
-                }
-                continue;
-            }
-            // No allocation until the first proven absence. Each
-            // distinct name must have an entry in this same map.
-            #[cfg(feature = "host-integration")]
-            if funded_helper && missing.is_empty() {
-                let capacity = helper_name_capacity(
-                    columns.expect("absent field has a schema").len(),
-                    projection.len(),
-                    key_widths(),
-                );
-                let bytes = std::alloc::Layout::array::<&str>(capacity)
-                    .ok()
-                    .and_then(|layout| u64::try_from(layout.size()).ok())
-                    .ok_or_else(|| {
-                        StorageError::MemoryBudgetExhausted("helper absent names too large".into())
-                    })?;
-                missing_credit = ExecutionPermit::take(bytes)?;
-                missing = Vec::with_capacity(capacity);
-            }
-            if !missing.contains(&name) {
-                missing.push(name);
-                // Outputs precede all private keys. A repeated key that
-                // also appears in the projection stays in this prefix.
-                if ordinal < projection.len() {
-                    projected_missing = missing.len();
-                }
-            }
-        }
+        let mut set = ReadSet::resolve(
+            builder.parquet_schema(),
+            &arrow_schema,
+            projection,
+            &deletes.equality,
+            binding,
+            columns,
+        )?;
         let projection_len = projection.len();
-
-        // 13-review #8: unsupported Arrow types must fail BEFORE rows are
-        // returned — the per-cell fallthrough maps unknown types to SQL
-        // NULL, which silently fabricates data. eq columns are validated
-        // too: an unmatchable key type would make deletes never apply.
-        for (i, name) in read_names.iter().enumerate() {
-            let ty = arrow_schema.field(read_field_indices[i]).data_type();
-            validate_read_field(name, ty, binding)?;
-        }
-        if let Some(scope) = binding.filter(|scope| scope.mode == ScopedFieldMode::StableFullSchema)
-        {
-            for name in scope
-                .fields
-                .keys()
-                .filter(|name| !read_names.contains(&name.as_str()))
-            {
-                // With a stable schema, an omitted field must be present.
-                // Use the same field lookup as the full-width read.
-                let index = logical_field_index(name, &logical_names, parquet_schema, None)?
-                    .ok_or_else(|| absent_column(name, &logical_names))?;
-                validate_read_field(name, arrow_schema.field(index).data_type(), binding)?;
-            }
-        }
-
-        // A legacy file can resolve a different field by name after a
-        // drop and re-add. Even an ID-bearing file may have a different
-        // physical type under schema evolution. Read those files under
-        // the producer's ordinary predicate only.
-        let shared = if guarded.is_some()
-            && root_field_ids(parquet_schema)?
-                .ids
-                .iter()
-                .any(Option::is_none)
-        {
-            None
-        } else {
-            guarded.filter(|guard| {
-                read_names
-                    .iter()
-                    .zip(&read_field_indices)
-                    .all(|(name, &index)| {
-                        guard
-                            .schema
-                            .fields
-                            .iter()
-                            .find(|field| field.name == *name)
-                            .and_then(|field| crate::physical_type::arrow_type(&field.r#type))
-                            .is_some_and(|expected| {
-                                compatible_arrow_type(
-                                    &expected,
-                                    arrow_schema.field(index).data_type(),
-                                )
-                            })
-                    })
-            })
-        };
+        set.check_types(&arrow_schema, builder.parquet_schema(), binding)?;
+        let shared = set.admit_guarded(guarded, builder.parquet_schema(), &arrow_schema)?;
         let decimal_mask = predicate.decimal_batch_mask.and_then(|mask| {
-            let coverage = DecimalCoverage::bind(binding?, parquet_schema)?;
+            let coverage = DecimalCoverage::bind(binding?, builder.parquet_schema())?;
             Some((mask, coverage))
         });
         let roots = predicate.with_guarded(shared.map(|guard| guard.predicate));
         let predicate = roots.iter().next().map(|_| roots);
-
         // A funded helper already owns the read-order vector. Strictly
         // increasing roots are also the sorted, unique physical projection.
         #[cfg(feature = "host-integration")]
-        let reuse_roots =
-            funded_helper && read_field_indices.windows(2).all(|pair| pair[0] < pair[1]);
+        let reuse_roots = set.funded_helper
+            && set
+                .read_field_indices
+                .windows(2)
+                .all(|pair| pair[0] < pair[1]);
         #[cfg(not(feature = "host-integration"))]
         let reuse_roots = false;
         #[cfg(feature = "host-integration")]
-        let roots_credit = if funded_helper && !reuse_roots {
-            // The live slice proves this layout and excludes spare slots
-            // reserved for duplicate or absent names.
-            let bytes = u64::try_from(std::mem::size_of_val(read_field_indices.as_slice()))
-                .map_err(|_| {
-                    StorageError::MemoryBudgetExhausted("helper physical roots too large".into())
-                })?;
-            ExecutionPermit::take(bytes)?
-        } else {
-            ExecutionPermit::Free
+        let roots_credit = set.roots_credit(reuse_roots)?;
+        let file_roots = PhysicalRead {
+            physical: set.physical(reuse_roots),
+            #[cfg(feature = "host-integration")]
+            roots_credit,
+            reuse_roots,
+            #[cfg(feature = "host-integration")]
+            funded_helper: set.funded_helper,
         };
-        let physical = if reuse_roots {
-            PhysicalProjection {
-                roots: std::mem::take(&mut read_field_indices),
-            }
-        } else {
-            let mut roots = Vec::with_capacity(read_field_indices.len());
-            roots.extend_from_slice(&read_field_indices);
-            PhysicalProjection::new(roots)
-        };
-        let read_order = if reuse_roots {
-            &physical.roots
-        } else {
-            &read_field_indices
-        };
-        ranged.io.decode_batch_rows = physical.batch_rows(
+        let read_order = file_roots.order(&set.read_field_indices);
+        ranged.io.decode_batch_rows = file_roots.physical.batch_rows(
             &arrow_schema,
-            !missing.is_empty(),
+            !set.missing.is_empty(),
             ranged.io.decode_batch_rows,
         );
-        let io = &ranged.io;
-        // Declare the debit before the mask and the projected builder so
-        // both drop before a refund on any early return.
+        let plan = ReadPlan::new(&ranged, builder, &file_roots, &deletes, predicate)?;
+        let statistics = StatisticNames {
+            names: &mut set.logical_names,
+            binding,
+            columns,
+            read_order,
+            projected_fields: set.projected_fields,
+        };
+        let plan = plan.prune(&ranged, &arrow_schema, predicate, statistics)?;
+
+        // Pruning is the last consumer. Refund before the reader copies
+        // the selected group list for each projected leaf.
+        drop(set.logical_names);
         #[cfg(feature = "host-integration")]
-        let (mask_credit, proj_mask) = if funded_helper {
-            physical.helper_mask(builder.metadata())?
-        } else {
-            (
-                ExecutionPermit::Free,
-                physical.single_file_mask(builder.metadata())?,
-            )
-        };
-        #[cfg(not(feature = "host-integration"))]
-        let proj_mask = physical.single_file_mask(builder.metadata())?;
-        let budgeted = ranged.read_budget.is_some();
-        let chunks = match ranged.ahead.footer_start.get() {
-            None => ranged.ahead.install_chunks(Default::default()),
+        drop(set.logical_credit);
+
+        let resolved = Resolved {
+            projection,
+            columns,
+            predicate,
+            arrow_schema: &arrow_schema,
+            keys: &deletes.equality,
+            physical: &file_roots.physical,
+            read_order,
+            read_names: &set.read_names,
+            projected_fields: set.projected_fields,
+            missing: &set.missing,
+            projected_missing: set.projected_missing,
             #[cfg(feature = "host-integration")]
-            Some(&end) if budgeted && front::on_helper() => {
-                ranged
-                    .ahead
-                    .helper_chunks(builder.metadata(), &proj_mask, end)?
-            }
-            Some(&end) => ranged.ahead.install_chunks(projected_chunks_with_groups(
-                builder.metadata(),
-                &proj_mask,
-                end,
-            )),
+            funded_helper: set.funded_helper,
+            #[cfg(feature = "host-integration")]
+            roots,
+            decimal_mask,
         };
+        let layout = plan.read(ranged, resolved)?;
+
+        // Both the augmented schema and the final delete-key ranks are
+        // complete. The transferred vector still uses the read-set debit.
+        drop(file_roots.physical);
+        #[cfg(feature = "host-integration")]
+        drop(file_roots.roots_credit);
+        drop(set.missing);
+        #[cfg(feature = "host-integration")]
+        drop(set.missing_credit);
+        drop(set.read_names);
+        drop(set.read_field_indices);
+        #[cfg(feature = "host-integration")]
+        drop(set.read_credit);
+
+        let mut column_names = Vec::with_capacity(projection_len);
+        column_names.extend(projection.iter().map(|name| (*name).to_owned()));
+        Ok(layout.into_rows(deletes, column_names))
+    }
+
+    /// Plans the windows that read the projected chunks.
+    /// `predicate` decides whether the bytes ahead of the footer are kept for
+    /// the page indexes; `budgeted` says a read budget admitted this open.
+    fn plan_windows<'r>(
+        ranged: &'r RangedReader,
+        builder: &ParquetRecordBatchReaderBuilder<RangedReader>,
+        proj_mask: &ProjectionMask,
+        deletes: &RowDeletes,
+        predicate: Option<FilePredicates<'_>>,
+        chunks: &'r [Range<u64>],
+        budgeted: bool,
+    ) -> WindowPlan<'r> {
+        let io = &ranged.io;
         let mut budget = if io.read_window_growth == ReadWindowGrowth::Off || chunks.is_empty() {
             None
         } else {
@@ -4569,15 +4424,6 @@ impl ParquetRows {
                 },
             )
         };
-        let single_unindexed = || {
-            builder.metadata().page_index().is_none()
-                && builder
-                    .metadata()
-                    .row_group(0)
-                    .columns()
-                    .iter()
-                    .all(|column| column.index_page_offset().is_none())
-        };
         // Admission owns a single charged slot. Never activate ordinary
         // growth, coalescing or prefetch alongside it.
         if budgeted {
@@ -4585,7 +4431,7 @@ impl ParquetRows {
                 w.fill_on_continued_miss
                     && io.continued_file
                     && io.read_interrupt().is_some()
-                    && single_unindexed()
+                    && single_unindexed(builder.metadata())
             }) {
                 *ranged.ahead.funded.lock().unwrap() =
                     FundedWindow::plan(chunks, io.read_coalescing, window.bytes_per_slot);
@@ -4602,23 +4448,30 @@ impl ParquetRows {
             .as_ref()
             .filter(|_| predicate.is_some())
             .map(|prefix| (prefix.start, prefix.bytes.clone()));
-        // INT96 must be decoded before row selection. Keep file and group
-        // pruning, but skip alternate decoders that round within the day.
-        let scalars = int96::count(&builder, &physical);
-        let legacy = scalars > 0;
-        let alternate = !budgeted && !legacy;
-        let page_projection = predicate.filter(|_| alternate).map(|_| proj_mask.clone());
-        let mut page_choice = None;
+        WindowPlan {
+            chunks,
+            budget,
+            eligible,
+            promote_at_open,
+            tail,
+            prefix,
+        }
+    }
+
+    /// Charges the touching runs of chunks against the window budget, then
+    /// settles prefetch and the growth that starts with the open.
+    fn arm_windows(ranged: &RangedReader, metadata: &ParquetMetaData, plan: &mut WindowPlan<'_>) {
+        let io = &ranged.io;
         if (io.continued_file || io.read_window_growth == ReadWindowGrowth::Bulk)
             && io.read_coalescing
-            && eligible
-            && single_unindexed()
+            && plan.eligible
+            && single_unindexed(metadata)
         {
             if let (Some(&footer), Some(ordinary)) =
-                (ranged.ahead.footer_start.get(), budget.as_mut())
+                (ranged.ahead.footer_start.get(), plan.budget.as_mut())
             {
-                let mut runs = touching_pairs(chunks, footer, ordinary, io.range_ceiling());
-                if let Some(prefix) = prefix {
+                let mut runs = touching_pairs(plan.chunks, footer, ordinary, io.range_ceiling());
+                if let Some(prefix) = plan.prefix.take() {
                     for run in &mut runs {
                         if let Some((_, bytes)) = prefix.intersection(run.range.clone()) {
                             // Copy only the charged suffix, never pin the rest of the tail.
@@ -4629,400 +4482,91 @@ impl ParquetRows {
                 let _ = ranged.ahead.touching_pairs.set(runs);
             }
         }
-        let budget = budget.filter(|ordinary| ordinary.slots != 0);
+        plan.budget = plan.budget.filter(|ordinary| ordinary.slots != 0);
+        let budget = plan.budget;
         let prefetch_allowed = io.range_prefetch_concurrency > 1
             && budget.is_some()
-            && builder.metadata().page_index().is_none()
-            && builder.metadata().row_groups().iter().all(|group| {
+            && metadata.page_index().is_none()
+            && metadata.row_groups().iter().all(|group| {
                 group
                     .columns()
                     .iter()
                     .all(|column| column.index_page_offset().is_none())
             });
         let _ = ranged.ahead.prefetch_allowed.set(prefetch_allowed);
-        if let Some(budget) = budget.filter(|_| promote_at_open) {
+        if let Some(budget) = budget.filter(|_| plan.promote_at_open) {
             let _ = ranged.ahead.growth.set(budget);
         }
-        let coalescing_projection = (alternate && (io.read_coalescing || io.parallel_small_ranges))
-            .then(|| proj_mask.clone());
-        let continued_projection = (alternate
-            && io.group_read_policy.enabled(io.read_coalescing)
-            && deletes.positions.is_empty()
-            && deletes.equality.is_empty()
-            && deletes.deletion_vector.is_none()
-            && builder.metadata().num_row_groups() > 1)
-            .then(|| proj_mask.clone());
-        let mut kept_groups = None;
-        let mut legacy_group_credit = None;
-        // parquet 60.1 builds a default list of all groups when we omit
-        // with_row_groups. Reserve one full list before either allocation.
-        // Budgeted reads use the ordinary reader and no Arrow row filters.
-        #[cfg(feature = "host-integration")]
-        let (group_capacity, source_credit, leaves) = if budgeted && front::on_helper() {
-            let groups = builder.metadata().num_row_groups();
-            let leaves = (0..builder.parquet_schema().num_columns())
-                .filter(|&index| proj_mask.leaf_included(index))
-                .count();
-            (groups, helper_group_indices(groups, 1)?, leaves)
-        } else {
-            (0, ExecutionPermit::Free, 0)
-        };
-        #[cfg(not(feature = "host-integration"))]
-        let group_capacity = 0;
-        let builder = builder
-            .with_projection(proj_mask)
-            .with_batch_size(io.decode_batch_rows.get());
+    }
 
-        // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
-        // A row group is SKIPPED only when some conjunct PROVES emptiness
-        // against EXACT min/max stats — everything else is kept, and PG
-        // re-checks every surviving row locally anyway (never-trust law).
-        // Flat 1:1 schemas only: stats are keyed by leaf column ordinal,
-        // which for our flat tables equals the arrow field index.
-        let row_groups_total = builder.metadata().num_row_groups();
-        let mut single_selected_group = (row_groups_total == 1).then_some(0);
-        let mut row_groups_pruned = 0usize;
-        let mut selected_rows = None;
-        let builder = if let Some(pred) = predicate {
-            let md = builder.metadata();
-            let flat = md.num_row_groups() > 0
-                && arrow_schema.fields().len() == md.row_group(0).columns().len()
-                && md
-                    .file_metadata()
-                    .schema_descr()
-                    .columns()
-                    .iter()
-                    .all(|column| column.path().parts().len() == 1 && column.max_rep_level() == 0);
-            if flat {
-                let names = logical_names.as_mut_slice();
-                if binding.is_some() {
-                    // Missing and repeated projections add no physical
-                    // field. Everything beyond this prefix is read only
-                    // for equality deletes and cannot supply statistics.
-                    let projected = &read_order[..projected_fields];
-                    for (index, name) in names.iter_mut().enumerate() {
-                        if !projected.contains(&index) {
-                            *name = "";
-                        }
-                    }
-                } else if let Some(columns) = columns {
-                    // a field that merely spells a column's name is not that
-                    // column: in a file that carries field IDs a field IS
-                    // its ID (spec 05 §4), and a dropped column of that name
-                    // is spelled here under another ID -- its statistics
-                    // must not stand in for the column's, or a predicate on
-                    // the column prunes by values no row reads. A field under
-                    // the column's own ID keeps its name, projected or not:
-                    // its statistics are the statistics of the values those
-                    // rows read: the read resolves the column to that
-                    // field and to no other ([`logical_field_index`]). A
-                    // file without field IDs is pruned by name, as it
-                    // always was -- there the read resolves by name too.
-                    let field_ids = root_field_ids(md.file_metadata().schema_descr())?;
-                    if field_ids.ids.iter().all(Option::is_some) {
-                        for (index, name) in names.iter_mut().enumerate() {
-                            if name.is_empty() {
-                                continue;
-                            }
-                            if let Some(column) = columns.get(*name) {
-                                if field_ids.ids[index] != Some(column.id) {
-                                    *name = "";
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut keep = Vec::with_capacity(group_capacity);
-                for rg_idx in 0..md.num_row_groups() {
-                    if pred.iter().all(|root| {
-                        rg_pred_truth(root, md.row_group(rg_idx), names) != RgTruth::NoMatch
-                    }) {
-                        keep.push(rg_idx);
-                    }
-                }
-                if !budgeted {
-                    membership::prune(
-                        &ranged,
-                        md,
-                        &arrow_schema,
-                        names,
-                        pred,
-                        &mut keep,
-                        membership::MAX_SPAN,
-                    )?;
-                }
-                if let Some(mask) = &page_projection {
-                    let question = pages::Question::new(md, mask, names, pred, &keep);
-                    let options = footer_types_only(md)
-                        .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
-                    page_choice = question.choose(&ranged, options, tail)?;
-                    if let Some(choice) = &page_choice {
-                        keep.clone_from(&choice.groups);
-                    }
-                }
-                single_selected_group = match keep.as_slice() {
-                    [index] => Some(*index),
-                    _ => None,
-                };
-                row_groups_pruned = md.num_row_groups() - keep.len();
-                if let Some(choice) = &page_choice {
-                    selected_rows = Some(choice.positions());
-                    builder.with_row_groups(keep)
-                } else if row_groups_pruned > 0 {
-                    selected_rows = Some(row_positions::SelectedRows::from_groups(md, &keep)?);
-                    if legacy {
-                        let bytes = keep
-                            .len()
-                            .checked_mul(std::mem::size_of::<usize>())
-                            .ok_or_else(|| {
-                                StorageError::Decode("INT96 row group list overflow".into())
-                            })?;
-                        legacy_group_credit = Some(BufferPermit::exact(bytes as u64)?);
-                    }
-                    if !budgeted || legacy {
-                        kept_groups = Some(keep.clone());
-                    }
-                    builder.with_row_groups(keep)
-                } else {
-                    builder
-                }
-            } else {
-                builder
-            }
-        } else {
-            builder
-        };
-
-        // Pruning is the last consumer. Refund before the reader copies
-        // the selected group list for each projected leaf.
-        drop(logical_names);
-        #[cfg(feature = "host-integration")]
-        drop(logical_credit);
-
-        let all_or =
-            |kept: Option<Vec<usize>>| kept.unwrap_or_else(|| (0..row_groups_total).collect());
-        let mut continued = continued_projection.and_then(|mask| {
-            let metadata = decoder_metadata(builder.metadata().clone());
-            let kept = all_or(kept_groups.clone());
-            group_ranges::continued_groups(&ranged, metadata.ok()?, mask, kept)
-        });
-
-        // P0b3: the reader is stored LAZILY — row groups decode on demand
-        // as the consumer walks rows (early termination skips the rest).
-        let coalesced =
-            coalescing_projection
-                .zip(single_selected_group)
-                .and_then(|(mask, group_index)| {
-                    coalescing::CoalescedRead::prepare(
-                        &ranged,
-                        builder.metadata(),
-                        mask,
-                        io.parallel_small_ranges,
-                        group_index,
-                    )
-                });
-        let decode_rows_skipped = Arc::<std::sync::atomic::AtomicU64>::default();
-        let mut placed = None;
-        if let Some(pred) = predicate.filter(|_| {
-            alternate && page_choice.is_none() && coalesced.is_none() && row_groups_total > 0
-        }) {
-            // The columns of the file that the filter asks, by their place among
-            // those that are read. One the file lacks stays with the host.
-            let known = &read_names[..projected_fields];
-            let mut asked: Vec<(usize, &str)> = RowFilter::compile_all(pred, known)
-                .columns()
-                .into_iter()
-                .map(|place| (physical.rank(read_order[place]), known[place]))
-                .collect();
-            asked.sort_unstable();
-            asked.dedup_by_key(|(place, _)| *place);
-            let names: Vec<&str> = asked.iter().map(|(_, name)| *name).collect();
-            let filter = RowFilter::compile_all(pred, &names);
-            let metadata = decoder_metadata(builder.metadata().clone());
-            if let Some(metadata) = metadata.ok().filter(|_| !filter.is_empty()) {
-                let source = Box::new(filter_first::Source {
-                    ranged: ranged.clone(),
-                    metadata,
-                    roots: physical.roots.clone(),
-                    asked: asked.into_iter().map(|(place, _)| place).collect(),
-                    filter,
-                    kept: all_or(kept_groups.take()),
-                    continued: continued.take(),
-                    growth: budget.filter(|_| !promote_at_open),
-                    skipped: decode_rows_skipped.clone(),
-                });
-                match filter_first::read(source) {
-                    Ok(batches) => placed = Some(batches),
-                    Err(source) => continued = source.continued,
-                }
-            }
-        }
-        let page_rows_skipped = page_choice.as_ref().map_or(0, |choice| choice.skipped);
-        let batches: BatchReader = if let Some((choice, mask)) = page_choice.zip(page_projection) {
-            choice.read(&ranged, mask)
-        } else if let Some(read) = coalesced {
-            Box::new(std::iter::once_with(move || read.read(&ranged)))
-        } else if placed.is_some() {
-            Box::new(std::iter::empty())
-        } else {
-            let mut reader: BatchReader = if let Some(continued) = continued {
-                continued.read()
-            } else {
-                // ReaderRowGroups::column_chunks clones the kept list
-                // once per projected leaf while the original still lives.
-                #[cfg(feature = "host-integration")]
-                let indices = if leaves == 0 {
-                    ExecutionPermit::Free
-                } else {
-                    helper_group_indices(row_groups_total - row_groups_pruned, leaves)?
-                };
-                if legacy {
-                    let mut reader =
-                        int96::open(builder, ranged.clone(), &physical, scalars, kept_groups)?;
-                    let handle = ranged.clone();
-                    Box::new(std::iter::from_fn(move || {
-                        #[cfg(feature = "host-integration")]
-                        let _indices = &indices;
-                        let _groups = &legacy_group_credit;
-                        let next = reader.next();
-                        match handle.ahead.storage_failure.get() {
-                            Some(err) => Some(Err(err.clone())),
-                            None => next,
-                        }
-                    }))
-                } else {
-                    let reader = ranged.finish_read(builder.build(), "parquet reader")?;
-                    Box::new(OrdinaryBatches {
-                        reader,
-                        ranged: ranged.clone(),
-                        #[cfg(feature = "host-integration")]
-                        _indices: indices,
-                    })
-                }
-            };
-            // Off has no budget. Every non-promoted budget waits for demand.
-            let deferred_budget = budget.filter(|_| !promote_at_open);
-            let mut auto = if deferred_budget.is_some() {
-                AutoWindowGrowth::AwaitFirstBatch
-            } else {
-                AutoWindowGrowth::Inactive
-            };
-            Box::new(std::iter::from_fn(move || {
-                // Both public cursors request physical batches here, before
-                // position/equality deletes or row filters run on that batch.
-                if let Some(budget) = deferred_budget.filter(|_| auto.promote_on_pull()) {
-                    ranged.promote_window_growth(budget);
-                }
-                let batch = reader.next();
-                if let Some(Ok(batch)) = &batch {
-                    auto.observe_batch(batch.num_rows());
-                }
-                batch
-            }))
-        };
-
-        // The synchronous reader consumed the mask and original group list.
-        // Only the per-leaf group copies survive.
-        #[cfg(feature = "host-integration")]
-        drop((mask_credit, source_credit));
-
-        // a column's position in the masked batch: its own when the file
-        // carries it, else the column `augment_batch` appends after the
-        // file's columns, in `missing` order
-        let base = physical.roots.len();
+    /// Places the projection and the absent columns in the masked batch.
+    fn place_outputs(
+        resolved: Resolved<'_>,
+        #[cfg(feature = "host-integration")] credits: (ExecutionPermit, ExecutionPermit),
+    ) -> PlacedOutputs {
+        let Resolved {
+            projection,
+            columns,
+            arrow_schema,
+            physical,
+            missing,
+            ..
+        } = resolved;
+        let projection_len = projection.len();
         let null_columns = missing.len();
-        let resolve = |name: &str| match read_names.iter().position(|&n| n == name) {
-            Some(p) => physical.rank(read_order[p]),
-            None => {
-                base + missing
-                    .iter()
-                    .position(|m| *m == name)
-                    .expect("absent name")
-            }
-        };
-        let layouts = equality::layouts(&deletes.equality).count();
         // Declare credit first so an unwind frees all local vectors first.
         #[cfg(feature = "host-integration")]
-        let (projection_credit, schema_scratch) = if funded_helper {
-            let fields = helper_schema_bytes(base, null_columns).ok_or_else(|| {
-                StorageError::MemoryBudgetExhausted("helper schema too large".into())
-            })?;
-            let bytes = helper_projection_bytes(
-                projection.iter().map(|name| name.len()),
-                layouts,
-                key_widths(),
-            )
-            .and_then(|bytes| {
-                bytes.checked_add(helper_absence_bytes(&missing, projected_missing, columns)?)
-            })
-            .and_then(|bytes| bytes.checked_add(fields))
-            .ok_or_else(|| {
-                StorageError::MemoryBudgetExhausted("helper projection too large".into())
-            })?;
-            (
-                ExecutionPermit::take(bytes)?,
-                ExecutionPermit::take(fields)?,
-            )
-        } else {
-            (ExecutionPermit::Free, ExecutionPermit::Free)
-        };
+        let (projection_credit, schema_scratch) = credits;
         // projected column c -> its position in the masked batch
         let mut column_indices = Vec::with_capacity(projection_len);
-        column_indices.extend(projection.iter().map(|name| resolve(name)));
-        // what each absent column carries: NULL of its type, or the
-        // schema's initial default for the rows of files written before it
-        let absent_as: Vec<Absence> = if null_columns > 0 {
-            let columns = columns.expect("an absent column is one the schema lists");
-            missing
-                .iter()
-                .map(|name| {
-                    columns
-                        .get(*name)
-                        .expect("absent column")
-                        .absent
-                        .clone()
-                        .expect("an absent column reads NULL or its default")
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let null_schema = (null_columns > 0).then(|| {
-            // the masked batch's fields (the file's, in its order), then
-            // one field of the column's own type per absent name
-            let mut fields = Vec::with_capacity(base + null_columns);
-            for &index in &physical.roots {
-                fields.push(Arc::clone(&arrow_schema.fields()[index]));
-            }
-            for (name, absence) in missing.iter().zip(&absent_as) {
-                fields.push(Arc::new(arrow::datatypes::Field::new(
-                    (*name).to_string(),
-                    absence.data_type().clone(),
-                    true,
-                )));
-            }
-            Arc::new(arrow::datatypes::Schema::new(fields))
-        });
+        column_indices.extend(projection.iter().map(|name| resolved.position(name)));
+        let absent_as = absences(missing, null_columns, columns);
+        let null_schema = (null_columns > 0)
+            .then(|| augmented_schema(arrow_schema, physical, missing, &absent_as));
         // Arrow converts Vec<FieldRef> to Arc<[FieldRef]>. Only the
         // latter survives construction, under projection_credit.
         #[cfg(feature = "host-integration")]
         drop(schema_scratch);
+        PlacedOutputs {
+            null_schema,
+            absent_as,
+            column_indices,
+            #[cfg(feature = "host-integration")]
+            projection_credit,
+        }
+    }
 
+    /// Compiles the row filter and places the equality-delete keys in the
+    /// masked batch.
+    fn lay_out(
+        resolved: Resolved<'_>,
+        outputs: PlacedOutputs,
+        opened: Opened,
+        #[cfg(feature = "host-integration")] filter_text_credit: ExecutionPermit,
+    ) -> RowsLayout {
+        let Resolved {
+            projection,
+            predicate,
+            keys,
+            projected_fields,
+            missing,
+            projected_missing,
+            decimal_mask,
+            ..
+        } = resolved;
+        let PlacedOutputs {
+            null_schema,
+            absent_as,
+            column_indices,
+            #[cfg(feature = "host-integration")]
+            projection_credit,
+        } = outputs;
+        let projection_len = projection.len();
+        let null_columns = missing.len();
+        let layouts = equality::layouts(keys).count();
         // 2b (doc 06 §1 step 6): compile the row-level filter against the
         // projection. Predicate fields outside the projection are dropped
         // (PG re-checks every row); conservative by construction.
-        #[cfg(feature = "host-integration")]
-        let filter_text_credit = if funded_helper {
-            // Include temporary OR alternatives before grouping or refusal.
-            let bytes = RowFilter::text_bytes(roots, projection)
-                .and_then(|n| u64::try_from(n).ok())
-                .ok_or_else(|| {
-                    StorageError::MemoryBudgetExhausted("helper filter text too large".into())
-                })?;
-            ExecutionPermit::take(bytes)?
-        } else {
-            ExecutionPermit::Free
-        };
         let row_filter = predicate
             .or_else(|| decimal_mask.map(|(p, _)| FilePredicates::new(Some(p), None)))
             .map(|p| RowFilter::compile_all(p, projection))
@@ -5035,62 +4579,32 @@ impl ParquetRows {
         // (`col IS NULL` keys match a NULL, any other value none)
         let mut eq_col_indices = Vec::with_capacity(layouts);
         let mut end = 0;
-        for group in equality::layouts(&deletes.equality) {
+        for group in equality::layouts(keys) {
             end += group.len();
-            let indices = group[0].columns.iter().map(|c| resolve(c)).collect();
+            let indices = group[0]
+                .columns
+                .iter()
+                .map(|c| resolved.position(c))
+                .collect();
             eq_col_indices.push(equality::Layout { end, indices });
         }
-        // Both the augmented schema and the final delete-key ranks are
-        // complete. The transferred vector still uses the read-set debit.
-        drop(physical);
-        #[cfg(feature = "host-integration")]
-        drop(roots_credit);
-        drop(missing);
-        #[cfg(feature = "host-integration")]
-        drop(missing_credit);
-        drop(read_names);
-        drop(read_field_indices);
-        #[cfg(feature = "host-integration")]
-        drop(read_credit);
-
-        let mut column_names = Vec::with_capacity(projection_len);
-        column_names.extend(projection.iter().map(|name| (*name).to_owned()));
-        Ok(Self {
-            footer_pin: None,
-            num_rows_in_current: 0,
-            read_rows: false,
-            batches: match (placed, selected_rows) {
-                (Some(placed), _) => BatchSource::Placed(placed),
-                (None, Some(rows)) => BatchSource::Pruned(batches, rows),
-                (None, None) => BatchSource::Reading(batches),
-            },
-            current: None,
-            row: 0,
-            column_names,
-            column_indices,
-            // The read set counts distinct outputs before private keys.
-            visible_first: (projected_fields + projected_missing < projection_len)
-                .then(Box::default),
-            #[cfg(feature = "host-integration")]
-            _projection_credit: projection_credit,
-            projection_len,
-            batch_start_abs: 0,
-            deletes,
+        RowsLayout {
             eq_col_indices,
-            row_groups_pruned,
-            row_groups_total,
-            page_rows_skipped,
-            decode_rows_skipped,
-            mask_examined: 0,
-            mask_rejected: 0,
             row_filter,
             decimal_coverage: decimal_mask.map(|(_, coverage)| coverage),
             #[cfg(feature = "host-integration")]
-            _filter_text_credit: filter_text_credit,
-            null_columns,
+            filter_text_credit,
             null_schema,
             absent_as,
-        })
+            column_indices,
+            #[cfg(feature = "host-integration")]
+            projection_credit,
+            null_columns,
+            projection_len,
+            // The read set counts distinct outputs before private keys.
+            distinct_outputs: projected_fields + projected_missing,
+            opened,
+        }
     }
 
     /// Open with ALL columns of the file's own schema (no projection).
@@ -5728,6 +5242,1113 @@ impl ParquetRows {
         }
         let row = self.row;
         cell_from_arrow(col, row)
+    }
+}
+
+/// Checks the deletes against the file and prepares the equality-delete keys.
+fn prepare_deletes(
+    deletes: &mut RowDeletes,
+    metadata: &ParquetMetaData,
+) -> Result<(), StorageError> {
+    if deletes
+        .equality
+        .iter()
+        .any(|key| key.columns.len() != key.values.len())
+    {
+        return Err(StorageError::Decode(
+            "equality delete key width differs from its columns".into(),
+        ));
+    }
+    equality::prepare(&mut deletes.equality);
+    let last_position = deletes
+        .deletion_vector
+        .as_ref()
+        .and_then(|bitmap| bitmap.max())
+        .or_else(|| {
+            if deletes.check_position_bounds {
+                deletes.positions.last().copied()
+            } else {
+                None
+            }
+        });
+    if let Some(last_position) = last_position {
+        let record_count = metadata.file_metadata().num_rows();
+        let record_count = u64::try_from(record_count).ok();
+        if record_count.is_none_or(|count| last_position >= count) {
+            return Err(StorageError::Decode(
+                "delete position exceeds the Parquet row count".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The width of each layout of equality-delete keys.
+#[cfg(feature = "host-integration")]
+fn key_widths(keys: &[EqDeleteMatch]) -> impl Iterator<Item = usize> + '_ {
+    equality::layouts(keys).map(|group| group[0].columns.len())
+}
+
+/// No page of the file's single row group is indexed.
+fn single_unindexed(metadata: &ParquetMetaData) -> bool {
+    metadata.page_index().is_none()
+        && metadata
+            .row_group(0)
+            .columns()
+            .iter()
+            .all(|column| column.index_page_offset().is_none())
+}
+
+/// The roots an open reads, resolved against the file's own schema. The
+/// fields drop in this order: the later vector first, and each vector before
+/// the credit a funded helper took for it.
+struct ReadSet<'a> {
+    /// Names the schema lists and the file's field IDs prove absent, the
+    /// projection's before those of private keys.
+    missing: Vec<&'a str>,
+    #[cfg(feature = "host-integration")]
+    missing_credit: ExecutionPermit,
+    /// The Arrow root of each of `read_names`.
+    read_field_indices: Vec<usize>,
+    /// The projection's columns, then those of the equality-delete keys,
+    /// each once.
+    read_names: Vec<&'a str>,
+    #[cfg(feature = "host-integration")]
+    read_credit: ExecutionPermit,
+    /// One name per Arrow root.
+    logical_names: Vec<&'a str>,
+    #[cfg(feature = "host-integration")]
+    logical_credit: ExecutionPermit,
+    #[cfg(feature = "host-integration")]
+    funded_helper: bool,
+    /// How many of `read_names` the projection named.
+    projected_fields: usize,
+    /// How many of `missing` the projection named.
+    projected_missing: usize,
+}
+
+impl<'a> ReadSet<'a> {
+    /// Resolves the projection and the equality-delete keys against the
+    /// file's roots.
+    fn resolve(
+        parquet_schema: &parquet::schema::types::SchemaDescriptor,
+        arrow_schema: &'a arrow::datatypes::Schema,
+        projection: &'a [&'a str],
+        keys: &'a [EqDeleteMatch],
+        binding: Option<ScopedFields<'a>>,
+        columns: Option<SchemaColumns<'_>>,
+    ) -> Result<Self, StorageError> {
+        // One borrowed name per Arrow root, even for omitted columns and
+        // unknown IDs. Declare the debit first so it drops last.
+        #[cfg(feature = "host-integration")]
+        let funded_helper = front::on_helper() && front::enabled();
+        #[cfg(feature = "host-integration")]
+        let logical_credit = if funded_helper {
+            let bytes = std::alloc::Layout::array::<&str>(arrow_schema.fields().len())
+                .ok()
+                .and_then(|layout| u64::try_from(layout.size()).ok())
+                .ok_or_else(|| {
+                    StorageError::MemoryBudgetExhausted("helper logical names too large".into())
+                })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        };
+        let logical_names = logical_parquet_names(parquet_schema, arrow_schema, binding)?;
+
+        // Internal read set — names and their arrow-schema positions, in
+        // read order, used for BOTH type validation and the reader's
+        // ProjectionMask: the projection's columns, then those of the
+        // equality-delete keys, each once. A column no field of the file
+        // carries is schema evolution's ordinary case — an optional field
+        // added after the file was written — and every row of the file
+        // reads NULL for it, or the schema's initial default, when its
+        // field IDs prove that; everything else absent is the schema-drift
+        // error it always was (#224).
+        // Both temporary vectors drop before their credit on errors and
+        // unwind. Borrow the names from the projection and delete keys.
+        #[cfg(feature = "host-integration")]
+        let (read_capacity, read_credit) = if funded_helper {
+            let (capacity, bytes) =
+                helper_read_set_layout(logical_names.len(), projection.len(), key_widths(keys))
+                    .ok_or_else(|| {
+                        StorageError::MemoryBudgetExhausted("helper read set too large".into())
+                    })?;
+            (capacity, ExecutionPermit::take(bytes)?)
+        } else {
+            (projection.len(), ExecutionPermit::Free)
+        };
+        #[cfg(not(feature = "host-integration"))]
+        let read_capacity = projection.len();
+        let mut read_names: Vec<&str> = Vec::with_capacity(read_capacity);
+        let mut read_field_indices = Vec::with_capacity(read_capacity);
+        #[cfg(feature = "host-integration")]
+        let mut missing_credit = ExecutionPermit::Free;
+        let mut projected_missing = 0;
+        let mut missing: Vec<&str> = Vec::new();
+        let eq_names =
+            equality::layouts(keys).flat_map(|group| group[0].columns.iter().map(String::as_str));
+        let mut projected_fields = 0;
+        for (ordinal, name) in projection.iter().copied().chain(eq_names).enumerate() {
+            if let Some(index) = logical_field_index(name, &logical_names, parquet_schema, columns)?
+            {
+                if !read_names.contains(&name) {
+                    read_names.push(name);
+                    read_field_indices.push(index);
+                    if ordinal < projection.len() {
+                        projected_fields += 1;
+                    }
+                }
+                continue;
+            }
+            // No allocation until the first proven absence. Each
+            // distinct name must have an entry in this same map.
+            #[cfg(feature = "host-integration")]
+            if funded_helper && missing.is_empty() {
+                let capacity = helper_name_capacity(
+                    columns.expect("absent field has a schema").len(),
+                    projection.len(),
+                    key_widths(keys),
+                );
+                let bytes = std::alloc::Layout::array::<&str>(capacity)
+                    .ok()
+                    .and_then(|layout| u64::try_from(layout.size()).ok())
+                    .ok_or_else(|| {
+                        StorageError::MemoryBudgetExhausted("helper absent names too large".into())
+                    })?;
+                missing_credit = ExecutionPermit::take(bytes)?;
+                missing = Vec::with_capacity(capacity);
+            }
+            if !missing.contains(&name) {
+                missing.push(name);
+                // Outputs precede all private keys. A repeated key that
+                // also appears in the projection stays in this prefix.
+                if ordinal < projection.len() {
+                    projected_missing = missing.len();
+                }
+            }
+        }
+        Ok(Self {
+            missing,
+            #[cfg(feature = "host-integration")]
+            missing_credit,
+            read_field_indices,
+            read_names,
+            #[cfg(feature = "host-integration")]
+            read_credit,
+            logical_names,
+            #[cfg(feature = "host-integration")]
+            logical_credit,
+            #[cfg(feature = "host-integration")]
+            funded_helper,
+            projected_fields,
+            projected_missing,
+        })
+    }
+
+    /// Refuses a read of a type this reader does not decode.
+    fn check_types(
+        &self,
+        arrow_schema: &arrow::datatypes::Schema,
+        parquet_schema: &parquet::schema::types::SchemaDescriptor,
+        binding: Option<ScopedFields<'_>>,
+    ) -> Result<(), StorageError> {
+        // 13-review #8: unsupported Arrow types must fail BEFORE rows are
+        // returned — the per-cell fallthrough maps unknown types to SQL
+        // NULL, which silently fabricates data. eq columns are validated
+        // too: an unmatchable key type would make deletes never apply.
+        for (i, name) in self.read_names.iter().enumerate() {
+            let ty = arrow_schema.field(self.read_field_indices[i]).data_type();
+            validate_read_field(name, ty, binding)?;
+        }
+        if let Some(scope) = binding.filter(|scope| scope.mode == ScopedFieldMode::StableFullSchema)
+        {
+            for name in scope
+                .fields
+                .keys()
+                .filter(|name| !self.read_names.contains(&name.as_str()))
+            {
+                // With a stable schema, an omitted field must be present.
+                // Use the same field lookup as the full-width read.
+                let index = logical_field_index(name, &self.logical_names, parquet_schema, None)?
+                    .ok_or_else(|| absent_column(name, &self.logical_names))?;
+                validate_read_field(name, arrow_schema.field(index).data_type(), binding)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The shared restriction, where this file may be read under it.
+    fn admit_guarded<'g>(
+        &self,
+        guarded: Option<GuardedRowGroups<'g>>,
+        parquet_schema: &parquet::schema::types::SchemaDescriptor,
+        arrow_schema: &arrow::datatypes::Schema,
+    ) -> Result<Option<GuardedRowGroups<'g>>, StorageError> {
+        // A legacy file can resolve a different field by name after a
+        // drop and re-add. Even an ID-bearing file may have a different
+        // physical type under schema evolution. Read those files under
+        // the producer's ordinary predicate only.
+        Ok(
+            if guarded.is_some()
+                && root_field_ids(parquet_schema)?
+                    .ids
+                    .iter()
+                    .any(Option::is_none)
+            {
+                None
+            } else {
+                guarded.filter(|guard| {
+                    self.read_names
+                        .iter()
+                        .zip(&self.read_field_indices)
+                        .all(|(name, &index)| {
+                            guard
+                                .schema
+                                .fields
+                                .iter()
+                                .find(|field| field.name == *name)
+                                .and_then(|field| crate::physical_type::arrow_type(&field.r#type))
+                                .is_some_and(|expected| {
+                                    compatible_arrow_type(
+                                        &expected,
+                                        arrow_schema.field(index).data_type(),
+                                    )
+                                })
+                        })
+                })
+            },
+        )
+    }
+
+    /// A funded helper's credit for the projection's own copy of the roots.
+    #[cfg(feature = "host-integration")]
+    fn roots_credit(&self, reuse_roots: bool) -> Result<ExecutionPermit, StorageError> {
+        Ok(if self.funded_helper && !reuse_roots {
+            // The live slice proves this layout and excludes spare slots
+            // reserved for duplicate or absent names.
+            let bytes = u64::try_from(std::mem::size_of_val(self.read_field_indices.as_slice()))
+                .map_err(|_| {
+                    StorageError::MemoryBudgetExhausted("helper physical roots too large".into())
+                })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        })
+    }
+
+    /// The physical projection of the read set.
+    fn physical(&mut self, reuse_roots: bool) -> PhysicalProjection {
+        if reuse_roots {
+            PhysicalProjection {
+                roots: std::mem::take(&mut self.read_field_indices),
+            }
+        } else {
+            let mut roots = Vec::with_capacity(self.read_field_indices.len());
+            roots.extend_from_slice(&self.read_field_indices);
+            PhysicalProjection::new(roots)
+        }
+    }
+}
+
+/// The physical projection of an open. It drops before the credit a funded
+/// helper took for its own copy of the roots.
+struct PhysicalRead {
+    physical: PhysicalProjection,
+    #[cfg(feature = "host-integration")]
+    roots_credit: ExecutionPermit,
+    /// The projection took the read set's own vector.
+    reuse_roots: bool,
+    #[cfg(feature = "host-integration")]
+    funded_helper: bool,
+}
+
+impl PhysicalRead {
+    /// The Arrow root of each read name, in read order.
+    fn order<'s>(&'s self, read_field_indices: &'s [usize]) -> &'s [usize] {
+        if self.reuse_roots {
+            &self.physical.roots
+        } else {
+            read_field_indices
+        }
+    }
+}
+
+/// How an open reads ahead in the file's projected chunks. `tail` drops
+/// before `prefix`.
+struct WindowPlan<'r> {
+    chunks: &'r [Range<u64>],
+    budget: Option<WindowBudget>,
+    /// A continued miss fills an existing slot in one request.
+    eligible: bool,
+    promote_at_open: bool,
+    /// What the page indexes of a filtered read may take from `prefix`.
+    tail: Option<(u64, Bytes)>,
+    /// The bytes ahead of the footer that its read brought.
+    prefix: Option<ReadWindow>,
+}
+
+/// The file's root names, for as far as a root's statistics may prune.
+struct StatisticNames<'n, 'a> {
+    names: &'n mut Vec<&'a str>,
+    binding: Option<ScopedFields<'n>>,
+    columns: Option<SchemaColumns<'n>>,
+    read_order: &'n [usize],
+    projected_fields: usize,
+}
+
+impl<'n, 'a> StatisticNames<'n, 'a> {
+    /// Blanks the name of each root whose statistics must not prune.
+    fn admitted(self, md: &ParquetMetaData) -> Result<&'n mut [&'a str], StorageError> {
+        let names = self.names.as_mut_slice();
+        if self.binding.is_some() {
+            // Missing and repeated projections add no physical
+            // field. Everything beyond this prefix is read only
+            // for equality deletes and cannot supply statistics.
+            let projected = &self.read_order[..self.projected_fields];
+            for (index, name) in names.iter_mut().enumerate() {
+                if !projected.contains(&index) {
+                    *name = "";
+                }
+            }
+        } else if let Some(columns) = self.columns {
+            // a field that merely spells a column's name is not that
+            // column: in a file that carries field IDs a field IS
+            // its ID (spec 05 §4), and a dropped column of that name
+            // is spelled here under another ID -- its statistics
+            // must not stand in for the column's, or a predicate on
+            // the column prunes by values no row reads. A field under
+            // the column's own ID keeps its name, projected or not:
+            // its statistics are the statistics of the values those
+            // rows read: the read resolves the column to that
+            // field and to no other ([`logical_field_index`]). A
+            // file without field IDs is pruned by name, as it
+            // always was -- there the read resolves by name too.
+            let field_ids = root_field_ids(md.file_metadata().schema_descr())?;
+            if field_ids.ids.iter().all(Option::is_some) {
+                for (index, name) in names.iter_mut().enumerate() {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if let Some(column) = columns.get(*name) {
+                        if field_ids.ids[index] != Some(column.id) {
+                            *name = "";
+                        }
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+}
+
+/// What an open resolved, lent to the steps that build its cursor.
+#[derive(Clone, Copy)]
+struct Resolved<'a> {
+    projection: &'a [&'a str],
+    columns: Option<SchemaColumns<'a>>,
+    predicate: Option<FilePredicates<'a>>,
+    arrow_schema: &'a SchemaRef,
+    /// The equality-delete keys, prepared.
+    keys: &'a [EqDeleteMatch],
+    physical: &'a PhysicalProjection,
+    read_order: &'a [usize],
+    read_names: &'a [&'a str],
+    projected_fields: usize,
+    missing: &'a [&'a str],
+    projected_missing: usize,
+    #[cfg(feature = "host-integration")]
+    funded_helper: bool,
+    /// The conditions of the read, whether or not any is left to compile.
+    #[cfg(feature = "host-integration")]
+    roots: FilePredicates<'a>,
+    /// The mask over decimal batches, with what this file binds of it.
+    decimal_mask: Option<(&'a ScanPredicate, DecimalCoverage)>,
+}
+
+impl Resolved<'_> {
+    /// A column's position in the masked batch: its own when the file
+    /// carries it, else the column `augment_batch` appends after the
+    /// file's columns, in `missing` order.
+    fn position(&self, name: &str) -> usize {
+        match self.read_names.iter().position(|&n| n == name) {
+            Some(p) => self.physical.rank(self.read_order[p]),
+            None => {
+                self.physical.roots.len()
+                    + self
+                        .missing
+                        .iter()
+                        .position(|m| *m == name)
+                        .expect("absent name")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "host-integration")]
+impl Resolved<'_> {
+    /// A funded helper's credit for the texts the row filter copies.
+    fn filter_text_credit(&self) -> Result<ExecutionPermit, StorageError> {
+        Ok(if self.funded_helper {
+            // Include temporary OR alternatives before grouping or refusal.
+            let bytes = RowFilter::text_bytes(self.roots, self.projection)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| {
+                    StorageError::MemoryBudgetExhausted("helper filter text too large".into())
+                })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        })
+    }
+
+    /// A funded helper's credit for the cursor's projection, and for the
+    /// scratch list of the augmented schema's fields.
+    fn layout_credits(&self) -> Result<(ExecutionPermit, ExecutionPermit), StorageError> {
+        let base = self.physical.roots.len();
+        let null_columns = self.missing.len();
+        let layouts = equality::layouts(self.keys).count();
+        if self.funded_helper {
+            let fields = helper_schema_bytes(base, null_columns).ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper schema too large".into())
+            })?;
+            let bytes = helper_projection_bytes(
+                self.projection.iter().map(|name| name.len()),
+                layouts,
+                key_widths(self.keys),
+            )
+            .and_then(|bytes| {
+                bytes.checked_add(helper_absence_bytes(
+                    self.missing,
+                    self.projected_missing,
+                    self.columns,
+                )?)
+            })
+            .and_then(|bytes| bytes.checked_add(fields))
+            .ok_or_else(|| {
+                StorageError::MemoryBudgetExhausted("helper projection too large".into())
+            })?;
+            Ok((
+                ExecutionPermit::take(bytes)?,
+                ExecutionPermit::take(fields)?,
+            ))
+        } else {
+            Ok((ExecutionPermit::Free, ExecutionPermit::Free))
+        }
+    }
+}
+
+/// What each absent column carries: NULL of its type, or the schema's
+/// initial default for the rows of files written before it.
+fn absences(
+    missing: &[&str],
+    null_columns: usize,
+    columns: Option<SchemaColumns<'_>>,
+) -> Vec<Absence> {
+    if null_columns > 0 {
+        let columns = columns.expect("an absent column is one the schema lists");
+        missing
+            .iter()
+            .map(|name| {
+                columns
+                    .get(*name)
+                    .expect("absent column")
+                    .absent
+                    .clone()
+                    .expect("an absent column reads NULL or its default")
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// The masked batch's fields (the file's, in its order), then one field of
+/// the column's own type per absent name.
+fn augmented_schema(
+    arrow_schema: &SchemaRef,
+    physical: &PhysicalProjection,
+    missing: &[&str],
+    absent_as: &[Absence],
+) -> SchemaRef {
+    let mut fields = Vec::with_capacity(physical.roots.len() + missing.len());
+    for &index in &physical.roots {
+        fields.push(Arc::clone(&arrow_schema.fields()[index]));
+    }
+    for (name, absence) in missing.iter().zip(absent_as) {
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            (*name).to_string(),
+            absence.data_type().clone(),
+            true,
+        )));
+    }
+    Arc::new(arrow::datatypes::Schema::new(fields))
+}
+
+/// Starts window growth with the pull the budget waits for.
+fn defer_window_growth(
+    mut reader: BatchReader,
+    ranged: RangedReader,
+    deferred_budget: Option<WindowBudget>,
+) -> BatchReader {
+    let mut auto = if deferred_budget.is_some() {
+        AutoWindowGrowth::AwaitFirstBatch
+    } else {
+        AutoWindowGrowth::Inactive
+    };
+    Box::new(std::iter::from_fn(move || {
+        // Both public cursors request physical batches here, before
+        // position/equality deletes or row filters run on that batch.
+        if let Some(budget) = deferred_budget.filter(|_| auto.promote_on_pull()) {
+            ranged.promote_window_growth(budget);
+        }
+        let batch = reader.next();
+        if let Some(Ok(batch)) = &batch {
+            auto.observe_batch(batch.num_rows());
+        }
+        batch
+    }))
+}
+
+/// The batch source of an open. The fields drop in this order.
+struct Opened {
+    batches: BatchReader,
+    placed: Option<filter_first::PlacedBatches>,
+    decode_rows_skipped: Arc<std::sync::atomic::AtomicU64>,
+    selected_rows: Option<row_positions::SelectedRows>,
+    page_rows_skipped: u64,
+    row_groups_pruned: usize,
+    row_groups_total: usize,
+}
+
+/// Where the projection and the absent columns lie in the masked batch. The
+/// fields drop in this order.
+struct PlacedOutputs {
+    null_schema: Option<SchemaRef>,
+    absent_as: Vec<Absence>,
+    column_indices: Vec<usize>,
+    #[cfg(feature = "host-integration")]
+    projection_credit: ExecutionPermit,
+}
+
+/// An opened file's cursor, short of its deletes and its column names. The
+/// fields drop in this order.
+struct RowsLayout {
+    eq_col_indices: Vec<equality::Layout>,
+    row_filter: Option<RowFilter>,
+    decimal_coverage: Option<DecimalCoverage>,
+    #[cfg(feature = "host-integration")]
+    filter_text_credit: ExecutionPermit,
+    null_schema: Option<SchemaRef>,
+    absent_as: Vec<Absence>,
+    column_indices: Vec<usize>,
+    #[cfg(feature = "host-integration")]
+    projection_credit: ExecutionPermit,
+    null_columns: usize,
+    projection_len: usize,
+    /// The distinct columns the projection names, read or absent.
+    distinct_outputs: usize,
+    opened: Opened,
+}
+
+impl RowsLayout {
+    fn into_rows(self, deletes: RowDeletes, column_names: Vec<String>) -> ParquetRows {
+        let Self {
+            eq_col_indices,
+            row_filter,
+            decimal_coverage,
+            #[cfg(feature = "host-integration")]
+            filter_text_credit,
+            null_schema,
+            absent_as,
+            column_indices,
+            #[cfg(feature = "host-integration")]
+            projection_credit,
+            null_columns,
+            projection_len,
+            distinct_outputs,
+            opened,
+        } = self;
+        let Opened {
+            batches,
+            placed,
+            decode_rows_skipped,
+            selected_rows,
+            page_rows_skipped,
+            row_groups_pruned,
+            row_groups_total,
+        } = opened;
+        ParquetRows {
+            footer_pin: None,
+            num_rows_in_current: 0,
+            read_rows: false,
+            batches: match (placed, selected_rows) {
+                (Some(placed), _) => BatchSource::Placed(placed),
+                (None, Some(rows)) => BatchSource::Pruned(batches, rows),
+                (None, None) => BatchSource::Reading(batches),
+            },
+            current: None,
+            row: 0,
+            column_names,
+            column_indices,
+            visible_first: (distinct_outputs < projection_len).then(Box::default),
+            #[cfg(feature = "host-integration")]
+            _projection_credit: projection_credit,
+            projection_len,
+            batch_start_abs: 0,
+            deletes,
+            eq_col_indices,
+            row_groups_pruned,
+            row_groups_total,
+            page_rows_skipped,
+            decode_rows_skipped,
+            mask_examined: 0,
+            mask_rejected: 0,
+            row_filter,
+            decimal_coverage,
+            #[cfg(feature = "host-integration")]
+            _filter_text_credit: filter_text_credit,
+            null_columns,
+            null_schema,
+            absent_as,
+        }
+    }
+}
+
+/// What an open decided about its reads, with the builder that carries it.
+/// The fields drop in this order: the later first, the mask's credit last.
+struct ReadPlan {
+    selected_rows: Option<row_positions::SelectedRows>,
+    row_groups_pruned: usize,
+    single_selected_group: Option<usize>,
+    row_groups_total: usize,
+    builder: ParquetRecordBatchReaderBuilder<RangedReader>,
+    /// How many leaves a funded helper's reader copies the group list for.
+    #[cfg(feature = "host-integration")]
+    leaves: usize,
+    #[cfg(feature = "host-integration")]
+    source_credit: ExecutionPermit,
+    group_capacity: usize,
+    legacy_group_credit: Option<BufferPermit>,
+    kept_groups: Option<Vec<usize>>,
+    continued_projection: Option<ProjectionMask>,
+    coalescing_projection: Option<ProjectionMask>,
+    page_choice: Option<pages::PageChoice>,
+    page_projection: Option<ProjectionMask>,
+    /// Neither a read budget nor INT96 keeps the read to the ordinary decoder.
+    alternate: bool,
+    /// How many INT96 columns the projection reads.
+    scalars: usize,
+    tail: Option<(u64, Bytes)>,
+    /// What is left of the bytes ahead of the footer, kept as long as the
+    /// plan.
+    _prefix: Option<ReadWindow>,
+    promote_at_open: bool,
+    budget: Option<WindowBudget>,
+    budgeted: bool,
+    #[cfg(feature = "host-integration")]
+    mask_credit: ExecutionPermit,
+}
+
+impl ReadPlan {
+    /// Builds the mask, plans the windows and chooses the decoders.
+    fn new(
+        ranged: &RangedReader,
+        builder: ParquetRecordBatchReaderBuilder<RangedReader>,
+        roots: &PhysicalRead,
+        deletes: &RowDeletes,
+        predicate: Option<FilePredicates<'_>>,
+    ) -> Result<Self, StorageError> {
+        let physical = &roots.physical;
+        let io = &ranged.io;
+        // Declare the debit before the mask and the projected builder so
+        // both drop before a refund on any early return.
+        #[cfg(feature = "host-integration")]
+        let (mask_credit, proj_mask) = if roots.funded_helper {
+            physical.helper_mask(builder.metadata())?
+        } else {
+            (
+                ExecutionPermit::Free,
+                physical.single_file_mask(builder.metadata())?,
+            )
+        };
+        #[cfg(not(feature = "host-integration"))]
+        let proj_mask = physical.single_file_mask(builder.metadata())?;
+        let budgeted = ranged.read_budget.is_some();
+        let chunks = match ranged.ahead.footer_start.get() {
+            None => ranged.ahead.install_chunks(Default::default()),
+            #[cfg(feature = "host-integration")]
+            Some(&end) if budgeted && front::on_helper() => {
+                ranged
+                    .ahead
+                    .helper_chunks(builder.metadata(), &proj_mask, end)?
+            }
+            Some(&end) => ranged.ahead.install_chunks(projected_chunks_with_groups(
+                builder.metadata(),
+                &proj_mask,
+                end,
+            )),
+        };
+        let mut windows = ParquetRows::plan_windows(
+            ranged, &builder, &proj_mask, deletes, predicate, chunks, budgeted,
+        );
+        // INT96 must be decoded before row selection. Keep file and group
+        // pruning, but skip alternate decoders that round within the day.
+        let scalars = int96::count(&builder, physical);
+        let legacy = scalars > 0;
+        let alternate = !budgeted && !legacy;
+        let page_projection = predicate.filter(|_| alternate).map(|_| proj_mask.clone());
+        let page_choice = None;
+        ParquetRows::arm_windows(ranged, builder.metadata(), &mut windows);
+        let coalescing_projection = (alternate && (io.read_coalescing || io.parallel_small_ranges))
+            .then(|| proj_mask.clone());
+        let continued_projection = (alternate
+            && io.group_read_policy.enabled(io.read_coalescing)
+            && deletes.positions.is_empty()
+            && deletes.equality.is_empty()
+            && deletes.deletion_vector.is_none()
+            && builder.metadata().num_row_groups() > 1)
+            .then(|| proj_mask.clone());
+        let kept_groups = None;
+        let legacy_group_credit = None;
+        // parquet 60.1 builds a default list of all groups when we omit
+        // with_row_groups. Reserve one full list before either allocation.
+        // Budgeted reads use the ordinary reader and no Arrow row filters.
+        #[cfg(feature = "host-integration")]
+        let (group_capacity, source_credit, leaves) = if budgeted && front::on_helper() {
+            let groups = builder.metadata().num_row_groups();
+            let leaves = (0..builder.parquet_schema().num_columns())
+                .filter(|&index| proj_mask.leaf_included(index))
+                .count();
+            (groups, helper_group_indices(groups, 1)?, leaves)
+        } else {
+            (0, ExecutionPermit::Free, 0)
+        };
+        #[cfg(not(feature = "host-integration"))]
+        let group_capacity = 0;
+        let builder = builder
+            .with_projection(proj_mask)
+            .with_batch_size(io.decode_batch_rows.get());
+
+        // 2a (spec 15 §6.3a / doc 06 §1 step 5): row-group stats pruning.
+        // A row group is SKIPPED only when some conjunct PROVES emptiness
+        // against EXACT min/max stats — everything else is kept, and PG
+        // re-checks every surviving row locally anyway (never-trust law).
+        // Flat 1:1 schemas only: stats are keyed by leaf column ordinal,
+        // which for our flat tables equals the arrow field index.
+        let row_groups_total = builder.metadata().num_row_groups();
+        let single_selected_group = (row_groups_total == 1).then_some(0);
+        let row_groups_pruned = 0usize;
+        let selected_rows = None;
+        Ok(Self {
+            selected_rows,
+            row_groups_pruned,
+            single_selected_group,
+            row_groups_total,
+            builder,
+            #[cfg(feature = "host-integration")]
+            leaves,
+            #[cfg(feature = "host-integration")]
+            source_credit,
+            group_capacity,
+            legacy_group_credit,
+            kept_groups,
+            continued_projection,
+            coalescing_projection,
+            page_choice,
+            page_projection,
+            alternate,
+            scalars,
+            tail: windows.tail,
+            _prefix: windows.prefix,
+            promote_at_open: windows.promote_at_open,
+            budget: windows.budget,
+            budgeted,
+            #[cfg(feature = "host-integration")]
+            mask_credit,
+        })
+    }
+
+    /// Keeps the row groups, and where the page indexes serve the pages, that
+    /// the conditions do not prove empty.
+    fn prune(
+        mut self,
+        ranged: &RangedReader,
+        arrow_schema: &SchemaRef,
+        predicate: Option<FilePredicates<'_>>,
+        statistics: StatisticNames<'_, '_>,
+    ) -> Result<Self, StorageError> {
+        self.builder = if let Some(pred) = predicate {
+            let md = self.builder.metadata();
+            let flat = md.num_row_groups() > 0
+                && arrow_schema.fields().len() == md.row_group(0).columns().len()
+                && md
+                    .file_metadata()
+                    .schema_descr()
+                    .columns()
+                    .iter()
+                    .all(|column| column.path().parts().len() == 1 && column.max_rep_level() == 0);
+            if flat {
+                let names = statistics.admitted(md)?;
+                let mut keep = Vec::with_capacity(self.group_capacity);
+                for rg_idx in 0..md.num_row_groups() {
+                    if pred.iter().all(|root| {
+                        rg_pred_truth(root, md.row_group(rg_idx), names) != RgTruth::NoMatch
+                    }) {
+                        keep.push(rg_idx);
+                    }
+                }
+                if !self.budgeted {
+                    membership::prune(
+                        ranged,
+                        md,
+                        arrow_schema,
+                        names,
+                        pred,
+                        &mut keep,
+                        membership::MAX_SPAN,
+                    )?;
+                }
+                if let Some(mask) = &self.page_projection {
+                    let question = pages::Question::new(md, mask, names, pred, &keep);
+                    let options = footer_types_only(md)
+                        .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+                    self.page_choice = question.choose(ranged, options, self.tail.take())?;
+                    if let Some(choice) = &self.page_choice {
+                        keep.clone_from(&choice.groups);
+                    }
+                }
+                self.single_selected_group = match keep.as_slice() {
+                    [index] => Some(*index),
+                    _ => None,
+                };
+                self.row_groups_pruned = md.num_row_groups() - keep.len();
+                if let Some(choice) = &self.page_choice {
+                    self.selected_rows = Some(choice.positions());
+                    self.builder.with_row_groups(keep)
+                } else if self.row_groups_pruned > 0 {
+                    self.selected_rows = Some(row_positions::SelectedRows::from_groups(md, &keep)?);
+                    if self.scalars > 0 {
+                        let bytes = keep
+                            .len()
+                            .checked_mul(std::mem::size_of::<usize>())
+                            .ok_or_else(|| {
+                                StorageError::Decode("INT96 row group list overflow".into())
+                            })?;
+                        self.legacy_group_credit = Some(BufferPermit::exact(bytes as u64)?);
+                    }
+                    if !self.budgeted || self.scalars > 0 {
+                        self.kept_groups = Some(keep.clone());
+                    }
+                    self.builder.with_row_groups(keep)
+                } else {
+                    self.builder
+                }
+            } else {
+                self.builder
+            }
+        } else {
+            self.builder
+        };
+        Ok(self)
+    }
+
+    /// The kept groups, or every group of the file.
+    fn all_or(row_groups_total: usize, kept: Option<Vec<usize>>) -> Vec<usize> {
+        kept.unwrap_or_else(|| (0..row_groups_total).collect())
+    }
+
+    /// The group-at-a-time read of a continued scan, where the plan allows it.
+    fn continued_groups(&mut self, ranged: &RangedReader) -> Option<group_ranges::ContinuedGroups> {
+        self.continued_projection.take().and_then(|mask| {
+            let metadata = decoder_metadata(self.builder.metadata().clone());
+            let kept = Self::all_or(self.row_groups_total, self.kept_groups.clone());
+            group_ranges::continued_groups(ranged, metadata.ok()?, mask, kept)
+        })
+    }
+
+    /// The single read of a small selected group, where the plan allows it.
+    fn coalesced_read(&mut self, ranged: &RangedReader) -> Option<coalescing::CoalescedRead> {
+        self.coalescing_projection
+            .take()
+            .zip(self.single_selected_group)
+            .and_then(|(mask, group_index)| {
+                coalescing::CoalescedRead::prepare(
+                    ranged,
+                    self.builder.metadata(),
+                    mask,
+                    ranged.io.parallel_small_ranges,
+                    group_index,
+                )
+            })
+    }
+
+    /// Reads the filter's columns first, where the plan allows it, no
+    /// coalesced read stands in (`uncoalesced`) and that reader takes the
+    /// file. A refusal hands the continued groups back.
+    fn place_filter_first(
+        &mut self,
+        ranged: &RangedReader,
+        uncoalesced: bool,
+        resolved: Resolved<'_>,
+        continued: &mut Option<group_ranges::ContinuedGroups>,
+        decode_rows_skipped: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<filter_first::PlacedBatches> {
+        let Resolved {
+            predicate,
+            physical,
+            read_order,
+            read_names,
+            projected_fields,
+            ..
+        } = resolved;
+        let pred = predicate.filter(|_| {
+            self.alternate && self.page_choice.is_none() && uncoalesced && self.row_groups_total > 0
+        })?;
+        // The columns of the file that the filter asks, by their place among
+        // those that are read. One the file lacks stays with the host.
+        let known = &read_names[..projected_fields];
+        let mut asked: Vec<(usize, &str)> = RowFilter::compile_all(pred, known)
+            .columns()
+            .into_iter()
+            .map(|place| (physical.rank(read_order[place]), known[place]))
+            .collect();
+        asked.sort_unstable();
+        asked.dedup_by_key(|(place, _)| *place);
+        let names: Vec<&str> = asked.iter().map(|(_, name)| *name).collect();
+        let filter = RowFilter::compile_all(pred, &names);
+        let metadata = decoder_metadata(self.builder.metadata().clone());
+        if let Some(metadata) = metadata.ok().filter(|_| !filter.is_empty()) {
+            let source = Box::new(filter_first::Source {
+                ranged: ranged.clone(),
+                metadata,
+                roots: physical.roots.clone(),
+                asked: asked.into_iter().map(|(place, _)| place).collect(),
+                filter,
+                kept: Self::all_or(self.row_groups_total, self.kept_groups.take()),
+                continued: continued.take(),
+                growth: self.budget.filter(|_| !self.promote_at_open),
+                skipped: decode_rows_skipped.clone(),
+            });
+            match filter_first::read(source) {
+                Ok(batches) => return Some(batches),
+                Err(source) => *continued = source.continued,
+            }
+        }
+        None
+    }
+
+    /// Opens the batch source the plan chose and lays the cursor out.
+    fn read(
+        mut self,
+        ranged: RangedReader,
+        resolved: Resolved<'_>,
+    ) -> Result<RowsLayout, StorageError> {
+        let physical = resolved.physical;
+        let mut continued = self.continued_groups(&ranged);
+
+        // P0b3: the reader is stored LAZILY — row groups decode on demand
+        // as the consumer walks rows (early termination skips the rest).
+        let coalesced = self.coalesced_read(&ranged);
+        let decode_rows_skipped = Arc::<std::sync::atomic::AtomicU64>::default();
+        let placed = self.place_filter_first(
+            &ranged,
+            coalesced.is_none(),
+            resolved,
+            &mut continued,
+            &decode_rows_skipped,
+        );
+        let page_rows_skipped = self.page_choice.as_ref().map_or(0, |choice| choice.skipped);
+        let batches: BatchReader =
+            if let Some((choice, mask)) = self.page_choice.zip(self.page_projection) {
+                choice.read(&ranged, mask)
+            } else if let Some(read) = coalesced {
+                Box::new(std::iter::once_with(move || read.read(&ranged)))
+            } else if placed.is_some() {
+                Box::new(std::iter::empty())
+            } else {
+                let reader: BatchReader = if let Some(continued) = continued {
+                    continued.read()
+                } else {
+                    // ReaderRowGroups::column_chunks clones the kept list
+                    // once per projected leaf while the original still lives.
+                    #[cfg(feature = "host-integration")]
+                    let indices = if self.leaves == 0 {
+                        ExecutionPermit::Free
+                    } else {
+                        helper_group_indices(
+                            self.row_groups_total - self.row_groups_pruned,
+                            self.leaves,
+                        )?
+                    };
+                    if self.scalars > 0 {
+                        let mut reader = int96::open(
+                            self.builder,
+                            ranged.clone(),
+                            physical,
+                            self.scalars,
+                            self.kept_groups,
+                        )?;
+                        let handle = ranged.clone();
+                        let legacy_group_credit = self.legacy_group_credit;
+                        Box::new(std::iter::from_fn(move || {
+                            #[cfg(feature = "host-integration")]
+                            let _indices = &indices;
+                            let _groups = &legacy_group_credit;
+                            let next = reader.next();
+                            match handle.ahead.storage_failure.get() {
+                                Some(err) => Some(Err(err.clone())),
+                                None => next,
+                            }
+                        }))
+                    } else {
+                        let reader = ranged.finish_read(self.builder.build(), "parquet reader")?;
+                        Box::new(OrdinaryBatches {
+                            reader,
+                            ranged: ranged.clone(),
+                            #[cfg(feature = "host-integration")]
+                            _indices: indices,
+                        })
+                    }
+                };
+                // Off has no budget. Every non-promoted budget waits for demand.
+                let deferred_budget = self.budget.filter(|_| !self.promote_at_open);
+                defer_window_growth(reader, ranged, deferred_budget)
+            };
+
+        // The synchronous reader consumed the mask and original group list.
+        // Only the per-leaf group copies survive.
+        #[cfg(feature = "host-integration")]
+        drop((self.mask_credit, self.source_credit));
+
+        // A funded helper pays for the cursor's layout before it is built.
+        #[cfg(feature = "host-integration")]
+        let credits = resolved.layout_credits()?;
+        let opened = Opened {
+            batches,
+            placed,
+            decode_rows_skipped,
+            selected_rows: self.selected_rows,
+            page_rows_skipped,
+            row_groups_pruned: self.row_groups_pruned,
+            row_groups_total: self.row_groups_total,
+        };
+        let outputs = ParquetRows::place_outputs(
+            resolved,
+            #[cfg(feature = "host-integration")]
+            credits,
+        );
+        // The scratch list of fields is refunded. The filter's texts are
+        // paid for before the filter is compiled.
+        #[cfg(feature = "host-integration")]
+        let filter_text_credit = resolved.filter_text_credit()?;
+        Ok(ParquetRows::lay_out(
+            resolved,
+            outputs,
+            opened,
+            #[cfg(feature = "host-integration")]
+            filter_text_credit,
+        ))
     }
 }
 
