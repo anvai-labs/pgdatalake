@@ -5582,10 +5582,6 @@ impl ParquetRows {
         live: &[u32],
     ) -> Result<Vec<BatchColumnView>, StorageError> {
         use arrow::array::Array as _;
-        use arrow::array::{
-            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-            TimestampSecondArray,
-        };
         use arrow::datatypes::DataType as DT;
         #[cfg(test)]
         CONVERTED.set(CONVERTED.get() + 1);
@@ -5598,215 +5594,27 @@ impl ParquetRows {
             } else {
                 per_row(nrows, live, |r| u8::from(col.is_null(r)))
             };
-            let mut view = BatchColumnView {
-                kind: BatchKind::Rendered,
-                decimal_scale: 0,
-                bools: Vec::new(),
-                i64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
-                f64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
-                spans: Vec::new(),
-                rendered: Vec::new(),
-                nulls,
-            };
+            let mut view = BatchColumnView::rendered(nulls);
             match col.data_type() {
-                DT::Boolean => {
-                    view.kind = BatchKind::Bool;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::BooleanArray>()
-                        .expect("boolean array");
-                    view.bools = per_row(nrows, live, |r| u8::from(a.value(r)));
-                }
-                DT::Int32 => {
-                    view.kind = BatchKind::Int64;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::Int32Array>()
-                        .expect("int32 array");
-                    let v = a.values();
-                    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
-                }
-                DT::Int64 => {
-                    view.kind = BatchKind::Int64;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::Int64Array>()
-                        .expect("int64 array");
-                    view.i64s = a.values().clone();
-                }
-                DT::Date64 => {
-                    view.kind = BatchKind::Int64;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::Date64Array>()
-                        .expect("date64 array");
-                    view.i64s = a.values().clone();
-                }
-                DT::Float32 => {
-                    view.kind = BatchKind::Float64;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float32Array>()
-                        .expect("float32 array");
-                    let v = a.values();
-                    view.f64s = per_row(nrows, live, |r| f64::from(v[r])).into();
-                }
-                DT::Float64 => {
-                    view.kind = BatchKind::Float64;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float64Array>()
-                        .expect("float64 array");
-                    view.f64s = a.values().clone();
-                }
+                DT::Boolean => bool_column(&mut view, col, nrows, live),
+                DT::Int32 => int32_column(&mut view, col, nrows, live),
+                DT::Int64 => int64_column(&mut view, col),
+                DT::Date64 => date64_column(&mut view, col),
+                DT::Float32 => float32_column(&mut view, col, nrows, live),
+                DT::Float64 => float64_column(&mut view, col),
                 DT::Decimal128(_, scale) if *scale >= 0 => {
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::Decimal128Array>()
-                        .expect("decimal128 array");
-                    let vals = a.values();
-                    let mut i64s = vec![0i64; nrows];
-                    let mut all_fit = true;
-                    for r in live.iter().map(|&r| r as usize) {
-                        if view.nulls[r] == 0 {
-                            let Ok(v) = i64::try_from(vals[r]) else {
-                                all_fit = false;
-                                break;
-                            };
-                            i64s[r] = v;
-                        }
-                    }
-                    if all_fit {
-                        view.kind = BatchKind::Decimal64;
-                        view.decimal_scale = i32::from(*scale);
-                        view.i64s = i64s.into();
-                    } else {
-                        drop(i64s);
-                        view.kind = BatchKind::Rendered;
-                        view.rendered = vec![String::new(); nrows];
-                        for r in live.iter().map(|&r| r as usize) {
-                            if view.nulls[r] == 0 {
-                                view.rendered[r] = format_decimal128(vals[r], *scale);
-                            }
-                        }
-                        view.spans = rendered_spans(&view.rendered);
-                    }
+                    decimal_column(&mut view, col, *scale, nrows, live);
                 }
-                DT::Timestamp(unit, _) => {
-                    view.kind = BatchKind::TimestampUs;
-                    // exactly cell_from_arrow's per-unit rules (doc 05 §4);
-                    // temporal arrays are their own primitive types
-                    {
-                        let scaled: Vec<i64> = match unit {
-                            arrow::datatypes::TimeUnit::Second => {
-                                let a = col
-                                    .as_any()
-                                    .downcast_ref::<TimestampSecondArray>()
-                                    .expect("timestamp array");
-                                let v = a.values();
-                                per_row(nrows, live, |r| v[r] * 1_000_000)
-                            }
-                            arrow::datatypes::TimeUnit::Millisecond => {
-                                let a = col
-                                    .as_any()
-                                    .downcast_ref::<TimestampMillisecondArray>()
-                                    .expect("timestamp array");
-                                let v = a.values();
-                                per_row(nrows, live, |r| v[r] * 1_000)
-                            }
-                            arrow::datatypes::TimeUnit::Microsecond => {
-                                let a = col
-                                    .as_any()
-                                    .downcast_ref::<TimestampMicrosecondArray>()
-                                    .expect("timestamp array");
-                                a.values().to_vec()
-                            }
-                            arrow::datatypes::TimeUnit::Nanosecond => {
-                                let a = col
-                                    .as_any()
-                                    .downcast_ref::<TimestampNanosecondArray>()
-                                    .expect("timestamp array");
-                                let v = a.values();
-                                per_row(nrows, live, |r| v[r] / 1_000)
-                            }
-                        };
-                        view.i64s = scaled.into();
-                    }
-                }
-                DT::Date32 => {
-                    view.kind = BatchKind::Date32;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::Date32Array>()
-                        .expect("date32 array");
-                    let v = a.values();
-                    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
-                }
-                DT::Utf8 => {
-                    view.kind = BatchKind::Text;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::StringArray>()
-                        .expect("utf8");
-                    view.spans = text_spans(a, live, names.get(c))?;
-                }
-                DT::LargeUtf8 => {
-                    view.kind = BatchKind::Text;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::LargeStringArray>()
-                        .expect("large utf8");
-                    view.spans = text_spans(a, live, names.get(c))?;
-                }
-                DT::Binary => {
-                    view.kind = BatchKind::Bytes;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::BinaryArray>()
-                        .expect("binary");
-                    view.spans = vec![BatchSpan::of(&[]); nrows];
-                    for r in live.iter().map(|&r| r as usize) {
-                        if view.nulls[r] == 0 {
-                            view.spans[r] = BatchSpan::of(a.value(r));
-                        }
-                    }
-                }
-                DT::LargeBinary => {
-                    view.kind = BatchKind::Bytes;
-                    let a = col
-                        .as_any()
-                        .downcast_ref::<arrow::array::LargeBinaryArray>()
-                        .expect("large binary");
-                    view.spans = vec![BatchSpan::of(&[]); nrows];
-                    for r in live.iter().map(|&r| r as usize) {
-                        if view.nulls[r] == 0 {
-                            view.spans[r] = BatchSpan::of(a.value(r));
-                        }
-                    }
-                }
+                DT::Timestamp(unit, _) => timestamp_column(&mut view, col, *unit, nrows, live),
+                DT::Date32 => date32_column(&mut view, col, nrows, live),
+                DT::Utf8 => utf8_column(&mut view, col, live, names.get(c))?,
+                DT::LargeUtf8 => large_utf8_column(&mut view, col, live, names.get(c))?,
+                DT::Binary => binary_column(&mut view, col, nrows, live),
+                DT::LargeBinary => large_binary_column(&mut view, col, nrows, live),
                 // date/time/decimal/uuid/fixed-binary: the same
                 // cell_from_arrow rendering as the per-row path, once
                 // per batch instead of once per row
-                _ => {
-                    view.kind = BatchKind::Rendered;
-                    view.rendered = vec![String::new(); nrows];
-                    for r in live.iter().map(|&r| r as usize) {
-                        let s = match cell_from_arrow(col, r) {
-                            CellValue::Str(s) => s,
-                            CellValue::Null => String::new(),
-                            other => {
-                                let error = StorageError::Decode(format!(
-                                    "batch render: unexpected cell {:?} for column {:?}",
-                                    other,
-                                    names.get(c).map_or("", String::as_str)
-                                ));
-                                return Err(error);
-                            }
-                        };
-                        view.rendered[r] = s;
-                    }
-                    view.spans = rendered_spans(&view.rendered);
-                }
+                _ => rendered_column(&mut view, col, nrows, live, names.get(c))?,
             }
             cols.push(view);
         }
@@ -6040,13 +5848,298 @@ fn is_supported_arrow_type(ty: &arrow::datatypes::DataType) -> bool {
     }
 }
 
+impl BatchColumnView {
+    /// A rendered column without values yet.
+    fn rendered(nulls: Vec<u8>) -> Self {
+        Self {
+            kind: BatchKind::Rendered,
+            decimal_scale: 0,
+            bools: Vec::new(),
+            i64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
+            f64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
+            spans: Vec::new(),
+            rendered: Vec::new(),
+            nulls,
+        }
+    }
+}
+
+/// Booleans, one byte a row.
+fn bool_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Bool;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::BooleanArray>()
+        .expect("boolean array");
+    view.bools = per_row(nrows, live, |r| u8::from(a.value(r)));
+}
+
+/// 32-bit integers, widened.
+fn int32_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Int64;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::Int32Array>()
+        .expect("int32 array");
+    let v = a.values();
+    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
+}
+
+/// 64-bit integers, borrowed.
+fn int64_column(view: &mut BatchColumnView, col: &ArrayRef) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Int64;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .expect("int64 array");
+    view.i64s = a.values().clone();
+}
+
+/// Milliseconds since the epoch, borrowed.
+fn date64_column(view: &mut BatchColumnView, col: &ArrayRef) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Int64;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::Date64Array>()
+        .expect("date64 array");
+    view.i64s = a.values().clone();
+}
+
+/// 32-bit floats, widened.
+fn float32_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Float64;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::Float32Array>()
+        .expect("float32 array");
+    let v = a.values();
+    view.f64s = per_row(nrows, live, |r| f64::from(v[r])).into();
+}
+
+/// 64-bit floats, borrowed.
+fn float64_column(view: &mut BatchColumnView, col: &ArrayRef) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Float64;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::Float64Array>()
+        .expect("float64 array");
+    view.f64s = a.values().clone();
+}
+
+/// Decimals of a non-negative scale: 64-bit when every live value fits,
+/// rendered otherwise.
+fn decimal_column(
+    view: &mut BatchColumnView,
+    col: &ArrayRef,
+    scale: i8,
+    nrows: usize,
+    live: &[u32],
+) {
+    use arrow::array::Array as _;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::Decimal128Array>()
+        .expect("decimal128 array");
+    let vals = a.values();
+    let mut i64s = vec![0i64; nrows];
+    let mut all_fit = true;
+    for r in live.iter().map(|&r| r as usize) {
+        if view.nulls[r] == 0 {
+            let Ok(v) = i64::try_from(vals[r]) else {
+                all_fit = false;
+                break;
+            };
+            i64s[r] = v;
+        }
+    }
+    if all_fit {
+        view.kind = BatchKind::Decimal64;
+        view.decimal_scale = i32::from(scale);
+        view.i64s = i64s.into();
+    } else {
+        drop(i64s);
+        view.kind = BatchKind::Rendered;
+        view.rendered = vec![String::new(); nrows];
+        for r in live.iter().map(|&r| r as usize) {
+            if view.nulls[r] == 0 {
+                view.rendered[r] = format_decimal128(vals[r], scale);
+            }
+        }
+        view.spans = rendered_spans(&view.rendered);
+    }
+}
+
+/// Timestamps in microseconds.
+fn timestamp_column(
+    view: &mut BatchColumnView,
+    col: &ArrayRef,
+    unit: arrow::datatypes::TimeUnit,
+    nrows: usize,
+    live: &[u32],
+) {
+    use arrow::array::Array as _;
+    use arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
+    };
+    view.kind = BatchKind::TimestampUs;
+    // exactly cell_from_arrow's per-unit rules (doc 05 §4);
+    // temporal arrays are their own primitive types
+    {
+        let scaled: Vec<i64> = match unit {
+            arrow::datatypes::TimeUnit::Second => {
+                let a = col
+                    .as_any()
+                    .downcast_ref::<TimestampSecondArray>()
+                    .expect("timestamp array");
+                let v = a.values();
+                per_row(nrows, live, |r| v[r] * 1_000_000)
+            }
+            arrow::datatypes::TimeUnit::Millisecond => {
+                let a = col
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .expect("timestamp array");
+                let v = a.values();
+                per_row(nrows, live, |r| v[r] * 1_000)
+            }
+            arrow::datatypes::TimeUnit::Microsecond => {
+                let a = col
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .expect("timestamp array");
+                a.values().to_vec()
+            }
+            arrow::datatypes::TimeUnit::Nanosecond => {
+                let a = col
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .expect("timestamp array");
+                let v = a.values();
+                per_row(nrows, live, |r| v[r] / 1_000)
+            }
+        };
+        view.i64s = scaled.into();
+    }
+}
+
+/// Days since the epoch.
+fn date32_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Date32;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::Date32Array>()
+        .expect("date32 array");
+    let v = a.values();
+    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
+}
+
+/// Text, borrowed from the array.
+fn utf8_column(
+    view: &mut BatchColumnView,
+    col: &ArrayRef,
+    live: &[u32],
+    name: Option<&String>,
+) -> Result<(), StorageError> {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Text;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .expect("utf8");
+    view.spans = text_spans(a, live, name)?;
+    Ok(())
+}
+
+/// Text with 64-bit offsets, borrowed from the array.
+fn large_utf8_column(
+    view: &mut BatchColumnView,
+    col: &ArrayRef,
+    live: &[u32],
+    name: Option<&String>,
+) -> Result<(), StorageError> {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Text;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::LargeStringArray>()
+        .expect("large utf8");
+    view.spans = text_spans(a, live, name)?;
+    Ok(())
+}
+
+/// Binary, borrowed from the array.
+fn binary_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Bytes;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::BinaryArray>()
+        .expect("binary");
+    view.spans = vec![BatchSpan::of(&[]); nrows];
+    for r in live.iter().map(|&r| r as usize) {
+        if view.nulls[r] == 0 {
+            view.spans[r] = BatchSpan::of(a.value(r));
+        }
+    }
+}
+
+/// Binary with 64-bit offsets, borrowed from the array.
+fn large_binary_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
+    use arrow::array::Array as _;
+    view.kind = BatchKind::Bytes;
+    let a = col
+        .as_any()
+        .downcast_ref::<arrow::array::LargeBinaryArray>()
+        .expect("large binary");
+    view.spans = vec![BatchSpan::of(&[]); nrows];
+    for r in live.iter().map(|&r| r as usize) {
+        if view.nulls[r] == 0 {
+            view.spans[r] = BatchSpan::of(a.value(r));
+        }
+    }
+}
+
+/// Every other type, rendered as text.
+fn rendered_column(
+    view: &mut BatchColumnView,
+    col: &ArrayRef,
+    nrows: usize,
+    live: &[u32],
+    name: Option<&String>,
+) -> Result<(), StorageError> {
+    view.kind = BatchKind::Rendered;
+    view.rendered = vec![String::new(); nrows];
+    for r in live.iter().map(|&r| r as usize) {
+        let s = match cell_from_arrow(col, r) {
+            CellValue::Str(s) => s,
+            CellValue::Null => String::new(),
+            other => {
+                let error = StorageError::Decode(format!(
+                    "batch render: unexpected cell {:?} for column {:?}",
+                    other,
+                    name.map_or("", String::as_str)
+                ));
+                return Err(error);
+            }
+        };
+        view.rendered[r] = s;
+    }
+    view.spans = rendered_spans(&view.rendered);
+    Ok(())
+}
+
 fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
     use arrow::array::{
         BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
         Float32Array, Float64Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
-        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-        TimestampSecondArray,
     };
     use arrow::datatypes::DataType as DT;
     let down = |a: &dyn arrow::array::Array| {
@@ -6080,65 +6173,9 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
                 // fetch and the COW rewrite read cells through here
                 CellValue::Str(format_pg_date_days(i64::from(a.value(row))))
             }),
-        DT::Time32(unit) => match unit {
-            arrow::datatypes::TimeUnit::Second => col
-                .as_any()
-                .downcast_ref::<Time32SecondArray>()
-                .map_or(CellValue::Null, |a| {
-                    CellValue::Str(format_time(i64::from(a.value(row)), 6))
-                }),
-            arrow::datatypes::TimeUnit::Millisecond => col
-                .as_any()
-                .downcast_ref::<Time32MillisecondArray>()
-                .map_or(CellValue::Null, |a| {
-                    CellValue::Str(format_time(i64::from(a.value(row)) * 1_000, 3))
-                }),
-            _ => CellValue::Null,
-        },
-        DT::Time64(unit) => match *unit {
-            arrow::datatypes::TimeUnit::Microsecond => col
-                .as_any()
-                .downcast_ref::<Time64MicrosecondArray>()
-                .map_or(CellValue::Null, |a| {
-                    CellValue::Str(format_time(a.value(row), 6))
-                }),
-            arrow::datatypes::TimeUnit::Nanosecond => col
-                .as_any()
-                .downcast_ref::<Time64NanosecondArray>()
-                .map_or(CellValue::Null, |a| {
-                    CellValue::Str(format_time(a.value(row) / 1_000, 6))
-                }),
-            // Time64 cannot hold second/millisecond precision; kept
-            // unreachable for enum exhaustiveness
-            _ => CellValue::Null,
-        },
-        DT::Timestamp(unit, _) => match *unit {
-            arrow::datatypes::TimeUnit::Second => col
-                .as_any()
-                .downcast_ref::<TimestampSecondArray>()
-                .map_or(CellValue::Null, |a| {
-                    CellValue::TimestampMicros(a.value(row) * 1_000_000)
-                }),
-            arrow::datatypes::TimeUnit::Millisecond => col
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .map_or(CellValue::Null, |a| {
-                    CellValue::TimestampMicros(a.value(row) * 1_000)
-                }),
-            arrow::datatypes::TimeUnit::Microsecond => col
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .map_or(CellValue::Null, |a| {
-                    CellValue::TimestampMicros(a.value(row))
-                }),
-            // nanosecond sources truncate to micros (doc 05 §4)
-            arrow::datatypes::TimeUnit::Nanosecond => col
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .map_or(CellValue::Null, |a| {
-                    CellValue::TimestampMicros(a.value(row) / 1_000)
-                }),
-        },
+        DT::Time32(unit) => time32_cell(col, *unit, row),
+        DT::Time64(unit) => time64_cell(col, *unit, row),
+        DT::Timestamp(unit, _) => timestamp_cell(col, *unit, row),
         DT::Float32 => col
             .as_any()
             .downcast_ref::<Float32Array>()
@@ -6204,6 +6241,98 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
             .map_or(CellValue::Null, |a| CellValue::Bytes(a.value(row).to_vec())),
         // nested types land with the type-matrix slice (doc 05)
         _ => CellValue::Null,
+    }
+}
+
+/// Times of second or millisecond precision, as text.
+#[inline]
+fn time32_cell(
+    col: &dyn arrow::array::Array,
+    unit: arrow::datatypes::TimeUnit,
+    row: usize,
+) -> CellValue {
+    use arrow::array::{Time32MillisecondArray, Time32SecondArray};
+    match unit {
+        arrow::datatypes::TimeUnit::Second => col
+            .as_any()
+            .downcast_ref::<Time32SecondArray>()
+            .map_or(CellValue::Null, |a| {
+                CellValue::Str(format_time(i64::from(a.value(row)), 6))
+            }),
+        arrow::datatypes::TimeUnit::Millisecond => col
+            .as_any()
+            .downcast_ref::<Time32MillisecondArray>()
+            .map_or(CellValue::Null, |a| {
+                CellValue::Str(format_time(i64::from(a.value(row)) * 1_000, 3))
+            }),
+        _ => CellValue::Null,
+    }
+}
+
+/// Times of microsecond or nanosecond precision, as text.
+#[inline]
+fn time64_cell(
+    col: &dyn arrow::array::Array,
+    unit: arrow::datatypes::TimeUnit,
+    row: usize,
+) -> CellValue {
+    use arrow::array::{Time64MicrosecondArray, Time64NanosecondArray};
+    match unit {
+        arrow::datatypes::TimeUnit::Microsecond => col
+            .as_any()
+            .downcast_ref::<Time64MicrosecondArray>()
+            .map_or(CellValue::Null, |a| {
+                CellValue::Str(format_time(a.value(row), 6))
+            }),
+        arrow::datatypes::TimeUnit::Nanosecond => col
+            .as_any()
+            .downcast_ref::<Time64NanosecondArray>()
+            .map_or(CellValue::Null, |a| {
+                CellValue::Str(format_time(a.value(row) / 1_000, 6))
+            }),
+        // Time64 cannot hold second/millisecond precision; kept
+        // unreachable for enum exhaustiveness
+        _ => CellValue::Null,
+    }
+}
+
+/// Timestamps in microseconds.
+#[inline]
+fn timestamp_cell(
+    col: &dyn arrow::array::Array,
+    unit: arrow::datatypes::TimeUnit,
+    row: usize,
+) -> CellValue {
+    use arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
+    };
+    match unit {
+        arrow::datatypes::TimeUnit::Second => col
+            .as_any()
+            .downcast_ref::<TimestampSecondArray>()
+            .map_or(CellValue::Null, |a| {
+                CellValue::TimestampMicros(a.value(row) * 1_000_000)
+            }),
+        arrow::datatypes::TimeUnit::Millisecond => col
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .map_or(CellValue::Null, |a| {
+                CellValue::TimestampMicros(a.value(row) * 1_000)
+            }),
+        arrow::datatypes::TimeUnit::Microsecond => col
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .map_or(CellValue::Null, |a| {
+                CellValue::TimestampMicros(a.value(row))
+            }),
+        // nanosecond sources truncate to micros (doc 05 §4)
+        arrow::datatypes::TimeUnit::Nanosecond => col
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .map_or(CellValue::Null, |a| {
+                CellValue::TimestampMicros(a.value(row) / 1_000)
+            }),
     }
 }
 
