@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "first_keys": [11, 12],
+  "cases": [
+    {
+      "id": "widened", "audience": "reader-a", "epoch": "1", "now_ms": "0",
+      "grant": "live", "generation": 1, "live_checks": 0, "result": "invalid_tag"
+    },
+    {
+      "id": "changed_projection", "audience": "reader-a", "epoch": "1", "now_ms": "0",
+      "grant": "live", "generation": 1, "live_checks": 0, "result": "invalid_tag"
+    },
+    {
+      "id": "changed_tag", "audience": "reader-a", "epoch": "1", "now_ms": "0",
+      "grant": "live", "generation": 1, "live_checks": 0, "result": "invalid_tag"
+    },
+    {
+      "id": "other_enrollment", "audience": "reader-b", "epoch": "1", "now_ms": "0",
+      "grant": "live", "generation": 1, "live_checks": 0, "result": "wrong_audience"
+    },
+    {
+      "id": "new_attempt", "audience": "reader-a", "epoch": "2", "now_ms": "0",
+      "grant": "live", "generation": 1, "live_checks": 1, "result": "stale_epoch"
+    },
+    {
+      "id": "past_expiry", "audience": "reader-a", "epoch": "1", "now_ms": "2",
+      "grant": "live", "generation": 1, "live_checks": 1, "result": "expired"
+    },
+    {
+      "id": "revoked", "audience": "reader-a", "epoch": "1", "now_ms": "0",
+      "grant": "revoked", "generation": 1, "live_checks": 1, "result": "denied"
+    },
+    {
+      "id": "offline", "audience": "reader-a", "epoch": "1", "now_ms": "0",
+      "grant": "unavailable", "generation": 1, "live_checks": 1, "result": "unavailable"
+    },
+    {
+      "id": "rotated", "audience": "reader-a", "epoch": "1", "now_ms": "0",
+      "grant": "live", "generation": 2, "live_checks": 1, "result": "changed_binding"
+    },
+    {
+      "id": "current", "audience": "reader-a", "epoch": "1", "now_ms": "0",
+      "grant": "live", "generation": 1, "live_checks": 1, "result": "ok"
+    }
+  ]
+}

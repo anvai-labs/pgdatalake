@@ -8,6 +8,7 @@ use anvai_io_contracts::scan_unit::{
     ScanUnitClaims, ScanUnitRefusal, TrustedInventory,
 };
 
+mod authority;
 mod vectors;
 
 // Derive the expected record from the writer's inputs, independently of

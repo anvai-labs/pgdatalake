@@ -1027,6 +1027,24 @@ reused partitions and mixed epochs before taking any end.
 Splitting at task three passes coverage and fails alignment on
 the second end. These are local checks before dispatch.
 
+**2026-12-31 · F2 test host.** Use `scan-unit-host-v1.json`
+with the two-file manifest fixture and one file per tile. The
+fixture host remembers the exact tagged message of partition zero.
+Even a wider interval aligned at both ends and a changed projection
+that binds to the schema must fail the original tag check. Also
+reject a changed tag, another enrollment, a newer attempt, expiry,
+revocation, unavailable authority and a changed grant generation.
+Check the origin record after each case. Planning has read metadata
+and manifests. No delete or data request may appear yet.
+
+Only the accepted case proceeds to ordinary visible preparation
+and one matching tile. On two fresh plans read the equality delete
+and the first file, check keys 11 and 12 and exclude requests for
+the second file. These are two runs in one Rust test process with
+host integration and synthetic authority. The test supplies no
+production verifier, live grant, cross-executor proof or general
+ScanUnit execution. The recorded Reader path stays unchanged.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,

@@ -417,6 +417,10 @@ route can request more grants or bytes on that stream.
 checks repeated, reordered and empty projections against a serial
 cursor through the last partial batch.
 
+2026-12-31 UTC · A [local F2 host](modules/06h-lake-io-frame.md#reader-vectors)
+tests nine refusals against a loopback request recorder. Two fresh
+plans read the first authorized tile with deletes applied.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

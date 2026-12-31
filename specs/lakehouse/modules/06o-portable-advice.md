@@ -1037,6 +1037,10 @@ direct and REST opens. Scheduling stays in the host.
 distinguish physical offsets and counts from live row counts
 without changing visibility, costing or scheduling.
 
+**2026-12-31 · Test host.** The [F2 fixture][grant06o] supplies
+synthetic authority answers and replays one approved tile with the
+existing plan API. This adds no execution profile or planning fact.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
