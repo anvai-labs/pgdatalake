@@ -194,7 +194,10 @@ fn live_columns_and_file_positions_remain_valid_without_the_session() {
             (file, 0, 3, 3)
         );
         unsafe {
-            let live = std::slice::from_raw_parts(batch.live_idx, batch.live_count as usize);
+            let live = std::slice::from_raw_parts(
+                batch.live_idx,
+                usize::try_from(batch.live_count).unwrap(),
+            );
             assert_eq!(
                 live,
                 if file == 0 {
@@ -208,7 +211,7 @@ fn live_columns_and_file_positions_remain_valid_without_the_session() {
             assert_eq!(*text.nulls.add(1), 1);
             let keep = *text.spans.add(2);
             assert_eq!(
-                std::slice::from_raw_parts(keep.ptr, keep.len as usize),
+                std::slice::from_raw_parts(keep.ptr, usize::try_from(keep.len).unwrap()),
                 b"keep"
             );
             for c in &columns[1..] {
@@ -266,14 +269,24 @@ fn helper_text_follows_the_current_live_batch_without_advancing() {
             );
             assert_eq!(serial.n_cols, batch.n_cols);
             assert_eq!(serial.rows, batch.rows);
-            let live = std::slice::from_raw_parts(batch.live_idx, batch.live_count as usize);
+            let live = std::slice::from_raw_parts(
+                batch.live_idx,
+                usize::try_from(batch.live_count).unwrap(),
+            );
             assert_eq!(
                 live,
-                std::slice::from_raw_parts(serial.live_idx, serial.live_count as usize)
+                std::slice::from_raw_parts(
+                    serial.live_idx,
+                    usize::try_from(serial.live_count).unwrap()
+                )
             );
             for &r in live {
                 for col in 0..batch.n_cols {
-                    if *(*batch.cols.add(col as usize)).nulls.add(r as usize) != 0 {
+                    if *(*batch.cols.add(usize::try_from(col).unwrap()))
+                        .nulls
+                        .add(r as usize)
+                        != 0
+                    {
                         continue;
                     }
                     let raw = pg_datalake_rows_batch_cell_text(
@@ -394,11 +407,11 @@ fn binary_spans_survive_until_the_next_pull() {
             err.cell(id, 0, 0).unwrap(),
             crate::parquet::hex_escape_bytes(&pos.to_le_bytes())
         );
-        for i in 0..b.rows as usize {
+        for i in 0..usize::try_from(b.rows).unwrap() {
             unsafe {
                 let span = *(*b.cols).spans.add(i);
                 assert_eq!(
-                    std::slice::from_raw_parts(span.ptr, span.len as usize),
+                    std::slice::from_raw_parts(span.ptr, usize::try_from(span.len).unwrap()),
                     pos.to_le_bytes()
                 );
             }
@@ -653,7 +666,7 @@ fn shared_batch_builder_preserves_scaled_and_rendered_values() {
             &data,
             0..data.num_columns(),
             &[],
-            &(0..data.num_rows() as u32).collect::<Vec<_>>(),
+            &(0..u32::try_from(data.num_rows()).unwrap()).collect::<Vec<_>>(),
         )
         .unwrap(),
     };
@@ -688,7 +701,7 @@ fn shared_batch_builder_preserves_scaled_and_rendered_values() {
         assert_eq!(cols[2].kind, BatchKind::Rendered as i32);
         let span = *cols[2].spans;
         assert_eq!(
-            std::slice::from_raw_parts(span.ptr, span.len as usize),
+            std::slice::from_raw_parts(span.ptr, usize::try_from(span.len).unwrap()),
             b"100000000000000000000.00"
         );
     }
@@ -868,7 +881,7 @@ pub(crate) fn check_funded_output(
             assert_eq!(*cols[1].values.cast::<i64>(), 789);
             let span = &*cols[2].spans;
             assert_eq!(
-                std::slice::from_raw_parts(span.ptr, span.len as usize),
+                std::slice::from_raw_parts(span.ptr, usize::try_from(span.len).unwrap()),
                 b"a\0b"
             );
         }
@@ -1040,8 +1053,10 @@ fn join_skip_matches_serial_ordinals_and_spends_only_kept_grants() {
                 assert_eq!((batch.start_abs, batch.n_cols, batch.rows), (0, 2, 3));
                 // SAFETY: inspect the borrowed columns and positions before the next pull.
                 unsafe {
-                    let live =
-                        std::slice::from_raw_parts(batch.live_idx, batch.live_count as usize);
+                    let live = std::slice::from_raw_parts(
+                        batch.live_idx,
+                        usize::try_from(batch.live_count).unwrap(),
+                    );
                     assert_eq!(live, if file == 1 { &[2][..] } else { &[1, 2][..] });
                     for column in std::slice::from_raw_parts(batch.cols, 2) {
                         assert_eq!(*column.values.cast::<i64>().add(2), 12);
@@ -1174,7 +1189,7 @@ fn unsupported_helper_admissions_decline_before_input_setup() {
 #[test]
 fn work_is_read_from_a_live_handle_on_its_own_thread() {
     fn work(id: u64, batches: &mut [u64]) -> Option<PgDatalakeScanHelperWork> {
-        read_work(id, batches, batches.len() as u32)
+        read_work(id, batches, u32::try_from(batches.len()).unwrap())
     }
     fn read_work(id: u64, batches: &mut [u64], len: u32) -> Option<PgDatalakeScanHelperWork> {
         assert!(len as usize <= batches.len());

@@ -163,7 +163,7 @@ fn stat_val_abi_carries_exact_values_and_float_bits() {
 
     let single = PgDatalakeStatVal::from(Some(StatVal::F32(1.5)));
     assert_eq!(
-        (single.kind, single.lo as u32, single.hi),
+        (single.kind, u32::try_from(single.lo).unwrap(), single.hi),
         (2, 1.5f32.to_bits(), 0)
     );
     let double = PgDatalakeStatVal::from(Some(StatVal::F64(-2.25)));
@@ -345,5 +345,5 @@ fn stats_head_ffi_hits_on_an_unchanged_pointer_and_refuses_cleanly() {
     );
     unsafe { pg_datalake_stats_head_free(head) };
     assert_eq!(crate::stats_head::len(), 0);
-    pg_datalake_stats_memo_capacity(crate::stats_head::DEFAULT_CAPACITY as u32);
+    pg_datalake_stats_memo_capacity(u32::try_from(crate::stats_head::DEFAULT_CAPACITY).unwrap());
 }

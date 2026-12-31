@@ -2658,7 +2658,7 @@ unsafe impl Send for crate::scan_helpers::ColumnViews {}
 pub(crate) fn text_at(col: &crate::parquet::BatchColumnView, row: usize) -> &str {
     let span = &col.spans[row];
     // SAFETY: the caller keeps the arrays the span leads into.
-    let bytes = unsafe { std::slice::from_raw_parts(span.ptr, span.len as usize) };
+    let bytes = unsafe { std::slice::from_raw_parts(span.ptr, usize::try_from(span.len).unwrap()) };
     std::str::from_utf8(bytes).unwrap()
 }
 
@@ -6357,7 +6357,7 @@ mod tests {
             1_073_741_824.0_f64.to_bits()
         );
         for (i, row) in rows.iter_mut().enumerate() {
-            row.first = i as i64;
+            row.first = i64::try_from(i).unwrap();
         }
         let p = rows.as_ptr();
         assert!(pairs(p, 10_001, p, 10_001) < 0.0);
@@ -7806,7 +7806,7 @@ mod tests {
         let list_bytes = crate::snapshot_write::build_manifest_list_bytes(&[
             crate::manifest::ManifestListEntry {
                 manifest_path: format!("{location}/metadata/m0.avro"),
-                manifest_length: manifest_bytes.len() as i64,
+                manifest_length: i64::try_from(manifest_bytes.len()).unwrap(),
                 partition_spec_id: 0,
                 content: Some(0),
                 added_snapshot_id: 42,
@@ -7996,7 +7996,10 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
         std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
 
-        let total_rows: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
+        let total_rows: i64 = batches
+            .iter()
+            .map(|b| i64::try_from(b.num_rows()).unwrap())
+            .sum();
         let data_path = format!("file://{}/table/data/m.parquet", dir.path().display());
         let f =
             std::fs::File::create(dir.path().join("table").join("data").join("m.parquet")).unwrap();
@@ -8131,7 +8134,7 @@ mod tests {
                 ("partition".into(), Value::Union(0, Box::new(Value::Null))),
                 (
                     "record_count".into(),
-                    Value::Long(delete_positions.len() as i64),
+                    Value::Long(i64::try_from(delete_positions.len()).unwrap()),
                 ),
                 ("file_size_in_bytes".into(), Value::Long(4096)),
                 (
@@ -8218,7 +8221,10 @@ mod tests {
             mrec2.put("added_files_count", Some(1i64));
             mrec2.put("existing_files_count", Some(0i64));
             mrec2.put("deleted_files_count", Some(0i64));
-            mrec2.put("added_rows_count", Some(delete_positions.len() as i64));
+            mrec2.put(
+                "added_rows_count",
+                Some(i64::try_from(delete_positions.len()).unwrap()),
+            );
             mrec2.put("existing_rows_count", Some(0i64));
             mrec2.put("deleted_rows_count", Some(0i64));
             mrec2.put("partitions", None::<Value>);
@@ -8455,9 +8461,12 @@ mod tests {
         });
         assert_eq!(rb.rows, 3);
         assert_eq!(rb.live_count, 2, "position delete removed local row 1");
-        let live = unsafe { std::slice::from_raw_parts(rb.live_idx, rb.live_count as usize) };
+        let live = unsafe {
+            std::slice::from_raw_parts(rb.live_idx, usize::try_from(rb.live_count).unwrap())
+        };
         assert_eq!(live, &[0, 2]);
-        let cols = unsafe { std::slice::from_raw_parts(rb.cols, rb.n_cols as usize) };
+        let cols =
+            unsafe { std::slice::from_raw_parts(rb.cols, usize::try_from(rb.n_cols).unwrap()) };
 
         // kinds: bool, widened i32, i64, f64, text, ts_us, bytes, date32, rendered(time)
         let expect_kinds = [1i32, 2, 2, 3, 5, 4, 6, 7, 8];
@@ -8595,7 +8604,9 @@ mod tests {
             "second batch starts at absolute row 1024"
         );
         assert_eq!(rb.live_count, 1023, "abs position 1024 died in this batch");
-        let live = unsafe { std::slice::from_raw_parts(rb.live_idx, rb.live_count as usize) };
+        let live = unsafe {
+            std::slice::from_raw_parts(rb.live_idx, usize::try_from(rb.live_count).unwrap())
+        };
         assert_eq!(
             live[0], 1,
             "local index 0 (id=1024) is dead; 1 (id=1025) survives"
@@ -8994,7 +9005,7 @@ mod tests {
                 assert_eq!(e.data_file.record_count, 1, "entry {i} rows");
                 assert_eq!(
                     e.data_file.lower_bounds.get(&1),
-                    Some(&((i + 1) as i64).to_le_bytes().to_vec()),
+                    Some(&i64::try_from(i + 1).unwrap().to_le_bytes().to_vec()),
                     "entry {i} lower bound"
                 );
             }
@@ -9076,7 +9087,7 @@ mod tests {
         let list_bytes = crate::snapshot_write::build_manifest_list_bytes(&[
             crate::manifest::ManifestListEntry {
                 manifest_path: format!("file://{}/table/metadata/mn1.avro", dir.path().display()),
-                manifest_length: manifest_bytes.len() as i64,
+                manifest_length: i64::try_from(manifest_bytes.len()).unwrap(),
                 partition_spec_id: 0,
                 added_snapshot_id: 42,
                 added_files_count: Some(1),
@@ -9339,7 +9350,7 @@ mod tests {
             "rows_open failed: {:?}",
             err.iter()
                 .take_while(|byte| **byte != 0)
-                .map(|byte| *byte as u8 as char)
+                .map(|byte| byte.to_ne_bytes()[0] as char)
                 .collect::<String>()
         );
         unsafe { crate::ffi::pg_datalake_rows_close(rows) };

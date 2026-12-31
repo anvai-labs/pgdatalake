@@ -20,7 +20,7 @@ fn physical_row_resolves_equal_values_at_the_selected_pin() {
             assert_eq!(row.record_count, 3);
             assert_eq!(
                 row.file_size_in_bytes,
-                session.read.plan().tasks[task as usize]
+                session.read.plan().tasks[usize::try_from(task).unwrap()]
                     .entry
                     .data_file
                     .file_size_in_bytes
