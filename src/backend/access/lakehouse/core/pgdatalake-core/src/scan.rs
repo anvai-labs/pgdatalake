@@ -3028,71 +3028,75 @@ mod scoped_v3_delete_tests {
         }
     }
 
+    /// A manifest of two files, filed one moment before the epoch and one
+    /// after it, whose partition field has the given Avro type.
+    fn moment_partition_manifest(physical: &str, logical: &str) -> Vec<u8> {
+        use apache_avro::{types::Value, Schema as AvroSchema, Writer};
+        use serde_json::json;
+
+        let schema = AvroSchema::parse(&json!({
+            "type":"record", "name":"manifest_entry", "fields":[
+                {"name":"status","type":"int"},
+                {"name":"snapshot_id","type":"long"},
+                {"name":"sequence_number","type":"long"},
+                {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                    {"name":"file_path","type":"string"},
+                    {"name":"file_format","type":"string"},
+                    {"name":"record_count","type":"long"},
+                    {"name":"file_size_in_bytes","type":"long"},
+                    {"name":"partition","type":{"type":"record","name":"r102","fields":[
+                        {"name":"moment_part","field-id":1000,"type":{"type":physical,"logicalType":logical}}
+                    ]}}
+                ]}}
+            ]
+        }))
+        .unwrap();
+        let mut writer = Writer::new(&schema, Vec::new());
+        writer
+            .add_user_metadata("format-version".into(), b"2")
+            .unwrap();
+        for (name, moment) in [("early", -1), ("late", 1)] {
+            writer
+                .append(Value::Record(vec![
+                    ("status".into(), Value::Int(1)),
+                    ("snapshot_id".into(), Value::Long(11)),
+                    ("sequence_number".into(), Value::Long(2)),
+                    (
+                        "data_file".into(),
+                        Value::Record(vec![
+                            (
+                                "file_path".into(),
+                                Value::String(format!("{ROOT}/{name}.parquet")),
+                            ),
+                            ("file_format".into(), Value::String("PARQUET".into())),
+                            ("record_count".into(), Value::Long(1)),
+                            ("file_size_in_bytes".into(), Value::Long(1)),
+                            (
+                                "partition".into(),
+                                Value::Record(vec![(
+                                    "moment_part".into(),
+                                    match logical {
+                                        "timestamp-micros" => Value::TimestampMicros(moment),
+                                        "timestamp-millis" => Value::TimestampMillis(moment),
+                                        _ => Value::Date(i32::try_from(moment).unwrap()),
+                                    },
+                                )]),
+                            ),
+                        ]),
+                    ),
+                ]))
+                .unwrap();
+        }
+        writer.into_inner().unwrap()
+    }
+
     /// A manifest that holds a partition moment in microseconds, as Iceberg
     /// writes it, is pruned by a timestamp constant. One that holds it in
     /// milliseconds, as older manifests do, keeps every file: no layer here
     /// changes the unit, so none compares it.
     #[test]
     fn timestamp_partitions_prune_in_microseconds_and_in_no_other_unit() {
-        use apache_avro::{types::Value, Schema as AvroSchema, Writer};
         use serde_json::json;
-
-        let manifest = |physical: &str, logical: &str| {
-            let schema = AvroSchema::parse(&json!({
-                "type":"record", "name":"manifest_entry", "fields":[
-                    {"name":"status","type":"int"},
-                    {"name":"snapshot_id","type":"long"},
-                    {"name":"sequence_number","type":"long"},
-                    {"name":"data_file","type":{"type":"record","name":"file","fields":[
-                        {"name":"file_path","type":"string"},
-                        {"name":"file_format","type":"string"},
-                        {"name":"record_count","type":"long"},
-                        {"name":"file_size_in_bytes","type":"long"},
-                        {"name":"partition","type":{"type":"record","name":"r102","fields":[
-                            {"name":"moment_part","field-id":1000,"type":{"type":physical,"logicalType":logical}}
-                        ]}}
-                    ]}}
-                ]
-            }))
-            .unwrap();
-            let mut writer = Writer::new(&schema, Vec::new());
-            writer
-                .add_user_metadata("format-version".into(), b"2")
-                .unwrap();
-            for (name, moment) in [("early", -1), ("late", 1)] {
-                writer
-                    .append(Value::Record(vec![
-                        ("status".into(), Value::Int(1)),
-                        ("snapshot_id".into(), Value::Long(11)),
-                        ("sequence_number".into(), Value::Long(2)),
-                        (
-                            "data_file".into(),
-                            Value::Record(vec![
-                                (
-                                    "file_path".into(),
-                                    Value::String(format!("{ROOT}/{name}.parquet")),
-                                ),
-                                ("file_format".into(), Value::String("PARQUET".into())),
-                                ("record_count".into(), Value::Long(1)),
-                                ("file_size_in_bytes".into(), Value::Long(1)),
-                                (
-                                    "partition".into(),
-                                    Value::Record(vec![(
-                                        "moment_part".into(),
-                                        match logical {
-                                            "timestamp-micros" => Value::TimestampMicros(moment),
-                                            "timestamp-millis" => Value::TimestampMillis(moment),
-                                            _ => Value::Date(i32::try_from(moment).unwrap()),
-                                        },
-                                    )]),
-                                ),
-                            ]),
-                        ),
-                    ]))
-                    .unwrap();
-            }
-            writer.into_inner().unwrap()
-        };
         let spec =
             json!([{"source-id":8,"field-id":1000,"name":"moment_part","transform":"identity"}]);
         let at = |micros: i64| ScanPredicate::Eq {
@@ -3120,9 +3124,9 @@ mod scoped_v3_delete_tests {
             // Three manifests: one counts microseconds, one milliseconds, and
             // one days, written while the field was a date.
             for (bytes, unit) in [
-                (manifest("long", "timestamp-micros"), 1),
-                (manifest("long", "timestamp-millis"), 1_000),
-                (manifest("int", "date"), 86_400_000_000),
+                (moment_partition_manifest("long", "timestamp-micros"), 1),
+                (moment_partition_manifest("long", "timestamp-millis"), 1_000),
+                (moment_partition_manifest("int", "date"), 86_400_000_000),
             ] {
                 for (wanted, kept) in [
                     (-1, vec!["early.parquet"]),
@@ -3357,10 +3361,8 @@ mod scoped_v3_delete_tests {
         assert!(loaded.deletion_vectors.is_empty());
     }
 
-    #[test]
-    fn position_rows_apply_only_to_the_target_partition() {
-        use crate::manifest::normalize_partition;
-        use apache_avro::types::Value as AvroValue;
+    /// Write, at `path`, a position delete file that names row 1 of `DATA`.
+    fn write_position_delete_of_row_1(path: &std::path::Path) {
         use arrow::array::{Int64Array, RecordBatch, StringArray};
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
         use std::sync::Arc;
@@ -3382,60 +3384,21 @@ mod scoped_v3_delete_tests {
             ],
         )
         .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("positions.parquet");
         let mut writer = parquet::arrow::ArrowWriter::try_new(
-            std::fs::File::create(&path).unwrap(),
+            std::fs::File::create(path).unwrap(),
             batch.schema(),
             None,
         )
         .unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
-        crate::storage::test_allow_local_stores();
-        let mut delete = vector();
-        delete.partition_bound = true;
-        let file = &mut delete.entry.data_file;
-        file.file_format = "PARQUET".into();
-        file.file_path = format!("file://{}", path.display());
-        file.file_size_in_bytes = i64::try_from(path.metadata().unwrap().len()).unwrap();
-        file.content_offset = None;
-        file.content_size_in_bytes = None;
-        file.referenced_data_file = None;
-        let mut data = delete.clone();
-        data.entry.data_file.file_path = DATA.into();
-        data.entry.data_file.content = DataContent::Data;
-        data.entry.data_file.record_count = 2;
-        let mut plan = plan(delete);
-        plan.scoped_v3_data = None;
-        plan.tasks.push(data);
-        let table = Schema {
-            struct_type: crate::catalog::metadata::IcebergTypeMarker::Struct,
-            schema_id: 0,
-            identifier_field_ids: vec![],
-            fields: vec![],
-        };
-        for mode in [None, Some(ScopedFieldMode::Stable)] {
-            for (spec, region, applies) in
-                [(1, "east", false), (2, "west", false), (1, "west", true)]
-            {
-                plan.delete_tasks[0].partition_spec_id = spec;
-                plan.delete_tasks[0].entry.data_file.partition =
-                    Some(serde_json::json!({"region":region}));
-                let loaded =
-                    load_row_deletes_from_files(&plan, &table, mode, |p| open_for(p, None), false)
-                        .unwrap();
-                assert_eq!(
-                    loaded
-                        .for_task(DATA, 2, true)
-                        .unwrap()
-                        .positions
-                        .contains(&1),
-                    applies
-                );
-            }
-        }
+    }
 
+    /// Partition tuples of days and of moments decide whether the delete
+    /// applies. Leaves both files filed under the west region again.
+    fn assert_days_and_moments_decide_the_partition(plan: &mut ScanPlan, table: &Schema) {
+        use crate::manifest::normalize_partition;
+        use apache_avro::types::Value as AvroValue;
         // Days as the manifests hold them. Some writers store a day as an int.
         let filed = |value| {
             let tuple = AvroValue::Record(vec![("day".into(), value)]);
@@ -3450,7 +3413,7 @@ mod scoped_v3_delete_tests {
             plan.tasks[0].entry.data_file.partition = filed(AvroValue::Date(10_957));
             plan.delete_tasks[0].entry.data_file.partition = filed(delete);
             let loaded =
-                load_row_deletes_from_files(&plan, &table, None, |p| open_for(p, None), false)
+                load_row_deletes_from_files(plan, table, None, |p| open_for(p, None), false)
                     .unwrap();
             let deleted = loaded.for_task(DATA, 2, true).unwrap().positions;
             assert_eq!(deleted.contains(&1), applies);
@@ -3480,7 +3443,7 @@ mod scoped_v3_delete_tests {
                 moment(AvroValue::TimestampMicros(946_684_800_000_000));
             plan.delete_tasks[0].entry.data_file.partition = moment(delete);
             let loaded =
-                load_row_deletes_from_files(&plan, &table, None, |p| open_for(p, None), false)
+                load_row_deletes_from_files(plan, table, None, |p| open_for(p, None), false)
                     .unwrap();
             let deleted = loaded.for_task(DATA, 2, true).unwrap().positions;
             assert_eq!(deleted.contains(&1), applies);
@@ -3488,7 +3451,9 @@ mod scoped_v3_delete_tests {
         plan.tasks[0].entry.data_file.partition = Some(serde_json::json!({"region":"west"}));
         plan.delete_tasks[0].entry.data_file.partition =
             plan.tasks[0].entry.data_file.partition.clone();
+    }
 
+    fn assert_a_declared_data_file_binds_every_position(plan: &ScanPlan, table: &Schema) {
         // A single-file manifest declaration constrains every position
         // in the file, including rows the current filter would prune.
         for mode in [None, Some(ScopedFieldMode::Stable)] {
@@ -3496,13 +3461,8 @@ mod scoped_v3_delete_tests {
             for declared in [DATA.to_owned(), format!("{ROOT}/data/wrong.parquet")] {
                 single.delete_tasks[0].entry.data_file.referenced_data_file =
                     Some(declared.clone());
-                let result = load_row_deletes_from_files(
-                    &single,
-                    &table,
-                    mode,
-                    |p| open_for(p, None),
-                    false,
-                );
+                let result =
+                    load_row_deletes_from_files(&single, table, mode, |p| open_for(p, None), false);
                 if declared == DATA {
                     assert!(result.unwrap().positions_by_file.contains_key(DATA));
                 } else {
@@ -3511,7 +3471,9 @@ mod scoped_v3_delete_tests {
                 }
             }
         }
+    }
 
+    fn assert_pruned_targets_keep_their_bounds(plan: &ScanPlan, table: &Schema) {
         // A pruned, scoped v3 target has no data task or openable object.
         // Bounds still apply, unless a live vector supersedes the positions.
         let mut skipped = self::plan(plan.delete_tasks[0].clone());
@@ -3526,7 +3488,7 @@ mod scoped_v3_delete_tests {
         let load = |p: &ScanPlan| {
             load_row_deletes_from_files(
                 p,
-                &table,
+                table,
                 Some(ScopedFieldMode::Stable),
                 |path| {
                     assert!(path.ends_with("positions.parquet"));
@@ -3576,14 +3538,67 @@ mod scoped_v3_delete_tests {
     }
 
     #[test]
-    fn ordinary_shared_puffin_applies_only_the_manifest_range() {
+    fn position_rows_apply_only_to_the_target_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("positions.parquet");
+        write_position_delete_of_row_1(&path);
+        crate::storage::test_allow_local_stores();
+        let mut delete = vector();
+        delete.partition_bound = true;
+        let file = &mut delete.entry.data_file;
+        file.file_format = "PARQUET".into();
+        file.file_path = format!("file://{}", path.display());
+        file.file_size_in_bytes = i64::try_from(path.metadata().unwrap().len()).unwrap();
+        file.content_offset = None;
+        file.content_size_in_bytes = None;
+        file.referenced_data_file = None;
+        let mut data = delete.clone();
+        data.entry.data_file.file_path = DATA.into();
+        data.entry.data_file.content = DataContent::Data;
+        data.entry.data_file.record_count = 2;
+        let mut plan = plan(delete);
+        plan.scoped_v3_data = None;
+        plan.tasks.push(data);
+        let table = Schema {
+            struct_type: crate::catalog::metadata::IcebergTypeMarker::Struct,
+            schema_id: 0,
+            identifier_field_ids: vec![],
+            fields: vec![],
+        };
+        for mode in [None, Some(ScopedFieldMode::Stable)] {
+            for (spec, region, applies) in
+                [(1, "east", false), (2, "west", false), (1, "west", true)]
+            {
+                plan.delete_tasks[0].partition_spec_id = spec;
+                plan.delete_tasks[0].entry.data_file.partition =
+                    Some(serde_json::json!({"region":region}));
+                let loaded =
+                    load_row_deletes_from_files(&plan, &table, mode, |p| open_for(p, None), false)
+                        .unwrap();
+                assert_eq!(
+                    loaded
+                        .for_task(DATA, 2, true)
+                        .unwrap()
+                        .positions
+                        .contains(&1),
+                    applies
+                );
+            }
+        }
+        assert_days_and_moments_decide_the_partition(&mut plan, &table);
+        assert_a_declared_data_file_binds_every_position(&plan, &table);
+        assert_pruned_targets_keep_their_bounds(&plan, &table);
+    }
+
+    /// A Puffin container of two decodable vectors, one for `other` and one
+    /// for `DATA`, and a delete task that names the second.
+    fn two_vector_puffin(other: &str) -> (Vec<u8>, ScanTask) {
         use crate::puffin::encode_deletion_vector;
-        let other = format!("{ROOT}/data/other.parquet");
         // Both blobs are decodable. Only the second is live in this snapshot.
         let mut bytes = b"PFA1".to_vec();
         let mut blobs = Vec::new();
         let mut task = vector();
-        for (path, pos) in [(other.as_str(), 0_u64), (DATA, 1)] {
+        for (path, pos) in [(other, 0_u64), (DATA, 1)] {
             let dv = encode_deletion_vector(path, 4, &[pos].into_iter().collect()).unwrap();
             let start = usize::try_from(dv.content_offset).unwrap();
             let length = usize::try_from(dv.content_size_in_bytes).unwrap();
@@ -3603,6 +3618,76 @@ mod scoped_v3_delete_tests {
         bytes.extend_from_slice(&[0; 4]);
         bytes.extend_from_slice(b"PFA1");
         task.entry.data_file.file_size_in_bytes = i64::try_from(bytes.len()).unwrap();
+        (bytes, task)
+    }
+
+    fn assert_partition_conflicts_are_refused(
+        plan: &ScanPlan,
+        read: &impl Fn(&ScanPlan) -> Result<crate::parquet::LoadedDeletes, StorageError>,
+    ) {
+        let mut conflict = plan.clone();
+        conflict.tasks[0].partition_bound = true;
+        conflict.delete_tasks[0].partition_bound = true;
+        conflict.delete_tasks[0].entry.data_file.partition =
+            Some(serde_json::json!({"region": "east"}));
+        assert!(matches!(read(&conflict), Err(StorageError::Decode(_))));
+        // An opaque member is absent from the ordinary partition map.
+        // Missing evidence cannot prove the tuples contradictory.
+        conflict.delete_tasks[0].entry.data_file.partition = Some(serde_json::json!({}));
+        assert_eq!(read(&conflict).unwrap().deletion_vectors.len(), 1);
+        // A vector filed by moment for a file filed by day is accepted, and one
+        // filed under another moment is refused.
+        for (filed, accepted) in [
+            (serde_json::json!(10_957), true),
+            (serde_json::json!({"timestamp": 5}), true),
+            (serde_json::json!({"timestamp": 6}), false),
+        ] {
+            conflict.tasks[0].entry.data_file.partition = Some(serde_json::json!({"at": filed}));
+            conflict.delete_tasks[0].entry.data_file.partition =
+                Some(serde_json::json!({"at": {"timestamp": 5}}));
+            assert_eq!(read(&conflict).is_ok(), accepted, "{filed}");
+        }
+        conflict.tasks[0]
+            .entry
+            .data_file
+            .partition
+            .clone_from(&plan.tasks[0].entry.data_file.partition);
+        conflict.delete_tasks[0].entry.data_file.partition = Some(serde_json::json!({}));
+        conflict.delete_tasks[0].partition_spec_id += 1;
+        assert!(matches!(read(&conflict), Err(StorageError::Decode(_))));
+    }
+
+    fn assert_malformed_descriptors_are_refused(
+        plan: &ScanPlan,
+        other: &str,
+        read: &impl Fn(&ScanPlan) -> Result<crate::parquet::LoadedDeletes, StorageError>,
+    ) {
+        let mut legacy = plan.clone();
+        let file = &mut legacy.delete_tasks[0].entry.data_file;
+        file.content_size_in_bytes = None;
+        file.content_offset = None;
+        file.referenced_data_file = None;
+        assert!(read(&legacy).is_err());
+        legacy.delete_tasks.push(plan.delete_tasks[0].clone());
+        assert!(read(&legacy).is_err());
+        let mut partial = plan.clone();
+        partial.delete_tasks[0].entry.data_file.content_offset = None;
+        assert!(read(&partial).is_err());
+        let mut mismatch = plan.clone();
+        mismatch.delete_tasks[0]
+            .entry
+            .data_file
+            .referenced_data_file = Some(other.to_owned());
+        assert!(read(&mismatch).is_err());
+        let mut duplicate = plan.clone();
+        duplicate.delete_tasks.push(plan.delete_tasks[0].clone());
+        assert!(read(&duplicate).is_err());
+    }
+
+    #[test]
+    fn ordinary_shared_puffin_applies_only_the_manifest_range() {
+        let other = format!("{ROOT}/data/other.parquet");
+        let (bytes, task) = two_vector_puffin(&other);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("shared.puffin"), bytes).unwrap();
         crate::storage::test_allow_local_stores();
@@ -3672,53 +3757,8 @@ mod scoped_v3_delete_tests {
         assert_eq!(openings.get(), 1);
         assert_eq!(both.deletion_vectors.len(), 2);
         assert!(both.deletion_vectors[&other].1.contains(0));
-        let mut conflict = plan.clone();
-        conflict.tasks[0].partition_bound = true;
-        conflict.delete_tasks[0].partition_bound = true;
-        conflict.delete_tasks[0].entry.data_file.partition =
-            Some(serde_json::json!({"region": "east"}));
-        assert!(matches!(read(&conflict), Err(StorageError::Decode(_))));
-        // An opaque member is absent from the ordinary partition map.
-        // Missing evidence cannot prove the tuples contradictory.
-        conflict.delete_tasks[0].entry.data_file.partition = Some(serde_json::json!({}));
-        assert_eq!(read(&conflict).unwrap().deletion_vectors.len(), 1);
-        // A vector filed by moment for a file filed by day is accepted, and one
-        // filed under another moment is refused.
-        for (filed, accepted) in [
-            (serde_json::json!(10_957), true),
-            (serde_json::json!({"timestamp": 5}), true),
-            (serde_json::json!({"timestamp": 6}), false),
-        ] {
-            conflict.tasks[0].entry.data_file.partition = Some(serde_json::json!({"at": filed}));
-            conflict.delete_tasks[0].entry.data_file.partition =
-                Some(serde_json::json!({"at": {"timestamp": 5}}));
-            assert_eq!(read(&conflict).is_ok(), accepted, "{filed}");
-        }
-        conflict.tasks[0].entry.data_file.partition =
-            plan.tasks[0].entry.data_file.partition.clone();
-        conflict.delete_tasks[0].entry.data_file.partition = Some(serde_json::json!({}));
-        conflict.delete_tasks[0].partition_spec_id += 1;
-        assert!(matches!(read(&conflict), Err(StorageError::Decode(_))));
-        let mut legacy = plan.clone();
-        let file = &mut legacy.delete_tasks[0].entry.data_file;
-        file.content_size_in_bytes = None;
-        file.content_offset = None;
-        file.referenced_data_file = None;
-        assert!(read(&legacy).is_err());
-        legacy.delete_tasks.push(plan.delete_tasks[0].clone());
-        assert!(read(&legacy).is_err());
-        let mut partial = plan.clone();
-        partial.delete_tasks[0].entry.data_file.content_offset = None;
-        assert!(read(&partial).is_err());
-        let mut mismatch = plan.clone();
-        mismatch.delete_tasks[0]
-            .entry
-            .data_file
-            .referenced_data_file = Some(other.clone());
-        assert!(read(&mismatch).is_err());
-        let mut duplicate = plan.clone();
-        duplicate.delete_tasks.push(plan.delete_tasks[0].clone());
-        assert!(read(&duplicate).is_err());
+        assert_partition_conflicts_are_refused(&plan, &read);
+        assert_malformed_descriptors_are_refused(&plan, &other, &read);
         plan.tasks.remove(0);
         let empty = load_row_deletes_from_files(
             &plan,
@@ -3818,20 +3858,9 @@ mod scoped_v3_delete_tests {
         );
     }
 
-    /// Spec 23 §5: the setting a scan was prepared with decides how its
-    /// deletion-vector file opens, along the path a scan takes: the plan
-    /// hands it to delete loading, which hands it to the reader. Prepared
-    /// with it off, the container costs one HEAD before its four ranges;
-    /// prepared with it on, the same four ranges and no HEAD.
-    #[test]
-    fn prepared_scan_opens_its_deletion_vector_as_it_was_prepared() {
-        use crate::catalog::metadata::{IcebergTypeMarker, Schema};
-        use crate::read_binding::PreparedReadPlan;
-        use crate::reuse::authority::ReadAuthority;
-        use crate::storage::S3Options;
-        use std::sync::{Arc, Mutex};
-        use tiny_http::{Header, Method, Response, Server};
-
+    /// A scoped v3 scan of the fixture's one data file and its deletion
+    /// vector, and the name of the vector's container.
+    fn fixture_vector_scan() -> (ScanPlan, String) {
         let entry = crate::manifest::parse_manifest(include_bytes!(
             "../tests/fixtures/v3_dv_trino/metadata/c8f3429c-a643-49d5-bb73-b60412927f83-m0.avro"
         ))
@@ -3870,20 +3899,22 @@ mod scoped_v3_delete_tests {
         )]));
         scan.validate_scoped_content(FormatVersion::V3, &root)
             .unwrap();
-        let puffin = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/v3_dv_trino/data/",
-            "dv-20261120_214858_00026_ex4ny-9c4239f4-3360-4a90-8410-10f9ee652cde.puffin"
-        ))
-        .unwrap();
+        (scan, name)
+    }
 
-        // the container on loopback: every range answered, every reply
-        // naming the object's true length
-        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
-        let log = Arc::new(Mutex::new(Vec::<(Method, Option<String>)>::new()));
-        let listener = server.clone();
-        let recorded = log.clone();
-        let responder = std::thread::spawn(move || {
+    /// The requests a loopback server saw: each method and its `Range`.
+    type RangeLog = std::sync::Arc<std::sync::Mutex<Vec<(tiny_http::Method, Option<String>)>>>;
+
+    /// Answer every request for `name` with the bytes of `puffin` it asks
+    /// for, and record it.
+    fn serve_ranges(
+        listener: std::sync::Arc<tiny_http::Server>,
+        name: String,
+        puffin: Vec<u8>,
+        recorded: RangeLog,
+    ) -> std::thread::JoinHandle<()> {
+        use tiny_http::{Header, Response};
+        std::thread::spawn(move || {
             for request in listener.incoming_requests() {
                 assert!(request.url().ends_with(&name), "{}", request.url());
                 let range = request
@@ -3934,7 +3965,36 @@ mod scoped_v3_delete_tests {
                     )
                     .unwrap();
             }
-        });
+        })
+    }
+
+    /// Spec 23 §5: the setting a scan was prepared with decides how its
+    /// deletion-vector file opens, along the path a scan takes: the plan
+    /// hands it to delete loading, which hands it to the reader. Prepared
+    /// with it off, the container costs one HEAD before its four ranges;
+    /// prepared with it on, the same four ranges and no HEAD.
+    #[test]
+    fn prepared_scan_opens_its_deletion_vector_as_it_was_prepared() {
+        use crate::catalog::metadata::{IcebergTypeMarker, Schema};
+        use crate::read_binding::PreparedReadPlan;
+        use crate::reuse::authority::ReadAuthority;
+        use crate::storage::S3Options;
+        use std::sync::{Arc, Mutex};
+        use tiny_http::{Method, Server};
+
+        let (scan, name) = fixture_vector_scan();
+        let puffin = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v3_dv_trino/data/",
+            "dv-20261120_214858_00026_ex4ny-9c4239f4-3360-4a90-8410-10f9ee652cde.puffin"
+        ))
+        .unwrap();
+
+        // the container on loopback: every range answered, every reply
+        // naming the object's true length
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let log = Arc::new(Mutex::new(Vec::<(Method, Option<String>)>::new()));
+        let responder = serve_ranges(server.clone(), name, puffin, log.clone());
         let schema = Schema {
             struct_type: IcebergTypeMarker::Struct,
             identifier_field_ids: Vec::new(),
@@ -4149,19 +4209,9 @@ mod tests {
         Ok(())
     }
 
-    /// One fixture file: (status, path, rows, content, field-1 bounds).
-    type BoundsFile<'a> = (i32, &'a str, i64, i32, Option<(i64, i64)>);
-
-    /// Manifest with per-file lower/upper bounds on field 1 (LE i64 Long
-    /// bytes) — 13-review #5 delete-pruning tests.
-    fn build_manifest_bounds(
-        dir: &std::path::Path,
-        name: &str,
-        files: &[BoundsFile<'_>],
-    ) -> Result<(), StorageError> {
-        crate::storage::test_allow_local_stores();
-        let schema = AvroSchema::parse_str(crate::manifest::MANIFEST_ENTRY_SCHEMA_V2).unwrap();
-        let AvroSchema::Record(top_rec) = &schema else {
+    /// The record a manifest holds one bound in: {key:int, value:bytes}.
+    fn bound_record_schema(schema: &AvroSchema) -> AvroSchema {
+        let AvroSchema::Record(top_rec) = schema else {
             panic!("manifest is not a record");
         };
         let df_field = top_rec
@@ -4185,7 +4235,22 @@ mod tests {
         let apache_avro::Schema::Array(arr) = &kv_bytes_schema else {
             panic!("lower_bounds is not an array");
         };
-        let kv_bytes_schema = (*arr.items).clone();
+        (*arr.items).clone()
+    }
+
+    /// One fixture file: (status, path, rows, content, field-1 bounds).
+    type BoundsFile<'a> = (i32, &'a str, i64, i32, Option<(i64, i64)>);
+
+    /// Manifest with per-file lower/upper bounds on field 1 (LE i64 Long
+    /// bytes) — 13-review #5 delete-pruning tests.
+    fn build_manifest_bounds(
+        dir: &std::path::Path,
+        name: &str,
+        files: &[BoundsFile<'_>],
+    ) -> Result<(), StorageError> {
+        crate::storage::test_allow_local_stores();
+        let schema = AvroSchema::parse_str(crate::manifest::MANIFEST_ENTRY_SCHEMA_V2).unwrap();
+        let kv_bytes_schema = bound_record_schema(&schema);
         let bounds_entries = |b: &Option<(i64, i64)>| {
             let items = match b {
                 Some((lo, hi)) => {
@@ -4458,6 +4523,67 @@ mod tests {
         assert_eq!(plan.data_files, 0);
     }
 
+    /// A manifest of one entry with the given status. Its header declares
+    /// `version`, if any; with `has_sequence` the entry has a sequence
+    /// column, which holds `value`.
+    fn one_entry_manifest(
+        root: &str,
+        version: Option<i32>,
+        has_sequence: bool,
+        value: Option<i64>,
+        status: i32,
+    ) -> Vec<u8> {
+        use serde_json::json;
+        let mut avro = json!({"type":"record","name":"entry","fields":[
+            {"name":"status","type":"int"},{"name":"snapshot_id","type":"long"},
+            {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                {"name":"file_path","type":"string"},{"name":"file_format","type":"string"},
+                {"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"}
+            ]}}
+        ]});
+        let mut file = vec![
+            (
+                "file_path".into(),
+                Value::String(format!("{root}/data.parquet")),
+            ),
+            ("file_format".into(), Value::String("PARQUET".into())),
+            ("record_count".into(), Value::Long(10)),
+            ("file_size_in_bytes".into(), Value::Long(512)),
+        ];
+        if has_sequence {
+            avro["fields"][2]["type"]["fields"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"content","type":"int"}));
+            file.push(("content".into(), Value::Int(0)));
+            avro["fields"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"sequence_number","type":["null","long"]}));
+        }
+        let schema = AvroSchema::parse(&avro).unwrap();
+        let mut entry = Record::new(&schema).unwrap();
+        entry.put("status", Value::Int(status));
+        entry.put("snapshot_id", Value::Long(42));
+        entry.put("data_file", Value::Record(file));
+        if has_sequence {
+            entry.put(
+                "sequence_number",
+                value.map_or(Value::Union(0, Box::new(Value::Null)), |n| {
+                    Value::Union(1, Box::new(Value::Long(n)))
+                }),
+            );
+        }
+        let mut writer = Writer::new(&schema, Vec::new());
+        if let Some(version) = version {
+            writer
+                .add_user_metadata("format-version".into(), version.to_string())
+                .unwrap();
+        }
+        writer.append(entry).unwrap();
+        writer.into_inner().unwrap()
+    }
+
     #[test]
     fn data_sequence_inheritance_respects_manifest_version() {
         use serde_json::json;
@@ -4479,54 +4605,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = format!("file://{}", dir.path().display());
-            let mut avro = json!({"type":"record","name":"entry","fields":[
-                {"name":"status","type":"int"},{"name":"snapshot_id","type":"long"},
-                {"name":"data_file","type":{"type":"record","name":"file","fields":[
-                    {"name":"file_path","type":"string"},{"name":"file_format","type":"string"},
-                    {"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"}
-                ]}}
-            ]});
-            let mut file = vec![
-                (
-                    "file_path".into(),
-                    Value::String(format!("{root}/data.parquet")),
-                ),
-                ("file_format".into(), Value::String("PARQUET".into())),
-                ("record_count".into(), Value::Long(10)),
-                ("file_size_in_bytes".into(), Value::Long(512)),
-            ];
-            if has_sequence {
-                avro["fields"][2]["type"]["fields"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"name":"content","type":"int"}));
-                file.push(("content".into(), Value::Int(0)));
-                avro["fields"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"name":"sequence_number","type":["null","long"]}));
-            }
-            let schema = AvroSchema::parse(&avro).unwrap();
-            let mut entry = Record::new(&schema).unwrap();
-            entry.put("status", Value::Int(status));
-            entry.put("snapshot_id", Value::Long(42));
-            entry.put("data_file", Value::Record(file));
-            if has_sequence {
-                entry.put(
-                    "sequence_number",
-                    value.map_or(Value::Union(0, Box::new(Value::Null)), |n| {
-                        Value::Union(1, Box::new(Value::Long(n)))
-                    }),
-                );
-            }
-            let mut writer = Writer::new(&schema, Vec::new());
-            if let Some(version) = version {
-                writer
-                    .add_user_metadata("format-version".into(), version.to_string())
-                    .unwrap();
-            }
-            writer.append(entry).unwrap();
-            let bytes = writer.into_inner().unwrap();
+            let bytes = one_entry_manifest(&root, version, has_sequence, value, status);
             std::fs::write(dir.path().join("data.avro"), &bytes).unwrap();
             build_manifest_list(dir.path(), &[("data.avro", 0, 1, 0)]).unwrap();
             let mut list = crate::manifest::parse_manifest_list(
@@ -4947,14 +5026,10 @@ mod tests {
         );
     }
 
-    /// TDD anchor (M1 slice 8): identity-transform partition pruning —
-    /// region='eu' keeps only the eu file; And-combined predicates AND.
-    /// The manifest fixture injects the partition field into the Avro
-    /// schema exactly as real writers do (per-table partition struct).
-    #[test]
-    fn prunes_partitioned_files_by_identity_predicate() {
+    /// The manifest schema of a table partitioned by a `region` string,
+    /// and the record its metric maps hold.
+    fn region_partitioned_schemas() -> (AvroSchema, AvroSchema) {
         use crate::manifest::MANIFEST_ENTRY_SCHEMA_V2;
-        use crate::scan::ScanPredicate;
 
         let partition_fields = r#""name": "region", "type": "string", "field-id": 1000"#;
         let schema_str = MANIFEST_ENTRY_SCHEMA_V2.replace(
@@ -4987,17 +5062,22 @@ mod tests {
             panic!("column_sizes is not an array");
         };
         let kv_schema = (*arr.items).clone();
+        (schema, kv_schema)
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
-
-        let mut writer = Writer::new(&schema, Vec::new());
+    /// Write `metadata/mn1.avro`: an `eu` file of 60 rows, a `us` file of 40.
+    fn write_region_partitioned_manifest(
+        dir: &tempfile::TempDir,
+        schema: &AvroSchema,
+        kv_schema: &AvroSchema,
+    ) {
+        let mut writer = Writer::new(schema, Vec::new());
         for (region, path, rows) in [
             ("eu", "file:///table/data/eu.parquet", 60),
             ("us", "file:///table/data/us.parquet", 40),
         ] {
             let path = scope_data_path(dir.path(), path);
-            let mut entry = Record::new(&schema).unwrap();
+            let mut entry = Record::new(schema).unwrap();
             entry.put("status", Value::Int(1));
             entry.put("snapshot_id", Value::Long(42));
             entry.put("sequence_number", Value::Union(1, Box::new(Value::Long(1))));
@@ -5023,19 +5103,19 @@ mod tests {
                 ("file_size_in_bytes".into(), Value::Long(4096)),
                 (
                     "column_sizes".into(),
-                    Value::Union(1, Box::new(avro_map(&kv_schema, &[("1", 64)]))),
+                    Value::Union(1, Box::new(avro_map(kv_schema, &[("1", 64)]))),
                 ),
                 (
                     "value_counts".into(),
-                    Value::Union(1, Box::new(avro_map(&kv_schema, &[("1", rows)]))),
+                    Value::Union(1, Box::new(avro_map(kv_schema, &[("1", rows)]))),
                 ),
                 (
                     "null_value_counts".into(),
-                    Value::Union(1, Box::new(avro_map(&kv_schema, &[]))),
+                    Value::Union(1, Box::new(avro_map(kv_schema, &[]))),
                 ),
                 (
                     "nan_value_counts".into(),
-                    Value::Union(1, Box::new(avro_map(&kv_schema, &[]))),
+                    Value::Union(1, Box::new(avro_map(kv_schema, &[]))),
                 ),
                 (
                     "lower_bounds".into(),
@@ -5070,6 +5150,22 @@ mod tests {
             writer.into_inner().unwrap(),
         )
         .unwrap();
+    }
+
+    /// TDD anchor (M1 slice 8): identity-transform partition pruning —
+    /// region='eu' keeps only the eu file; And-combined predicates AND.
+    /// The manifest fixture injects the partition field into the Avro
+    /// schema exactly as real writers do (per-table partition struct).
+    #[test]
+    fn prunes_partitioned_files_by_identity_predicate() {
+        use crate::scan::ScanPredicate;
+
+        let (schema, kv_schema) = region_partitioned_schemas();
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+
+        write_region_partitioned_manifest(&dir, &schema, &kv_schema);
         build_manifest_list(
             dir.path().join("metadata").as_path(),
             &[("mn1.avro", 2, 0, 0)],
@@ -5283,6 +5379,127 @@ mod tests {
         }
     }
 
+    /// The manifest schema whose partition record has a `region` member,
+    /// and the record its metric maps hold.
+    fn region_member_schemas() -> (AvroSchema, AvroSchema) {
+        let schema_str = crate::manifest::MANIFEST_ENTRY_SCHEMA_V2.replace(
+            "\"name\": \"r_part\", \"fields\": []",
+            "\"name\": \"r_part\", \"fields\": [{\"name\": \"region\", \"type\": \"string\", \"field-id\": 1000}]",
+        );
+        let schema = AvroSchema::parse_str(&schema_str).unwrap();
+        let AvroSchema::Record(top_rec) = &schema else {
+            panic!("not a record")
+        };
+        let df_field = top_rec
+            .fields
+            .iter()
+            .find(|f| f.name == "data_file")
+            .unwrap();
+        let apache_avro::Schema::Record(df_rec) = &df_field.schema else {
+            panic!("data_file not a record");
+        };
+        let kv_schema = df_rec
+            .fields
+            .iter()
+            .find(|f| f.name == "column_sizes")
+            .map(|f| match &f.schema {
+                apache_avro::Schema::Union(u) => u.variants()[1].clone(),
+                other => other.clone(),
+            })
+            .unwrap();
+        let apache_avro::Schema::Array(arr) = &kv_schema else {
+            panic!("column_sizes is not an array");
+        };
+        let kv_schema = (*arr.items).clone();
+        (schema, kv_schema)
+    }
+
+    /// Write `mn-region.avro` under `meta`: an `eu` and a `us` file, each
+    /// with its region in the partition record.
+    fn write_region_member_manifest(
+        meta: &std::path::Path,
+        schema: &AvroSchema,
+        kv_schema: &AvroSchema,
+    ) {
+        let mut writer = Writer::new(schema, Vec::new());
+        for (region, path, rows) in [
+            ("eu", "file:///table/data/eu.parquet", 60),
+            ("us", "file:///table/data/us.parquet", 40),
+        ] {
+            let mut entry = Record::new(schema).unwrap();
+            entry.put("status", Value::Int(1));
+            entry.put("snapshot_id", Value::Long(42));
+            entry.put("sequence_number", Value::Union(1, Box::new(Value::Long(1))));
+            entry.put(
+                "file_sequence_number",
+                Value::Union(1, Box::new(Value::Long(1))),
+            );
+            let data_file = Value::Record(vec![
+                ("content".into(), Value::Int(0)),
+                (
+                    "file_path".into(),
+                    Value::String(scope_data_path(meta, path)),
+                ),
+                ("file_format".into(), Value::String("parquet".into())),
+                (
+                    "partition".into(),
+                    Value::Union(
+                        1,
+                        Box::new(Value::Record(vec![(
+                            "region".into(),
+                            Value::String(region.into()),
+                        )])),
+                    ),
+                ),
+                ("record_count".into(), Value::Long(rows)),
+                ("file_size_in_bytes".into(), Value::Long(4096)),
+                (
+                    "column_sizes".into(),
+                    Value::Union(1, Box::new(avro_map(kv_schema, &[]))),
+                ),
+                (
+                    "value_counts".into(),
+                    Value::Union(1, Box::new(avro_map(kv_schema, &[]))),
+                ),
+                (
+                    "null_value_counts".into(),
+                    Value::Union(1, Box::new(avro_map(kv_schema, &[]))),
+                ),
+                (
+                    "nan_value_counts".into(),
+                    Value::Union(1, Box::new(avro_map(kv_schema, &[]))),
+                ),
+                (
+                    "lower_bounds".into(),
+                    Value::Union(1, Box::new(Value::Array(vec![]))),
+                ),
+                (
+                    "upper_bounds".into(),
+                    Value::Union(1, Box::new(Value::Array(vec![]))),
+                ),
+                (
+                    "key_metadata".into(),
+                    Value::Union(0, Box::new(Value::Null)),
+                ),
+                (
+                    "split_offsets".into(),
+                    Value::Union(1, Box::new(Value::Array(vec![Value::Int(4)]))),
+                ),
+                (
+                    "equality_ids".into(),
+                    Value::Union(0, Box::new(Value::Null)),
+                ),
+                (
+                    "sort_order_id".into(),
+                    Value::Union(0, Box::new(Value::Null)),
+                ),
+            ]);
+            entry.put("data_file", data_file);
+            writer.append(entry).unwrap();
+        }
+        std::fs::write(meta.join("mn-region.avro"), writer.into_inner().unwrap()).unwrap();
+    }
+
     /// 13-review #4: identity-partition matching must prove the spec
     /// field's source-id IS the predicate column's Iceberg ID. Name reuse
     /// across schema evolution (drop "region" id 1, re-add "region" id 2)
@@ -5309,115 +5526,8 @@ mod tests {
         // the generic builder writes empty partition records; build with
         // region members explicitly (patch the per-table partition struct
         // exactly as real writers inject it)
-        {
-            let schema_str = crate::manifest::MANIFEST_ENTRY_SCHEMA_V2.replace(
-                "\"name\": \"r_part\", \"fields\": []",
-                "\"name\": \"r_part\", \"fields\": [{\"name\": \"region\", \"type\": \"string\", \"field-id\": 1000}]",
-            );
-            let schema = AvroSchema::parse_str(&schema_str).unwrap();
-            let AvroSchema::Record(top_rec) = &schema else {
-                panic!("not a record")
-            };
-            let df_field = top_rec
-                .fields
-                .iter()
-                .find(|f| f.name == "data_file")
-                .unwrap();
-            let apache_avro::Schema::Record(df_rec) = &df_field.schema else {
-                panic!("data_file not a record");
-            };
-            let kv_schema = df_rec
-                .fields
-                .iter()
-                .find(|f| f.name == "column_sizes")
-                .map(|f| match &f.schema {
-                    apache_avro::Schema::Union(u) => u.variants()[1].clone(),
-                    other => other.clone(),
-                })
-                .unwrap();
-            let apache_avro::Schema::Array(arr) = &kv_schema else {
-                panic!("column_sizes is not an array");
-            };
-            let kv_schema = (*arr.items).clone();
-
-            let mut writer = Writer::new(&schema, Vec::new());
-            for (region, path, rows) in [
-                ("eu", "file:///table/data/eu.parquet", 60),
-                ("us", "file:///table/data/us.parquet", 40),
-            ] {
-                let mut entry = Record::new(&schema).unwrap();
-                entry.put("status", Value::Int(1));
-                entry.put("snapshot_id", Value::Long(42));
-                entry.put("sequence_number", Value::Union(1, Box::new(Value::Long(1))));
-                entry.put(
-                    "file_sequence_number",
-                    Value::Union(1, Box::new(Value::Long(1))),
-                );
-                let data_file = Value::Record(vec![
-                    ("content".into(), Value::Int(0)),
-                    (
-                        "file_path".into(),
-                        Value::String(scope_data_path(meta.as_path(), path)),
-                    ),
-                    ("file_format".into(), Value::String("parquet".into())),
-                    (
-                        "partition".into(),
-                        Value::Union(
-                            1,
-                            Box::new(Value::Record(vec![(
-                                "region".into(),
-                                Value::String(region.into()),
-                            )])),
-                        ),
-                    ),
-                    ("record_count".into(), Value::Long(rows)),
-                    ("file_size_in_bytes".into(), Value::Long(4096)),
-                    (
-                        "column_sizes".into(),
-                        Value::Union(1, Box::new(avro_map(&kv_schema, &[]))),
-                    ),
-                    (
-                        "value_counts".into(),
-                        Value::Union(1, Box::new(avro_map(&kv_schema, &[]))),
-                    ),
-                    (
-                        "null_value_counts".into(),
-                        Value::Union(1, Box::new(avro_map(&kv_schema, &[]))),
-                    ),
-                    (
-                        "nan_value_counts".into(),
-                        Value::Union(1, Box::new(avro_map(&kv_schema, &[]))),
-                    ),
-                    (
-                        "lower_bounds".into(),
-                        Value::Union(1, Box::new(Value::Array(vec![]))),
-                    ),
-                    (
-                        "upper_bounds".into(),
-                        Value::Union(1, Box::new(Value::Array(vec![]))),
-                    ),
-                    (
-                        "key_metadata".into(),
-                        Value::Union(0, Box::new(Value::Null)),
-                    ),
-                    (
-                        "split_offsets".into(),
-                        Value::Union(1, Box::new(Value::Array(vec![Value::Int(4)]))),
-                    ),
-                    (
-                        "equality_ids".into(),
-                        Value::Union(0, Box::new(Value::Null)),
-                    ),
-                    (
-                        "sort_order_id".into(),
-                        Value::Union(0, Box::new(Value::Null)),
-                    ),
-                ]);
-                entry.put("data_file", data_file);
-                writer.append(entry).unwrap();
-            }
-            std::fs::write(meta.join("mn-region.avro"), writer.into_inner().unwrap()).unwrap();
-        }
+        let (schema, kv_schema) = region_member_schemas();
+        write_region_member_manifest(&meta, &schema, &kv_schema);
         build_manifest_list(&meta, &[("mn-region.avro", 2, 0, 0)]).unwrap();
 
         let metadata_json = format!(
@@ -6299,6 +6409,41 @@ mod prune_i64_tests {
         }
     }
 
+    fn holds(op: &str, a: i128, b: i128) -> bool {
+        match op {
+            "eq" => a == b,
+            "lt" => a < b,
+            "le" => a <= b,
+            "gt" => a > b,
+            _ => a >= b,
+        }
+    }
+
+    /// A count of hundredths as PostgreSQL prints it.
+    fn hundredths(cents: i128) -> String {
+        format!(
+            "{}{}.{:02}",
+            if cents < 0 { "-" } else { "" },
+            (cents / 100).abs(),
+            (cents % 100).abs()
+        )
+    }
+
+    /// Iceberg writes a bound in as few bytes as the value needs. The other
+    /// field holds eight, which are more than most values need.
+    fn bound(unscaled: i128, field: i32) -> Vec<u8> {
+        match field {
+            1 => {
+                let bytes = unscaled.to_be_bytes();
+                let spare = |pair: &&[u8]| {
+                    (pair[0] == 0 && pair[1] < 0x80) || (pair[0] == 0xff && pair[1] >= 0x80)
+                };
+                bytes[bytes.windows(2).take_while(spare).count()..].to_vec()
+            }
+            _ => (i64::try_from(unscaled).unwrap()).to_be_bytes().to_vec(),
+        }
+    }
+
     /// A decimal constant decides for a decimal field by its bounds, counted
     /// on the field's scale. It says nothing about a number or a date, neither
     /// does a number or a date about it, and nothing when its scale is finer
@@ -6316,36 +6461,6 @@ mod prune_i64_tests {
         let leaf = |op: &str, field: &str, value: &serde_json::Value| {
             predicate_from_json(&serde_json::json!({"op": op, "field": field, "value": value}))
                 .unwrap()
-        };
-        let holds = |op: &str, a: i128, b: i128| match op {
-            "eq" => a == b,
-            "lt" => a < b,
-            "le" => a <= b,
-            "gt" => a > b,
-            _ => a >= b,
-        };
-        // A count of hundredths as PostgreSQL prints it.
-        let hundredths = |cents: i128| {
-            format!(
-                "{}{}.{:02}",
-                if cents < 0 { "-" } else { "" },
-                (cents / 100).abs(),
-                (cents % 100).abs()
-            )
-        };
-        // Iceberg writes a bound in as few bytes as the value needs. The other
-        // field holds eight, which are more than most values need.
-        let bound = |unscaled: i128, field: i32| -> Vec<u8> {
-            match field {
-                1 => {
-                    let bytes = unscaled.to_be_bytes();
-                    let spare = |pair: &&[u8]| {
-                        (pair[0] == 0 && pair[1] < 0x80) || (pair[0] == 0xff && pair[1] >= 0x80)
-                    };
-                    bytes[bytes.windows(2).take_while(spare).count()..].to_vec()
-                }
-                _ => (i64::try_from(unscaled).unwrap()).to_be_bytes().to_vec(),
-            }
         };
         for op in ["eq", "lt", "le", "gt", "ge"] {
             for stored in [-99_999_i128, -1, 0, 1, 1234, 99_999] {
@@ -6658,20 +6773,9 @@ mod eq_delete_binding_tests {
     use apache_avro::{Schema as AvroSchema, Writer};
     use std::collections::BTreeMap;
 
-    /// ACCEPTANCE (13-review blocker #5): an equality delete file with an
-    /// EXTRA non-key column still matches rows — the key columns come
-    /// from the manifest's `equality_ids` via the TABLE schema, not from
-    /// "every column in the delete file". An unresolvable `equality_id` is
-    /// a loud error (never a silently partial key).
-    #[test]
-    fn equality_delete_binds_to_equality_ids() {
-        crate::storage::test_allow_local_stores();
-        let dir = tempfile::tempdir().unwrap();
-        let location = format!("file://{}", dir.path().display());
-        let loc = parse_location(&location).unwrap();
-        let _io = StorageIo::open(&loc, None).unwrap();
-
-        let schema = Schema {
+    /// A table of `id` (field 1) and `region` (field 2).
+    fn id_and_region_schema() -> Schema {
+        Schema {
             struct_type: IcebergTypeMarker::Struct,
             identifier_field_ids: Vec::new(),
             schema_id: 0,
@@ -6695,76 +6799,76 @@ mod eq_delete_binding_tests {
                     write_default: None,
                 },
             ],
-        };
-
-        // The data file reorders the columns, uses the old spelling for ID 1
-        // and reuses `id` for an unrelated column. Both file types share the collision.
-        {
-            use arrow::array::{Int64Array, StringArray};
-            use arrow::datatypes::{DataType, Field as AF, Schema as ArrowSchema};
-            use arrow::record_batch::RecordBatch;
-            use std::sync::Arc;
-            std::fs::create_dir_all(dir.path().join("data")).unwrap();
-            let aschema = ArrowSchema::new(vec![
-                AF::new("region", DataType::Utf8, false).with_metadata(
-                    std::collections::HashMap::from([("PARQUET:field_id".into(), "2".into())]),
-                ),
-                AF::new("old_id", DataType::Int64, false).with_metadata(
-                    std::collections::HashMap::from([("PARQUET:field_id".into(), "1".into())]),
-                ),
-                AF::new("id", DataType::Int64, false).with_metadata(
-                    std::collections::HashMap::from([("PARQUET:field_id".into(), "3".into())]),
-                ),
-            ]);
-            let batch = RecordBatch::try_new(
-                Arc::new(aschema),
-                vec![
-                    Arc::new(StringArray::from(vec!["discarded", "kept"])),
-                    Arc::new(Int64Array::from(vec![1, 2])),
-                    Arc::new(Int64Array::from(vec![2, 3])),
-                ],
-            )
-            .unwrap();
-            let f = std::fs::File::create(dir.path().join("data").join("d.parquet")).unwrap();
-            let mut w = parquet::arrow::ArrowWriter::try_new(f, batch.schema(), None).unwrap();
-            w.write(&batch).unwrap();
-            w.close().unwrap();
         }
+    }
 
-        // The ID-1 delete key was written under an old name. The unrelated
-        // ID-3 field reuses its current name and must not supply the key.
-        {
-            use arrow::array::Int64Array;
-            use arrow::datatypes::{DataType, Field as AF, Schema as ArrowSchema};
-            use arrow::record_batch::RecordBatch;
-            use std::sync::Arc;
-            let aschema = ArrowSchema::new(vec![
-                AF::new("old_id", DataType::Int64, false).with_metadata(
-                    std::collections::HashMap::from([("PARQUET:field_id".into(), "1".into())]),
-                ),
-                AF::new("id", DataType::Int64, false).with_metadata(
-                    std::collections::HashMap::from([("PARQUET:field_id".into(), "3".into())]),
-                ),
-            ]);
-            let batch = RecordBatch::try_new(
-                Arc::new(aschema),
-                vec![
-                    Arc::new(Int64Array::from(vec![1])),
-                    Arc::new(Int64Array::from(vec![2])),
-                ],
-            )
-            .unwrap();
-            let f = std::fs::File::create(dir.path().join("data").join("eq.parquet")).unwrap();
-            let mut w = parquet::arrow::ArrowWriter::try_new(f, batch.schema(), None).unwrap();
-            w.write(&batch).unwrap();
-            w.close().unwrap();
-        }
+    fn write_data_with_a_reused_name(dir: &tempfile::TempDir) {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field as AF, Schema as ArrowSchema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let aschema = ArrowSchema::new(vec![
+            AF::new("region", DataType::Utf8, false).with_metadata(
+                std::collections::HashMap::from([("PARQUET:field_id".into(), "2".into())]),
+            ),
+            AF::new("old_id", DataType::Int64, false).with_metadata(
+                std::collections::HashMap::from([("PARQUET:field_id".into(), "1".into())]),
+            ),
+            AF::new("id", DataType::Int64, false).with_metadata(std::collections::HashMap::from([
+                ("PARQUET:field_id".into(), "3".into()),
+            ])),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(aschema),
+            vec![
+                Arc::new(StringArray::from(vec!["discarded", "kept"])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![2, 3])),
+            ],
+        )
+        .unwrap();
+        let f = std::fs::File::create(dir.path().join("data").join("d.parquet")).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(f, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
 
-        // plan: data task + equality delete task (equality_ids [1])
-        let md = crate::catalog::metadata::TableMetadata {
+    fn write_delete_keyed_under_an_old_name(dir: &tempfile::TempDir) {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field as AF, Schema as ArrowSchema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        let aschema = ArrowSchema::new(vec![
+            AF::new("old_id", DataType::Int64, false).with_metadata(
+                std::collections::HashMap::from([("PARQUET:field_id".into(), "1".into())]),
+            ),
+            AF::new("id", DataType::Int64, false).with_metadata(std::collections::HashMap::from([
+                ("PARQUET:field_id".into(), "3".into()),
+            ])),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(aschema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let f = std::fs::File::create(dir.path().join("data").join("eq.parquet")).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(f, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+
+    fn metadata_with_one_snapshot(
+        location: &str,
+        schema: &Schema,
+    ) -> crate::catalog::metadata::TableMetadata {
+        crate::catalog::metadata::TableMetadata {
             format_version: crate::catalog::metadata::FormatVersion::V2,
             table_uuid: uuid::Uuid::nil(),
-            location: location.clone(),
+            location: location.to_owned(),
             last_sequence_number: Some(2),
             schemas: vec![schema.clone()],
             current_schema_id: 0,
@@ -6783,8 +6887,10 @@ mod eq_delete_binding_tests {
             partition_specs: vec![],
             default_partition_spec_id: Some(0),
             refs: BTreeMap::default(),
-        };
+        }
+    }
 
+    fn write_data_and_equality_manifest(dir: &tempfile::TempDir, location: &str) {
         // manifest: data + equality delete (content 2, equality_ids [1])
         let schema_a = AvroSchema::parse_str(crate::manifest::MANIFEST_ENTRY_SCHEMA_V2).unwrap();
         let mut writer = Writer::new(&schema_a, Vec::new());
@@ -6877,7 +6983,9 @@ mod eq_delete_binding_tests {
             writer.append(entry).unwrap();
         }
         std::fs::write(dir.path().join("mn.avro"), writer.into_inner().unwrap()).unwrap();
+    }
 
+    fn write_manifest_list(dir: &tempfile::TempDir, location: &str) {
         // manifest list (via the tested writer)
         let list_bytes = crate::manifest::encode::build_manifest_list_bytes(&[
             crate::manifest::ManifestListEntry {
@@ -6898,38 +7006,22 @@ mod eq_delete_binding_tests {
         ])
         .unwrap();
         std::fs::write(dir.path().join("mn-list.avro"), list_bytes).unwrap();
+    }
 
-        let md_ref = md.current_snapshot().unwrap().manifest_list.clone();
-        let (lio, lkey) = open_for(&md_ref, None).unwrap();
-        let _ = lio.get_bytes(&lkey).unwrap();
-        let md2 = {
-            let mut m = md.clone();
-            m.snapshots[0].manifest_list = format!("{location}/mn-list.avro");
-            m
-        };
-        let _ = md_ref;
-        let plan = plan_scan(&md2, None, None, None).unwrap();
-        assert_eq!(plan.data_files, 1);
-        assert_eq!(plan.delete_tasks.len(), 1, "equality delete is a task");
+    // load deletes with the schema: key binds to [id] via equality_ids
+    fn scoped_load(
+        plan: &ScanPlan,
+        schema: &Schema,
+        mode: ScopedFieldMode,
+    ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
+        load_row_deletes_from_files(plan, schema, Some(mode), |path| open_for(path, None), false)
+    }
 
-        let legacy = load_row_deletes(&plan, None, &schema).unwrap();
-        assert_eq!(
-            legacy.equality[0].values,
-            vec![CellValue::Int64(2)],
-            "unscoped delete keys must match the legacy data reader's name binding"
-        );
-
-        // load deletes with the schema: key binds to [id] via equality_ids
-        let scoped_load = |plan: &ScanPlan, schema: &Schema, mode| {
-            load_row_deletes_from_files(
-                plan,
-                schema,
-                Some(mode),
-                |path| open_for(path, None),
-                false,
-            )
-        };
-
+    fn assert_only_the_kept_row_is_read(
+        plan: &ScanPlan,
+        schema: &Schema,
+        legacy: &crate::parquet::LoadedDeletes,
+    ) {
         // Exercise the internal key projection with the key absent from SQL output.
         let (dio, dkey) = open_for(&plan.tasks[0].entry.data_file.file_path, None).unwrap();
         let fields = schema
@@ -6938,7 +7030,7 @@ mod eq_delete_binding_tests {
             .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
             .collect();
         for mode in [ScopedFieldMode::Stable, ScopedFieldMode::Evolved] {
-            let loaded = scoped_load(&plan, &schema, mode).unwrap();
+            let loaded = scoped_load(plan, schema, mode).unwrap();
             assert_eq!(loaded.equality.len(), 1);
             let key = &loaded.equality[0];
             assert_eq!(key.columns, vec!["id"], "extra non-key column excluded");
@@ -6978,19 +7070,14 @@ mod eq_delete_binding_tests {
         assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("kept".into()));
         assert!(!rows.advance().unwrap());
+    }
 
-        // an unresolvable equality_id is a loud error
-        let md_bad_schema = {
-            let mut m = schema.clone();
-            m.fields[0].id = 99; // schema no longer knows id 1
-            m
-        };
-        let err = scoped_load(&plan, &md_bad_schema, ScopedFieldMode::Evolved).unwrap_err();
-        assert!(
-            matches!(err, StorageError::Decode(ref m) if m.contains("not in the table schema")),
-            "{err}"
-        );
-
+    fn assert_unsupported_key_types_are_refused(
+        dir: &tempfile::TempDir,
+        location: &str,
+        plan: ScanPlan,
+        schema: &Schema,
+    ) {
         // An unsupported physical key type must not turn into a NULL key.
         let array = std::sync::Arc::new(arrow::array::UInt64Array::from(vec![u64::MAX]));
         let bad_field =
@@ -7012,7 +7099,7 @@ mod eq_delete_binding_tests {
         let mut bad_plan = plan;
         bad_plan.delete_tasks[0].entry.data_file.file_path =
             format!("{location}/data/bad-eq.parquet");
-        let err = scoped_load(&bad_plan, &schema, ScopedFieldMode::Stable).unwrap_err();
+        let err = scoped_load(&bad_plan, schema, ScopedFieldMode::Stable).unwrap_err();
         assert!(err.to_string().contains("unsupported type"), "{err}");
 
         let array = std::sync::Arc::new(arrow::array::StringArray::from(vec!["1"]));
@@ -7034,11 +7121,78 @@ mod eq_delete_binding_tests {
         writer.close().unwrap();
         bad_plan.delete_tasks[0].entry.data_file.file_path =
             format!("{location}/data/wrong-type.parquet");
-        let err = scoped_load(&bad_plan, &schema, ScopedFieldMode::Stable).unwrap_err();
+        let err = scoped_load(&bad_plan, schema, ScopedFieldMode::Stable).unwrap_err();
         assert!(
             err.to_string().contains("incompatible physical type"),
             "{err}"
         );
+    }
+
+    /// ACCEPTANCE (13-review blocker #5): an equality delete file with an
+    /// EXTRA non-key column still matches rows — the key columns come
+    /// from the manifest's `equality_ids` via the TABLE schema, not from
+    /// "every column in the delete file". An unresolvable `equality_id` is
+    /// a loud error (never a silently partial key).
+    #[test]
+    fn equality_delete_binds_to_equality_ids() {
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let location = format!("file://{}", dir.path().display());
+        let loc = parse_location(&location).unwrap();
+        let _io = StorageIo::open(&loc, None).unwrap();
+
+        let schema = id_and_region_schema();
+
+        // The data file reorders the columns, uses the old spelling for ID 1
+        // and reuses `id` for an unrelated column. Both file types share the collision.
+        write_data_with_a_reused_name(&dir);
+
+        // The ID-1 delete key was written under an old name. The unrelated
+        // ID-3 field reuses its current name and must not supply the key.
+        write_delete_keyed_under_an_old_name(&dir);
+
+        // plan: data task + equality delete task (equality_ids [1])
+        let md = metadata_with_one_snapshot(&location, &schema);
+
+        write_data_and_equality_manifest(&dir, &location);
+
+        write_manifest_list(&dir, &location);
+
+        let md_ref = md.current_snapshot().unwrap().manifest_list.clone();
+        let (lio, lkey) = open_for(&md_ref, None).unwrap();
+        let _ = lio.get_bytes(&lkey).unwrap();
+        let md2 = {
+            let mut m = md.clone();
+            m.snapshots[0].manifest_list = format!("{location}/mn-list.avro");
+            m
+        };
+        let _ = md_ref;
+        let plan = plan_scan(&md2, None, None, None).unwrap();
+        assert_eq!(plan.data_files, 1);
+        assert_eq!(plan.delete_tasks.len(), 1, "equality delete is a task");
+
+        let legacy = load_row_deletes(&plan, None, &schema).unwrap();
+        assert_eq!(
+            legacy.equality[0].values,
+            vec![CellValue::Int64(2)],
+            "unscoped delete keys must match the legacy data reader's name binding"
+        );
+
+        assert_only_the_kept_row_is_read(&plan, &schema, &legacy);
+
+        // an unresolvable equality_id is a loud error
+        let md_bad_schema = {
+            let mut m = schema.clone();
+            m.fields[0].id = 99; // schema no longer knows id 1
+            m
+        };
+        let err = scoped_load(&plan, &md_bad_schema, ScopedFieldMode::Evolved).unwrap_err();
+        assert!(
+            matches!(err, StorageError::Decode(ref m) if m.contains("not in the table schema")),
+            "{err}"
+        );
+
+        assert_unsupported_key_types_are_refused(&dir, &location, plan, &schema);
         let _ = md;
         let _ = md;
     }
@@ -7050,8 +7204,7 @@ mod eq_delete_binding_tests {
 mod dv_fixture_tests {
     use super::*;
 
-    #[test]
-    fn legacy_v3_dv_fixture_reads_with_deletions_applied() {
+    fn fixture_at_its_recorded_location() -> &'static std::path::Path {
         // The fixture's committed metadata carries its generation location
         // (/tmp/v3fixture/table). Reproduce that layout on any machine by
         // copying the checked-in tree there first — portability bug caught
@@ -7070,59 +7223,14 @@ mod dv_fixture_tests {
                     .expect("copy fixture file");
             }
         }
-        let md_path = dir.join("metadata").join("v3.metadata.json");
-        let md_text = std::fs::read_to_string(&md_path).expect("fixture metadata");
-        let md: TableMetadata = serde_json::from_str(&md_text).expect("parse fixture metadata");
-        assert_eq!(
-            md.format_version,
-            crate::catalog::metadata::FormatVersion::V3,
-            "the fixture is format-version 3"
-        );
+        dir
+    }
 
-        let plan = plan_scan(&md, None, None, None).expect("plan_scan");
-        assert_eq!(plan.data_files, 1, "one data file");
-        assert_eq!(plan.delete_tasks.len(), 1, "one DV (puffin) delete file");
-
-        let schema = md.current_schema().expect("current schema");
-        let mut deletes = load_row_deletes(&plan, None, schema).expect("load deletes (DV decode)");
-        let data_path = plan.tasks[0].entry.data_file.file_path.clone();
-        // The live DV supersedes inherited positional rows, including row 0.
-        deletes
-            .positions_by_file
-            .entry(data_path.clone())
-            .or_default()
-            .entry(plan.tasks[0].sequence_number)
-            .or_default()
-            .insert(0);
-        let row_deletes = deletes
-            .for_task(&data_path, plan.tasks[0].sequence_number, false)
-            .expect("for_task");
-        assert!(row_deletes.positions.is_empty());
-        assert_eq!(
-            deletes.deletion_vectors[&data_path]
-                .1
-                .iter()
-                .collect::<Vec<_>>(),
-            [2, 4]
-        );
-
-        let (io, key) = open_for(&data_path, None).expect("open data file");
-        let mut rows =
-            crate::parquet::ParquetRows::open_with_deletes(&io, &key, &["id"], row_deletes, None)
-                .expect("open rows");
-        let mut ids = Vec::new();
-        while rows.advance().unwrap() {
-            match rows.value(0) {
-                crate::parquet::CellValue::Int64(v) => ids.push(v),
-                other => panic!("unexpected id cell: {other:?}"),
-            }
-        }
-        ids.sort_unstable();
-        assert_eq!(
-            ids,
-            vec![1, 2, 4, 6],
-            "positions 2,4 deleted => ids 3,5 gone"
-        );
+    fn assert_duplicate_live_entries_are_refused(
+        md: &TableMetadata,
+        plan: &ScanPlan,
+        dir: &std::path::Path,
+    ) {
         // A single descriptor-free delete must not resolve two live
         // data entries by whichever copy occurs last in a manifest.
         let mut repeated = md.clone();
@@ -7159,6 +7267,14 @@ mod dv_fixture_tests {
             plan_scan(&repeated, None, None, Some(&impossible)),
             Err(StorageError::Decode(message)) if message == "duplicate live deletion vector target"
         ));
+    }
+
+    fn assert_the_legacy_vector_is_checked_against_its_target(
+        plan: &ScanPlan,
+        schema: &Schema,
+        dir: &std::path::Path,
+        data_path: &str,
+    ) {
         let mut older = plan.clone();
         let mut missing = plan.clone();
         missing.tasks.clear();
@@ -7237,13 +7353,73 @@ mod dv_fixture_tests {
         older.delete_tasks[0].sequence_number = 1;
         older.delete_tasks[0].entry.data_file.content = DataContent::Data;
         let live = load_row_deletes(&older, None, schema).unwrap();
-        assert_eq!(live.deletion_vectors[&data_path].0, 1);
-        assert_eq!(live.deletion_vectors[&data_path].1.len(), 2);
+        assert_eq!(live.deletion_vectors[data_path].0, 1);
+        assert_eq!(live.deletion_vectors[data_path].1.len(), 2);
         older.tasks[0].entry.data_file.record_count = 4;
         assert!(matches!(
             load_row_deletes(&older, None, schema),
             Err(StorageError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn legacy_v3_dv_fixture_reads_with_deletions_applied() {
+        let dir = fixture_at_its_recorded_location();
+        let md_path = dir.join("metadata").join("v3.metadata.json");
+        let md_text = std::fs::read_to_string(&md_path).expect("fixture metadata");
+        let md: TableMetadata = serde_json::from_str(&md_text).expect("parse fixture metadata");
+        assert_eq!(
+            md.format_version,
+            crate::catalog::metadata::FormatVersion::V3,
+            "the fixture is format-version 3"
+        );
+
+        let plan = plan_scan(&md, None, None, None).expect("plan_scan");
+        assert_eq!(plan.data_files, 1, "one data file");
+        assert_eq!(plan.delete_tasks.len(), 1, "one DV (puffin) delete file");
+
+        let schema = md.current_schema().expect("current schema");
+        let mut deletes = load_row_deletes(&plan, None, schema).expect("load deletes (DV decode)");
+        let data_path = plan.tasks[0].entry.data_file.file_path.clone();
+        // The live DV supersedes inherited positional rows, including row 0.
+        deletes
+            .positions_by_file
+            .entry(data_path.clone())
+            .or_default()
+            .entry(plan.tasks[0].sequence_number)
+            .or_default()
+            .insert(0);
+        let row_deletes = deletes
+            .for_task(&data_path, plan.tasks[0].sequence_number, false)
+            .expect("for_task");
+        assert!(row_deletes.positions.is_empty());
+        assert_eq!(
+            deletes.deletion_vectors[&data_path]
+                .1
+                .iter()
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
+
+        let (io, key) = open_for(&data_path, None).expect("open data file");
+        let mut rows =
+            crate::parquet::ParquetRows::open_with_deletes(&io, &key, &["id"], row_deletes, None)
+                .expect("open rows");
+        let mut ids = Vec::new();
+        while rows.advance().unwrap() {
+            match rows.value(0) {
+                crate::parquet::CellValue::Int64(v) => ids.push(v),
+                other => panic!("unexpected id cell: {other:?}"),
+            }
+        }
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![1, 2, 4, 6],
+            "positions 2,4 deleted => ids 3,5 gone"
+        );
+        assert_duplicate_live_entries_are_refused(&md, &plan, dir);
+        assert_the_legacy_vector_is_checked_against_its_target(&plan, schema, dir, &data_path);
     }
 }
 
@@ -7265,21 +7441,12 @@ mod dv_trino_fixture_tests {
         text.into_bytes()
     }
 
-    #[test]
-    fn trino_v3_dv_fixture_reads_with_deletions_applied() {
-        let src =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v3_dv_trino");
-        crate::storage::test_allow_local_stores();
-
-        let s3_prefix = "s3://warehouse/trino_v3-cdb345082a0747418ac2e79892c813dd";
-        let local_prefix = "/tmp/pdtl-trino-v3-fixture-00000000000000000000000000000";
-        assert_eq!(s3_prefix.len(), local_prefix.len(), "byte-for-byte rename");
-        let dst = std::path::Path::new(local_prefix);
-        let _ = std::fs::remove_dir_all(dst);
-
-        std::fs::create_dir_all(dst.join("metadata")).unwrap();
-        std::fs::create_dir_all(dst.join("data")).unwrap();
-
+    fn remap_metadata_and_manifest_lists(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        s3_prefix: &str,
+        local_prefix: &str,
+    ) {
         // metadata JSON: string remap (uncompressed)
         {
             let f = "00002-01a1faef-257d-7771-8e08-77571d3a8d2metadata.json";
@@ -7308,7 +7475,14 @@ mod dv_trino_fixture_tests {
             let bytes = crate::manifest::encode::build_manifest_list_bytes(&remapped).unwrap();
             std::fs::write(dst.join("metadata").join(f), bytes).unwrap();
         }
+    }
 
+    fn remap_manifests(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        s3_prefix: &str,
+        local_prefix: &str,
+    ) {
         // manifests (compressed avro): decode -> remap data/DV paths ->
         // re-serialize preserving statuses
         for f in [
@@ -7344,7 +7518,14 @@ mod dv_trino_fixture_tests {
             let bytes = writer.into_inner().unwrap();
             std::fs::write(dst.join("metadata").join(f), bytes).unwrap();
         }
+    }
 
+    fn copy_data_and_patch_the_puffin(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        s3_prefix: &str,
+        local_prefix: &str,
+    ) {
         // parquet: no embedded paths
         std::fs::copy(
             src.join(
@@ -7380,6 +7561,26 @@ mod dv_trino_fixture_tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn trino_v3_dv_fixture_reads_with_deletions_applied() {
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v3_dv_trino");
+        crate::storage::test_allow_local_stores();
+
+        let s3_prefix = "s3://warehouse/trino_v3-cdb345082a0747418ac2e79892c813dd";
+        let local_prefix = "/tmp/pdtl-trino-v3-fixture-00000000000000000000000000000";
+        assert_eq!(s3_prefix.len(), local_prefix.len(), "byte-for-byte rename");
+        let dst = std::path::Path::new(local_prefix);
+        let _ = std::fs::remove_dir_all(dst);
+
+        std::fs::create_dir_all(dst.join("metadata")).unwrap();
+        std::fs::create_dir_all(dst.join("data")).unwrap();
+
+        remap_metadata_and_manifest_lists(&src, dst, s3_prefix, local_prefix);
+        remap_manifests(&src, dst, s3_prefix, local_prefix);
+        copy_data_and_patch_the_puffin(&src, dst, s3_prefix, local_prefix);
 
         let md_path = dst.join("metadata/00002-01a1faef-257d-7771-8e08-77571d3a8d2metadata.json");
         let md: TableMetadata =
