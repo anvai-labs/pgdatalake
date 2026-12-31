@@ -142,6 +142,51 @@ including construction and warm-ups, for the single-launch cost model.
 This measures a local Rust caller over visible arrays. It excludes
 decoding, object access, PostgreSQL conversion and executor spill.
 
+### First synthetic result
+
+**2026-12-31 · Keep the reducer out of serving.** All 30 samples
+agreed with the independent map on the exact set of qualifying keys.
+Only clustered input improved the median. Compare elapsed milliseconds
+as median (minimum–maximum), three samples per arm. Each full input
+contained 786,432 pairs. Submitted counts are before the final sort.
+
+| Case | Submitted with reduction | Qualifying keys | Full | With reduction | Median change |
+|---|---:|---:|---:|---:|---:|
+| Dense | 5,376 | 24 | 10.150 (7.404–12.813) | 12.675 (12.600–12.750) | +24.9% |
+| Unique | 786,432 | 0 | 25.927 (25.798–26.164) | 39.296 (39.277–39.949) | +51.6% |
+| Clustered | 114,816 | 49,152 | 16.669 (16.450–20.671) | 13.170 (13.027–16.204) | −21.0% |
+| Shuffled | 772,115 | 49,152 | 19.319 (18.885–19.783) | 33.623 (33.352–38.792) | +74.0% |
+| Skewed | 79,987 | 6 | 7.632 (7.302–7.827) | 14.934 (14.851–15.283) | +95.7% |
+
+Clustering and shuffling preserve global key counts. They changed
+the fraction of rows removed from 85.4% to 1.8%. Even 99.3% removal
+on dense keys did not pay for the reducer in this caller. The unique
+input did all the lookup work before passing through unchanged.
+Do not select the algorithm from global distinct counts or reduction
+ratio alone. A future comparison should test a low-cost path for
+adjacent duplicates and include the cost of declining the other cases.
+No PostgreSQL runtime, spill or object-read benefit was measured here.
+
+**Receipt.** Revision `7c3a658e73f96c573247c9d805554ef115b7d636`,
+Linux x86-64, Rust 1.100.0, locked offline release, no default features,
+PIC, one test thread. Executable SHA-256
+`b1b396e54447b5b5b0a229d58c891f7bfeb3df89104332c0a474d08099429c1d`.
+The development machine exposed 16 logical CPUs and about 126 GiB RAM.
+The non-quiet reservation was 19:06–19:30 UTC. The process ran at
+19:06:03–19:06:04 UTC alongside PostgreSQL, Rust compilation and Python.
+Total wall time 1.143 s, user CPU 1.07 s, system CPU 0.05 s and peak
+RSS 79,620 KiB across both arms, setup and oracle. These are single-run
+observations with concurrent load.
+
+The [execution cost model](../../../scripts/perf/aws-cost.md) uses one
+60-second minimum for the process including setup and warm-ups. The
+December 2026 us-east-1 r8id.4xlarge reference uses 16 vCPUs, 128 GiB,
+a 32 GiB gp3 OS volume and instance NVMe. Partial modeled subtotals were
+$0.00779 Spot and $0.02224 On-Demand. Synthetic in-memory data incurred
+zero object GET, HEAD or LIST requests and no network or object storage.
+Compilation and provisioning outside the process are unpriced. No
+provider price or per-arm cost advantage follows.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership

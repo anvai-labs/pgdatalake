@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Synthetic timing](06o-grouped-controls.md#first-synthetic-result)
+favored the reducer in one of five shapes. Keep serving disabled.
+Global distinct counts did not predict the effect of batch locality.
+
 2026-12-31 · The [manual comparison](06o-grouped-controls.md#manual-arrow-membership-comparison)
 includes final grouping in both arms and checks the qualifying keys.
 It supplies no planner cost or per-host serving authorization.
