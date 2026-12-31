@@ -34,6 +34,13 @@ charges. No aliasing on the socket, service change or permission
 inference. Remaining [C2 gates](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)
 still precede PostgreSQL shadow work.
 
+**C2g · 2026-12-30.** The isolated Reader tests
+[missing grants, reissue and cancellation](modules/21c-range-payloads.md#admission-and-cancellation-in-flight).
+Separate [Linux interruptions](modules/21d-payload-tests.md#in-flight-owner-loss-and-upload-interruption)
+check partial uploads, lost replies and replay across a ledger commit.
+The existing socket still serves partitioned bytes. Live authorization,
+shared-memory recovery and PostgreSQL shadow work remain open.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
