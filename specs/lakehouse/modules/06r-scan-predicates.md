@@ -356,6 +356,40 @@ which this path exists to leave unread, and
 [a name does not say who computed a bound](05e-parquet-auxiliary-data.md).
 Turning it on by default needs a receipt first: the bounds in manifests of
 Iceberg Java and PyIceberg compared with the values of their files.
+*(Superseded 2026-12-31 for the receipt being owed: it follows, and the
+default stays off.)*
+
+**The receipt · 2026-12-31.**
+[`integer_bounds.py`](../../../scripts/qualification/integer_bounds/integer_bounds.py)
+compares the row, value and NULL counts and both bounds of each manifest entry
+with the values of its file, for an `int` and a `long` column. The files hold
+NULLs alone, both ends of the types and extremes in a late row group, under
+several page, dictionary, row group and metrics settings.
+
+| Files | PyIceberg 0.8.1, 0.9.1, 0.10.0, 0.11.1, 0.12.0 | Iceberg Java 1.7.1, 1.8.1, 1.9.2, 1.10.2, 1.11.0, 1.12.0 |
+| --- | --- | --- |
+| Written by the library from values | exact | exact |
+| Imported, right footer | exact | exact (1.9.2: only with field IDs) |
+| Imported, widened footer | **copied** | **copied** (1.9.2: only with field IDs) |
+| Joined by row groups from right files | not offered | exact |
+| Joined by row groups from widened files | not offered | **copied** |
+
+Iceberg Java 1.9.2 records nothing for an imported file without field IDs, so
+such a file is scanned. PyIceberg before 0.11 refuses to import a file that has
+them; 0.11.1 and 0.12.0 import it like any other.
+
+PyIceberg appended, overwrote, deleted rows and widened `int` to `long`. Java
+wrote generic records and joined files by row groups. PyIceberg 0.8.1 to 0.10.0
+gave 376 exact comparisons of a column in a file each, 0.11.1 and 0.12.0 gave
+400. Java releases gave 368, and 1.9.2 gave 344 with 24 left out. The check finds every widened file.
+
+So integers that a library encodes itself are not the risk. A copied footer is:
+`add_files` takes its word, and a join by row groups carries it into a file that
+Iceberg wrote. A manifest shows neither. A table is safe for this setting if
+every value in it was written, or rewritten row by row, through Iceberg, or came
+in files whose tool is known to record exact bounds. Only the owner of the table
+can know that, so the default stays off. Not covered: engines with a writer of
+their own, such as Trino and DuckDB, and releases other than these.
 
 Left to a scan: floating point (NaN has no place in a bound), text and
 binary (bounds may be shortened), decimals, dates, timestamps and `sum`.
