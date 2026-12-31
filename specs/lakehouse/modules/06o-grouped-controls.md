@@ -1,5 +1,20 @@
 # 06o · Grouped PostgreSQL observations
 
+## Producer selection before conversion
+
+The [test cursor](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/membership_batch.rs)
+translates the two projected ordinals into physical Arrow columns. It
+asks for witnesses after the final predicate and both delete masks.
+The result reuses the funded live positions. A refused reduction passes
+all live rows through. Invalid ordinals, unsupported columns and
+cancellation stop the cursor. Hidden equality columns stay hidden.
+
+The [host test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/membership_shadow.rs)
+opens independent cursors on the same file. The producer exports eight
+positions across two batches. The outer cursor exports 1,027 and keeps
+all 515 matching rows. Only the test producer selects positions. The
+ordinary batch entry point and public ABI stay unchanged.
+
 ## Standalone Parquet membership
 
 The [five-table check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/q99_direct.rs)

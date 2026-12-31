@@ -35,7 +35,7 @@ pub(crate) fn reduce_simd(
     reduce_checked::<true>(batch, key, value, live, budget, || cancel.check())
 }
 
-pub(super) fn reduce_checked<const SIMD: bool>(
+pub(crate) fn reduce_checked<const SIMD: bool>(
     batch: &RecordBatch,
     key: usize,
     value: usize,

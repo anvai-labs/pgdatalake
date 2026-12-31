@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Producer selection](06o-grouped-controls.md#producer-selection-before-conversion)
+now exercises the final live positions before typed conversion in the
+Reader test build. An independent outer cursor retains every visible row.
+
 2026-12-31 · [Direct membership](06o-grouped-controls.md#standalone-parquet-membership)
 checks the five-table result across pinned Parquet files in the Reader
 test build. The host retains joins and exact sums.
