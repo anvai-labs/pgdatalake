@@ -536,6 +536,10 @@ all range capacity before dropping the first batch.
 grant on both bindings and checks the pending lease separately
 from the slice that the caller already owns.
 
+2026-12-31 UTC · The [F5 Linux test](modules/06m-scan-helpers.md) retains an
+Arrow slice across denial, panic and cancellation, then checks
+the last release and reacquires the entire helper grant.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

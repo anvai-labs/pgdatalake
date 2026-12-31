@@ -857,6 +857,17 @@ require all 128 bytes available. A 71-byte owner must refuse
 startup with a single refusal, no worker and no pending release.
 This test does not enable budgeted scans.
 
+**2026-12-31 · F5 grant at helper exit.** Use
+`reader-f5-helper-terminal-v1.json` with a scripted Linux worker,
+a 56-byte grant and one 28-byte queue slot. Keep only the first
+batch's slice at index 1. Let the worker queue the second batch.
+Return a denial, panic or cancel on the caller before draining.
+Require the matching terminal error once followed by end of
+stream. After join and caller flush, the slice must still hold
+the whole grant and read as 2. Drop it on another thread, check
+for exactly one pending receipt and flush it on the caller.
+Reacquire the full grant. Both budgeted startup refusals remain.
+
 **2026-12-31 · F6 caller probe.** In the Rust FFI
 fixture use `reader-f6-probe-v1.json`. Before the grant,
 request an open without reading. Hold the read and cancel on

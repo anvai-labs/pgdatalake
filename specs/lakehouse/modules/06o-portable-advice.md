@@ -1161,6 +1161,10 @@ a grant. It verifies full range recovery and retries all files.
 that also cancels the read must discard the pending batch. The
 [local test][hold06o] checks both leases and retries each binding.
 
+**2026-12-31 · Retained slice at helper exit.** The [Linux
+test](06m-scan-helpers.md) keeps the grant through three terminal
+paths and verifies one receipt after the last slice drops.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

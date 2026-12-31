@@ -806,3 +806,140 @@ fn scan_helpers_cancel_with_a_live_view_and_a_full_queue() {
     flush_all();
     assert_eq!(server.memory()["records"], 0);
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+enum Terminal {
+    ReadDenied,
+    Panicked,
+    Cancelled,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalVector {
+    version: u8,
+    execution_bytes: u64,
+    queue_bytes: usize,
+    slice_index: usize,
+    slice_value: i64,
+    cases: [Terminal; 3],
+}
+
+fn retain_until_terminal(v: &TerminalVector, case: Terminal) -> ArrayRef {
+    use crate::read_binding::TaskOpenError;
+    use crate::scan_helpers::UnitError;
+    use crate::storage::StorageError;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+    use Terminal::{Cancelled, Panicked, ReadDenied};
+
+    const TIMEOUT: Duration = Duration::from_secs(60);
+
+    let (signal, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let (done, finished) = mpsc::channel();
+    let mut pool = ScanPool::launch(
+        1,
+        ReadCancellation::default(),
+        Limits {
+            workers: 1,
+            batches: 1,
+            bytes: v.queue_bytes,
+            caller_bytes: 0,
+            execution_bytes: v.execution_bytes,
+        },
+        move |file, emit| {
+            for start_abs in [0, 3] {
+                emit(FileBatch {
+                    view: None,
+                    index_credit: None,
+                    file,
+                    start_abs,
+                    live_idx: vec![1],
+                    data: one(),
+                })?;
+                if start_abs == 0 {
+                    gate.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+            match case {
+                ReadDenied => Err(StorageError::ReadDenied("scripted denial".into()).into()),
+                Panicked => panic!("scripted helper panic"),
+                Cancelled => Ok(()),
+            }
+        },
+        move |worker| {
+            let done = done.clone();
+            std::thread::Builder::new().spawn(move || {
+                worker();
+                let _ = done.send(());
+            })
+        },
+    )
+    .unwrap();
+    // Drop the sender before the pool on unwind, releasing a waiting worker.
+    let resume = signal;
+    let first = pool.next().unwrap().unwrap();
+    assert_eq!(first.start_abs, 0);
+    assert_eq!(first.live_idx, [1]);
+    let slice = first.columns[0].slice(v.slice_index, 1);
+    drop(first);
+    resume.send(()).unwrap();
+    // Wait for the worker to publish its terminal state before pulling again.
+    finished.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(pool.work().batches, [2]);
+    if case == Cancelled {
+        pool.cancel();
+    }
+    let actual = match pool.next() {
+        Err(UnitError::Task(TaskOpenError::Storage(StorageError::ReadDenied(_)))) => ReadDenied,
+        Err(UnitError::Panicked) => Panicked,
+        Err(UnitError::Cancelled) => Cancelled,
+        _ => panic!("expected terminal {case:?} before queued output"),
+    };
+    assert_eq!(actual, case);
+    assert!(pool.next().unwrap().is_none());
+    drop(pool);
+
+    slice
+}
+
+#[test]
+fn scan_helpers_terminal_exit_keeps_the_grant_until_last_slice() {
+    use crate::memory::front::ExecutionPermit;
+    use Terminal::{Cancelled, Panicked, ReadDenied};
+
+    let json = include_str!("../../tests/fixtures/reader-f5-helper-terminal-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let v: TerminalVector = serde_json::from_str(json).unwrap();
+    assert_eq!(v.version, 1);
+    assert_eq!((v.execution_bytes, v.queue_bytes), (56, 28));
+    assert_eq!((v.slice_index, v.slice_value), (1, 2));
+    assert_eq!(v.cases, [ReadDenied, Panicked, Cancelled]);
+
+    let server = owner(v.execution_bytes);
+    let (idle, _) = register_with_trace(&server, &super::super::owner_client().unwrap());
+    let ledger = super::super::ledger();
+    for case in v.cases {
+        let slice = retain_until_terminal(&v, case);
+        assert_eq!(ledger.pending_count(), 0, "slice must keep the grant");
+        flush_all();
+        let held = server.memory();
+        assert_eq!(held["execution_bytes"], v.execution_bytes);
+        assert_eq!(held["records"], 1);
+        let values = slice.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), [Some(v.slice_value)]);
+        std::thread::spawn(move || drop(slice)).join().unwrap();
+        assert_eq!(ledger.pending_count(), 1);
+        assert_eq!(server.memory(), held);
+        flush_all();
+        assert_eq!(ledger.pending_count(), 0);
+        assert_eq!(server.memory(), idle);
+
+        let probe = ExecutionPermit::take(v.execution_bytes).unwrap();
+        assert_eq!(server.memory()["execution_bytes"], v.execution_bytes);
+        drop(probe);
+        flush_all();
+        assert_eq!(server.memory(), idle);
+    }
+}
