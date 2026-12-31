@@ -30,10 +30,14 @@ use super::admission::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
+pub const HEADER_BYTES: usize = 128;
+pub const RECORD_BYTES: usize = 64;
+// The same two sizes as the table's header stores them. The public constants
+// stay literals: the generated C header carries them.
 const HEADER_FIELD: u32 = 128;
 const RECORD_FIELD: u32 = 64;
-pub const HEADER_BYTES: usize = HEADER_FIELD as usize;
-pub const RECORD_BYTES: usize = RECORD_FIELD as usize;
+const _: () =
+    assert!(HEADER_FIELD as usize == HEADER_BYTES && RECORD_FIELD as usize == RECORD_BYTES);
 const MAGIC: [u8; 4] = *b"PGDM";
 const VERSION: u32 = 1;
 
