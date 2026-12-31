@@ -1033,6 +1033,10 @@ and costing. No executor is enabled.
 checks admission, repeated refusal, release and a fresh read on
 direct and REST opens. Scheduling stays in the host.
 
+**2026-12-31 · Helper parity.** The PostgreSQL adapter tests
+distinguish physical offsets and counts from live row counts
+without changing visibility, costing or scheduling.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

@@ -1919,6 +1919,14 @@ references. Funded output still refuses nested arrays. The public
 Reader keeps its batch schema. Both real budgeted helper refusals
 stay in force.
 
+**2026-12-31 · Helper handle parity.** Compare two helper
+handles with a serial cursor over deletes and across multiple
+batches. Request no columns on one handle and a reordered
+projection with a repeated score on the other. Compare file,
+physical start, row count and live count through the tail.
+Check the last live row, invalid column and past-end access.
+These use the Rust FFI test fixture without a running backend.
+
 **2026-12-31 · INT96 timestamp buffers.** Keep one scalar
 decoder for both the ordinary Arrow builder and the funded
 helper. On a funded helper, take execution credit before advancing

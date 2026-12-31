@@ -413,6 +413,10 @@ coverage alone can still split one tile.
 both recorded routes. Refusal sticks after leaving Tokio. Neither
 route can request more grants or bytes on that stream.
 
+2026-12-31 UTC · The [helper adapter](modules/06m-scan-helpers.md#transfer-the-projected-batch)
+checks repeated, reordered and empty projections against a serial
+cursor through the last partial batch.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
