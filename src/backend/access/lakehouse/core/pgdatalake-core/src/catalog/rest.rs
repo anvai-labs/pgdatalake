@@ -1214,19 +1214,10 @@ mod tests {
         );
     }
 
-    /// Spec 23 §2: every catalog request the reader issues is counted by
-    /// purpose, so a claim about request counts can be reconciled with an
-    /// independent wire recorder. Only a completed exchange counts: a
-    /// request that never got a response did not reach the ledger. The
-    /// ledger is process-global and tests run in parallel, so attribution
-    /// uses this thread's capture.
-    #[test]
-    fn rest_calls_are_counted_in_the_request_ledger() {
-        use crate::reuse::meter::RequestCounters;
-
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_string();
-        let responder = std::thread::spawn(move || {
+    /// Answers the config, table, list and pointer requests, in that order,
+    /// and checks that no fifth request arrives.
+    fn answer_the_four_calls(server: tiny_http::Server) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
             for (url, body) in [
                 (
                     "/v1/config?warehouse=wh",
@@ -1256,7 +1247,22 @@ mod tests {
                 .recv_timeout(Duration::from_millis(100))
                 .unwrap()
                 .is_none());
-        });
+        })
+    }
+
+    /// Spec 23 §2: every catalog request the reader issues is counted by
+    /// purpose, so a claim about request counts can be reconciled with an
+    /// independent wire recorder. Only a completed exchange counts: a
+    /// request that never got a response did not reach the ledger. The
+    /// ledger is process-global and tests run in parallel, so attribution
+    /// uses this thread's capture.
+    #[test]
+    fn rest_calls_are_counted_in_the_request_ledger() {
+        use crate::reuse::meter::RequestCounters;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let responder = answer_the_four_calls(server);
 
         let catalog = RestCatalog::new(
             &format!("http://{addr}"),
