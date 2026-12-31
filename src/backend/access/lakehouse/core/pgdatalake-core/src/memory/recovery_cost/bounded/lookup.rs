@@ -271,3 +271,8 @@ fn failed_updates_preserve_the_slot_and_both_lookups() {
         .acknowledge_release(1, Holder::Owner, index.retire())
         .unwrap());
 }
+
+#[path = "lookup/funding.rs"]
+mod funding;
+#[path = "lookup/oracle.rs"]
+mod oracle;

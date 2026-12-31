@@ -502,6 +502,49 @@ no claim about simultaneous physical peaks. The
 a separate control. Only the fixture applies the C2j estimates
 around the real attachment call.
 
+### Replay lookup and free-slot controls
+
+**2026-12-31 · C2l.** Apply the [fixed lookup layout](21e-cache-sizing.md#persistent-lookups-within-one-grant)
+to the same stable images as the bounded census. Recount the
+indexed records and bytes and require matching failures as well as
+successes. Both use the host decoder. Keep the explicit expected
+balances on the prepared and published images.
+
+The [host comparison](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/oracle.rs)
+mirrors accepted transitions at 8, 64 and 1,024 slots. The host
+still validates requests, publishes the table and owns the ledger.
+
+```text
+  1  fill -> repeated PID and key, different start times -> drain
+  2  reattach full -> exact retry hits, changed class or bytes fail
+  3  release out of order -> reuse FIFO -> reject stale refund
+  4  reattach sparse -> reconstruct free slots in table order
+```
+
+At each checkpoint compare every live record, replay key and free
+slot with the real host. Change the owner generation alone to force
+a miss. Probe the candidate separately from host work and require
+zero allocation requests during lookup and mutation. At eight slots
+also interrupt both operations before publication. An interrupted
+grant returns the popped slot to the tail. An interrupted release
+leaves the row live. A full index, wrong slot, duplicate key or ID
+and wrong holder must leave both indexes and free capacity intact.
+
+The [funding controls](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/funding.rs)
+keep a spare ledger slot. Deny the second eight-slot layout at one
+byte short with zero allocation requests. Admit it at the exact
+limit, shrink to one layout, then drop the first backing. Its debt
+survives a wrong-generation acknowledgement. Even restoring the
+original limit cannot fund a successor until the correct receipt
+arrives. A duplicate receipt cannot refund the successor. Corrupt
+the ID frontier of a separate image under the same holder and check
+that only its failed grant is returned.
+
+Run from the Reader workspace on Linux with
+`cargo test --offline --locked -p pgdatalake-core --lib recovery_cost::bounded`.
+This checks index state on a single owner thread. Production ledger
+allocation, liveness reconciliation and live takeover remain open.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
