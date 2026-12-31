@@ -239,7 +239,7 @@ flowchart LR
 | M5 · Deletion-vector reads | R1, landed. Bloom-filtered reads come after R2. |
 | M5 · `count` from metadata | R1, landed. |
 | M5 · Metadata cache tuning | After R2. Pull requests open on 2026-12-22 land under their own gates. |
-| M5 · `min` and `max` from statistics | R1, off by default. *(2026-12-30: the owner moved the opt-in path from "After R2" that day. It gates no train. The default stays off until [a receipt against other writers](modules/06r-scan-predicates.md#aggregates-from-file-statistics).)* |
+| M5 · `min` and `max` from statistics | R1, off by default. *(2026-12-30: the owner moved the opt-in path from "After R2" that day. It gates no train. The default stays off until [a receipt against other writers](modules/06r-scan-predicates.md#aggregates-from-file-statistics).)* *(2026-12-31: [the receipt](modules/06r-scan-predicates.md#aggregates-from-file-statistics) is in. Files imported with another writer’s footer keep the default off.)* |
 | M5 · Variant, `map` and `struct` types | Frozen |
 | M5 · Logical decoding from the commit journal | Frozen |
 | M5 · `lakehouse.migrate_table` | R3 |
