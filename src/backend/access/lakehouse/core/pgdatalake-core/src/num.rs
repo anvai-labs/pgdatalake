@@ -13,8 +13,8 @@ pub(crate) fn addressable(value: u64, quantity: &str) -> Result<usize, StorageEr
 /// The `f32` nearest to `value`, a tie going to the even significand: the
 /// result of `value as f32`. A magnitude past the `f32` range gives an
 /// infinity and one below half the least subnormal gives a zero, each with
-/// the sign of `value`. A NaN gives the quiet NaN of that sign without its
-/// payload.
+/// the sign of `value`. A NaN gives a quiet NaN of that sign with the 23
+/// leading bits of its payload.
 pub(crate) fn f32_from_f64(value: f64) -> f32 {
     const FRACTION: u64 = (1 << 52) - 1;
     const HIDDEN: u64 = 1 << 52;
@@ -30,7 +30,8 @@ pub(crate) fn f32_from_f64(value: f64) -> f32 {
         if fraction == 0 {
             INFINITY
         } else {
-            u64::from(f32::NAN.to_bits())
+            // Quiet, with the 23 leading bits of the payload.
+            INFINITY | (1 << 22) | (fraction >> 29)
         }
     } else if exponent > LEAST_NORMAL + 253 {
         INFINITY
@@ -169,6 +170,29 @@ mod tests {
         assert!(f32_from_f64(f64::NAN).is_nan());
         assert!(f32_from_f64(-f64::NAN).is_nan());
         assert!(f32_from_f64(-f64::NAN).is_sign_negative());
+    }
+
+    /// A rewrite reads a `float` as `f64` and writes it back through this
+    /// function, so the bits of a NaN must survive the round trip.
+    #[test]
+    fn a_nan_keeps_its_sign_and_the_leading_bits_of_its_payload() {
+        for bits in [
+            0x7fc0_0000_u32,
+            0xffc0_0000,
+            0xffc1_2345,
+            0x7fc0_0001,
+            0x7fff_ffff,
+            0xffe0_0000,
+        ] {
+            let narrowed = f32_from_f64(f64::from(f32::from_bits(bits)));
+            assert_eq!(narrowed.to_bits(), bits, "{bits:#x}");
+        }
+        // Payload bits below the 23 an `f32` holds are dropped, and a
+        // signalling NaN comes out quiet, as the cast gives them.
+        let low = f32_from_f64(f64::from_bits(0x7ff8_0000_0000_0001));
+        assert_eq!(low.to_bits(), 0x7fc0_0000);
+        let signalling = f32_from_f64(f64::from_bits(0xfff4_0000_0000_0000));
+        assert_eq!(signalling.to_bits(), 0xffe0_0000);
     }
 }
 
