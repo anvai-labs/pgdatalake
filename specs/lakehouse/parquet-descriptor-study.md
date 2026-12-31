@@ -914,3 +914,39 @@ These untimed checks are outside the archived cost model. They do
 not establish live IAM enforcement, races inside a provider request,
 deployment performance or actual charges. Keep reuse off by default
 and retain the 13% ceiling.
+
+## Concurrent failures and recovery
+
+On December 31, 2026 the [installed suite](../../src/test/lakehouse/README.md#native-aws-emulator)
+exercised the fork and stock PostgreSQL 19.0 in separate local clusters using
+Unix sockets. AWS Emulator 1.0.580 and the relay used loopback.
+Both adapters used the same shared reader archive built from `f481dd4b73add903071a464e0a1a55fba25384b1`.
+The combined PostgreSQL and module digests were
+`5290867ba295282ddb83a18e4f9935717db6b284fd573ce948eec9ff068c7e5c`
+and `e0f3c3eab3ae811aa1c60d346b022b97e32cc2888c7462cde41050ec81c11ec4`
+respectively. The three cases below each cover 16 combinations per
+adapter across both pinned SF10 projections, off, shadow, footer and
+full, and 256 KiB and 32 MiB block budgets. Each checks typed row
+multiplicities, zero outstanding descriptor pins and the 13% ceiling.
+
+| Case | Failure observed | Independent control and repair |
+|---|---|---|
+| [Direct S3 revocation](../../scripts/perf/test_parquet_descriptor_isolation.py) | One role lost access to one object. Its warm scan returned 58030 with one authorization failure and no additional recorded footer opens. | A second role kept access. After regrant the first session validated seven retained files by count and then eight on its next warm scan. |
+| [Cancellation](../../scripts/perf/test_parquet_descriptor_cancel.py) | The relay held the first successful data probe reply. Explicit cancellation returned 57014 before release. Retention charges and the footer open counter stayed unchanged. | The sibling completed with the reply still held. Its scan and the cancelled backend's recovery each validated all eight paths. |
+| [Competing writers](../../scripts/perf/test_parquet_descriptor_writers.py) | Two clients used the same original ETag. One PUT won. The other PUT and the stale probe each returned 412. | Conditional restoration recovered the same session. Under pressure every enabled warm pass evicted eight entries. After growth the first pass matched the surviving footers and the next matched all eight in enabled modes. |
+
+The direct case used two PostgreSQL roles with separate mappings and
+emulator IAM identities. Per adapter, 144 scans succeeded and 16
+failed as expected. Independent signed requests to the target returned
+403 for the denied identity and 206 for its peer, then 206 after
+regrant. Backend counts cannot identify individual file probes.
+The cancellation control disables the victim's statement timeout
+because a timeout can also report 57014. In a separate negative
+control, omitting cancellation left the query waiting for the held reply.
+The writer test rejects an expired hold even if a retry later gets a 412.
+
+These are untimed local checks. Client barriers do not establish
+overlap inside a live provider. The new requests fall outside the
+archived cost model. Keep live authorization, concurrent writes,
+failures, deployment workloads, memory pressure and actual bills
+open. Reuse remains off by default with a 13% ceiling.

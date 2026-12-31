@@ -1,22 +1,20 @@
 """Untimed emulator writes while a warm SF10 probe waits at the local relay."""
 
-import os
-import unittest
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from threading import Barrier, Event
 
-from parquet_descriptor_emulator import installed_fixture
+from parquet_descriptor_emulator import (
+    EmulatorCase,
+    ObjectBridge,
+    installed_fixture,
+    start_readers,
+)
 from parquet_descriptor_probes import ProbeRecorder
 from parquet_descriptor_workloads import WORKLOADS
-from test_parquet_descriptor_providers import ObjectBridge
 
 
-@unittest.skipUnless(
-    all(os.getenv(key) for key in ("AWS_EMULATOR_BIN", "PARQUET_FORK_BIN", "SF10_ROOT")),
-    "needs AWS Emulator, installed PostgreSQL and pinned SF10 inputs",
-)
-class ConditionalWriterTest(unittest.TestCase):
+class ConditionalWriterTest(EmulatorCase):
     def test_competing_replacements(self):
         for layout in WORKLOADS:
             with self.subTest(layout=layout), installed_fixture(layout) as setup:
@@ -24,39 +22,53 @@ class ConditionalWriterTest(unittest.TestCase):
                 writers = [aws.client(ready, table.admin, "s3") for _ in range(2)]
                 bridge = ObjectBridge(table)
                 recorder = ProbeRecorder(bridge, table.objects)
-                endpoint = stack.enter_context(study.fixture.recorder(table.catalog))
-                store = stack.enter_context(study.fixture.recorder(recorder))
-                host, _ = study.start(stack, bindir, endpoint, store, table.pin, columns=table.columns)
-                for mode in study.SAME_MODES:
-                    with (
-                        self.subTest(mode=mode),
-                        study.psycopg.connect(
-                            host=host, port=5432, user="postgres", dbname="postgres", autocommit=True, options=""
-                        ) as conn,
-                    ):
+                connect = start_readers(study, stack, bindir, table, recorder)
+                for mode, budget in product(study.SAME_MODES, (32768, 256)):
+                    with self.subTest(mode=mode, budget=budget), connect() as conn:
                         study.configure_local(conn, mode)
-                        self.check_session(study, conn, table, recorder, writers, mode)
+                        conn.execute(f"SET lakehouse.cache_max_bytes_kb={budget}")
+                        self.check_session(study, conn, table, recorder, writers, mode, budget)
+                        continue
+                    # A failed subtest may have left the replacement in place.
+                    # Discard this layout's emulator before any more checks.
+                    break
 
-    def check_session(self, study, conn, table, recorder, writers, mode):
+    def check_session(self, study, conn, table, recorder, writers, mode, budget):
         from botocore.exceptions import ClientError
 
-        def stats():
-            report = conn.execute("SELECT lakehouse.cache_memory_stats()").fetchone()[0]
-            self.assertEqual(report["parquet_retention"]["pinned"], 0)
-            return report["parquet_metadata"]
+        files = len(table.paths)
+        enabled = mode != "off"
 
-        def scan(warm):
-            before = stats()
+        def check_retention(memory):
+            self.assertEqual(memory["resident"], memory["charged"])
+            self.assertLessEqual(memory["charged"], budget * 1024 * 13 // 100)
+            self.assertEqual(memory["charged"] > 0, enabled)
+            self.assertEqual(memory["entries"] > 0, enabled)
+
+        def scan(phase, matches):
+            before, previous = self.stats(conn)
             recorder.clear()
-            result = conn.execute(table.query)
-            self.assertEqual([c.type_code for c in result.description], [study.BIGINT_OID] * len(table.expected[0]))
-            self.assertEqual(Counter(result.fetchall()), Counter(table.expected))
-            after = stats()
-            if warm:
+            after, memory = self.scan(conn, table)
+            check_retention(memory)
+            work = {k: value - before[k] for k, value in after.items()}
+            hits = matches if mode in ("footer", "full") else 0
+            self.assertEqual(work["opens"], files, phase)
+            self.assertEqual(work["matches"], matches, phase)
+            self.assertEqual(work["hits"], hits, phase)
+            self.assertEqual(work["parsed"], files - hits, phase)
+            self.assertEqual(memory["entries"] - previous["entries"], work["admissions"] - work["evictions"], phase)
+            for key in ("column_hits", "offset_hits"):
+                self.assertEqual(work[key] > 0, mode == "full" and matches == files, (phase, key))
+            if budget == 256 and enabled:
+                self.assertLess(memory["entries"], files, phase)
+                self.assertGreater(work["evictions"], 0, phase)
+                if phase != "cold":
+                    self.assertEqual(work["evictions"], files, phase)
+            else:
+                self.assertEqual(work["evictions"], 0, phase)
+            if phase not in ("cold", "repair"):
                 recorder.check(1)
-                files = len(table.paths)
-                self.assertEqual(after["matches"] - before["matches"], files if mode != "off" else 0)
-                self.assertEqual(after["hits"] - before["hits"], files if mode in ("footer", "full") else 0)
+            return memory["entries"]
 
         bridge = recorder.origin
         target = table.target
@@ -64,7 +76,7 @@ class ConditionalWriterTest(unittest.TestCase):
         obj = {"Bucket": table.bucket, "Key": target.split("/", 2)[2]}
         candidates = sorted(table.paths - {target})[:2]
         self.assertEqual(len({table.tags[path] for path in [target, *candidates]}), 3)
-        paused, resume = Event(), Event()
+        paused, resume, expired = Event(), Event(), Event()
         start = Barrier(2, timeout=5)
 
         def pause(method, path, headers):
@@ -72,6 +84,7 @@ class ConditionalWriterTest(unittest.TestCase):
             if method == "GET" and path == target and probe:
                 paused.set()
                 if not resume.wait(timeout=20):
+                    expired.set()
                     return 504, [("Content-Length", "0")], b""
             return bridge(method, path, headers)
 
@@ -83,8 +96,10 @@ class ConditionalWriterTest(unittest.TestCase):
                 reply = error.response
             return reply["ResponseMetadata"]["HTTPStatusCode"], path, reply.get("ETag")
 
-        scan(warm=False)
-        scan(warm=True)
+        # At 256 KiB a serial pass displaces every footer before its next open.
+        warm_matches = files if enabled and budget == 32768 else 0
+        scan("cold", 0)
+        scan("warm", warm_matches)
         bridge.reads.clear()
         bridge.failures.clear()
         recorder.origin = pause
@@ -101,18 +116,25 @@ class ConditionalWriterTest(unittest.TestCase):
             self.assertEqual(tag, table.tags[winner])
             with self.assertRaises(study.psycopg.Error) as raised:
                 reader.result(timeout=30).fetchall()
+        self.assertFalse(expired.is_set(), "probe expired before the two writes completed")
         self.assertEqual(raised.exception.sqlstate, "58030")
         bridge.check_complete()
         self.assertEqual(bridge.failures, [(target, 412)])
         self.assertEqual([r[2:] for r in bridge.reads if r[1] == target], [("bytes=0-0", old, 412, 0)])
-        stats()
+        check_retention(self.stats(conn)[1])
         with table.s3.get_object(**obj, IfMatch=tag)["Body"] as body:
             self.assertEqual(body.read(), table.objects[winner])
         restored = table.s3.put_object(**obj, IfMatch=tag, Body=table.objects[target])
         self.assertEqual(restored["ETag"], old)
         bridge.reads.clear()
-        scan(warm=False)
+        scan("repair", warm_matches)
         self.assertCountEqual(recorder.probes, table.paths - {target})
         self.assertTrue(any(path == target and size > 1 for _, path, *_, size in bridge.reads))
-        scan(warm=True)
+        retained = scan("warm after repair", warm_matches)
+        if budget == 256:
+            # The first pass after growth can still use surviving footers.
+            budget = 32768
+            conn.execute(f"SET lakehouse.cache_max_bytes_kb={budget}")
+            scan("growth", retained)
+            scan("warm after growth", files if enabled else 0)
         bridge.check_complete()

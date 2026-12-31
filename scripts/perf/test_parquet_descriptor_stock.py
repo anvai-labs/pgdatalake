@@ -81,3 +81,29 @@ class StockFixtureTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.start()
                 self.assertNotIn("CREATE FUNCTION", " ".join(self.commands))
+
+
+class InstalledSuiteTest(unittest.TestCase):
+    def test_no_silent_skips(self):
+        import subprocess
+
+        result = subprocess.run(
+            [sys.executable, "-B", "-S", emulator.__file__],
+            env={key: value for key, value in os.environ.items() if key != "AWS_EMULATOR_BIN"},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AWS_EMULATOR_BIN", result.stderr)
+
+    def test_installed_cases(self):
+        suite = unittest.TestLoader().loadTestsFromNames(emulator.INSTALLED_CASES)
+        cases = [case for group in suite for case in group]
+        self.assertEqual(len(cases), 6)
+        self.assertTrue(all(isinstance(case, emulator.EmulatorCase) for case in cases))
+        self.assertEqual(
+            {case.id().split(".")[-1] for case in cases},
+            {"test_direct_s3", "test_conditional_mutation", "test_unread_trailer",
+             "test_competing_replacements", "test_cancel_warm_probe", "test_revoke_one_reader"},
+        )
