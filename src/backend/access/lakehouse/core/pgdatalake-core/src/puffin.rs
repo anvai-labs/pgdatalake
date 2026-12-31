@@ -78,8 +78,9 @@ impl<'a> PuffinFile<'a> {
     ///
     /// # Panics
     ///
-    /// Does not panic: the `unwrap` is on the first four bytes of a slice of
-    /// exactly four.
+    /// Does not panic on a 64-bit target: the `unwrap` is on the first four
+    /// bytes of a slice of exactly four. Where `usize` has 32 bits, a footer
+    /// size near `u32::MAX` overflows the sum that locates the footer.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, StorageError> {
         if bytes.len() < 12 || &bytes[..4] != MAGIC || &bytes[bytes.len() - 4..] != MAGIC {
             return Err(StorageError::Decode("puffin: bad magic bytes".into()));

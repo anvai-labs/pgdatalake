@@ -349,8 +349,10 @@ impl CatalogClient {
     /// table's data directory, repeated or without rows or bytes, or when the
     /// catalog cannot load the table with its metadata. Returns
     /// `StorageError::Conflict` when the table is no longer the one `st` and
-    /// `identity` pin, when the base has no verified `main` head, or when the
-    /// catalog's route changed during preparation. Returns
+    /// `identity` pin, when the base's write head does not resolve or is not
+    /// the snapshot of a `main` branch (a table with no snapshot and no ref
+    /// passes this check), or when the catalog's route changed during
+    /// preparation. Returns
     /// `StorageError::Decode` when the base manifest list or a carried manifest
     /// is outside the bound table. Returns the storage error unchanged when a
     /// manifest cannot be read within the budget or written.
@@ -688,8 +690,11 @@ impl CatalogClient {
     /// `commit` carries a marker and a snapshot stamped by the bound transport
     /// is on `main`; without a marker that check is not made. Returns
     /// `StorageError::Config` for every other catalog error and for a manifest
-    /// that cannot be read, built or written. Returns the storage error
-    /// unchanged when the table's location cannot be opened.
+    /// that cannot be read, built or written; an append whose table has another
+    /// current schema or a partitioned spec by the time the snapshot is
+    /// assembled is refused there and is a `StorageError::Config` too, not a
+    /// conflict. Returns the storage error unchanged when the table's location
+    /// cannot be opened.
     pub fn commit_append_marked(
         &self,
         st: &TableWriteState,

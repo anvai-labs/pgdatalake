@@ -205,8 +205,11 @@ impl PublishedTable {
     ///
     /// Returns `VisibleReadError::Unsupported` when the storage endpoint or the
     /// catalog endpoint is not one the bound read profile accepts (HTTPS, or
-    /// HTTP on loopback), or when the table UUID, the catalog prefix or the
-    /// signing region is not valid.
+    /// HTTP on loopback), or when the table UUID, the catalog prefix, the
+    /// signing region or the storage root is not valid. Returns
+    /// `VisibleReadError::Unavailable` when `catalog_token` is a signing
+    /// credential and not a bearer token, or when the catalog's HTTP client
+    /// cannot be created.
     ///
     /// # Panics
     ///
