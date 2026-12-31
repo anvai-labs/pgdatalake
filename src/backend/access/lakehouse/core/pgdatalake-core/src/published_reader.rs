@@ -425,8 +425,9 @@ impl PublishedTable {
     /// Tokio runtime, when the request has no batch slot, or when the table or
     /// the projection is outside the bound read profile. Returns
     /// `VisibleReadError::PermissionDenied` when the catalog refuses the
-    /// request, or the store refuses the read of the metadata, the manifest
-    /// list or a manifest, `VisibleReadError::CatalogNotFound` when the
+    /// request, or the store refuses the read of the manifest list or a
+    /// manifest (a refused read of the metadata is a
+    /// `VisibleReadError::Unavailable`), `VisibleReadError::CatalogNotFound` when the
     /// catalog has no such table, `VisibleReadError::BindingChanged` when the
     /// table's UUID or location is not the enrolled one, and
     /// `VisibleReadError::PinUnavailable` when the requested snapshot is absent

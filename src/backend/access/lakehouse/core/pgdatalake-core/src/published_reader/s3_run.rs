@@ -189,8 +189,9 @@ impl S3PublishedTable {
     /// `VisibleReadError::Storage`: it surfaces as
     /// `VisibleReadError::Unavailable`, `VisibleReadError::PermissionDenied` or
     /// `VisibleReadError::BindingChanged`, as the read status of the failure
-    /// converts. Returns `VisibleReadError::Storage` when the read is cancelled
-    /// or a delete object cannot be read or decoded.
+    /// converts; a metadata file of an unknown format version is a
+    /// `VisibleReadError::Unsupported`. Returns `VisibleReadError::Storage`
+    /// when the read is cancelled or a delete object cannot be read or decoded.
     pub fn open<'a>(
         &self,
         enrollment: &RunEnrollment<'_>,
