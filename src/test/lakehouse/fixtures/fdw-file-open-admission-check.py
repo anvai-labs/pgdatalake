@@ -82,6 +82,11 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
     conditional = []
     requests = []
     reject_probe = None
+    target = "/warehouse/ns/events/data/part-0.parquet"
+    replacement = target.replace("part-0", "part-1")
+    old, new = '"123456789abcdef0123456789abcdef0"', '"223456789abcdef0123456789abcdef0"'
+    replace_on_probe = replaced = False
+    refused = []
 
     def static_catalog(method, path, headers):
         if method == "GET" and path.split("?")[0] == "/v1/config":
@@ -91,14 +96,21 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
         return 404, [], b""
 
     def static_objects(method, path, headers):
+        nonlocal replaced
         requests.append((path, method, headers.get("Range", ""), headers.get("If-Match", "")))
-        status, response, body = objects(method, path, headers)
+        changed = replaced and path == target
+        if changed and headers.get("If-Match", new) != new:
+            refused.append(requests[-1])
+            return 412, [("Content-Length", "0")], b""
+        status, response, body = objects(method, replacement if changed else path, headers)
         if status in (200, 206):
-            tag = '"123456789abcdef0123456789abcdef0"'
+            tag = new if changed else old
             response = [(key, tag if key == "ETag" else value) for key, value in response]
             if method == "GET" and path in data_paths and headers.get("If-Match") == tag:
                 if headers.get("Range") == "bytes=0-0" and status == 206:
                     conditional.append(path)
+                    if replace_on_probe and path == target:
+                        replaced = True
                     if reject_probe:
                         return reject_probe, [("Content-Length", "0")], b""
         return status, response, body
@@ -171,8 +183,6 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
         for mode in ("off", "shadow", "footer", "full"):
             assert observe("on", mode) == control, mode
 
-        # A shared storage principal never grants a SQL column. Keep all
-        # checks in the same backend through a prepared statement and DDL.
         setup = """
             SET lakehouse.parquet_metadata_cache=full;
             SET lakehouse.skip_file_head=on;
@@ -181,6 +191,49 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
             SET lakehouse.stats_source=dynamic;
             SET max_parallel_workers_per_gather=0;
         """
+        # Admit a warm footer, then replace part-0 before its first score
+        # read. The open must fail even though the new object has the same
+        # length. A subsequent statement must see the replacement.
+        replace_on_probe = True
+        for mode in ("off", "shadow", "footer", "full"):
+            replaced = False
+            refused.clear()
+            requests.clear()
+            messages = []
+            output = sql(setup + f"""
+                {diagnostic}
+                SET lakehouse.instance_cache=off;
+                SET lakehouse.parquet_validation_ttl_sec=0;
+                SET lakehouse.parquet_metadata_cache={mode};
+                SET lakehouse.read_profile=on;
+                SET ROLE batch;
+                SELECT sum(disjoint_key) FROM age_events;
+                \\set ON_ERROR_STOP off
+                SELECT json_agg(score ORDER BY score) FROM age_events;
+                \\echo :SQLSTATE
+                \\set ON_ERROR_STOP on
+                RESET ROLE;
+                {WORK if diagnostic else ""}
+                SET ROLE batch;
+                SELECT json_agg(score ORDER BY score) FROM age_events;
+                RESET ROLE;
+                {WORK if diagnostic else ""}
+            """, messages=messages).splitlines()
+            reads = [req[1:] for req in requests if req[0] == target]
+            assert output[:2] == [str(1000 * len(expected)), "22000"], (mode, reads, output, messages)
+            assert len(refused) == 1, reads
+            method, span, tag = refused[0][1:]
+            assert method == "GET" and span.startswith("bytes=") and span != "bytes=0-0" and tag == old, reads
+            assert ("GET", span, new) in reads, reads
+            if diagnostic:
+                before, after = json.loads(output.pop(2)), json.loads(output.pop())
+                assert (before["hits"] > 0) == (mode in ("footer", "full")), before
+                assert after["parsed"] > before["parsed"], (before, after)
+            assert json.loads(output[2]) == [101 if n == 100 else n for n in expected], output
+        replace_on_probe = replaced = False
+
+        # A shared storage principal never grants a SQL column. Keep all
+        # checks in the same backend through a prepared statement and DDL.
         statements = f"""
             {diagnostic}
             SET lakehouse.read_profile=on;
@@ -289,6 +342,7 @@ def check(args, directory):
     data_paths = {f"/warehouse/ns/events/data/{file['id']}" for file in vector["data_files"]}
     expected = [10, 12, 20, 20, 30, *range(100, 112), None]
     pointer = materialize(vector, directory, root)
+    assert (directory / "data/part-0.parquet").stat().st_size == (directory / "data/part-1.parquet").stat().st_size
     metadata = json.loads(pointer.read_text())
     metadata["schemas"] = [s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"]]
     pointer.write_text(json.dumps(metadata))

@@ -147,6 +147,12 @@ even if selection later declines. They do not count all allocations.
 
 The [same-build study](../parquet-descriptor-study.md#same-build-and-constrained-retention)
 keeps the strict controls and the existing 13% admission ceiling.
+The [broader comparison](../parquet-descriptor-study.md#broader-local-qualification)
+adds nullable multi-column projections, disjoint ranges and separate
+local failure controls. A successful validation probe cannot authorize
+a later read of a different generation. A retention refusal must leave
+the current parse usable and existing pins charged. Ordinary opens with
+a read budget remain outside the descriptor path.
 
 ### Experimental physical descriptors
 

@@ -401,3 +401,101 @@ machine allocation, live provider, priced object footprint, catalog,
 external network or production cost evidence. No savings inference.
 Repeat on broader pinned workloads and qualify live concurrent writes,
 errors and host memory pressure before reconsidering deployment.
+
+## Broader local qualification
+
+**2026-12-31 UTC.** [Waves](../../scripts/perf/parquet_descriptor_broad_20261231.jsonl) ·
+[All 32 cells](../../scripts/perf/parquet_descriptor_broad_20261231.csv) ·
+[Launch](../../scripts/perf/parquet_descriptor_broad_20261231.cost.json) ·
+[Input pins and SQL](../../scripts/perf/parquet_descriptor_workloads.py).
+
+The owner granted up to 30 shared minutes on the Linux workspace. The
+reservation ran from 01:51:52 to 01:52:44 UTC, with the comparison from
+01:52:01 to 01:52:43. PostgreSQL, Cargo, rustc, Python, browser and
+container processes were present. One-minute load ranged from 26.07 to
+29.14 at wave boundaries. Use the same tools and build recipe as the
+preceding PostgreSQL comparison, with the fork at `9ce57f64b905`.
+All modes and both layouts used the same binary digest recorded in
+every wave. Place the pinned web_returns extract alongside web_sales
+under the SF10 directory.
+
+```sh
+python3 -B scripts/perf/parquet_descriptor_check.py --same-build --broader \
+  --candidate "$PREFIX/bin" --source "$SF10/web_sales/data.parquet" \
+  --timed --rounds 3 --cost launch.json > waves.jsonl
+python3 -B scripts/perf/parquet_descriptor_summary.py < waves.jsonl > cells.csv
+```
+
+For the untimed check omit the timing, rounds and cost arguments.
+Each layout uses the first 262,144 rows, sorted by the filter key and
+distributed round-robin into eight indexed files with four groups each.
+Compare bigint types and the complete tuple multiset with a Python
+projection of the original rows. Sales filters on six ship dates and
+selects four other columns, returning 1,354 tuples, 1,352 distinct,
+including one tuple with three NULLs. Returns selects two disjoint
+order intervals, yielding 1,230 values, 721 distinct. All 360 client
+executions matched across 96 timed waves and 48 untimed diagnostics.
+Backend-cold and warm, one and four clients, strict validation, two
+server permits, private ranges and 32 MiB block budgets follow the
+preceding comparison. These are projections of pinned extracts.
+
+Four clients, warm, median [min–max] across three waves. First and
+completion times take the slowest client for each measure. CPU sums
+the participating backends. The CSV includes cold results, the single
+client and maximum post-scan backend RSS in bytes.
+
+| Input | Mode | First row ms | Completion ms | Queries/s | Backend CPU ms |
+|---|---|---:|---:|---:|---:|
+| Sales | off | 44.251 [30.375–51.301] | 104.454 [55.746–106.100] | 38.132 [37.597–71.754] | 44.205 [38.777–45.617] |
+| Sales | shadow | 46.355 [40.787–62.832] | 107.582 [73.529–118.100] | 37.115 [33.849–54.345] | 47.568 [41.421–49.186] |
+| Sales | footer | 51.103 [24.783–65.161] | 86.069 [55.166–115.473] | 46.392 [34.640–72.445] | 36.130 [35.947–43.926] |
+| Sales | full | 31.173 [23.965–41.506] | 68.777 [45.998–110.922] | 56.984 [36.040–86.827] | 39.502 [35.146–49.451] |
+| Returns | off | 26.432 [24.237–26.653] | 45.962 [43.660–48.169] | 86.874 [82.917–91.537] | 34.334 [28.577–34.855] |
+| Returns | shadow | 20.564 [15.936–88.750] | 35.238 [30.069–177.140] | 111.469 [22.581–131.208] | 29.483 [26.257–51.142] |
+| Returns | footer | 39.823 [16.597–69.805] | 56.456 [33.622–149.310] | 70.738 [26.790–118.970] | 30.343 [29.300–46.050] |
+| Returns | full | 29.076 [21.945–68.357] | 74.645 [36.273–136.804] | 53.506 [29.228–109.225] | 35.018 [34.582–49.328] |
+
+Both serving modes eliminated eight warm parses per reader on both
+inputs. The median completion time with full reuse fell on sales and
+rose on returns relative to off. The ranges overlap. Full reuse still
+took 112 and 80 lookup locks and copied 613 and 256 offset locations
+per diagnostic reader, respectively. Retained charges grew from
+127,741 to 349,545 bytes on sales and 44,256 to 322,584 on returns
+going from footer to full. No pin remained at observation. Neither
+lock wait nor the effect of scheduling was isolated.
+
+Cold readers made 40 storage GETs for 1,303,997 body bytes on sales
+and 32 for 220,817 on returns. Every warm and diagnostic reader made
+11 one-byte GETs in every mode. The launch included 6,960 GETs,
+91,491,480 body bytes, zero HEADs or LISTs and 480 separate catalog
+requests. Of 41.239892571 seconds measured, 15.565700208 were outside
+the 48 arm blocks. Applying the same reference model once at the
+60-second floor gives USD 0.010577 Spot or 0.025019 On-Demand,
+including USD 0.002784 in modeled requests. The same exclusions apply.
+This local fixture supplies neither a live bill nor a savings estimate.
+
+### Local failure and pressure checks
+
+- The [FDW fixture](../../src/test/lakehouse/fixtures/fdw-file-open-admission-check.py)
+  changes a generation after a successful one-byte probe and before a
+  different column is fetched. The replacement has equal length. All
+  four modes rejected the old conditional request with HTTP 412,
+  surfaced SQLSTATE 22000 and returned the replacement on the next
+  statement in the same backend.
+- The [owner test](../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/parquet_retention.rs)
+  exhausts retention at the descriptor API on Linux. A second footer
+  cannot be retained. Its current parse still decodes exact Arrow rows
+  with duplicates and a NULL. Execution credit remains available.
+  A retired descriptor stays charged until the last pin drops. Reuse
+  recovers and all owner records clear. This exercises the local owner
+  directly. Opens with a read budget bypass the descriptor path.
+- The [managed fixture](../../src/test/lakehouse/fixtures/managed-rls-projection.py)
+  changes the policy input to `pad` and the projection to `id` in a
+  warm backend. Off and full each returned eight rows, touching only
+  those two columns in six files. Both parsed six footers with no
+  hits across these scoped opens. This checks host policy rebinding.
+
+Keep serving off by default and retain the 13% ceiling. Deployment
+still needs representative workload and pressure evidence, live
+provider write races and failures, and actual execution costs. These
+checks leave the consumer and host gates unchanged.
