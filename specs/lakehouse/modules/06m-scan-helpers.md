@@ -804,6 +804,20 @@ partial startup and final release across pools. Keep real budgeted plans
 and budgeted SQL helpers disabled. Public Reader output stays under
 `ReaderAdmission`.
 
+**2026-12-31 · F5 backend grant.** In the scripted
+Linux pool, replay `reader-f5-helper-v1.json`. A 128-byte
+owner must show one 72-byte backend grant before worker startup.
+The queue limit is 64. Give the helper a known owner address
+and the same client that the caller registered successfully.
+Require owner operations to decline. After a 40-byte local
+debit the worker must refuse 33 even though the backend has 56
+bytes free. Spend the remaining 32, then release and reuse 40.
+
+After join the backend still owes one release. Flush it and
+require all 128 bytes available. A 71-byte owner must refuse
+startup with a single refusal, no worker and no pending release.
+This test does not enable budgeted scans.
+
 ### Caller column views in funded pools (S4i)
 
 Before starting a funded pool, set aside part of its execution grant for

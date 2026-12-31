@@ -385,50 +385,119 @@ fn scan_helpers_copy_sliced_boolean_and_variable_width_buffers() {
     assert_eq!(server.memory()["records"], 0);
 }
 
-#[test]
-fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
-    use crate::memory::front::{acquire, Credit, ExecutionPermit};
-    let server = owner(128);
-    let client = server.client();
-    let mut pool = ScanPool::launch(
-        1,
-        ReadCancellation::default(),
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HelperVector {
+    version: u8,
+    ledger_capacity_bytes: u64,
+    unfunded_capacity_bytes: u64,
+    execution_bytes: u64,
+    queue_bytes: usize,
+    first_debit_bytes: u64,
+    second_debit_bytes: u64,
+}
+
+impl HelperVector {
+    fn limits(&self) -> Limits {
         Limits {
             workers: 1,
             batches: 1,
-            bytes: 64,
+            bytes: self.queue_bytes,
             caller_bytes: 0,
-            execution_bytes: 64,
-        },
+            execution_bytes: self.execution_bytes,
+        }
+    }
+}
+
+fn helper_vector() -> HelperVector {
+    let json = include_str!("../../tests/fixtures/reader-f5-helper-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let v: HelperVector = serde_json::from_str(json).unwrap();
+    assert_eq!(v.version, 1);
+    assert!(v.queue_bytes > 0 && v.queue_bytes as u64 <= v.unfunded_capacity_bytes);
+    assert_eq!(
+        v.unfunded_capacity_bytes.checked_add(1),
+        Some(v.execution_bytes)
+    );
+    assert!(v.first_debit_bytes > 0 && v.second_debit_bytes > 0);
+    assert_eq!(
+        v.first_debit_bytes.checked_add(v.second_debit_bytes),
+        Some(v.execution_bytes)
+    );
+    // The backend has room for a request that must fail locally.
+    assert!(v.ledger_capacity_bytes.saturating_sub(v.execution_bytes) > v.second_debit_bytes);
+    v
+}
+
+#[test]
+fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
+    use crate::memory::front::{acquire, Credit, ExecutionPermit};
+    use crate::storage::StorageError;
+    let v = helper_vector();
+    let server = owner(v.ledger_capacity_bytes);
+    let client = super::super::owner_client().unwrap();
+    assert_eq!(client.register(), Some(super::Budget::On));
+    let idle = server.memory();
+    let backend = std::thread::current().id();
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut funded = None;
+    let mut pool = ScanPool::launch(
+        1,
+        ReadCancellation::default(),
+        v.limits(),
         move |_, _| {
+            // Give this thread a known address so mere absence cannot pass the check.
+            super::super::set_owner(client.path.as_deref());
             assert!(super::super::owner_client().is_none());
             assert!(client.register().is_none());
             assert!(client.reserve(super::GrantClass::Execution, 1).is_none());
             assert!(client.release(0).is_none());
             assert_eq!(acquire(1), Credit::Refused);
             set_enabled(false);
-            let part = ExecutionPermit::take(40).unwrap();
-            assert!(ExecutionPermit::take(25).is_err());
-            let rest = ExecutionPermit::take(24).unwrap();
-            assert!(ExecutionPermit::take(u64::MAX).is_err());
+            let refused = |bytes| {
+                assert!(matches!(
+                    ExecutionPermit::take(bytes),
+                    Err(StorageError::MemoryBudgetExhausted(_))
+                ));
+            };
+            let part = ExecutionPermit::take(v.first_debit_bytes).unwrap();
+            refused(v.second_debit_bytes + 1);
+            let rest = ExecutionPermit::take(v.second_debit_bytes).unwrap();
+            refused(u64::MAX);
             drop(part);
-            let reused = ExecutionPermit::take(40).unwrap();
-            assert!(ExecutionPermit::take(1).is_err());
+            let reused = ExecutionPermit::take(v.first_debit_bytes).unwrap();
+            refused(1);
             drop((rest, reused));
             flush_all();
+            send.send(std::thread::current().id()).unwrap();
             Ok(())
         },
         |worker| {
-            assert_eq!(server.memory()["execution_bytes"], 64, "before spawn");
+            assert_eq!(std::thread::current().id(), backend);
+            let before = server.memory();
+            assert_eq!(before["execution_bytes"], v.execution_bytes, "before spawn");
+            assert_eq!(before["records"], 1);
+            assert_eq!(before["holders"][0]["pid"], std::process::id());
+            assert_eq!(before["retention_bytes"], 0);
+            assert_eq!(before["refused"], 0);
+            assert!(funded.replace(before).is_none());
             std::thread::Builder::new().spawn(worker)
         },
     )
     .unwrap();
     assert!(pool.next().unwrap().is_none());
-    assert_eq!(server.memory()["records"], 1);
-    assert_eq!(server.memory()["refused"], 0);
+    assert_ne!(recv.try_recv().unwrap(), backend);
+    assert_eq!(server.memory(), funded.unwrap());
+    assert_eq!(super::super::ledger().pending_count(), 1);
     flush_all();
-    assert_eq!(server.memory()["records"], 0);
+    assert!(!super::super::ledger().has_pending());
+    assert_eq!(server.memory(), idle);
+
+    let probe = ExecutionPermit::take(v.ledger_capacity_bytes).unwrap();
+    assert_eq!(server.memory()["execution_bytes"], v.ledger_capacity_bytes);
+    drop(probe);
+    flush_all();
+    assert_eq!(server.memory(), idle);
 }
 
 #[test]
@@ -436,17 +505,13 @@ fn scan_helpers_reject_an_unfunded_pool_before_startup() {
     use crate::read_binding::TaskOpenError;
     use crate::scan_helpers::UnitError;
     use crate::storage::StorageError;
-    let server = owner(63);
+    let v = helper_vector();
+    let server = owner(v.unfunded_capacity_bytes);
+    let mut idle = server.memory();
     let result = ScanPool::launch(
         1,
         ReadCancellation::default(),
-        Limits {
-            workers: 1,
-            batches: 1,
-            bytes: 64,
-            caller_bytes: 0,
-            execution_bytes: 64,
-        },
+        v.limits(),
         |_, _| panic!("unfunded work"),
         |_| panic!("spawned without funding"),
     );
@@ -456,7 +521,9 @@ fn scan_helpers_reject_an_unfunded_pool_before_startup() {
             StorageError::MemoryBudgetExhausted(_)
         )))
     ));
-    assert_eq!(server.memory()["records"], 0);
+    assert!(!super::super::ledger().has_pending());
+    idle["refused"] = 1.into();
+    assert_eq!(server.memory(), idle);
 }
 
 #[test]

@@ -1068,6 +1068,10 @@ The instance budget and the output ceiling keep separate owners.
 checks evidence and projection against the pinned schema. Passing
 a check grants no new preference or execution capability.
 
+**2026-12-31 · Helper debits.** The [F5 tests][hold06o] check
+backend settlement and a worker's local ceiling with owner credit
+still free. No helper startup policy or 08d gate changes.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

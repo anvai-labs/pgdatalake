@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "ledger_capacity_bytes": 128,
+  "unfunded_capacity_bytes": 71,
+  "execution_bytes": 72,
+  "queue_bytes": 64,
+  "first_debit_bytes": 40,
+  "second_debit_bytes": 32
+}

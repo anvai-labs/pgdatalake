@@ -453,6 +453,10 @@ the idle or full instance ledger. A real probe checks both states.
 exercise evidence, pinned schema, inventory, witness and tile
 cuts after the test host accepts each message and grant.
 
+2026-12-31 UTC · The [Linux helper test](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+separates its 64-byte queue from a 72-byte execution grant.
+A 71-byte owner refuses the pool before spawning a worker.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
