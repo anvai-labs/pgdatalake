@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Full blocks](06o-grouped-controls.md#simd-for-ordered-membership)
+must be checked in the selected vector loop. Exercise supported lower
+x86 levels as well as the baseline and detected level.
+
 2026-12-31 · The [SIMD comparison](06o-grouped-controls.md#manual-simd-comparison)
 keeps the adaptive control and changes batch boundaries on the same
 input. The ignored timing test requires its own reservation.

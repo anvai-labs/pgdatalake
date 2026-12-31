@@ -240,7 +240,11 @@ struct Packed<S>(S);
 impl<S: Simd> Changes for Packed<S> {
     const LANE_BITS: usize = 1;
 
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "AVX2 otherwise calls an out-of-line baseline function for each mask"
+    )]
+    #[inline(always)]
     fn mask<T: Lane>(self, window: &[T]) -> u64 {
         if window.len() == 9 {
             return T::packed(self.0, window);
@@ -310,6 +314,15 @@ fn ordered<M: Changes, K: Lane, V: Lane>(
 
 #[test]
 fn packed_mask_uses_one_bit_per_full_width_transition() {
+    let detected = Level::new();
+    let levels = [
+        Some(Level::baseline()),
+        Some(detected),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        detected.as_avx2().map(Level::Avx2),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        detected.as_sse4_2().map(Level::Sse4_2),
+    ];
     // The first row is the carry from the preceding block.
     for mask in 0_u64..=255 {
         let mut values = [0_i64; 9];
@@ -317,7 +330,7 @@ fn packed_mask_uses_one_bit_per_full_width_transition() {
             values[i + 1] = values[i] ^ (((mask >> i) & 1) << 40).cast_signed();
         }
         let small = values.map(|v| i32::from(v != 0));
-        for level in [Level::baseline(), Level::new()] {
+        for level in levels.into_iter().flatten() {
             dispatch!(level, simd => {
                 assert_eq!(Packed(simd).mask(&values), mask);
                 assert_eq!(Packed(simd).mask(&small), mask);

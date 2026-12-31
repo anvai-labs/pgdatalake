@@ -348,6 +348,16 @@ counts. Report the detected CPU level, shape, batch size, round, arm,
 input and submitted rows, batches reduced, qualifying keys and elapsed
 nanoseconds. The original three-arm hash comparison remains available.
 
+### Checking the compiled loop
+
+For each target, inspect the full nine-row window branch of the release
+artifact. Look for both key and value vector comparisons and their
+masks. Instructions confined to a tail or a test do not prove the hot
+path. The first x86-64 AVX2 build called a separate mask helper twice
+per full block. Force that helper into the selected implementation as
+well as the ordered walk. Check the 256 patterns at supported SSE4.2
+and AVX2 levels on x86 even when the chosen level is higher.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership
