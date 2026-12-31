@@ -618,6 +618,34 @@ fn nulls_keep(
     nulls != if want_null { 0 } else { data_file.record_count }
 }
 
+/// The decoded bounds of a field in a file, or `None` when the field's
+/// metrics there cannot be relied on.
+fn reliable_bounds(
+    data_file: &crate::manifest::DataFile,
+    f: &crate::catalog::metadata::Field,
+) -> Option<(Option<BoundVal>, Option<BoundVal>)> {
+    use std::cmp::Ordering as CmpOrd;
+    // One reported endpoint can prove exclusion. A present but unreadable
+    // endpoint or an inverted interval makes this field's metrics unreliable.
+    let decode = |raw: Option<&Vec<u8>>| {
+        raw.map(|b| decode_bound(b, &f.r#type).ok_or(()))
+            .transpose()
+    };
+    let (Ok(lower), Ok(upper)) = (
+        decode(data_file.lower_bounds.get(&f.id)),
+        decode(data_file.upper_bounds.get(&f.id)),
+    ) else {
+        return None;
+    };
+    if upper
+        .as_ref()
+        .is_some_and(|hi| cmp_bound(lower.as_ref(), hi) == Some(CmpOrd::Greater))
+    {
+        return None;
+    }
+    Some((lower, upper))
+}
+
 /// Can this predicate still match, given the file's column bounds?
 /// Conservative by construction: missing bounds/ids/type mismatches keep.
 fn bounds_keep(
@@ -660,24 +688,9 @@ fn bounds_keep(
     ) {
         return true;
     }
-    // One reported endpoint can prove exclusion. A present but unreadable
-    // endpoint or an inverted interval makes this field's metrics unreliable.
-    let decode = |raw: Option<&Vec<u8>>| {
-        raw.map(|b| decode_bound(b, &f.r#type).ok_or(()))
-            .transpose()
-    };
-    let (Ok(lower), Ok(upper)) = (
-        decode(data_file.lower_bounds.get(&f.id)),
-        decode(data_file.upper_bounds.get(&f.id)),
-    ) else {
+    let Some((lower, upper)) = reliable_bounds(data_file, f) else {
         return true;
     };
-    if upper
-        .as_ref()
-        .is_some_and(|hi| cmp_bound(lower.as_ref(), hi) == Some(CmpOrd::Greater))
-    {
-        return true;
-    }
     if let ScanPredicate::IntegerIn { keys, .. } = pred {
         if !matches!(f.r#type, IT::Int | IT::Long) {
             return true;
@@ -1858,6 +1871,267 @@ pub(crate) fn load_row_deletes_with_root(
     Ok(loaded)
 }
 
+/// The state of one load of the delete rows of a plan.
+struct RowDeleteLoad<'a> {
+    plan: &'a ScanPlan,
+    schema: &'a crate::catalog::metadata::Schema,
+    field_mode: Option<ScopedFieldMode>,
+    // A skipped target has no loaded bitmap. Its validated live descriptor
+    // still supersedes inherited positions, even when we skip the blob.
+    vector_sequences: BTreeMap<&'a str, i64>,
+    /// The selected data files by path, built when a row first asks.
+    position_targets: Option<BTreeMap<&'a str, &'a ScanTask>>,
+    loaded: crate::parquet::LoadedDeletes,
+}
+
+impl RowDeleteLoad<'_> {
+    /// The data file that a position delete row of `t` names, if the row
+    /// applies to it: its row count, whether the scan selected it, and its
+    /// sequence number. Inlined into the row loop it was written in.
+    #[inline]
+    fn position_target(
+        &mut self,
+        t: &ScanTask,
+        fp: &str,
+    ) -> Result<Option<(u64, bool, i64)>, StorageError> {
+        let plan = self.plan;
+        Ok(Some(if let Some(data_files) = &plan.scoped_v3_data {
+            let Some(target) = data_files.get(fp) else {
+                return Ok(None);
+            };
+            if t.sequence_number < target.sequence_number || !target.same_partition(t) {
+                return Ok(None);
+            }
+            (target.record_count, target.selected, target.sequence_number)
+        } else if let Some(target) = plan.pruned_position_targets.get(fp) {
+            if t.sequence_number < target.sequence_number
+                || partition_conflict(target.partition_spec_id, target.bound_partition.as_ref(), t)
+            {
+                return Ok(None);
+            }
+            let rows = u64::try_from(target.record_count).map_err(|_| {
+                StorageError::Decode("negative position delete target row count".into())
+            })?;
+            (rows, false, target.sequence_number)
+        } else {
+            let targets = self
+                .position_targets
+                .get_or_insert_with(|| plan.selected_data_by_path());
+            let Some(target) = targets.get(fp) else {
+                return Ok(None);
+            };
+            if t.sequence_number < target.sequence_number || conflicting_partition(target, t) {
+                return Ok(None);
+            }
+            let rows = u64::try_from(target.entry.data_file.record_count).map_err(|_| {
+                StorageError::Decode("negative position delete target row count".into())
+            })?;
+            (rows, true, target.sequence_number)
+        }))
+    }
+
+    /// Load the rows of the position-delete file of `t`, opened at `key`.
+    fn position_deletes(
+        &mut self,
+        t: &ScanTask,
+        reader: RowFileReader,
+        io: &StorageIo,
+        key: &str,
+    ) -> Result<(), StorageError> {
+        use crate::parquet::CellValue;
+        let field_mode = self.field_mode;
+        let file = &t.entry.data_file;
+        // Iceberg's reserved IDs identify these columns independently
+        // of table fields and the optional deleted-row payload.
+        let fields = field_mode.map(|_| {
+            BTreeMap::from([
+                ("file_path".into(), (2_147_483_546, IcebergType::String)),
+                ("pos".into(), (2_147_483_545, IcebergType::Long)),
+            ])
+        });
+        let mut rows = reader.open_delete_rows(
+            io,
+            key,
+            fields.as_ref().map(|fields| ScopedFields {
+                fields,
+                mode: ScopedFieldMode::Stable,
+                absent: &crate::parquet::NO_ABSENT_FIELDS,
+            }),
+        )?;
+        let names = rows.column_names().to_vec();
+        let fp_i = names.iter().position(|n| n == "file_path").ok_or_else(|| {
+            StorageError::Decode(format!(
+                "position delete file {} has no file_path column",
+                t.entry.data_file.file_path
+            ))
+        })?;
+        let pos_i = names.iter().position(|n| n == "pos").ok_or_else(|| {
+            StorageError::Decode(format!(
+                "position delete file {} has no pos column",
+                t.entry.data_file.file_path
+            ))
+        })?;
+        while rows.advance()? {
+            let fp = match rows.value(fp_i) {
+                CellValue::Str(s) => s,
+                v => {
+                    return Err(StorageError::Decode(format!(
+                        "position delete file {}: file_path is not a string: {v:?}",
+                        t.entry.data_file.file_path
+                    )))
+                }
+            };
+            let pos = match rows.value(pos_i) {
+                CellValue::Int64(p) if p >= 0 => p.cast_unsigned(),
+                v => {
+                    return Err(StorageError::Decode(format!(
+                        "position delete file {}: pos is not a row number: {v:?}",
+                        t.entry.data_file.file_path
+                    )))
+                }
+            };
+            if file
+                .referenced_data_file
+                .as_ref()
+                .is_some_and(|path| *path != fp)
+            {
+                return Err(StorageError::Decode(
+                    "position delete path differs from the declared data file".into(),
+                ));
+            }
+            if self.loaded.deletion_vectors.contains_key(&fp) {
+                continue;
+            }
+            let Some((rows, selected, sequence)) = self.position_target(t, &fp)? else {
+                continue;
+            };
+            if !selected
+                && self
+                    .vector_sequences
+                    .get(fp.as_str())
+                    .is_some_and(|&v| v >= sequence)
+            {
+                continue;
+            }
+            if pos >= rows {
+                return Err(StorageError::Decode(
+                    "position delete exceeds the referenced data file row count".into(),
+                ));
+            }
+            if !selected {
+                continue;
+            }
+            self.loaded
+                .positions_by_file
+                .entry(fp)
+                .or_default()
+                .entry(t.sequence_number)
+                .or_default()
+                .insert(pos);
+        }
+        Ok(())
+    }
+
+    /// Load the rows of the equality-delete file of `t`, opened at `key`.
+    fn equality_deletes(
+        &mut self,
+        t: &ScanTask,
+        reader: RowFileReader,
+        io: &StorageIo,
+        key: &str,
+    ) -> Result<(), StorageError> {
+        use crate::parquet::{CellValue, EqDeleteMatch};
+        let (schema, field_mode) = (self.schema, self.field_mode);
+        let loaded = &mut self.loaded;
+        let ids = t
+            .entry
+            .data_file
+            .equality_ids
+            .as_ref()
+            .filter(|ids| !ids.is_empty());
+        if ids.is_none() && field_mode.is_some() {
+            return Err(StorageError::Decode(format!(
+                "equality delete file {} has no equality_ids",
+                t.entry.data_file.file_path
+            )));
+        }
+        // Preserve manifest key order. SQL-facing names come from
+        // the table schema. Use the same binding mode for both the
+        // delete file and the matching data file.
+        let keys = ids
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| {
+                        let field = schema
+                            .fields
+                            .iter()
+                            .find(|f| f.id == i64::from(*id))
+                            .ok_or_else(|| {
+                                StorageError::Decode(format!(
+                                    "equality delete file {}: equality_id {} is not in the table schema",
+                                    t.entry.data_file.file_path, id
+                                ))
+                            })?;
+                        if field_mode.is_some()
+                            && matches!(field.r#type, IcebergType::Float | IcebergType::Double)
+                        {
+                            return Err(StorageError::Decode(format!(
+                                "equality delete file {}: equality_id {id} uses a floating-point field",
+                                t.entry.data_file.file_path
+                            )));
+                        }
+                        Ok(field)
+                    })
+                    .collect::<Result<Vec<_>, StorageError>>()
+            })
+            .transpose()?;
+        let fields = keys.as_ref().filter(|_| field_mode.is_some()).map(|keys| {
+            keys.iter()
+                .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
+                .collect()
+        });
+        let mut rows = reader.open_delete_rows(
+            io,
+            key,
+            fields
+                .as_ref()
+                .zip(field_mode)
+                .map(|(fields, mode)| ScopedFields {
+                    fields,
+                    mode,
+                    absent: &crate::parquet::NO_ABSENT_FIELDS,
+                }),
+        )?;
+        let names = rows.column_names();
+        let key_cols = match keys {
+            Some(keys) => keys
+                .into_iter()
+                .map(|field| {
+                    let name = &field.name;
+                    let index = names.iter().position(|n| n == name).ok_or_else(|| {
+                        StorageError::Decode(format!(
+                            "equality delete file {}: projected column {} ({}) missing",
+                            t.entry.data_file.file_path, field.id, name
+                        ))
+                    })?;
+                    Ok((index, name.clone()))
+                })
+                .collect::<Result<Vec<_>, StorageError>>()?,
+            // Legacy unscoped manifests can still use their all-column key.
+            None => names.iter().cloned().enumerate().collect(),
+        };
+        while rows.advance()? {
+            let values: Vec<CellValue> = key_cols.iter().map(|(i, _)| rows.value(*i)).collect();
+            loaded.equality.push(EqDeleteMatch {
+                columns: key_cols.iter().map(|(_, n)| n.clone()).collect(),
+                values,
+                sequence_number: t.sequence_number,
+            });
+        }
+        Ok(())
+    }
+}
+
 fn load_row_deletes_from_files(
     plan: &ScanPlan,
     schema: &crate::catalog::metadata::Schema,
@@ -1865,7 +2139,7 @@ fn load_row_deletes_from_files(
     open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
     skip_file_head: bool,
 ) -> Result<crate::parquet::LoadedDeletes, StorageError> {
-    use crate::parquet::{CellValue, EqDeleteMatch, LoadedDeletes};
+    use crate::parquet::LoadedDeletes;
 
     let _profile = crate::read_profile::Timer::new(|p| &mut p.delete_plan_ns);
     let mut loaded = LoadedDeletes {
@@ -1886,7 +2160,14 @@ fn load_row_deletes_from_files(
             }
         }
     }
-    let mut position_targets = None;
+    let mut load = RowDeleteLoad {
+        plan,
+        schema,
+        field_mode,
+        vector_sequences,
+        position_targets: None,
+        loaded,
+    };
     for t in &plan.delete_tasks {
         let file = &t.entry.data_file;
         if file.file_format.eq_ignore_ascii_case("puffin") {
@@ -1897,310 +2178,74 @@ fn load_row_deletes_from_files(
             .map_err(StorageError::Decode)?;
         let (io, key) = open(&file.file_path)?;
         match file.content {
-            DataContent::PositionDeletes => {
-                // Iceberg's reserved IDs identify these columns independently
-                // of table fields and the optional deleted-row payload.
-                let fields = field_mode.map(|_| {
-                    BTreeMap::from([
-                        ("file_path".into(), (2_147_483_546, IcebergType::String)),
-                        ("pos".into(), (2_147_483_545, IcebergType::Long)),
-                    ])
-                });
-                let mut rows = reader.open_delete_rows(
-                    &io,
-                    &key,
-                    fields.as_ref().map(|fields| ScopedFields {
-                        fields,
-                        mode: ScopedFieldMode::Stable,
-                        absent: &crate::parquet::NO_ABSENT_FIELDS,
-                    }),
-                )?;
-                let names = rows.column_names().to_vec();
-                let fp_i = names.iter().position(|n| n == "file_path").ok_or_else(|| {
-                    StorageError::Decode(format!(
-                        "position delete file {} has no file_path column",
-                        t.entry.data_file.file_path
-                    ))
-                })?;
-                let pos_i = names.iter().position(|n| n == "pos").ok_or_else(|| {
-                    StorageError::Decode(format!(
-                        "position delete file {} has no pos column",
-                        t.entry.data_file.file_path
-                    ))
-                })?;
-                while rows.advance()? {
-                    let fp = match rows.value(fp_i) {
-                        CellValue::Str(s) => s,
-                        v => {
-                            return Err(StorageError::Decode(format!(
-                                "position delete file {}: file_path is not a string: {v:?}",
-                                t.entry.data_file.file_path
-                            )))
-                        }
-                    };
-                    let pos = match rows.value(pos_i) {
-                        CellValue::Int64(p) if p >= 0 => p.cast_unsigned(),
-                        v => {
-                            return Err(StorageError::Decode(format!(
-                                "position delete file {}: pos is not a row number: {v:?}",
-                                t.entry.data_file.file_path
-                            )))
-                        }
-                    };
-                    if file
-                        .referenced_data_file
-                        .as_ref()
-                        .is_some_and(|path| *path != fp)
-                    {
-                        return Err(StorageError::Decode(
-                            "position delete path differs from the declared data file".into(),
-                        ));
-                    }
-                    if loaded.deletion_vectors.contains_key(&fp) {
-                        continue;
-                    }
-                    let (rows, selected, sequence) = if let Some(data_files) = &plan.scoped_v3_data
-                    {
-                        let Some(target) = data_files.get(&fp) else {
-                            continue;
-                        };
-                        if t.sequence_number < target.sequence_number || !target.same_partition(t) {
-                            continue;
-                        }
-                        (target.record_count, target.selected, target.sequence_number)
-                    } else if let Some(target) = plan.pruned_position_targets.get(&fp) {
-                        if t.sequence_number < target.sequence_number
-                            || partition_conflict(
-                                target.partition_spec_id,
-                                target.bound_partition.as_ref(),
-                                t,
-                            )
-                        {
-                            continue;
-                        }
-                        let rows = u64::try_from(target.record_count).map_err(|_| {
-                            StorageError::Decode("negative position delete target row count".into())
-                        })?;
-                        (rows, false, target.sequence_number)
-                    } else {
-                        let targets =
-                            position_targets.get_or_insert_with(|| plan.selected_data_by_path());
-                        let Some(target) = targets.get(fp.as_str()) else {
-                            continue;
-                        };
-                        if t.sequence_number < target.sequence_number
-                            || conflicting_partition(target, t)
-                        {
-                            continue;
-                        }
-                        let rows =
-                            u64::try_from(target.entry.data_file.record_count).map_err(|_| {
-                                StorageError::Decode(
-                                    "negative position delete target row count".into(),
-                                )
-                            })?;
-                        (rows, true, target.sequence_number)
-                    };
-                    if !selected
-                        && vector_sequences
-                            .get(fp.as_str())
-                            .is_some_and(|&v| v >= sequence)
-                    {
-                        continue;
-                    }
-                    if pos >= rows {
-                        return Err(StorageError::Decode(
-                            "position delete exceeds the referenced data file row count".into(),
-                        ));
-                    }
-                    if !selected {
-                        continue;
-                    }
-                    loaded
-                        .positions_by_file
-                        .entry(fp)
-                        .or_default()
-                        .entry(t.sequence_number)
-                        .or_default()
-                        .insert(pos);
-                }
-            }
-            DataContent::EqualityDeletes => {
-                let ids = t
-                    .entry
-                    .data_file
-                    .equality_ids
-                    .as_ref()
-                    .filter(|ids| !ids.is_empty());
-                if ids.is_none() && field_mode.is_some() {
-                    return Err(StorageError::Decode(format!(
-                        "equality delete file {} has no equality_ids",
-                        t.entry.data_file.file_path
-                    )));
-                }
-                // Preserve manifest key order. SQL-facing names come from
-                // the table schema. Use the same binding mode for both the
-                // delete file and the matching data file.
-                let keys = ids.map(|ids| {
-                    ids.iter().map(|id| {
-                        let field = schema.fields.iter().find(|f| f.id == i64::from(*id))
-                            .ok_or_else(|| StorageError::Decode(format!(
-                                "equality delete file {}: equality_id {} is not in the table schema",
-                                t.entry.data_file.file_path, id
-                            )))?;
-                        if field_mode.is_some()
-                            && matches!(field.r#type, IcebergType::Float | IcebergType::Double)
-                        {
-                            return Err(StorageError::Decode(format!(
-                                "equality delete file {}: equality_id {id} uses a floating-point field",
-                                t.entry.data_file.file_path
-                            )));
-                        }
-                        Ok(field)
-                    }).collect::<Result<Vec<_>, StorageError>>()
-                }).transpose()?;
-                let fields = keys.as_ref().filter(|_| field_mode.is_some()).map(|keys| {
-                    keys.iter()
-                        .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
-                        .collect()
-                });
-                let mut rows = reader.open_delete_rows(
-                    &io,
-                    &key,
-                    fields
-                        .as_ref()
-                        .zip(field_mode)
-                        .map(|(fields, mode)| ScopedFields {
-                            fields,
-                            mode,
-                            absent: &crate::parquet::NO_ABSENT_FIELDS,
-                        }),
-                )?;
-                let names = rows.column_names();
-                let key_cols = match keys {
-                    Some(keys) => keys
-                        .into_iter()
-                        .map(|field| {
-                            let name = &field.name;
-                            let index = names.iter().position(|n| n == name).ok_or_else(|| {
-                                StorageError::Decode(format!(
-                                    "equality delete file {}: projected column {} ({}) missing",
-                                    t.entry.data_file.file_path, field.id, name
-                                ))
-                            })?;
-                            Ok((index, name.clone()))
-                        })
-                        .collect::<Result<Vec<_>, StorageError>>()?,
-                    // Legacy unscoped manifests can still use their all-column key.
-                    None => names.iter().cloned().enumerate().collect(),
-                };
-                while rows.advance()? {
-                    let values: Vec<CellValue> =
-                        key_cols.iter().map(|(i, _)| rows.value(*i)).collect();
-                    loaded.equality.push(EqDeleteMatch {
-                        columns: key_cols.iter().map(|(_, n)| n.clone()).collect(),
-                        values,
-                        sequence_number: t.sequence_number,
-                    });
-                }
-            }
+            DataContent::PositionDeletes => load.position_deletes(t, reader, &io, &key)?,
+            DataContent::EqualityDeletes => load.equality_deletes(t, reader, &io, &key)?,
             DataContent::Data => {
                 unreachable!("delete_tasks only holds delete files")
             }
         }
     }
-    Ok(loaded)
+    Ok(load.loaded)
 }
 
-// A snapshot selects blobs, not containers. A live sibling can share an
-// object with an obsolete vector for another file or even the same file.
-fn load_manifest_deletion_vectors(
-    plan: &ScanPlan,
-    open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
-    loaded: &mut crate::parquet::LoadedDeletes,
-    skip_file_head: bool,
-) -> Result<(), StorageError> {
-    let mut containers: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    let mut legacy = BTreeMap::new();
-    let mut ranges = LiveVectorRanges::default();
-    let mut referenced = BTreeSet::new();
+/// The data files that the live deletion vectors of a plan may name.
+struct VectorTargets<'a> {
+    plan: &'a ScanPlan,
     // Ordinary plans retain only selected data tasks. Build this index lazily
     // so scans without Puffin descriptors pay no per-data-file allocation.
-    let mut ordinary = None;
-    let mut selected_target =
-        |path: &str, delete: &ScanTask| -> Result<Option<(i64, u64)>, StorageError> {
-            if let Some(data_files) = &plan.scoped_v3_data {
-                let target = data_files.get(path).ok_or_else(|| {
-                    StorageError::Decode("live deletion vector references no live data file".into())
-                })?;
-                return Ok(target
-                    .selected
-                    .then_some((target.sequence_number, target.record_count)));
-            }
-            let selected = ordinary.get_or_insert_with(|| plan.selected_data_by_path());
-            if selected.len() != plan.tasks.len() {
-                return Err(StorageError::Decode(
-                    "duplicate live deletion vector target".into(),
-                ));
-            }
-            let Some(target) = selected.get(path) else {
-                return Ok(None);
-            };
-            if conflicting_partition(target, delete) {
-                return Err(StorageError::Decode(
-                    "deletion vector partition differs from its referenced data file".into(),
-                ));
-            }
-            let rows = u64::try_from(target.entry.data_file.record_count).map_err(|_| {
-                StorageError::Decode("negative deletion vector target row count".into())
+    ordinary: Option<BTreeMap<&'a str, &'a ScanTask>>,
+}
+
+impl VectorTargets<'_> {
+    /// The sequence number and row count of the data file at `path`, which
+    /// the vector `delete` names, if the scan selected that file.
+    fn selected(
+        &mut self,
+        path: &str,
+        delete: &ScanTask,
+    ) -> Result<Option<(i64, u64)>, StorageError> {
+        let plan = self.plan;
+        if let Some(data_files) = &plan.scoped_v3_data {
+            let target = data_files.get(path).ok_or_else(|| {
+                StorageError::Decode("live deletion vector references no live data file".into())
             })?;
-            Ok(Some((target.sequence_number, rows)))
-        };
-    for task in &plan.delete_tasks {
-        let file = &task.entry.data_file;
-        if !file.file_format.eq_ignore_ascii_case("puffin") {
-            continue;
+            return Ok(target
+                .selected
+                .then_some((target.sequence_number, target.record_count)));
         }
-        // The historical local writer reported the whole object length
-        // and zero rows instead of a target and byte range.
-        if plan.scoped_v3_data.is_none()
-            && matches!(
-                file.content,
-                DataContent::PositionDeletes | DataContent::Data
-            )
-            && file.referenced_data_file.is_none()
-            && file.content_offset.is_none()
-            && (file.content_size_in_bytes.is_none()
-                || (file.record_count == 0
-                    && file.content_size_in_bytes == Some(file.file_size_in_bytes)))
-        {
-            if legacy.insert(file.file_path.as_str(), task).is_some() {
-                return Err(StorageError::Decode(
-                    "ambiguous legacy Puffin entries".into(),
-                ));
-            }
-            continue;
-        }
-        let descriptor = DeletionVectorDescriptor::read(file)?;
-        if file.content != DataContent::PositionDeletes || !referenced.insert(descriptor.target) {
+        let selected = self
+            .ordinary
+            .get_or_insert_with(|| plan.selected_data_by_path());
+        if selected.len() != plan.tasks.len() {
             return Err(StorageError::Decode(
-                "invalid or duplicate live deletion vector".into(),
+                "duplicate live deletion vector target".into(),
             ));
         }
-        ranges.record(&file.file_path, &descriptor)?;
-        let Some((sequence, rows)) = selected_target(descriptor.target, task)? else {
-            continue;
+        let Some(target) = selected.get(path) else {
+            return Ok(None);
         };
-        if task.sequence_number >= sequence {
-            containers
-                .entry(&file.file_path)
-                .or_default()
-                .push((descriptor, (rows, task.sequence_number)));
+        if conflicting_partition(target, delete) {
+            return Err(StorageError::Decode(
+                "deletion vector partition differs from its referenced data file".into(),
+            ));
         }
+        let rows = u64::try_from(target.entry.data_file.record_count).map_err(|_| {
+            StorageError::Decode("negative deletion vector target row count".into())
+        })?;
+        Ok(Some((target.sequence_number, rows)))
     }
-    ranges.validate()?;
-    // Historical local fixtures predate range descriptors. Only an
-    // unambiguous, descriptor-free single-vector container can use this path.
+}
+
+// Historical local fixtures predate range descriptors. Only an
+// unambiguous, descriptor-free single-vector container can use this path.
+fn load_legacy_vectors(
+    legacy: BTreeMap<&str, &ScanTask>,
+    ranges: &LiveVectorRanges<'_>,
+    referenced: &BTreeSet<&str>,
+    targets: &mut VectorTargets<'_>,
+    open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
+    loaded: &mut crate::parquet::LoadedDeletes,
+) -> Result<(), StorageError> {
     let mut legacy_targets = BTreeSet::new();
     for (path, task) in legacy {
         let delete_sequence = task.sequence_number;
@@ -2235,8 +2280,9 @@ fn load_manifest_deletion_vectors(
                 "duplicate legacy deletion vector".into(),
             ));
         }
-        let (sequence, rows) =
-            selected_target(&dv.referenced_data_file, task)?.ok_or_else(|| {
+        let (sequence, rows) = targets
+            .selected(&dv.referenced_data_file, task)?
+            .ok_or_else(|| {
                 StorageError::Decode("legacy deletion vector references no live data file".into())
             })?;
         if delete_sequence < sequence {
@@ -2254,6 +2300,69 @@ fn load_manifest_deletion_vectors(
             (delete_sequence, std::sync::Arc::new(dv.positions)),
         );
     }
+    Ok(())
+}
+
+// A snapshot selects blobs, not containers. A live sibling can share an
+// object with an obsolete vector for another file or even the same file.
+fn load_manifest_deletion_vectors(
+    plan: &ScanPlan,
+    open: impl Fn(&str) -> Result<(StorageIo, String), StorageError>,
+    loaded: &mut crate::parquet::LoadedDeletes,
+    skip_file_head: bool,
+) -> Result<(), StorageError> {
+    let mut containers: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    let mut legacy = BTreeMap::new();
+    let mut ranges = LiveVectorRanges::default();
+    let mut referenced = BTreeSet::new();
+    let mut targets = VectorTargets {
+        plan,
+        ordinary: None,
+    };
+    for task in &plan.delete_tasks {
+        let file = &task.entry.data_file;
+        if !file.file_format.eq_ignore_ascii_case("puffin") {
+            continue;
+        }
+        // The historical local writer reported the whole object length
+        // and zero rows instead of a target and byte range.
+        if plan.scoped_v3_data.is_none()
+            && matches!(
+                file.content,
+                DataContent::PositionDeletes | DataContent::Data
+            )
+            && file.referenced_data_file.is_none()
+            && file.content_offset.is_none()
+            && (file.content_size_in_bytes.is_none()
+                || (file.record_count == 0
+                    && file.content_size_in_bytes == Some(file.file_size_in_bytes)))
+        {
+            if legacy.insert(file.file_path.as_str(), task).is_some() {
+                return Err(StorageError::Decode(
+                    "ambiguous legacy Puffin entries".into(),
+                ));
+            }
+            continue;
+        }
+        let descriptor = DeletionVectorDescriptor::read(file)?;
+        if file.content != DataContent::PositionDeletes || !referenced.insert(descriptor.target) {
+            return Err(StorageError::Decode(
+                "invalid or duplicate live deletion vector".into(),
+            ));
+        }
+        ranges.record(&file.file_path, &descriptor)?;
+        let Some((sequence, rows)) = targets.selected(descriptor.target, task)? else {
+            continue;
+        };
+        if task.sequence_number >= sequence {
+            containers
+                .entry(&file.file_path)
+                .or_default()
+                .push((descriptor, (rows, task.sequence_number)));
+        }
+    }
+    ranges.validate()?;
+    load_legacy_vectors(legacy, &ranges, &referenced, &mut targets, &open, loaded)?;
     for (path, mut entries) in containers {
         let (io, key) = open(path)?;
         let reader =
