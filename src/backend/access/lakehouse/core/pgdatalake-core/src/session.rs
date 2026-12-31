@@ -276,6 +276,69 @@ impl CatalogClient {
         })
     }
 
+    /// Refuses a staged append without files or a usable manifest budget, and
+    /// a file outside the table's data directory, repeated, or without rows
+    /// or bytes.
+    fn check_staged_inputs(
+        st: &TableWriteState,
+        new_files: &[crate::snapshot_write::NewDataFile],
+        (max_bytes, timeout): (u64, std::time::Duration),
+    ) -> Result<(), crate::storage::StorageError> {
+        use crate::catalog::publication::scoped_object_location;
+        use crate::storage::StorageError;
+
+        if new_files.is_empty() || max_bytes == 0 || max_bytes == u64::MAX || timeout.is_zero() {
+            return Err(StorageError::Config(
+                "staged append requires files and a manifest budget".into(),
+            ));
+        }
+        let mut file_paths = std::collections::HashSet::with_capacity(new_files.len());
+        for file in new_files {
+            if !scoped_object_location(&st.location, &file.file_path, "/data/")
+                || !file_paths.insert(&file.file_path)
+                || file.record_count <= 0
+                || file.file_size_in_bytes <= 0
+            {
+                return Err(StorageError::Config(
+                    "invalid staged append data file".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The manifests of the base's list, read within the budget; refused
+    /// when the list or one of them lies outside the bound table.
+    fn staged_carried_manifests(
+        st: &TableWriteState,
+        base_list: Option<&str>,
+        (max_bytes, timeout): (u64, std::time::Duration),
+    ) -> Result<Vec<crate::manifest::ManifestListEntry>, crate::storage::StorageError> {
+        use crate::catalog::publication::scoped_manifest_location;
+        use crate::storage::StorageError;
+
+        let Some(path) = base_list else {
+            return Ok(Vec::new());
+        };
+        if !scoped_manifest_location(&st.location, path) {
+            return Err(StorageError::Decode(
+                "base manifest list is outside the bound table".into(),
+            ));
+        }
+        let (io, key) = crate::scan::open_for(path, Some(&st.s3))?;
+        let manifests =
+            crate::manifest::parse_manifest_list(&io.get_bytes_bounded(&key, max_bytes, timeout)?)?;
+        if manifests
+            .iter()
+            .any(|manifest| !scoped_manifest_location(&st.location, &manifest.manifest_path))
+        {
+            return Err(StorageError::Decode(
+                "carried manifest is outside the bound table".into(),
+            ));
+        }
+        Ok(manifests)
+    }
+
     /// Build one staged append from a verified writer pin and create-only
     /// data files. The worker authorizes the returned bytes separately.
     ///
@@ -301,29 +364,12 @@ impl CatalogClient {
         manifest_budget: (u64, std::time::Duration),
     ) -> Result<crate::catalog::commit::PreparedPublication, crate::storage::StorageError> {
         use crate::catalog::commit::validate_staged_base;
-        use crate::catalog::publication::{scoped_manifest_location, scoped_object_location};
         use crate::catalog::rest::RestError;
         use crate::snapshot_write::{write_table_snapshot, SnapshotParams};
         use crate::storage::{StorageError, StorageIo};
 
-        let (max_bytes, timeout) = manifest_budget;
-        if new_files.is_empty() || max_bytes == 0 || max_bytes == u64::MAX || timeout.is_zero() {
-            return Err(StorageError::Config(
-                "staged append requires files and a manifest budget".into(),
-            ));
-        }
-        let mut file_paths = std::collections::HashSet::with_capacity(new_files.len());
-        for file in new_files {
-            if !scoped_object_location(&st.location, &file.file_path, "/data/")
-                || !file_paths.insert(&file.file_path)
-                || file.record_count <= 0
-                || file.file_size_in_bytes <= 0
-            {
-                return Err(StorageError::Config(
-                    "invalid staged append data file".into(),
-                ));
-            }
-        }
+        let (max_bytes, _) = manifest_budget;
+        Self::check_staged_inputs(st, new_files, manifest_budget)?;
 
         let map_error = |error| match error {
             RestError::Conflict(message) => StorageError::Conflict(message),
@@ -355,28 +401,7 @@ impl CatalogClient {
                 "staged append writer pin changed".into(),
             ));
         }
-        let carried_manifests = if let Some(path) = base_list {
-            if !scoped_manifest_location(&st.location, path) {
-                return Err(StorageError::Decode(
-                    "base manifest list is outside the bound table".into(),
-                ));
-            }
-            let (io, key) = crate::scan::open_for(path, Some(&st.s3))?;
-            let manifests = crate::manifest::parse_manifest_list(
-                &io.get_bytes_bounded(&key, max_bytes, timeout)?,
-            )?;
-            if manifests
-                .iter()
-                .any(|manifest| !scoped_manifest_location(&st.location, &manifest.manifest_path))
-            {
-                return Err(StorageError::Decode(
-                    "carried manifest is outside the bound table".into(),
-                ));
-            }
-            manifests
-        } else {
-            Vec::new()
-        };
+        let carried_manifests = Self::staged_carried_manifests(st, base_list, manifest_budget)?;
         let location = crate::storage::parse_location(&st.location)?;
         let io = StorageIo::open(&location, Some(&st.s3))?;
         let snapshot_id = ((uuid::Uuid::new_v4().as_u128() >> 64) as i64) & i64::MAX;
@@ -680,6 +705,203 @@ impl CatalogClient {
         )
     }
 
+    /// Refuses a legacy publish above a snapshot of the bound transport,
+    /// then judges the marker against the base (spec 15 §4.3.1 and §4.3.2).
+    fn check_marked_base(
+        md: &crate::catalog::metadata::TableMetadata,
+        marker: &crate::catalog::publication::LegacyMarker,
+    ) -> Result<(), crate::catalog::rest::RestError> {
+        use crate::catalog::rest::RestError;
+
+        // spec 15 §4.3.2: the certified-target refusal on
+        // the SAME fresh base — a bound publish can land
+        // between the publisher's own check and this
+        // commit's Conflict replan, and the replan must not
+        // commit a legacy carrier above it
+        if crate::catalog::publication::certified_transport_carrier(md) {
+            return Err(RestError::CertifiedTarget(
+                "a snapshot stamped by the bound transport is on main; \
+                         a legacy publish here would stop every certified read \
+                         of the table at the last certified pin below it"
+                    .into(),
+            ));
+        }
+        crate::catalog::publication::check_marker_on_base(md, marker)
+    }
+
+    /// What a commit builds on: the manifests of the base's list for an
+    /// append, or the walk that finds the files an overwrite deletes.
+    fn carried_or_overwrite<'a>(
+        st: &TableWriteState,
+        md: &crate::catalog::metadata::TableMetadata,
+        io: &crate::storage::StorageIo,
+        deleted: &'a [crate::snapshot_write::DeletedDataFile],
+        replacement: bool,
+    ) -> Result<
+        (
+            Vec<crate::manifest::ManifestListEntry>,
+            Option<crate::snapshot_write::Overwrite<'a>>,
+        ),
+        crate::catalog::rest::RestError,
+    > {
+        use crate::catalog::rest::RestError;
+        use crate::storage::StorageError;
+
+        Ok(if deleted.is_empty() {
+            let carried = match md.current_snapshot() {
+                Some(snapshot) => {
+                    let (cio, ckey) = crate::scan::open_for(&snapshot.manifest_list, Some(&st.s3))
+                        .map_err(|e| RestError::Http(e.to_string()))?;
+                    crate::manifest::parse_manifest_list(
+                        &cio.get_bytes(&ckey)
+                            .map_err(|e| RestError::Http(e.to_string()))?,
+                    )
+                    .map_err(|e| RestError::Http(e.to_string()))?
+                }
+                None => Vec::new(),
+            };
+            (carried, None)
+        } else {
+            let walk =
+                crate::snapshot_write::Overwrite::plan(md, io, Some(&st.s3), deleted, replacement)
+                    .map_err(|e| match e {
+                        StorageError::Conflict(m) => RestError::Conflict(m),
+                        other => RestError::Http(other.to_string()),
+                    })?;
+            (Vec::new(), Some(walk))
+        })
+    }
+
+    /// Records a maintenance rewrite in the summary of its snapshot.
+    fn stamp_replacement(
+        written: &mut crate::snapshot_write::WrittenSnapshot,
+        intent: CommitIntent<'_>,
+    ) {
+        if let CommitIntent::Replace {
+            operation,
+            input_bytes,
+            output_digest,
+            ..
+        } = intent
+        {
+            let summary = &mut written.snapshot.summary;
+            summary.insert("operation".into(), "replace".into());
+            summary.insert(REWRITE_KEY.into(), operation.into());
+            summary.insert(REWRITE_OUTPUTS.into(), output_digest.into());
+            summary.insert(
+                REWRITE_LIST.into(),
+                crate::catalog::publication::hex_digest(written.manifest_list_digest),
+            );
+            summary.insert("removed-files-size".into(), input_bytes.to_string());
+        }
+    }
+
+    /// What must still hold of the table for the snapshot to be added.
+    fn write_requirements(
+        st: &TableWriteState,
+        md: &crate::catalog::metadata::TableMetadata,
+        parent: Option<i64>,
+    ) -> Vec<crate::catalog::commit::TableRequirement> {
+        use crate::catalog::commit::TableRequirement;
+
+        let mut requirements = vec![
+            TableRequirement::AssertTableUUID {
+                uuid: st.table_uuid,
+            },
+            TableRequirement::AssertRefSnapshotId {
+                r#ref: "main".into(),
+                snapshot_id: parent,
+            },
+        ];
+        // The schema and default-spec ids are asserted on APPENDS
+        // too (module 05b §8): the files were built from the
+        // schema and the unpartitioned spec resolved at open, and
+        // a table whose current schema or default spec moved in
+        // between must not take them without a reload. The
+        // reloaded base re-plans an append; an append that still
+        // disagrees after the retries is a 40001 at the caller.
+        requirements.push(TableRequirement::AssertCurrentSchemaId {
+            current_schema_id: md.current_schema_id,
+        });
+        requirements.push(TableRequirement::AssertDefaultSpecId {
+            default_spec_id: i64::from(st.partition_spec_id),
+        });
+        requirements
+    }
+
+    /// The parent this attempt commits on, once the fresh base has passed
+    /// every check the intent asks of it: the reserved parent, the base a
+    /// replacement selected from, the marker, and for a copy-on-write commit
+    /// the source snapshot and the definition its files were read under.
+    fn attempt_parent(
+        st: &TableWriteState,
+        md: &crate::catalog::metadata::TableMetadata,
+        intent: CommitIntent<'_>,
+        copy_on_write: bool,
+    ) -> Result<Option<i64>, crate::catalog::rest::RestError> {
+        use crate::catalog::rest::RestError;
+
+        let (marker, reserved) = match intent {
+            CommitIntent::Write(c) => (c.marker, c.reserved),
+            CommitIntent::Replace { .. } => (None, None),
+        };
+        let parent = st
+            .refreshed_head(md)
+            .map_err(|e| RestError::Conflict(e.into()))?;
+        if reserved.is_some_and(|r| parent != Some(r.parent)) {
+            return Err(RestError::Conflict(
+                "another writer moved the table after this commit was prepared".into(),
+            ));
+        }
+        // Never reinterpret a prepared selection. Even a catalog
+        // reusing a schema, spec or snapshot ID must not change
+        // the definition behind it between selection and POST.
+        if let CommitIntent::Replace { base, .. } = intent {
+            if md != base {
+                return Err(RestError::Conflict("replacement base changed".into()));
+            }
+        }
+        // spec 15 §4.3.1 rule 3: EVERY attempt inspects the base
+        // its assertion is derived from — the first included. A
+        // lost-reply attempt can land between this publisher's
+        // rule-1 lookup and this load without any Conflict; the
+        // base check is what finds it.
+        if let Some(marker) = marker {
+            Self::check_marked_base(md, marker)?;
+        }
+        if copy_on_write
+            && (parent != st.base_snapshot_id
+                || md.format_version != crate::catalog::metadata::FormatVersion::V2
+                || Some(md.current_schema_id) != st.schema_id
+                || md.default_partition_spec_id.unwrap_or(0) != st.partition_spec_id)
+        {
+            return Err(RestError::Conflict(
+                "copy-on-write source snapshot or table definition changed".into(),
+            ));
+        }
+        Ok(parent)
+    }
+
+    /// How the commit ended, as its caller reads it.
+    fn commit_outcome(
+        landed: Result<(String, i64), crate::catalog::rest::RestError>,
+    ) -> Result<AppendOutcome, crate::storage::StorageError> {
+        use crate::catalog::rest::RestError;
+        use crate::storage::StorageError;
+
+        match landed {
+            Ok((location, id)) => Ok(AppendOutcome::Committed(location, id)),
+            Err(RestError::AlreadyCommitted(id)) => Ok(AppendOutcome::AlreadyCommitted(id)),
+            Err(RestError::SegmentOverlap(id)) => Ok(AppendOutcome::Overlap(id)),
+            Err(e) => Err(match e {
+                RestError::Conflict(m) => StorageError::Conflict(m),
+                RestError::CommitStateUnknown(m) => StorageError::CommitStateUnknown(m),
+                RestError::CertifiedTarget(m) => StorageError::CertifiedTarget(m),
+                other => StorageError::Config(other.to_string()),
+            }),
+        }
+    }
+
     pub(crate) fn commit_files(
         &self,
         st: &TableWriteState,
@@ -689,7 +911,7 @@ impl CatalogClient {
         deleted: &[crate::snapshot_write::DeletedDataFile],
         intent: CommitIntent<'_>,
     ) -> Result<AppendOutcome, crate::storage::StorageError> {
-        use crate::catalog::commit::{TableRequirement, TableUpdate};
+        use crate::catalog::commit::TableUpdate;
         use crate::catalog::rest::RestError;
         use crate::storage::StorageError;
 
@@ -725,85 +947,17 @@ impl CatalogClient {
                         &md_owned
                     }
                 };
-                let parent = st
-                    .refreshed_head(md)
-                    .map_err(|e| RestError::Conflict(e.into()))?;
-                if reserved.is_some_and(|r| parent != Some(r.parent)) {
-                    return Err(RestError::Conflict(
-                        "another writer moved the table after this commit was prepared".into(),
-                    ));
-                }
-                // Never reinterpret a prepared selection. Even a catalog
-                // reusing a schema, spec or snapshot ID must not change
-                // the definition behind it between selection and POST.
-                if let CommitIntent::Replace { base, .. } = intent {
-                    if md != base {
-                        return Err(RestError::Conflict("replacement base changed".into()));
-                    }
-                }
-                // spec 15 §4.3.1 rule 3: EVERY attempt inspects the base
-                // its assertion is derived from — the first included. A
-                // lost-reply attempt can land between this publisher's
-                // rule-1 lookup and this load without any Conflict; the
-                // base check is what finds it.
-                if let Some(marker) = marker {
-                    // spec 15 §4.3.2: the certified-target refusal on
-                    // the SAME fresh base — a bound publish can land
-                    // between the publisher's own check and this
-                    // commit's Conflict replan, and the replan must not
-                    // commit a legacy carrier above it
-                    if crate::catalog::publication::certified_transport_carrier(md) {
-                        return Err(RestError::CertifiedTarget(
-                            "a snapshot stamped by the bound transport is on main; \
-                                 a legacy publish here would stop every certified read \
-                                 of the table at the last certified pin below it"
-                                .into(),
-                        ));
-                    }
-                    crate::catalog::publication::check_marker_on_base(md, marker)?;
-                }
+                let parent = Self::attempt_parent(st, md, intent, !deleted.is_empty())?;
                 let base_seq = md.last_sequence_number;
-                if !deleted.is_empty()
-                    && (parent != st.base_snapshot_id
-                        || md.format_version != crate::catalog::metadata::FormatVersion::V2
-                        || Some(md.current_schema_id) != st.schema_id
-                        || md.default_partition_spec_id.unwrap_or(0) != st.partition_spec_id)
-                {
-                    return Err(RestError::Conflict(
-                        "copy-on-write source snapshot or table definition changed".into(),
-                    ));
-                }
                 // Carry exactly the list checked for liveness. A retry
                 // has its own fresh base and no evidence from this one.
-                let (carried, overwrite) = if deleted.is_empty() {
-                    let carried = match md.current_snapshot() {
-                        Some(snapshot) => {
-                            let (cio, ckey) =
-                                crate::scan::open_for(&snapshot.manifest_list, Some(&st.s3))
-                                    .map_err(|e| RestError::Http(e.to_string()))?;
-                            crate::manifest::parse_manifest_list(
-                                &cio.get_bytes(&ckey)
-                                    .map_err(|e| RestError::Http(e.to_string()))?,
-                            )
-                            .map_err(|e| RestError::Http(e.to_string()))?
-                        }
-                        None => Vec::new(),
-                    };
-                    (carried, None)
-                } else {
-                    let walk = crate::snapshot_write::Overwrite::plan(
-                        md,
-                        &io,
-                        Some(&st.s3),
-                        deleted,
-                        matches!(intent, CommitIntent::Replace { .. }),
-                    )
-                    .map_err(|e| match e {
-                        StorageError::Conflict(m) => RestError::Conflict(m),
-                        other => RestError::Http(other.to_string()),
-                    })?;
-                    (Vec::new(), Some(walk))
-                };
+                let (carried, overwrite) = Self::carried_or_overwrite(
+                    st,
+                    md,
+                    &io,
+                    deleted,
+                    matches!(intent, CommitIntent::Replace { .. }),
+                )?;
 
                 let snapshot_id = reserved.map_or_else(new_snapshot_id, |r| r.id);
 
@@ -831,51 +985,14 @@ impl CatalogClient {
                 if let Some(marker) = marker {
                     marker.stamp(&mut written.snapshot);
                 }
-                if let CommitIntent::Replace {
-                    operation,
-                    input_bytes,
-                    output_digest,
-                    ..
-                } = intent
-                {
-                    let summary = &mut written.snapshot.summary;
-                    summary.insert("operation".into(), "replace".into());
-                    summary.insert(REWRITE_KEY.into(), operation.into());
-                    summary.insert(REWRITE_OUTPUTS.into(), output_digest.into());
-                    summary.insert(
-                        REWRITE_LIST.into(),
-                        crate::catalog::publication::hex_digest(written.manifest_list_digest),
-                    );
-                    summary.insert("removed-files-size".into(), input_bytes.to_string());
-                }
+                Self::stamp_replacement(&mut written, intent);
                 let updates = vec![
                     TableUpdate::AddSnapshot {
                         snapshot: written.snapshot.clone(),
                     },
                     TableUpdate::advance_main(md, snapshot_id),
                 ];
-                let mut requirements = vec![
-                    TableRequirement::AssertTableUUID {
-                        uuid: st.table_uuid,
-                    },
-                    TableRequirement::AssertRefSnapshotId {
-                        r#ref: "main".into(),
-                        snapshot_id: parent,
-                    },
-                ];
-                // The schema and default-spec ids are asserted on APPENDS
-                // too (module 05b §8): the files were built from the
-                // schema and the unpartitioned spec resolved at open, and
-                // a table whose current schema or default spec moved in
-                // between must not take them without a reload. The
-                // reloaded base re-plans an append; an append that still
-                // disagrees after the retries is a 40001 at the caller.
-                requirements.push(TableRequirement::AssertCurrentSchemaId {
-                    current_schema_id: md.current_schema_id,
-                });
-                requirements.push(TableRequirement::AssertDefaultSpecId {
-                    default_spec_id: i64::from(st.partition_spec_id),
-                });
+                let requirements = Self::write_requirements(st, md, parent);
                 Ok((requirements, updates))
             },
             if deleted.is_empty() && reserved.is_none() {
@@ -885,17 +1002,7 @@ impl CatalogClient {
             },
             std::time::Duration::from_millis(50),
         );
-        match landed {
-            Ok((location, id)) => Ok(AppendOutcome::Committed(location, id)),
-            Err(RestError::AlreadyCommitted(id)) => Ok(AppendOutcome::AlreadyCommitted(id)),
-            Err(RestError::SegmentOverlap(id)) => Ok(AppendOutcome::Overlap(id)),
-            Err(e) => Err(match e {
-                RestError::Conflict(m) => StorageError::Conflict(m),
-                RestError::CommitStateUnknown(m) => StorageError::CommitStateUnknown(m),
-                RestError::CertifiedTarget(m) => StorageError::CertifiedTarget(m),
-                other => StorageError::Config(other.to_string()),
-            }),
-        }
+        Self::commit_outcome(landed)
     }
 
     /// Create the remote Iceberg table (managed CREATE, slice 27c):
