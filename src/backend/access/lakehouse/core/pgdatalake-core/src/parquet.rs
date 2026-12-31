@@ -6904,13 +6904,13 @@ fn time32_cell(
             .as_any()
             .downcast_ref::<Time32SecondArray>()
             .map_or(CellValue::Null, |a| {
-                CellValue::Str(format_time(i64::from(a.value(row)), 6))
+                CellValue::Str(format_time(i64::from(a.value(row)) * 1_000_000))
             }),
         arrow::datatypes::TimeUnit::Millisecond => col
             .as_any()
             .downcast_ref::<Time32MillisecondArray>()
             .map_or(CellValue::Null, |a| {
-                CellValue::Str(format_time(i64::from(a.value(row)) * 1_000, 3))
+                CellValue::Str(format_time(i64::from(a.value(row)) * 1_000))
             }),
         _ => CellValue::Null,
     }
@@ -6929,13 +6929,13 @@ fn time64_cell(
             .as_any()
             .downcast_ref::<Time64MicrosecondArray>()
             .map_or(CellValue::Null, |a| {
-                CellValue::Str(format_time(a.value(row), 6))
+                CellValue::Str(format_time(a.value(row)))
             }),
         arrow::datatypes::TimeUnit::Nanosecond => col
             .as_any()
             .downcast_ref::<Time64NanosecondArray>()
             .map_or(CellValue::Null, |a| {
-                CellValue::Str(format_time(a.value(row) / 1_000, 6))
+                CellValue::Str(format_time(a.value(row) / 1_000))
             }),
         // Time64 cannot hold second/millisecond precision; kept
         // unreachable for enum exhaustiveness
@@ -7007,13 +7007,15 @@ pub(crate) fn format_decimal128(v: i128, scale: i8) -> String {
     result
 }
 
-/// `HH:MM:SS.<f-width>` from a time value in microseconds.
-fn format_time(us: i64, fwidth: usize) -> String {
+/// `HH:MM:SS.ffffff` from a time of day in microseconds. The fraction always
+/// has six digits: a narrower one would drop the leading zeros of a value
+/// under a tenth of a second.
+fn format_time(us: i64) -> String {
     let h = us / 3_600_000_000;
     let mi = (us / 60_000_000) % 60;
     let s = (us / 1_000_000) % 60;
     let f = us % 1_000_000;
-    format!("{h:02}:{mi:02}:{s:02}.{f:0fwidth$}")
+    format!("{h:02}:{mi:02}:{s:02}.{f:06}")
 }
 
 /// Canonical lowercase hyphenated UUID from 16 big-endian bytes.
