@@ -88,7 +88,8 @@ fn optional(value: Option<i64>, sink: &mut impl FnMut(&[u8])) -> Result<(), Scan
 }
 
 fn file(file: InventoryFile<'_>, sink: &mut impl FnMut(&[u8])) -> Result<(), ScanUnitRefusal> {
-    number(file.path.len() as i64, sink);
+    let length = i64::try_from(file.path.len()).map_err(|_| ScanUnitRefusal::InvalidInventory)?;
+    number(length, sink);
     sink(file.path.as_bytes());
     optional(file.size, sink)?;
     number(file.sequence_number, sink);

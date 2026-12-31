@@ -1120,7 +1120,10 @@ mod tests {
         for (seen, key) in (1..).zip(0..1000) {
             domain.include(key);
             assert_eq!(domain.keys, seen);
-            assert_eq!(domain.retained.len(), 256.min(domain.keys as usize));
+            assert_eq!(
+                domain.retained.len(),
+                256.min(usize::try_from(domain.keys).unwrap())
+            );
         }
         assert_eq!(domain.bounds, Some((0, 999)));
     }
