@@ -1069,6 +1069,122 @@ Require an explicit decision on client key exhaustion. Enlarging a
 memory budget cannot solve either problem. Run `admission::routing`,
 `key_limit` and `wrapping_an_owner_key` in the Linux Reader tests.
 
+### Settling a drain without the grant reply
+
+**2026-12-31 · C2r, Linux model.** A recovered row alone is still
+ambiguous. The [interruption tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/admission/routing/separation/interrupted.rs)
+ask what extra information would let a living holder abandon a
+request after a restart.
+
+```text
+  1  One client per generation -> reserve only a vacant key
+  2  Exclusive writer commits -> record actual publication sequence
+  3  Client has one pending request
+       +-- ID delivered -> clear pending before use
+       +-- reply lost   -> block new submissions
+  4  After restart, match pending to the normalized record
+       +-- mismatch or missing proof -> no release
+       +-- exact match -> release by holder and ID, never spend it
+```
+
+Require one continuous validated ledger and an independent trusted
+notice before the grant reply. Keep the prior epoch, publication
+sequence, key, class and size with the client generation. A predicted
+next sequence cannot prove publication. Require the current epoch
+to be newer and the record fully normalized. Reissuing the same
+key and size must not let an old notice cancel its successor.
+
+The last ordinary request can lose its reply too. In this model,
+after settlement the counter stays exhausted for ordinary work.
+A separate drain request can still use the reserved key. Releasing
+a known ID consumes no new key. Run
+`cargo test -p pgdatalake-core --lib admission::routing::separation`.
+
+This models the additional notice by reading the committed sequence
+under exclusive submission. The current wire supplies no such notice.
+Missing proof, loss of a settlement reply, ledger replacement and
+coordination between concurrent clients need a host decision. Keep
+ambiguous rows charged and the proposed protocol off the serving path.
+
+### Evicting against both deficits
+
+**2026-12-31 · C2q, Reader test only.** The
+[bounded sweep](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/sweep.rs)
+takes two remaining occupancy ceilings. The caller has already
+deducted request size, reservations for execution and drain, and any
+comparison allowance. These are inputs to a test, with no new knobs.
+
+```text
+  1  Both books within both ceilings? --> yes --> stop
+  2  No initial candidates left? -----> yes --> decline
+  3  Inspect oldest unvisited file
+         scoped payload pinned -> preserve its position
+         otherwise             -> unlink, check settled charges
+  4  Repeat from 1, restore survivor order before returning
+```
+
+Visit at most the initial file count. Checking pins can inspect all
+extents in a file. An outstanding scoped payload reference protects
+the file. A second edge to the same body does not. Keep skipped files
+in the recency queue, ahead of any unexamined suffix on return. Count
+a pending refund until acknowledgement. A pass can remove every
+eligible file and still fail. This is a bound on visits only.
+
+With nine slots, seven are available for retention. Two four-byte
+ranges on separate files consume six logical records. Another fill
+temporarily needs four. Removing one file releases two metadata
+records and 2,048 bytes in both modes. Only the separate copy also
+returns a body record and four bytes. Both modes remove the same
+victim. Neither can admit more work solely from a shared body saving.
+
+Run `cargo test -p pgdatalake-core --lib experiment::sweep`. Cover
+record pressure alone, either deficit remaining after one victim,
+mixed and fully pinned queues and delayed refunds. The [combined sample](#both-indexes-during-reattachment)
+checks one overlap with recovery.
+
+### Both indexes during reattachment
+
+**2026-12-31 · C2r, Linux test only.** The
+[combined case](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/combined_recovery/aggregate.rs)
+uses the [heap probe](#requested-heap-bytes) in one thread. Keep two
+one-byte files in the real private index under synthetic reservations.
+A separate hosted test owner has two scoped four-byte ranges and two
+paused copies. Reattach a third, full ledger with unresolved holders,
+finish both copies, then drop everything inside the window. Check zero
+live bytes at the end.
+
+```text
+  Outside the recovering ledger, fund before use
+    +-- input table and alignment allowance, counted once
+    +-- 65,536 bytes for both pools, receipts and copies in this trace
+    +-- 384 bytes per recovery slot for surviving state
+    +-- 128 bytes per recovery slot for temporary work
+```
+
+Refuse scratch one byte short and admit at exact fit. These are
+synthetic test allowances. The outer book, the pre-existing input
+table and its preparation are outside the heap window. The window
+includes both accounting tables of the test owner. Do not add inner
+debits to those allocations again.
+
+Peak requested heap bytes across 16 processes, x86-64 Linux, Rust
+1.100.0, unoptimized. The same limits apply to both modes.
+
+| Recovery slots | Separate copies | Linked body |
+|---:|---:|---:|
+| 8 | 21,008 | 20,956 |
+| 64 | 39,576–40,488 | 39,524–39,980 |
+| 1,024 | 426,904–430,096 | 426,300–430,140 |
+
+Before attach, live requests were 15,064 and 15,012 bytes. The
+payload difference was only four bytes. At eight slots the peak
+came **after** attach. At 1,024 slots the ranges overlap. Recovery
+index shape can outweigh that payload difference. Do not infer net
+savings or an operator default. Real concurrency, allocator overhead,
+shared mappings and process memory require separate measurement.
+
+Run `cargo test -p pgdatalake-core --lib combined_recovery::aggregate -- --nocapture`.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)

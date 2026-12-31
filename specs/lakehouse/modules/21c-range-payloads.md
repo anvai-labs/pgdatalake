@@ -1049,6 +1049,38 @@ Run `cargo test -p pgdatalake-core --lib experiment::issued` with
 default features and again with `--no-default-features`. Synthetic
 registration does not authenticate a live peer.
 
+### Independent requests and simultaneous publication
+
+**2026-12-31 · C2q, isolated Reader.** The
+[fanout test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/fanout.rs)
+assigns an exact whole-file binding to each synthetic execution
+context. Reject an ineligible binding even if that context and file
+match. Supply equal four-byte responses for either one path or nine
+different paths. For each context require a cold four-byte fetch, a
+repeat on the same lease without I/O and a fresh lease with its own
+validation. These scripted events have no validation byte cost.
+
+| Readers admitted | First data bytes | Validations | Logical records | Linked records on one path | Separate or unique-path records |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 4 | 1 | 3 | 3 | 3 |
+| 2 | 8 | 2 | 6 | 5 | 6 |
+| 8 | 32 | 8 | 24 | 17 | 24 |
+| 9 | 36 | 9 | 27 | 20 | 27 |
+
+Check all intermediate counts too. With eight references allowed per
+body, the ninth retains a separate body. Two four-byte bodies instead
+of nine save 28 payload bytes. The per-file metadata remains. This
+comparison excludes the host's context list and allocator overhead.
+
+Stage two cold responses against the same directory revision before
+starting competing publication. Compare outside the directory lock.
+One commit wins. The other returns stale and releases its staged
+charges. The driver stages that same verified demand again against
+the winning entry. Equal bytes allow the second commit. A final-byte
+difference fences both grants on comparison. The test covers this
+explicit retry, with no claim that two remote transfers were avoided.
+Run `cargo test -p pgdatalake-core --lib requests::fanout`.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition

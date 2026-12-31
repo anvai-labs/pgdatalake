@@ -195,3 +195,6 @@ mod transfer;
 
 #[path = "provider_restart.rs"]
 mod provider_restart;
+
+#[path = "fanout.rs"]
+mod fanout;

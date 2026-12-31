@@ -12,6 +12,8 @@ mod owner_loss;
 mod parquet_retention;
 #[path = "instance_tests/peer_exit.rs"]
 mod peer_exit;
+#[path = "instance_tests/registration.rs"]
+mod registration;
 
 use super::super::segments;
 use super::{Budget, Client, GrantClass, ReleaseOutcome};

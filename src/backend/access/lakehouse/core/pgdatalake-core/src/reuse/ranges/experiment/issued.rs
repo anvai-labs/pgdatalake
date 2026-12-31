@@ -18,8 +18,7 @@ mod dispatch {
         pub(super) owner: Owner,
         pub(super) grant_calls: usize,
         // The host lists only contexts with whole-file rights to this pin.
-        readers: [Arc<()>; 2],
-        file: Binding,
+        readers: Vec<(Arc<()>, Binding)>,
     }
 
     pub(super) struct Opened {
@@ -31,15 +30,22 @@ mod dispatch {
 
     impl Host {
         pub(super) fn new(limit: usize) -> (Self, [Arc<()>; 2]) {
+            Self::with_files(limit, [Binding::approved(); 2])
+        }
+
+        pub(super) fn with_files<const N: usize>(
+            limit: usize,
+            files: [Binding; N],
+        ) -> (Self, [Arc<()>; N]) {
+            assert!(N <= 256);
             let mut owner = Owner::explicit_hosted(32_768, 32, 0).unwrap();
             owner.set_limit(limit);
-            let readers = [Arc::new(()), Arc::new(())];
+            let readers = std::array::from_fn(|_| Arc::new(()));
             (
                 Self {
                     owner,
                     grant_calls: 0,
-                    readers: readers.clone(),
-                    file: Binding::approved(),
+                    readers: readers.iter().cloned().zip(files).collect(),
                 },
                 readers,
             )
@@ -55,9 +61,10 @@ mod dispatch {
             let index = self
                 .readers
                 .iter()
-                .position(|r| Arc::ptr_eq(r, context))
+                .position(|(r, _)| Arc::ptr_eq(r, context))
                 .ok_or(Error::Denied)?;
-            if requested != &self.file
+            if requested != &self.readers[index].1
+                || requested.candidate(0, requested.len).is_none()
                 || self.owner.revoked[index]
                 || !self.owner.grants.live_until(DEADLINE)
             {
@@ -70,7 +77,7 @@ mod dispatch {
                 epoch: self.owner.epoch.clone(),
                 scope,
                 generation: self.owner.grants.generation(scope),
-                file: self.file,
+                file: *requested,
             })
         }
     }
@@ -319,3 +326,7 @@ fn a_fenced_file_cannot_be_mistaken_for_a_cold_miss() {
 
 #[path = "revoked_handoff.rs"]
 mod revoked_handoff;
+
+#[cfg(feature = "host-integration")]
+#[path = "origin.rs"]
+mod origin;

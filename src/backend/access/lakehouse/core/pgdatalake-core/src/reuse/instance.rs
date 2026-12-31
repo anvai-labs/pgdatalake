@@ -881,6 +881,11 @@ pub(crate) mod local {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn test_peer_generation(stream: &UnixStream) -> Option<BackendGeneration> {
+        peer_generation(stream)
+    }
+
     /// What the cache must give back before a refused reservation can be
     /// tried again: the bytes over the budget, or one record of a full
     /// ledger for an execution grant.

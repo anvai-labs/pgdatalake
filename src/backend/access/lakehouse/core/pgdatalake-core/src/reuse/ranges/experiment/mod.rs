@@ -1,4 +1,5 @@
-//! Isolated owner experiments. No production entry point, lease or provider.
+//! Isolated owner experiments. The HTTP tests use a Reader lease and a
+//! loopback origin. No serving path calls this module.
 mod cancel;
 mod capacity;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
@@ -23,6 +24,7 @@ mod privacy;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
 mod private_index_cost;
 mod recovery;
+mod sweep;
 mod traces;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
 mod tree_churn;

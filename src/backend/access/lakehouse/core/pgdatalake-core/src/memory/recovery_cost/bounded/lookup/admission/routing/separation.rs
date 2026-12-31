@@ -147,3 +147,6 @@ fn ambiguous_execution_rows_require_settlement_even_for_a_real_drain() {
         });
     }
 }
+
+#[path = "separation/interrupted.rs"]
+mod interrupted;

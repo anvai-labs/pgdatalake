@@ -706,6 +706,147 @@ transfers the saved key and explicitly releases the undelivered grant.
 No automatic cursor migration, shared bytes across grants, provider
 authority or PostgreSQL takeover is implied.
 
+### Peer lifetime and a single registration
+
+**2026-12-31 · C2q, Linux Reader.** The
+[registration test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/registration.rs)
+uses a live child, a real accounting connection and two auxiliary
+Unix sockets. A trusted test host issues a grant. Only the kernel and
+the owner's process observation supply the peer PID and start time.
+Compare them with the ledger. Client registration reports budget
+state and the owner epoch. A separate execution reservation charges
+four bytes. Neither operation grants file access.
+
+```text
+  epoch 1  one slot, serial 1 -> pause -> observe EOF -> revoke
+           same peer, serial 2 -> reject serial 1 and late revoke
+           deny unknown liveness and the exact expiry boundary
+           serial 3, still current when the owner stops
+  epoch 2  shrink to 3 -> 4 charged -> 1 debt
+           reject epoch 1 even before expiry -> issue for epoch 2
+           reap child -> deny even with saved peer identity
+  epoch 3  reattach -> zero records
+```
+
+Keep the last serial when a slot empties within one owner lifetime.
+At the decision check the full approval, observed generation, live
+process and exclusive expiry. Reject a missing peer, changed start
+time, scope or file pin. A delayed revocation for an earlier serial
+must leave the newer registration usable.
+
+Run `cargo test -p pgdatalake-core --lib instance_tests::registration`.
+The parent explicitly revokes on EOF. The test uses successive owner
+threads, one table and synthetic policy, scope, pin and time. It
+does not send file bytes on the auxiliary sockets or install a live
+authorization protocol. A check of liveness alone cannot serialize
+revocation with delivery. The [handoff test](#checking-a-paused-send)
+adds that serialization in the test host.
+
+### Checking a paused send
+
+**2026-12-31 · C2r, Linux Reader.** The
+[paused send](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/registration/handoff.rs)
+connects registration to a real partitioned lookup. The same test
+thread decides cancellation, reissue and whether to write. The host
+supplies whole-file and policy flags, scope and pin. A child with a
+four-byte execution reservation counts what arrived over a separate
+Unix connection per attempt.
+
+```text
+  1  Authenticate peer -> verify file grant -> fund lookup buffer
+  2  Pause before send                      sender 5 + receiver 4
+  3  Cancel, reissue or restart? ---> reject old copy, send EOF
+             | continue
+  4  Recheck peer, grant and epoch -> send four bytes, then EOF
+  5  Child acknowledges count -> free sender buffer -> release 5
+```
+
+Check zero bytes after cancellation, a later serial, owner replacement
+and a repeated cancellation after reissue. An old cancellation cannot
+clear the first decision. Require the original scope and pin
+on resume. Refuse partial access and policy-dependent results. Only
+a fresh lookup after repopulation delivers four bytes.
+
+The new directory is cold, yet three charges survive the restart.
+Both execution reservations remain and the original 2,052-byte entry
+stays charged. A server thread stopped while its process stayed
+alive. The next owner cannot infer a dead process from a lost
+directory. After the refill and child exit, reattach and check zero
+execution bytes and two retention charges. Do not spend either
+refund without evidence.
+
+Run `cargo test -p pgdatalake-core --lib instance_tests::registration`.
+The accounting service and sockets are real. Owner replacement uses
+successive server threads and one table. This does not establish
+cross-process ordering in a deployed host, evaluate catalog policy
+or send linked data through the serving protocol.
+
+### Conditional HTTP requests with independent grants
+
+**2026-12-31 · C2q, A5 and A7.** The
+[loopback test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin.rs)
+opens the embedded Reader with a required strong validator for a
+16-byte fixture object. Set its retention capacity and validation
+age to zero. The driver associates the successful response with an
+independently issued synthetic registration. It selects the real
+lease probe only when that registration has retained its own range.
+
+| Independent opening | No retention | Separate retention | Linked retention |
+|---|---|---|---|
+| First reader | GET bytes 4–7 | GET bytes 4–7 | GET bytes 4–7 |
+| Second reader | GET bytes 4–7 | GET bytes 4–7 | GET bytes 4–7 |
+| Second reader again | GET bytes 4–7 | GET byte 0 | GET byte 0 |
+
+Require one GET to the exact path with the original `If-Match` on
+each attempt. Test both first and repeat demand for the second
+reader. Reject 403, 404, a 200 full body, missing or weak tags,
+a malformed signed range and a same-length replacement returning
+412. Compare Reader error variants, status and requested interval.
+Failure must not change the experimental books, directory revision
+or recency. Only linked retention saves four payload bytes.
+
+Run `cargo test -p pgdatalake-core --lib issued::origin` with host
+integration. The test supplies the grants, identities and connection
+between Reader results and the experimental owner. It does not
+qualify live catalog access, provider timeouts, positive-age sharing,
+the serving path or any wrapper.
+
+### Nine independent HTTP readers
+
+**2026-12-31 · C2r, test only.** This extends the
+[conditional requests](#conditional-http-requests-with-independent-grants).
+The [fanout test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/fanout.rs)
+holds the ninth requester's file fixed. Give the first eight grants
+either that file or eight different objects. Use identical fixture
+credentials. Compare the returned bytes or denial message, recorded
+requests and Reader counters across separate and linked retention.
+
+| Step | GETs | Successful demand bytes | Successful validation bytes |
+|---|---:|---:|---:|
+| Eight readers, two openings each | 16 | 32 | 8 |
+| Ninth, cold denial then success at 18,471 bytes | 2 | 4 | 0 |
+| Ninth, repeat at 18,472 bytes | 1 | 4 | 0 |
+| Restore 32,768 bytes, probe denial then success | 2 | 0 | 1 |
+| Total | 21 | 40 | 9 |
+
+Nine logical fills need 9 × 2,052 plus four comparison bytes.
+One byte short, return the verified range but leave no entry. The
+next opening still needs data. At exact fit the ninth entry stays.
+Eight links per body save 28 payload bytes only in the equal-file
+case. No extra admission or request saving follows. Compare the
+ninth reader across both peer sets, including the two HTTP 403s.
+This checks indirect exposure through one capacity boundary. It
+does not test access to host status, raw free space or timing.
+
+The [interruption test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/restart.rs)
+holds a data or validation response while the synthetic owner
+restarts. Fill under another grant and reissue the original reader's
+grant. For a probe, repopulate its range too. Release the late
+response. A 206 cannot serve or install under the old grant. A 403
+preserves the provider error. A stale retry issues no GET. Check
+the replacement state and the next request in both modes.
+Run `cargo test -p pgdatalake-core --lib issued::origin`.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

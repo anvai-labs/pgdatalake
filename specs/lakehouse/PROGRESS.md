@@ -115,6 +115,22 @@ and revocation stop a waiting delivery. The [C2 exit checks](modules/06o-portabl
 keep live registration, provider parity, aggregate pressure and privacy
 open. No serving or operator change.
 
+**C2q · 2026-12-31.** Separate tests check
+[Linux peer identity](modules/21d-payload-tests.md#peer-lifetime-and-a-single-registration),
+[conditional requests](modules/21d-payload-tests.md#conditional-http-requests-with-independent-grants),
+[competing publishers](modules/21c-range-payloads.md#independent-requests-and-simultaneous-publication)
+and a [bounded sweep](modules/21e-cache-sizing.md#evicting-against-both-deficits).
+The [remaining Reader checks](modules/06o-portable-advice.md#c2-exit-checks)
+include connecting these controls, total capacity and observable
+privacy. No serving or operator changes.
+
+**C2r · 2026-12-31.** The Linux [handoff](modules/21d-payload-tests.md#checking-a-paused-send)
+checks cancellation before sending. [Nine readers](modules/21d-payload-tests.md#nine-independent-http-readers)
+transfer the same bytes across retention modes. A [combined heap sample](modules/21e-cache-sizing.md#both-indexes-during-reattachment)
+includes recovery. [Drain settlement](modules/21e-cache-sizing.md#settling-a-drain-without-the-grant-reply)
+needs evidence absent from the current protocol. See the [open checks](modules/06o-portable-advice.md#c2-exit-checks).
+No serving or operator changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
