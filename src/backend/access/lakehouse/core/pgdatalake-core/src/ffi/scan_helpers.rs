@@ -244,7 +244,7 @@ pub extern "C" fn pg_datalake_scan_helpers_capacity(files: u64, batches: u32, by
         return 0;
     };
     // The batch count bounds the result by construction.
-    Limits::capacity(files, batches as usize, bytes) as u32
+    u32::try_from(Limits::capacity(files, batches as usize, bytes)).unwrap_or(batches)
 }
 
 /// Why this session must read without helpers, as a short static phrase, or
@@ -374,7 +374,10 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_next_batch(
                 *out = batch;
                 Ok(0)
             }
-            Pull::Open(n) => Ok(-(n as i32)),
+            // At most PG_DATALAKE_FILE_OPEN_MAX files at a time.
+            Pull::Open(n) => i32::try_from(n)
+                .map(|files| -files)
+                .map_err(|_| "scan helper request exceeds the open limit".into()),
             Pull::End => Ok(1),
         }
     }))

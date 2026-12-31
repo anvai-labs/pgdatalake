@@ -42,7 +42,7 @@ impl Limits {
         bytes <= self.max_file
     }
     pub(super) fn eligible(&self, files: usize, bytes: i64) -> bool {
-        files >= self.min_files as usize && bytes >= self.min_bytes
+        usize::try_from(self.min_files).is_ok_and(|least| files >= least) && bytes >= self.min_bytes
     }
 }
 
@@ -221,11 +221,13 @@ impl Prepared {
         {
             return Err(conflict());
         }
+        let files_in = crate::num::recorded(r.files_in, "rewritten file count")?;
+        let files_out = crate::num::recorded(outputs.len(), "rewrite output count")?;
         for (key, expected) in [
-            ("deleted-data-files", r.files_in as i64),
+            ("deleted-data-files", files_in),
             ("removed-files-size", r.bytes_in),
             ("deleted-records", rows),
-            ("added-data-files", outputs.len() as i64),
+            ("added-data-files", files_out),
             ("added-files-size", bytes),
             ("added-records", added),
         ] {
@@ -245,9 +247,9 @@ impl Prepared {
 impl Report {
     fn emit(&mut self, ws: &mut WriteSession, file: Encoded, dry: bool) -> Result<()> {
         self.files_out += 1;
-        self.bytes_out = self
-            .bytes_out
-            .checked_add(file.bytes as i64)
+        self.bytes_out = i64::try_from(file.bytes)
+            .ok()
+            .and_then(|bytes| self.bytes_out.checked_add(bytes))
             .ok_or_else(|| invalid("output overflow"))?;
         if !dry {
             store_encoded(ws, file).map_err(StorageError::Config)?;
@@ -292,16 +294,13 @@ impl Report {
                 Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
                 _ => io,
             };
-            if io.stat_len(&key)? != input.file_size_in_bytes as u64 {
-                return Err(conflict());
-            }
-            let mut rows = ParquetRows::open_for_rewrite(
-                &io,
-                &key,
-                input.file_size_in_bytes as u64,
-                &projection,
-                binding,
-            )?;
+            let stated = io.stat_len(&key)?;
+            // A negative size in the manifest matches no object.
+            let size = u64::try_from(input.file_size_in_bytes)
+                .ok()
+                .filter(|size| *size == stated)
+                .ok_or_else(conflict)?;
+            let mut rows = ParquetRows::open_for_rewrite(&io, &key, size, &projection, binding)?;
             let mut count = 0;
             while rows.advance()? {
                 if count % 1024 == 0 {
@@ -459,8 +458,15 @@ fn prepare(
             report.output_is_estimate = true;
             report.status = "planned";
             report.bytes_out = report.bytes_in;
-            report.files_out =
-                (report.bytes_in as u64).div_ceil(ws.writer.policy.target_bytes() as u64) as usize;
+            // `eligible` has found the sum of the sizes at or above a
+            // limit that is not negative.
+            report.files_out = usize::try_from(
+                report
+                    .bytes_in
+                    .cast_unsigned()
+                    .div_ceil(ws.writer.policy.target_bytes() as u64),
+            )
+            .map_err(|_| invalid("output overflow"))?;
         } else {
             report.encode(ws, &md, &deleted, dry)?;
             if report.files_out > 0 && report.files_out < report.files_in {
@@ -602,7 +608,8 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
                 min_files,
                 min_bytes,
                 max_file: if max_file == 0 {
-                    ws.writer.policy.target_bytes() as i64 / 4
+                    // A resolved policy targets at most 4 GiB.
+                    crate::num::recorded(ws.writer.policy.target_bytes(), "target file size")? / 4
                 } else {
                     max_file
                 },

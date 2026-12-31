@@ -73,7 +73,8 @@ impl DeltaDecoder {
             return Ok(PgDatalakeRowBatch::default());
         };
         let rows = batch.num_rows();
-        let live_idx: Vec<_> = (0..rows as u32).collect();
+        let live_idx: Vec<_> =
+            (0..u32::try_from(rows).map_err(|_| "staged batch row exceeds 32 bits")?).collect();
         let cols = crate::parquet::ParquetRows::batch_columns(
             &batch,
             0..batch.num_columns(),
