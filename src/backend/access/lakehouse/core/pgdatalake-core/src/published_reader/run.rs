@@ -422,11 +422,107 @@ impl CatalogReplay<'_> {
     }
 }
 
+/// Hands a newly prepared, still private plan its recorded cache and its
+/// admission owner.
+fn admit_prepared(
+    mut prepared: super::PublishedReadPlan,
+    recorded: Option<RecordedData>,
+    admission: Option<ReaderAdmission>,
+) -> Result<super::PublishedReadPlan, VisibleReadError> {
+    // Install only on the newly admitted private plan, before the first
+    // data task and after ordinary delete loading and projection checks.
+    if let Some(data) = recorded {
+        let plan = std::sync::Arc::get_mut(&mut prepared.plan).ok_or_else(|| {
+            VisibleReadError::Unsupported("recorded plan was shared before admission".into())
+        })?;
+        plan.set_recorded_cache(data)?;
+    }
+    if let Some(owner) = admission {
+        if let Some(ranges) = owner.range_admission() {
+            prepared = prepared.with_range_admission(ranges);
+        }
+        std::sync::Arc::get_mut(&mut prepared.budget)
+            .ok_or_else(|| {
+                VisibleReadError::Unsupported("recorded budget was shared before admission".into())
+            })?
+            .attach(&owner);
+    }
+    Ok(prepared)
+}
+
+/// What the plan may reuse of recorded data: the owner's cache under its
+/// domain, with the validators of the files once they are verified against
+/// the publication.
+fn recorded_data(
+    input: &RunInput,
+    catalog: Option<CatalogReplay<'_>>,
+    domain: Option<[u8; 32]>,
+    reader_cache: Option<ReaderCache>,
+    data_validators: Option<S3DataValidators>,
+    plan: &crate::read_binding::BoundSnapshotPlan,
+) -> Result<Option<RecordedData>, VisibleReadError> {
+    Ok(match data_validators {
+        Some(validators) => {
+            let (catalog, domain) = catalog.zip(domain).ok_or_else(|| {
+                VisibleReadError::Unsupported(
+                    "data validators require an identified S3 catalog route".into(),
+                )
+            })?;
+            validators.verify(input, &catalog, plan)?;
+            Some(RecordedData {
+                // A disabled owner retains nothing. The generation check still runs.
+                owner: reader_cache.unwrap_or_else(|| ReaderCache::new(0, 0)),
+                domain,
+                validators: Some(validators.files),
+            })
+        }
+        None => reader_cache
+            .zip(domain)
+            .map(|(owner, domain)| RecordedData {
+                owner,
+                domain,
+                validators: None,
+            }),
+    })
+}
+
+/// The check a recorded stream repeats at every step: the read is not
+/// cancelled and the live grant is direct and of the recorded generation. A
+/// refusal revokes the validation grant of the cache.
+fn live_grant_check<'a>(
+    grant_token: ReadCancellation,
+    generation: i64,
+    mut authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
+    validation_grant: Option<crate::ValidationGrant>,
+) -> impl FnMut() -> Result<(), VisibleReadError> + 'a {
+    move || {
+        grant_token.check()?;
+        authorize()
+            .and_then(|access| match access {
+                RunAccess::Direct {
+                    generation: current,
+                } if generation == current => Ok(()),
+                RunAccess::Direct { .. } => Err(VisibleReadError::BindingChanged(
+                    "current grant generation differs".into(),
+                )),
+                RunAccess::Governed => Err(VisibleReadError::Unsupported(
+                    "grant requires governed execution".into(),
+                )),
+            })
+            .inspect_err(|_| {
+                if let Some(grant) = &validation_grant {
+                    grant.revoke();
+                }
+            })?;
+        grant_token.check().map_err(VisibleReadError::from)
+    }
+}
+
 pub(super) fn open_recorded<'a>(
     input: &RunInput,
     options: RunReadOptions,
     generation: i64,
-    mut authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
+    authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
     observe: impl FnOnce(
         &ReadCancellation,
         &mut dyn FnMut() -> Result<(), VisibleReadError>,
@@ -458,32 +554,11 @@ pub(super) fn open_recorded<'a>(
         ));
     }
     let io_token = limits.cancellation;
-    let grant_token = io_token.clone();
     let validation_grant = reader_cache
         .as_ref()
         .and_then(ReaderCache::validation_grant)
         .cloned();
-    let mut check = move || {
-        grant_token.check()?;
-        authorize()
-            .and_then(|access| match access {
-                RunAccess::Direct {
-                    generation: current,
-                } if generation == current => Ok(()),
-                RunAccess::Direct { .. } => Err(VisibleReadError::BindingChanged(
-                    "current grant generation differs".into(),
-                )),
-                RunAccess::Governed => Err(VisibleReadError::Unsupported(
-                    "grant requires governed execution".into(),
-                )),
-            })
-            .inspect_err(|_| {
-                if let Some(grant) = &validation_grant {
-                    grant.revoke();
-                }
-            })?;
-        grant_token.check().map_err(VisibleReadError::from)
-    };
+    let mut check = live_grant_check(io_token.clone(), generation, authorize, validation_grant);
     check()?;
     // A supplied map binds the read even without a separate limits policy.
     // Reject incompatible routes before reserving a stream or resolving metadata.
@@ -527,29 +602,7 @@ pub(super) fn open_recorded<'a>(
     let plan = observed.plan_recorded(pin, schema_id, witness, attempt.as_ref());
     check()?;
     let plan = plan?;
-    let recorded = match data_validators {
-        Some(validators) => {
-            let (catalog, domain) = catalog.zip(domain).ok_or_else(|| {
-                VisibleReadError::Unsupported(
-                    "data validators require an identified S3 catalog route".into(),
-                )
-            })?;
-            validators.verify(input, &catalog, &plan)?;
-            Some(RecordedData {
-                // A disabled owner retains nothing. The generation check still runs.
-                owner: reader_cache.unwrap_or_else(|| ReaderCache::new(0, 0)),
-                domain,
-                validators: Some(validators.files),
-            })
-        }
-        None => reader_cache
-            .zip(domain)
-            .map(|(owner, domain)| RecordedData {
-                owner,
-                domain,
-                validators: None,
-            }),
-    };
+    let recorded = recorded_data(input, catalog, domain, reader_cache, data_validators, &plan)?;
     let prepared = plan.prepare_visible(
         (&input.field_ids, expected_schema.as_ref()),
         limits.max_outstanding_batches,
@@ -565,25 +618,8 @@ pub(super) fn open_recorded<'a>(
     {
         check()?;
     }
-    let mut prepared = prepared?;
-    // Install only on the newly admitted private plan, before the first
-    // data task and after ordinary delete loading and projection checks.
-    if let Some(data) = recorded {
-        let plan = std::sync::Arc::get_mut(&mut prepared.plan).ok_or_else(|| {
-            VisibleReadError::Unsupported("recorded plan was shared before admission".into())
-        })?;
-        plan.set_recorded_cache(data)?;
-    }
-    if let Some(owner) = admission {
-        if let Some(ranges) = owner.range_admission() {
-            prepared = prepared.with_range_admission(ranges);
-        }
-        std::sync::Arc::get_mut(&mut prepared.budget)
-            .ok_or_else(|| {
-                VisibleReadError::Unsupported("recorded budget was shared before admission".into())
-            })?
-            .attach(&owner);
-    }
+    let prepared = prepared?;
+    let prepared = admit_prepared(prepared, recorded, admission)?;
     let filter = prepared.filter_pruning_stats();
     let scan = prepared.open_all(io_token)?;
     check()?;
