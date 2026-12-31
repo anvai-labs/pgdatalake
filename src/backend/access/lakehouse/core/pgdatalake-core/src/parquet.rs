@@ -2895,9 +2895,10 @@ pub(crate) struct FilePredicates<'a> {
     base: Option<&'a ScanPredicate>,
     join: Option<&'a ScanPredicate>,
     guarded: Option<&'a ScanPredicate>,
-    /// The manifest rules the file out, if the file proves that its columns
-    /// are the fields the manifest describes.
-    ruled_out: bool,
+    /// The root fields of the schema when the manifest rules the file out.
+    /// The file must still prove that its columns are the fields the manifest
+    /// describes.
+    ruled_out: Option<&'a [crate::catalog::metadata::Field]>,
     // Deliberately absent from storage visitors. Only compile after file binding.
     decimal_batch_mask: Option<&'a ScanPredicate>,
 }
@@ -2909,11 +2910,14 @@ impl<'a> FilePredicates<'a> {
             join,
             guarded: None,
             decimal_batch_mask: None,
-            ruled_out: false,
+            ruled_out: None,
         }
     }
 
-    pub(crate) fn with_ruled_out(self, ruled_out: bool) -> Self {
+    pub(crate) fn with_ruled_out(
+        self,
+        ruled_out: Option<&'a [crate::catalog::metadata::Field]>,
+    ) -> Self {
         Self { ruled_out, ..self }
     }
 
@@ -2936,27 +2940,32 @@ impl<'a> FilePredicates<'a> {
         }
     }
 
-    /// Only a flat file with one distinct positive ID per field can
-    /// settle an ambiguous manifest decision here. A nested field can
-    /// own the very metric that a missing root appears to match.
+    /// The file settles what planning left open when every field in it has
+    /// its own positive ID and no nested field has the ID of a root of the
+    /// schema. A nested field could otherwise own the very metric that a
+    /// missing root appears to match.
     fn rules_out(
         self,
         parquet: &parquet::schema::types::SchemaDescriptor,
     ) -> Result<bool, StorageError> {
-        if !self.ruled_out
-            || parquet
-                .root_schema()
-                .get_fields()
-                .iter()
-                .any(|f| f.is_group())
-        {
+        let Some(roots) = self.ruled_out else {
             return Ok(false);
+        };
+        let fields = parquet.root_schema().get_fields();
+        let mut count = 0;
+        for field in fields {
+            visit_file_ids(field, false, &mut |_, _| count += 1);
         }
-        // Sort the already funded scratch vector in place.
-        let mut roots = root_field_ids(parquet)?;
-        roots.ids.sort_unstable();
-        Ok(roots.ids.first().is_some_and(Option::is_some)
-            && roots.ids.windows(2).all(|pair| pair[0] != pair[1]))
+        let mut found = funded_field_ids(count)?;
+        let mut settled = count > 0;
+        for field in fields {
+            visit_file_ids(field, false, &mut |id, nested| {
+                settled &= id.is_some_and(|id| !nested || roots.iter().all(|root| root.id != id));
+                found.ids.push(id);
+            });
+        }
+        found.ids.sort_unstable();
+        Ok(settled && found.ids.windows(2).all(|pair| pair[0] != pair[1]))
     }
 
     fn iter(self) -> impl Iterator<Item = &'a ScanPredicate> {
@@ -3376,9 +3385,49 @@ fn root_field_ids(
     parquet: &parquet::schema::types::SchemaDescriptor,
 ) -> Result<RootFieldIds, StorageError> {
     let fields = parquet.root_schema().get_fields();
+    let mut roots = funded_field_ids(fields.len())?;
+    roots.ids.extend(fields.iter().map(|field| file_id(field)));
+    Ok(roots)
+}
+
+/// The Iceberg ID of one field of a file. An ID starts at 1.
+fn file_id(field: &parquet::schema::types::Type) -> Option<i64> {
+    let info = field.get_basic_info();
+    info.has_id()
+        .then(|| i64::from(info.id()))
+        .filter(|id| *id > 0)
+}
+
+/// Visit the ID of a field and of all fields below it, and whether each is
+/// nested. The repeated group inside a list or a map is no Iceberg field.
+fn visit_file_ids(
+    field: &parquet::schema::types::Type,
+    nested: bool,
+    visit: &mut impl FnMut(Option<i64>, bool),
+) {
+    let id = file_id(field);
+    let info = field.get_basic_info();
+    let wrapper = nested
+        && id.is_none()
+        && field.is_group()
+        && info.has_repetition()
+        && info.repetition() == parquet::basic::Repetition::REPEATED;
+    if !wrapper {
+        visit(id, nested);
+    }
+    if field.is_group() {
+        for child in field.get_fields() {
+            visit_file_ids(child, true, visit);
+        }
+    }
+}
+
+/// Room for `count` field IDs, reserved first where a helper opens the file.
+#[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
+fn funded_field_ids(count: usize) -> Result<RootFieldIds, StorageError> {
     #[cfg(feature = "host-integration")]
     let credit = if front::on_helper() && front::enabled() {
-        let bytes = std::alloc::Layout::array::<Option<i64>>(fields.len())
+        let bytes = std::alloc::Layout::array::<Option<i64>>(count)
             .ok()
             .and_then(|layout| u64::try_from(layout.size()).ok())
             .ok_or_else(|| {
@@ -3388,15 +3437,8 @@ fn root_field_ids(
     } else {
         ExecutionPermit::Free
     };
-    let mut ids = Vec::with_capacity(fields.len());
-    ids.extend(fields.iter().map(|field| {
-        let info = field.get_basic_info();
-        info.has_id()
-            .then(|| i64::from(info.id()))
-            .filter(|id| *id > 0)
-    }));
     Ok(RootFieldIds {
-        ids,
+        ids: Vec::with_capacity(count),
         #[cfg(feature = "host-integration")]
         _credit: credit,
     })

@@ -35,8 +35,8 @@ The [stock README](stock/README.md) describes the packages.
   started at 0. A server that names a `storage_root` is affected only while the
   metadata of a version 2 table holds a single schema.
   - A filter, join or top N on it opens each file and reads its footer first.
-    Flat files with distinct positive IDs can then still be skipped.
-    Other files proceed to the normal read checks.
+    A file in which every field, nested ones included, has its own ID can
+    then still be skipped. Other files proceed to the normal read checks.
   - The query fails if a column it needs has no field ID in such a file and is
     missing there, has an older name or stores another type. Skipping the file
     used to hide that. The key columns of equality deletes count as needed. A

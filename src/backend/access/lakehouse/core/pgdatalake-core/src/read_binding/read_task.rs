@@ -896,7 +896,10 @@ impl PreparedReadPlan {
             options.join_predicate.map(Arc::as_ref),
         )
         .with_decimal_batch_mask(self.inventory.decimal_batch_mask.as_deref())
-        .with_ruled_out(self.rules_out(index, &options));
+        .with_ruled_out(
+            self.rules_out(index, &options)
+                .then_some(&self.schema().fields[..]),
+        );
         let open = |index: usize| {
             let file = &plan.tasks[index].entry.data_file;
             let root = scope.map(|scope| &scope.root);

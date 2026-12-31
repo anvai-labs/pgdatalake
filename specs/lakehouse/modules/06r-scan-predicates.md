@@ -119,7 +119,7 @@ cannot decide. Each open then decides from the footer:
  planning             opening the file           reading it
  --------             ----------------           ----------
  names proved  -----> manifest rules files out
- not proved  -------> flat file with distinct positive IDs?
+ not proved  -------> every field has its own ID?
                         yes, and the manifest rules it out -> no rows
                         otherwise ------------------------> read it, PostgreSQL
                                                             checks every row
@@ -133,9 +133,10 @@ the range of a join or a top N. A mixed managed v2 predicate remains
 task-only on the leader and its workers. Every file must pass the full
 schema check before that predicate can filter rows. The task checks ignore
 the undecided parts of a condition. A schema that uses a name or an ID twice
-proves nothing at the open either. A nested file or repeated physical
-ID cannot establish identity here. Neither prevents the reader from using
-the file's own row group and page statistics after binding.
+proves nothing at the open either. In the file, every field at any depth needs
+its own positive ID, and no nested field may have the ID of a root of the
+schema. The repeated group inside a list or a map is no field. A file that
+fails this still uses its own row group and page statistics once it is read.
 
 Any other undecided file is opened. The read can refuse it, also where its
 values could not match:

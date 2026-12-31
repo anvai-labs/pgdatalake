@@ -185,6 +185,21 @@ def build(root, db, objects):
     # Select the schema that reused the ID at the bound snapshot.
     reschema("nested_past", lambda fields: [fields[0], new_i], pin_current=True)
 
+    # Every field has its own ID, also below the list. `l` was renamed after
+    # the first file, and the schema before that was removed.
+    items = {"id": 8, "name": "items", "required": False,
+             "type": {"type": "list", "element-id": 9, "element": "int", "element-required": False}}
+    listed = pruning.fid("items", pa.list_(pruning.fid("element", pa.int32(), 9)), 8)
+    written = []
+    for part, key in enumerate((1, 5)):
+        arrays = [pa.array([key], pa.int32()), pa.array([part], pa.int64()), pa.array([[key]], listed.type)]
+        known = pruning.enc_i32(key)
+        written.append((f"part-{part}.parquet", arrays, ({1: known}, {1: known}, {1: 1}, {1: 0})))
+    with patch.object(pruning.pq, "write_table", lambda t, path, **o: pq_write(t.rename_columns(
+            ["old" if c == "l" and Path(path).name == "part-0.parquet" else c for c in t.column_names]), path, **o)):
+        write(root, db, objects, "listed", [FIELDS[0], FIELDS[1], listed], [ICE[0], ICE[1], items], written)
+    reschema("listed", lambda fields: fields, only=1)
+
     # The same, and the schema that would show it was removed.
     reschema("expired", reuse, only=1)
     # Files with field IDs, the last one from after the change.
@@ -364,7 +379,7 @@ def main(db, root):
             CREATE FOREIGN TABLE pinned ({declared}) SERVER catalog OPTIONS (table '{db}.moved', snapshot_id '7');
             CREATE FOREIGN TABLE renamed (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed');
             CREATE FOREIGN TABLE renamed_pin (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed', snapshot_id '1');
-            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked", "past_duplicate", *ONE_UNPROVED))}
+            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked", "past_duplicate", "listed", *ONE_UNPROVED))}
             CREATE FOREIGN TABLE nested_same (i integer) SERVER catalog OPTIONS (table '{db}.nested_same');
             CREATE FOREIGN TABLE nested_past (l bigint, i integer) SERVER catalog OPTIONS (table '{db}.nested_past');
             CREATE FOREIGN TABLE evolved ({EVOLVED}) SERVER catalog OPTIONS (table '{db}.evolved');
@@ -373,7 +388,7 @@ def main(db, root):
             {"".join(f"CREATE FOREIGN TABLE {t} (d date) SERVER catalog OPTIONS (table '{db}.{t}');" for t in ("stamped", "stamped_expired", "stamped_keys"))}
             CREATE FOREIGN TABLE renamed_expired (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed_expired');
             {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint, w bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in LATER)}
-            {"".join(bound_table(t) for t in ("expired", "changed_expired", "evolved", "nested_past", *LATER, *ONE_UNPROVED,
+            {"".join(bound_table(t) for t in ("expired", "changed_expired", "evolved", "nested_past", "listed", *LATER, *ONE_UNPROVED,
                                                     *(t + "_known" for t in ONE_UNPROVED)))}
             CREATE VIEW seen AS SELECT l AS top, i FROM proved;""")
 
@@ -546,6 +561,10 @@ def main(db, root):
                 assert sql(db, settings + query) == "2020-05-17", (settings, t)
             # With the older schema gone, statistics answer no aggregate, and
             # the scan refuses the renamed column.
+            # A bound read finds the older name by its ID.
+            refused(db, settings + "SELECT i, l FROM listed", "58030")
+            for t in ("listed", "listed_bound"):
+                assert sql(db, settings + f"SELECT i, l FROM {t} WHERE i = 5") == "5|1", (settings, t)
             # A bound read cannot use names here, so the kept file is refused.
             for t, message in ONE_UNPROVED.items():
                 query = settings + "SELECT i FROM {} WHERE i = 5"

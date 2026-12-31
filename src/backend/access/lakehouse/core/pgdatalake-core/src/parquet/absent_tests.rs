@@ -187,7 +187,7 @@ fn a_ruled_out_file_resolves_no_name() {
         let read = FileRead {
             projection,
             deletes: eight_tuples_of_one_layout(),
-            predicate: FilePredicates::default().with_ruled_out(true),
+            predicate: FilePredicates::default().with_ruled_out(Some(&[])),
             binding,
             columns: None,
             guarded: None,
@@ -206,28 +206,44 @@ fn a_ruled_out_file_resolves_no_name() {
     }
 }
 
-/// Metrics share one ID space, so only a flat file with one ID per field
-/// shows which column a metric describes.
+/// Metrics share one ID space, so a file must show which column owns each.
 #[test]
-fn only_a_flat_file_with_its_own_ids_is_ruled_out() {
+fn only_a_file_with_an_id_of_its_own_for_every_field_is_ruled_out() {
+    let roots: Vec<crate::catalog::metadata::Field> = serde_json::from_value(serde_json::json!([
+        {"id": 1, "name": "a", "required": false, "type": "long"},
+        {"id": 9, "name": "late", "required": false, "type": "long"}
+    ]))
+    .unwrap();
     let ruled_out = |fields: &str| {
-        let message = format!("message m {{ {fields} }}");
+        let message = format!("message m {{ optional int64 a = 1; {fields} }}");
         let root = parquet::schema::parser::parse_message_type(&message).unwrap();
         let file = parquet::schema::types::SchemaDescriptor::new(Arc::new(root));
         FilePredicates::default()
-            .with_ruled_out(true)
+            .with_ruled_out(Some(&roots))
             .rules_out(&file)
             .unwrap()
     };
-    assert!(ruled_out(
-        "optional int64 a = 1; optional int64 b = 2; optional int64 c = 3;"
-    ));
     for fields in [
-        "optional int64 a = 1; optional int64 b = 2; optional int64 c = 1;",
-        "optional int64 a = 1; optional int64 b;",
-        "optional int64 a; optional int64 b;",
-        "optional int64 a = 1; optional group g = 2 { optional int64 b = 3; }",
-        "optional int64 a = 1; optional group g = 2 { optional int64 b = 1; }",
+        "",
+        "optional int64 b = 2; optional int64 c = 3;",
+        "optional int64 late = 9;",
+        "optional group g = 2 { optional int64 b = 3; }",
+        "optional group l (LIST) = 2 { repeated group list { optional int64 element = 3; } }",
+        "optional group m (MAP) = 2 { repeated group key_value { required int64 key = 3; optional int64 value = 4; } }",
+    ] {
+        assert!(ruled_out(fields), "{fields}");
+    }
+    for fields in [
+        "optional int64 b = 2; optional int64 c = 1;",
+        "optional int64 b;",
+        "optional int64 b = 0;",
+        "optional group g { optional int64 b = 3; }",
+        "optional group g = 2 { optional int64 b; }",
+        "optional group g = 2 { optional int64 b = 1; }",
+        "optional group g = 2 { optional int64 b = 2; }",
+        "optional group g = 2 { optional int64 b = 9; }",
+        "optional group l (LIST) = 2 { repeated group list { optional int64 element = 9; } }",
+        "optional group l (LIST) = 2 { repeated int64 element; }",
     ] {
         assert!(!ruled_out(fields), "{fields}");
     }
