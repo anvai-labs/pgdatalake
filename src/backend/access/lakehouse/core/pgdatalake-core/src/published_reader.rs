@@ -6,6 +6,9 @@
 mod admission;
 pub mod catalog_run;
 mod join_build;
+// Only Linux reads a local table.
+#[cfg(all(test, target_os = "linux"))]
+mod late_tests;
 pub(crate) mod pruning;
 pub use join_build::{IntegerBuildEvent, PartitionedIntegerBuild};
 pub(crate) use pruning::IntegerBuildDomain;
@@ -28,6 +31,8 @@ use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
+use crate::late_coverage::LateCoverage;
+pub use crate::late_coverage::{KeyOrder, TOP_KEYS_MAX};
 use crate::parquet::ParquetRows;
 pub use crate::parquet::{DecodeBatchRows, ReadWindowGrowth};
 pub use crate::range_admission::{RangeAdmission, RangeStats};
@@ -935,6 +940,21 @@ struct Scan {
     // file. An empty file can enable lookahead but never proves consumption.
     delivered_batch: bool,
     file: Option<ParquetRows>,
+    late: LateCoverage,
+}
+
+impl Scan {
+    /// The name of a field that a late condition may use, and whether it is a
+    /// date.
+    fn late_field(&self, id: i64) -> Option<(&IcebergSchema, &str, bool)> {
+        let schema = self.plan.schema();
+        let field = schema.fields.iter().find(|field| field.id == id)?;
+        (self.plan.permits_join_coverage(&field.name)).then_some((
+            schema,
+            &field.name,
+            field.r#type == IcebergType::Date,
+        ))
+    }
 }
 
 fn file_options(
@@ -988,6 +1008,7 @@ pub struct VisibleBatchStream {
     cancellation: ReadCancellation,
     file_open: FileOpenQueue,
     group_counts: RowGroupStats,
+    files_skipped: u64,
 }
 
 impl VisibleBatchStream {
@@ -999,6 +1020,7 @@ impl VisibleBatchStream {
                 plan: read.plan,
                 tasks,
                 file: None,
+                late: LateCoverage::default(),
                 preferences: read.preferences,
                 opened_task: false,
                 delivered_batch: false,
@@ -1008,6 +1030,7 @@ impl VisibleBatchStream {
             cancellation,
             file_open: FileOpenQueue::new(read.file_open_concurrency),
             group_counts: RowGroupStats::default(),
+            files_skipped: 0,
         }
     }
 
@@ -1029,6 +1052,87 @@ impl VisibleBatchStream {
             scan.preferences.range_prefetch_concurrency = Some(concurrency);
         }
         self
+    }
+
+    /// Only rows whose field lies in `lo..=hi` still matter to the host, on top
+    /// of what earlier calls said: `lo` and `hi` are integers, or days since
+    /// 1970 for a date. From the next file on, the stream leaves out files, row
+    /// groups and pages whose statistics show no such row. It still returns
+    /// rows outside the range, so the host decides each row itself. A row left
+    /// out raises no error either: do not use this where the query must see
+    /// one.
+    ///
+    /// Returns false, and changes nothing, for a field that takes no range, an
+    /// inverted range, days outside 32 bits or a stream that has ended.
+    ///
+    /// Also returns false once a row was offered with [`Self::offer_top`]. If
+    /// the query has this condition, that offer was wrong and rows of the result
+    /// may already be missing: the host has to read again.
+    pub fn narrow_to_range(&mut self, field_id: i64, lo: i64, hi: i64) -> bool {
+        self.with_late(field_id, |late, schema, name, is_date| {
+            late.add_range(schema, name, (lo, hi), is_date)
+        })
+    }
+
+    /// As [`Self::narrow_to_range`], for an integer field that has to equal one
+    /// of `keys`: every key of a complete join build. A date takes no keys, and
+    /// an empty set is refused.
+    pub fn narrow_to_keys(&mut self, field_id: i64, keys: &[i64]) -> bool {
+        self.with_late(field_id, |late, schema, name, _| {
+            late.add_keys(schema, name, keys)
+        })
+    }
+
+    /// The host wants the `bound` best rows by an integer or date field. Once it
+    /// has offered that many with [`Self::offer_top`], the stream leaves out
+    /// what lies strictly beyond the worst of them, on the terms of
+    /// [`Self::narrow_to_range`] and beside its ranges and keys. Rows that tie
+    /// with the worst still come. The host sorts the rows it kept: they arrive
+    /// in no order.
+    ///
+    /// Call this before the first pull. Another call before it replaces this
+    /// one. Returns false when the stream can have no cutoff: also for a bound
+    /// of zero or above [`TOP_KEYS_MAX`]. A refused call changes nothing.
+    pub fn start_top(&mut self, field_id: i64, bound: usize, order: KeyOrder) -> bool {
+        // An open file would keep the cutoff of another order.
+        if self.scan.as_ref().is_none_or(|scan| scan.opened_task) {
+            return false;
+        }
+        self.with_late(field_id, |late, schema, name, is_date| {
+            late.start_top(schema, name, is_date, bound, order)
+        })
+    }
+
+    /// Count rows of this stream that the host keeps: their keys, and how many
+    /// have NULL as key. Offer a row once, and only if it passed every condition
+    /// of the query. Otherwise rows of the result are left out. So a host that
+    /// also joins must know the whole build before its first offer. Tiles of one
+    /// plan do not share a cutoff. Returns false without a started top.
+    pub fn offer_top(&mut self, keys: &[i64], nulls: usize) -> bool {
+        (self.scan.as_mut()).is_some_and(|scan| scan.late.offer_top(keys, nulls))
+    }
+
+    /// Files left out by the conditions above. None of their rows was read. The
+    /// footer of one may have been read ahead, before the condition was known.
+    #[must_use]
+    pub fn files_skipped_late(&self) -> u64 {
+        self.files_skipped
+    }
+
+    fn with_late(
+        &mut self,
+        field_id: i64,
+        change: impl FnOnce(&mut LateCoverage, &IcebergSchema, &str, bool) -> bool,
+    ) -> bool {
+        let Some(scan) = &mut self.scan else {
+            return false;
+        };
+        let mut late = std::mem::take(&mut scan.late);
+        let changed = scan
+            .late_field(field_id)
+            .is_some_and(|(schema, name, is_date)| change(&mut late, schema, name, is_date));
+        scan.late = late;
+        changed
     }
 
     #[must_use]
@@ -1093,7 +1197,7 @@ impl VisibleBatchStream {
             &self.budget,
             &self.cancellation,
             &mut self.file_open,
-            &mut self.group_counts,
+            (&mut self.group_counts, &mut self.files_skipped),
         );
         if !matches!(result, Ok(Some(_))) {
             self.file_open.reset();
@@ -1109,7 +1213,7 @@ impl VisibleBatchStream {
         budget: &RetainedBatchBudget,
         token: &ReadCancellation,
         file_open: &mut FileOpenQueue,
-        group_counts: &mut RowGroupStats,
+        (group_counts, files_skipped): (&mut RowGroupStats, &mut u64),
     ) -> Result<Option<RetainedBatch>, VisibleReadError> {
         require_blocking_thread()?;
         token.check()?;
@@ -1134,13 +1238,22 @@ impl VisibleBatchStream {
             let Some(task) = scan.tasks.next() else {
                 return Ok(None);
             };
+            scan.late.install_cutoff(scan.plan.schema());
+            let late = scan.late.hint();
+            if !scan.plan.join_keeps_task(task, late.map(Arc::as_ref)) {
+                *files_skipped += 1;
+                continue;
+            }
             let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
             let file = scan
                 .plan
                 .open_task_with_lookahead(
                     task as u64,
                     &names,
-                    file_options(scan.delivered_batch, scan.preferences, token),
+                    ReadTaskOptions {
+                        join_predicate: late,
+                        ..file_options(scan.delivered_batch, scan.preferences, token)
+                    },
                     scan.opened_task
                         .then_some((&mut *file_open, scan.tasks.end)),
                 )

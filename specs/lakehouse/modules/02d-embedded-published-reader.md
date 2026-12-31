@@ -777,6 +777,37 @@ them, even after cursor close. PostgreSQL enforces its file-open limit across FD
 and managed base reads. An embedded host supplies an equivalent budget
 appropriate to its worker pool. [Existing file-open limits](#setting-scope-and-capacity-across-connections)
 
+### Late conditions of a stream
+
+A host can learn during a read which rows still matter. It tells the stream,
+which applies the condition from the next file on:
+
+| Method of `VisibleBatchStream` | Says |
+| --- | --- |
+| `narrow_to_range` | Only rows with an integer or date field in this range matter |
+| `narrow_to_keys` | Only rows with an integer field equal to one of these keys matter: a complete join build |
+| `start_top`, `offer_top` | The host wants the n best rows by an integer or date field, and has kept these |
+| `files_skipped_late` | How many files these conditions left out. None of their rows was read |
+
+Fields are named by ID. A refused call returns false, changes nothing, and the
+read goes on without that condition. Ranges, keys and the cutoff add up. The
+stream only leaves out whole files, row groups and pages. It still returns rows
+that do not match, so the host keeps its own join, filter and sort.
+
+Call `start_top` before the first pull, with n of at most 10,000. The host must
+offer a row once, and only after the row passed every condition of the query.
+Otherwise the cutoff leaves out rows of the result. So the host has to know all
+of a join build before the first offer. The stream refuses a range or keys
+after it, but it cannot take the offer back: if the query has that condition,
+the host has to read again.
+
+A row that is left out raises no error either, so do not use a late condition
+where the query has to see one. Each tile has its own conditions. A file left
+out can have had its footer read ahead, before the condition was known.
+
+Python and ProximaDB do not call these methods yet.
+[The rules behind them](06r-scan-predicates.md#files-beyond-a-top-n-cutoff)
+
 ### Bounded Parquet file opens
 
 The shared file-open coordinator can overlap HEAD and footer-range requests

@@ -620,7 +620,9 @@ sort column may prefer its row.
 The cutoff changes between files, as a range that replaces the last one. A file
 already open keeps the range it opened with. The core's range over file
 and row group bounds is the one a join build installs. With `NULLS FIRST` it is
-"NULL, or in the range", for pruning alone. No scan has both a cutoff and a join's range.
+"NULL, or in the range", for pruning alone. No PostgreSQL scan has both a cutoff
+and a join's range. Another host can use both, if it knows the join's range
+before it offers the first row.
 For a scan that can resolve a missing file ID by name, check the retained
 schemas before admitting a dynamic range. A dropped column's name may now
 refer to another field. The old file can still supply the original column
@@ -637,17 +639,15 @@ The work is split so that another host can build on it:
 | The cutoff as a condition on files, row groups and pages, beside the ranges and keys of a join | [`LateCoverage`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/late_coverage.rs) in the core, in builds with and without the PostgreSQL parts |
 | The result | The host's own sort |
 
-Only the PostgreSQL adapters use it so far. Text, timestamps, decimals and
-floating point keys take no cutoff and read every file.
+Text, timestamps, decimals and floating point keys take no cutoff and read every
+file.
 
-A build without the PostgreSQL parts can form the condition and give it to the
-open of a single Parquet file. It cannot use it in a planned read yet, where the
-option is private to the core. These pieces are still tied to those parts:
-
-- the step that leaves out a whole file between two opens
-- the check that refuses a name or ID used twice, and the one that keeps a file
-  whose column is not proved
-- the key pairs of a semi join
+A host without PostgreSQL gives the same conditions to a planned read through
+[`VisibleBatchStream`](02d-embedded-published-reader.md#late-conditions-of-a-stream).
+The step that leaves out a whole file, and the checks that refuse a name or ID
+used twice and keep a file whose column is not proved, are the same code for
+both. The key pairs of a semi join still exist only in builds with the
+PostgreSQL parts. PostgreSQL is the only host that uses any of this so far.
 
 At admission, the reader compares current IDs and names against retained
 schemas. A scan with a static predicate takes the result from planning.
