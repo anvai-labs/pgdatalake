@@ -147,14 +147,16 @@ fn grant_cannot_override_a_new_pin_or_epoch() {
 }
 
 #[test]
-fn zero_capacity_fences_in_flight_misses_even_in_an_empty_cache() {
-    let f = Fixture::new();
-    let stale = f.miss("old");
-    f.cache.set_max_bytes(0);
-    assert!(matches!(f.lookup("new"), Lookup::Parse));
-    f.cache.set_max_bytes(1 << 20);
-    f.expect_no_credit_request(stale);
-    drop(f.insert("new"));
+fn insufficient_capacity_fences_in_flight_misses_even_in_an_empty_cache() {
+    for capacity in [0, 8 * 1024] {
+        let f = Fixture::new();
+        let stale = f.miss("old");
+        f.cache.set_max_bytes(capacity);
+        assert!(matches!(f.lookup("new"), Lookup::Parse));
+        f.cache.set_max_bytes(1 << 20);
+        f.expect_no_credit_request(stale);
+        drop(f.insert("new"));
+    }
 }
 
 #[test]
@@ -267,4 +269,61 @@ fn a_spare_byte_budget_cannot_replace_a_pinned_slot() {
         f.lookup(&(MAX_ENTRIES - 1).to_string()),
         Lookup::Load(_)
     ));
+}
+
+#[test]
+fn a_miss_that_cannot_fit_its_input_skips_sizing() {
+    let f = Fixture::new();
+    let key = f.miss("data").key;
+    let minimum = key.cost(INPUT.len(), 0).unwrap();
+    let resize = |cap: u64| {
+        f.cache
+            .set_max_bytes((100 * cap).div_ceil(super::super::METADATA_PERCENT));
+        assert_eq!(f.cache.lock().metadata_limit(), cap);
+    };
+    for mode in [
+        MetadataMode::Shadow,
+        MetadataMode::Footer,
+        MetadataMode::Full,
+    ] {
+        f.cache.set_metadata_mode(mode);
+        resize(minimum - 1);
+        assert!(matches!(f.lookup("data"), Lookup::Parse));
+        resize(minimum);
+        // Only the decoded size can decide at this boundary.
+        f.expect_no_credit_request(f.miss("data"));
+        assert_eq!(f.cache.metadata_stats().charged, 0);
+    }
+    f.cache.set_max_bytes(1 << 20);
+    drop(f.insert("data"));
+    assert!(matches!(f.lookup("data"), Lookup::Hit(_)));
+}
+
+#[test]
+fn tiny_positive_budgets_skip_identity_and_recover_the_selected_mode() {
+    let f = Fixture::new();
+    for mode in [
+        MetadataMode::Shadow,
+        MetadataMode::Footer,
+        MetadataMode::Full,
+    ] {
+        f.cache.set_max_bytes(8 * 1024);
+        f.cache.set_metadata_mode(mode);
+        assert!(!f.cache.retain_sections());
+        assert!(matches!(
+            f.cache
+                .lookup_descriptor(|| panic!("unnecessary identity"), INPUT, None),
+            Lookup::Parse
+        ));
+        f.cache.set_max_bytes(1 << 20);
+        assert_eq!(f.cache.retain_sections(), mode == MetadataMode::Full);
+        drop(f.insert("data"));
+        assert_eq!(
+            matches!(f.lookup("data"), Lookup::Hit(_)),
+            mode != MetadataMode::Shadow
+        );
+        f.cache.set_max_bytes(8 * 1024);
+        assert_eq!(f.cache.metadata_stats().charged, 0);
+        assert!(!f.cache.retain_sections());
+    }
 }

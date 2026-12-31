@@ -25,7 +25,7 @@ fdw_sql = "".join(line for line in (Path(__file__).resolve().parents[3]
 
 
 @contextmanager
-def cluster(bindir, module, limit):
+def cluster(bindir, module, limit, *, memory_budget=False):
     with TemporaryDirectory() as tmp:
         data = Path(tmp) / "data"
         subprocess.run([bindir / "initdb", "-D", data, "-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8"],
@@ -39,6 +39,9 @@ def cluster(bindir, module, limit):
                          "lakehouse.skip_file_head=off\n")
             if module.name == "lakehouse.so":
                 config.write("lakehouse.publisher_enabled=off\n")
+            if memory_budget:
+                config.write("lakehouse.memory_budget=on\nlakehouse.memory_total_kb='64MB'\n"
+                             "lakehouse.instance_cache_dirs='none'\n")
         ctl = [bindir / "pg_ctl", "-D", data, "-w"]
         subprocess.run(ctl + ["-l", Path(tmp) / "pg.log", "start"], check=True, stdout=subprocess.DEVNULL)
         try:
@@ -97,13 +100,21 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
 
     def static_objects(method, path, headers):
         nonlocal replaced
-        requests.append((path, method, headers.get("Range", ""), headers.get("If-Match", "")))
+        request = (path, method, headers.get("Range", ""), headers.get("If-Match", ""))
+        requests.append(request)
         changed = replaced and path == target
         if changed and headers.get("If-Match", new) != new:
-            refused.append(requests[-1])
+            refused.append(request)
             return 412, [("Content-Length", "0")], b""
         status, response, body = objects(method, replacement if changed else path, headers)
         if status in (200, 206):
+            if reject_probe and path == target:
+                if restored.exists():
+                    if method == "GET" and status == 206:
+                        reacquired.append(headers["Range"])
+                elif refused or headers.get("Range") == "bytes=0-0":
+                    refused.append(request)
+                    return reject_probe, [("Content-Length", "0")], b""
             tag = new if changed else old
             response = [(key, tag if key == "ETag" else value) for key, value in response]
             if method == "GET" and path in data_paths and headers.get("If-Match") == tag:
@@ -111,11 +122,9 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
                     conditional.append(path)
                     if replace_on_probe and path == target:
                         replaced = True
-                    if reject_probe:
-                        return reject_probe, [("Content-Length", "0")], b""
         return status, response, body
 
-    with recorder(static_catalog) as endpoint, recorder(static_objects) as storage:
+    with recorder(static_catalog) as endpoint, recorder(static_objects) as storage, TemporaryDirectory() as tmp:
         sql(f"""
             CREATE SERVER age_source FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
                 endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{storage}');
@@ -126,8 +135,8 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
                 SERVER age_source OPTIONS (table 'ns.events', snapshot_id '{pin}');
             ALTER FOREIGN TABLE age_events OWNER TO batch;
         """)
-        turn = ("SET ROLE batch; SELECT json_agg(score ORDER BY score) FROM age_events; "
-                "RESET ROLE; SHOW lakehouse.validation_age_stats; ")
+        query = "SELECT json_agg(score ORDER BY score) FROM age_events;"
+        turn = f"SET ROLE batch; {query} RESET ROLE; SHOW lakehouse.validation_age_stats; "
         lines = sql("SET max_parallel_workers_per_gather=0; SET lakehouse.instance_cache=off; "
                     "SET lakehouse.skip_file_head=on; SET lakehouse.range_cache_memory_kb=256000; "
                     "SET lakehouse.file_open_concurrency=1; SET lakehouse.stats_source=dynamic; "
@@ -147,7 +156,6 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
         def observe(profile, mode="off"):
             requests.clear()
             conditional.clear()
-            query = "SELECT json_agg(score ORDER BY score) FROM age_events;"
             output = sql(f"""
                 {diagnostic}
                 SET max_parallel_workers_per_gather=0;
@@ -191,6 +199,10 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
             SET lakehouse.stats_source=dynamic;
             SET max_parallel_workers_per_gather=0;
         """
+        strict = setup + """
+            SET lakehouse.instance_cache=off;
+            SET lakehouse.parquet_validation_ttl_sec=0;
+        """
         # Admit a warm footer, then replace part-0 before its first score
         # read. The open must fail even though the new object has the same
         # length. A subsequent statement must see the replacement.
@@ -200,22 +212,20 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
             refused.clear()
             requests.clear()
             messages = []
-            output = sql(setup + f"""
+            output = sql(strict + f"""
                 {diagnostic}
-                SET lakehouse.instance_cache=off;
-                SET lakehouse.parquet_validation_ttl_sec=0;
                 SET lakehouse.parquet_metadata_cache={mode};
                 SET lakehouse.read_profile=on;
                 SET ROLE batch;
                 SELECT sum(disjoint_key) FROM age_events;
                 \\set ON_ERROR_STOP off
-                SELECT json_agg(score ORDER BY score) FROM age_events;
+                {query}
                 \\echo :SQLSTATE
                 \\set ON_ERROR_STOP on
                 RESET ROLE;
                 {WORK if diagnostic else ""}
                 SET ROLE batch;
-                SELECT json_agg(score ORDER BY score) FROM age_events;
+                {query}
                 RESET ROLE;
                 {WORK if diagnostic else ""}
             """, messages=messages).splitlines()
@@ -283,18 +293,30 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
                 assert after["parsed"] - before["parsed"] == len(data_paths), (before, after)
             assert list(map(json.loads, output)) == [expected] * 4, output
             sql("ALTER USER MAPPING FOR limited SERVER age_source OPTIONS (SET s3_secret_key 'fixture-secret')")
-        # Deny only the mandatory conditional validation on a warm file.
-        # A stale descriptor must never turn either failure into success.
-        for reject_probe in (403, 412):
-            states = []
-            for mode in ("off", "full"):
-                conditional.clear()
+        # Keep the object unavailable from its first mandatory probe until
+        # psql opens the result file after the error. A retry in the failing
+        # statement cannot count as a fresh read by the next one.
+        for reject_probe, state in ((403, "58030"), (404, "LD001"), (412, "58030")):
+            for mode in ("off", "shadow", "footer", "full"):
+                restored = Path(tmp) / f"{reject_probe}-{mode}"
+                refused.clear()
+                reacquired = []
                 messages = []
-                sql(setup + f"SET lakehouse.parquet_metadata_cache={mode};"
-                    "SET lakehouse.instance_cache=off;" + turn * 2, error="ERROR", messages=messages)
-                assert conditional, reject_probe
-                states.append(next(line.split()[1].rstrip(":") for line in messages if "ERROR:" in line))
-            assert states[0] == states[1], states
+                output = sql(strict + f"""
+                    SET lakehouse.parquet_metadata_cache={mode};
+                    SET ROLE batch;
+                    {query}
+                    \\set ON_ERROR_STOP off
+                    {query}
+                    \\echo :SQLSTATE
+                    \\set ON_ERROR_STOP on
+                    \\o '{restored}'
+                    {query}
+                """, messages=messages).splitlines()
+                assert refused == [(target, "GET", "bytes=0-0", old)], (mode, reject_probe, refused)
+                assert len(output) == 2 and output[1] == state, (mode, reject_probe, output, messages)
+                assert json.loads(output[0]) == json.loads(restored.read_text()) == expected, output
+                assert any(span != "bytes=0-0" for span in reacquired), (mode, reject_probe, reacquired)
 
 
 # What a foreign scan's EXPLAIN ANALYZE prints from the executor's own state,

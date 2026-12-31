@@ -144,6 +144,10 @@ cloned for the decoder, including on a miss that tries retention.
 to attach a private page index. These page counters cover the page
 decision path even with retention off. They measure work attempted
 even if selection later declines. They do not count all allocations.
+Transfer validated row ranges into the current page plan. Build a
+private decoder index only when a group survives. Empty selections
+still bind the current Arrow options and projection. See the
+[resize and recovery controls](../parquet-descriptor-study.md#resize-and-recovery).
 
 The [same-build study](../parquet-descriptor-study.md#same-build-and-constrained-retention)
 keeps the strict controls and the existing 13% admission ceiling.
@@ -166,9 +170,13 @@ bytes at sampling time. Pinned and resident overlap. These charges share
 `cache_max_bytes_kb` with `block_cache` and consume retention credit where
 the owner applies. A zero limit retires lookups and bypasses reuse in
 all modes. Live pins keep their charges until released.
-Reaching a zero descriptor allowance also fences parses that have
-not yet published, even in an empty directory. Restoring capacity
-does not revive an old miss.
+An allowance below the fixed 2 KiB entry charge also retires the
+directory and fences unpublished misses. Skip descriptor identity
+construction and lookups while that limit holds. Keep the selected
+mode, ordinary byte cache and validation rules. Restoring capacity
+allows a fresh admission and cannot revive an old miss. At a larger
+limit, a miss whose input, scope and fixed charge alone exceed the
+allowance still parses normally but skips sizing the decoded object.
 
 A key match alone must not change eviction order. Compare the exact
 parser input outside the lock. Promote only the same resident allocation

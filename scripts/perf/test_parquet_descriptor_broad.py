@@ -111,6 +111,92 @@ class BroadReplayTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "footer"):
             replay(records)
 
+    def test_one_torn_reader_before_medians(self):
+        for section, key, value in (
+                ("memory", "charged", -1), ("memory", "charged", 1),
+                ("memory", "entries", 0), ("memory", "resident", None),
+                ("work", "evictions", -1), ("work", "lookup_locks", False),
+                ("work", "lookup_locks", None),
+                ("work", "matches", 7), ("work", "offset_hits", None)):
+            records = waves(True)
+            reader = records[-1][section][-1]
+            if value is None:
+                del reader[key]
+            else:
+                reader[key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                replay(records)
+
+    def test_check_every_request_wave(self):
+        for turn, key, value in ((0, "HEAD", -1), (0, "catalog", 0), (0, "probes", 129), (0, "bytes", 2),
+                                 (1, "probes", 43), (2, "bytes", 45), (2, "GET", 45)):
+            records = waves(True)
+            wave = records[-3 + turn]
+            target = wave["counts"] if key in wave["counts"] else wave
+            target[key] = value
+            with self.subTest(turn=turn, key=key), self.assertRaises(ValueError):
+                replay(records)
+        records = waves(True)
+        # A whole extra validation request is internally consistent, but
+        # changes the diagnostic compared to off in the same round.
+        records[-1]["counts"]["GET"] += 1
+        records[-1]["probes"] += 1
+        records[-1]["bytes"] += 1
+        with self.assertRaises(ValueError):
+            replay(records)
+        records = waves(True)
+        records[-3]["counts"]["GET"] += 1  # cold range work may vary
+        self.assertEqual(len(replay(records)), 32)
+
+    def test_cold_body_totals(self):
+        for gets, size in ((40, 4), (40, 76), (3, 3), (0, 0)):
+            records = waves(False)
+            records[0]["counts"]["GET"] = gets
+            records[0].update(bytes=size, probes=min(3, gets))
+            with self.subTest(gets=gets, size=size), self.assertRaises(ValueError):
+                replay(records)
+
+    def test_missing_validation_even_when_all_modes_agree(self):
+        for turn in (1, 2):
+            for missing in (13, 44):
+                records = waves(False)
+                # Leave fewer than eight probes per reader in every arm.
+                for wave in records[-12 + turn::3]:
+                    wave["counts"]["GET"] -= missing
+                    wave["probes"] -= missing
+                    wave["bytes"] -= missing
+                with self.subTest(turn=turn, missing=missing), self.assertRaises(ValueError):
+                    replay(records)
+
+    def test_only_full_can_hit_optional_indexes(self):
+        for mode in ("off", "shadow", "footer"):
+            for key in ("column_hits", "offset_hits", "bloom_hits"):
+                records = waves(False)
+                wave = next(w for w in records if w["diagnostic"] and w["mode"] == mode
+                            and w["clients"] == 4)
+                wave["work"][-1][key] = 1
+                with self.subTest(mode=mode, key=key), self.assertRaises(ValueError):
+                    replay(records)
+
+    def test_off_cannot_change_retention(self):
+        for key in ("evictions", "admissions"):
+            records = waves(False)
+            records[2]["work"][0][key] = 1
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replay(records)
+        records = waves(False)
+        records[-1]["memory"][-1].update(resident=1, charged=1, entries=1)
+        with self.assertRaises(ValueError):
+            replay(records)
+
+    def test_reject_bad_timing_before_medians(self):
+        for key, value in (("first_ms", float("nan")), ("cpu_ms", float("inf")),
+                           ("wave_ms", 0), ("rss", -1), ("complete_ms", 0.01)):
+            records = waves(True)
+            records[-2][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replay(records)
+
 
 if __name__ == "__main__":
     unittest.main()

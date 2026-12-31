@@ -493,8 +493,7 @@ impl<'a> Question<'a> {
         cut: impl Fn(&Range<u64>) -> &'b [u8],
     ) -> Option<PageChoice> {
         let (md, leaves) = (self.md, &self.leaves);
-        let mut index = PageIndexBuilder::default();
-        index.allocate_offset_indexes(md.num_row_groups(), self.names.len());
+        let mut decoder_index = None;
         let mut groups = Vec::with_capacity(self.keep.len());
         let mut runs = Vec::new();
         let mut windows = Vec::new();
@@ -527,7 +526,9 @@ impl<'a> Question<'a> {
                 // A single page cannot narrow a group by subdividing it.
                 // Compact Thrift field 1 (list), one struct. Use the prefix
                 // only to decline retention. Always run the same decoder.
-                let retain = ranged.cache.retain_sections() && !cut(at).starts_with(&[0x19, 0x1c]);
+                let retain = ranged.cache.retain_sections()
+                    && ranged.descriptor_scope()
+                    && !cut(at).starts_with(&[0x19, 0x1c]);
                 let (places_of, rows) = if retain {
                     ranged.section(
                         section(Kind::Offset, at.start),
@@ -583,8 +584,8 @@ impl<'a> Question<'a> {
             let columns = leaves
                 .iter()
                 .map(|leaf| {
-                    let (index, rows) = places.get(leaf)?;
-                    Places::new(group.column(*leaf), index, rows.clone())
+                    let (index, rows) = places.get_mut(leaf)?;
+                    Places::new(group.column(*leaf), index, rows)
                 })
                 .collect::<Option<Vec<_>>>()?;
             let count_of = usize::try_from(count).ok()?;
@@ -600,6 +601,13 @@ impl<'a> Question<'a> {
             runs.extend(rows.iter().map(|run| first + run.start..first + run.end));
             kept += rows.iter().map(|run| run.end - run.start).sum::<u64>();
             before = before.checked_add(count)?;
+            // The offset matrix spans the whole file. Allocate it only
+            // once a group actually needs a decoder.
+            let index = decoder_index.get_or_insert_with(|| {
+                let mut index = PageIndexBuilder::default();
+                index.allocate_offset_indexes(md.num_row_groups(), self.names.len());
+                index
+            });
             for (leaf, (places, _)) in places {
                 index.put_offset_index(places, number, leaf);
             }
@@ -608,14 +616,20 @@ impl<'a> Question<'a> {
         if kept.checked_mul(2)? > total {
             return None;
         }
-        observe_metadata(|work| work.decoder_group_copies += md.num_row_groups() as u64);
-        let metadata = ParquetMetaData::clone(md)
-            .into_builder()
-            .set_page_index(Some(Arc::new(index.build())))
-            .build();
+        let metadata = if let Some(index) = decoder_index {
+            observe_metadata(|work| work.decoder_group_copies += md.num_row_groups() as u64);
+            Arc::new(
+                ParquetMetaData::clone(md)
+                    .into_builder()
+                    .set_page_index(Some(Arc::new(index.build())))
+                    .build(),
+            )
+        } else {
+            Arc::clone(md)
+        };
         Some(PageChoice {
             windows,
-            metadata: ArrowReaderMetadata::try_new(Arc::new(metadata), options).ok()?,
+            metadata: ArrowReaderMetadata::try_new(metadata, options).ok()?,
             skipped: before - kept,
             groups,
             runs: joined(runs),
@@ -624,7 +638,11 @@ impl<'a> Question<'a> {
 }
 
 impl Places {
-    fn new(column: &ColumnChunkMetaData, index: &OffsetIndexMetaData, rows: Rows) -> Option<Self> {
+    fn new(
+        column: &ColumnChunkMetaData,
+        index: &OffsetIndexMetaData,
+        rows: &mut Rows,
+    ) -> Option<Self> {
         let first = u64::try_from(column.data_page_offset()).ok()?;
         let dictionary = match column.dictionary_page_offset() {
             Some(at) => Some(u64::try_from(at).ok()?..first).filter(|at| at.start < at.end),
@@ -641,7 +659,7 @@ impl Places {
         Some(Self {
             dictionary,
             pages,
-            rows,
+            rows: std::mem::take(rows),
         })
     }
 }
@@ -1332,6 +1350,21 @@ mod tests {
     }
 
     #[test]
+    fn page_planning_takes_the_validated_row_ranges() {
+        let column = column(
+            Type::INT64,
+            Statistics::int64(Some(1), Some(9), None, Some(10), false),
+        );
+        let index = places(&[(100, 100, 0), (200, 100, 10), (300, 100, 20)]);
+        let mut rows = page_rows(&index, &column, 30).unwrap();
+        let allocation = rows.as_ptr();
+        let layout = Places::new(&column, &index, &mut rows).unwrap();
+        assert_eq!(layout.rows, [0..10, 10..20, 20..30]);
+        assert_eq!(layout.rows.as_ptr(), allocation);
+        assert_eq!(rows.capacity(), 0);
+    }
+
+    #[test]
     fn a_page_index_that_does_not_fit_its_column_is_not_used() {
         let column = column(
             Type::INT64,
@@ -1941,6 +1974,61 @@ mod tests {
         }
         assert_eq!(found, expected, "{predicate:?}");
         cache.metadata_stats()
+    }
+
+    #[test]
+    fn page_planning_without_a_declared_length_moves_offsets() {
+        use crate::read_profile;
+        let io = memory(paged(20_000, 1_000));
+        let cache = Box::leak(Box::new(BlockCache::new(2 << 20)));
+        cache.set_metadata_mode(crate::cache::MetadataMode::Full);
+        read_profile::set_enabled(true);
+        let stats = read_indexed_value(&io, cache, 1_000);
+        let work = read_profile::metadata_work();
+        read_profile::set_enabled(false);
+        cache.set_max_bytes(0);
+        assert_eq!(stats.entries, 0);
+        assert_eq!(work.page_columns_built, 20);
+        assert_eq!(work.offset_locations_copied, 0);
+    }
+
+    #[test]
+    fn page_planning_excludes_every_group_without_copying_the_footer() {
+        use crate::read_profile;
+        let data = paged(20_000, 1_000);
+        let len = data.len() as u64;
+        let io = memory(data).with_declared_len(len);
+        let cache = Box::leak(Box::new(BlockCache::new(2 << 20)));
+        cache.set_metadata_mode(crate::cache::MetadataMode::Full);
+        // Inside the group bounds, between the first and second pages.
+        let gap = ScanPredicate::Eq {
+            field: "up".into(),
+            value: json!(1_000 * 1_000_003 - 1),
+        };
+        read_profile::set_enabled(true);
+        {
+            let mut rows = ParquetRows::open_internal(
+                &io,
+                "data",
+                &["up"],
+                RowDeletes::default(),
+                Some(&gap),
+                cache,
+                None,
+            )
+            .unwrap();
+            assert_eq!(rows.row_groups_pruned, 1);
+            assert!(rows.next_batch().unwrap().is_none());
+        }
+        let empty = read_profile::metadata_work();
+        read_indexed_value(&io, cache, 1_000);
+        let work = read_profile::metadata_work();
+        read_profile::set_enabled(false);
+        cache.set_max_bytes(0);
+        assert_eq!(empty.predicate_groups, 1);
+        assert_eq!(empty.decoder_group_copies, 0);
+        assert_eq!((work.offset_hits, work.column_hits), (1, 1));
+        assert_eq!(work.decoder_group_copies, 1);
     }
 
     #[test]
