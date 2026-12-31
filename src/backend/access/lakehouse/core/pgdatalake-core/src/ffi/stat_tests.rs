@@ -173,77 +173,62 @@ fn stat_val_abi_carries_exact_values_and_float_bits() {
     );
 }
 
-/// The statistics head through its C boundary, against the mock origin: a
-/// miss reads objects and is remembered; a hit costs two catalog requests;
-/// every accessor tolerates NULL; a malformed selector is a typed refusal
-/// that sets the error buffer and writes no handle.
-#[test]
-fn stats_head_ffi_hits_on_an_unchanged_pointer_and_refuses_cleanly() {
-    /// The C strings of one call; they only need to outlive it.
-    struct Args {
-        endpoint: CString,
-        warehouse: CString,
-        token: CString,
-        ns: CString,
-        table: CString,
-        s3: CString,
-        key: CString,
-        secret: CString,
-    }
-    impl Args {
-        fn new(origin: &Origin) -> Self {
-            let c = |s: &str| CString::new(s).unwrap();
-            Self {
-                endpoint: c(&origin.endpoint),
-                warehouse: c(DEFAULT_WAREHOUSE),
-                token: c(""),
-                ns: c("analytics"),
-                table: c("events"),
-                s3: c(&origin.endpoint),
-                key: c(DEFAULT_KEY),
-                secret: c("secret"),
-            }
-        }
-
-        fn open(
-            &self,
-            status: &mut PgDatalakeReadStatus,
-            err: &mut [std::ffi::c_char],
-            selector: Option<&CString>,
-        ) -> *mut PgDatalakeStatsHead {
-            unsafe {
-                pg_datalake_stats_head_new(
-                    self.endpoint.as_ptr(),
-                    self.warehouse.as_ptr(),
-                    self.token.as_ptr(),
-                    self.ns.as_ptr(),
-                    self.table.as_ptr(),
-                    self.s3.as_ptr(),
-                    self.key.as_ptr(),
-                    self.secret.as_ptr(),
-                    selector.map_or(ptr::null(), |s| s.as_ptr()),
-                    &raw mut *status,
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            }
+/// The C strings of one call; they only need to outlive it.
+struct StatsHeadArgs {
+    endpoint: CString,
+    warehouse: CString,
+    token: CString,
+    ns: CString,
+    table: CString,
+    s3: CString,
+    key: CString,
+    secret: CString,
+}
+impl StatsHeadArgs {
+    fn new(origin: &Origin) -> Self {
+        let c = |s: &str| CString::new(s).unwrap();
+        Self {
+            endpoint: c(&origin.endpoint),
+            warehouse: c(DEFAULT_WAREHOUSE),
+            token: c(""),
+            ns: c("analytics"),
+            table: c("events"),
+            s3: c(&origin.endpoint),
+            key: c(DEFAULT_KEY),
+            secret: c("secret"),
         }
     }
 
-    let _serial = crate::stats_head::test_serial();
-    crate::storage::test_allow_local_stores();
-    crate::stats_head::clear();
-    assert_eq!(crate::stats_head::len(), 0);
-    let origin = Origin::start(table_objects(), METADATA);
-    let args = Args::new(&origin);
-    let mut status = PgDatalakeReadStatus::ReadOk;
-    let mut err = [0 as std::ffi::c_char; 256];
+    fn open(
+        &self,
+        status: &mut PgDatalakeReadStatus,
+        err: &mut [std::ffi::c_char],
+        selector: Option<&CString>,
+    ) -> *mut PgDatalakeStatsHead {
+        unsafe {
+            pg_datalake_stats_head_new(
+                self.endpoint.as_ptr(),
+                self.warehouse.as_ptr(),
+                self.token.as_ptr(),
+                self.ns.as_ptr(),
+                self.table.as_ptr(),
+                self.s3.as_ptr(),
+                self.key.as_ptr(),
+                self.secret.as_ptr(),
+                selector.map_or(ptr::null(), |s| s.as_ptr()),
+                &raw mut *status,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        }
+    }
+}
 
-    let mark = origin.mark();
-    let head = args.open(&mut status, &mut err, None);
-    assert!(!head.is_null());
-    assert_eq!(status, PgDatalakeReadStatus::ReadOk);
-    assert!(!unsafe { pg_datalake_stats_head_hit(head) });
+/// What the head of a miss reports through each accessor, and what a refusal
+/// leaves untouched. Returns the scan facts and the column statistics read.
+fn assert_missed_head_reports_the_table(
+    head: *mut PgDatalakeStatsHead,
+) -> (PgDatalakeScanFactsV1, PgDatalakeColumnStats) {
     let mut facts = PgDatalakeScanFactsV1::default();
     assert!(unsafe { pg_datalake_stats_head_scan_facts_v1(head, &raw mut facts) });
     assert_eq!(facts.row_upper, 3);
@@ -285,6 +270,30 @@ fn stats_head_ffi_hits_on_an_unchanged_pointer_and_refuses_cleanly() {
         "a refusal writes nothing"
     );
     assert!(!unsafe { pg_datalake_stats_head_column_stats(head, 0, ptr::null_mut()) });
+    (saved, out)
+}
+
+/// The statistics head through its C boundary, against the mock origin: a
+/// miss reads objects and is remembered; a hit costs two catalog requests;
+/// every accessor tolerates NULL; a malformed selector is a typed refusal
+/// that sets the error buffer and writes no handle.
+#[test]
+fn stats_head_ffi_hits_on_an_unchanged_pointer_and_refuses_cleanly() {
+    let _serial = crate::stats_head::test_serial();
+    crate::storage::test_allow_local_stores();
+    crate::stats_head::clear();
+    assert_eq!(crate::stats_head::len(), 0);
+    let origin = Origin::start(table_objects(), METADATA);
+    let args = StatsHeadArgs::new(&origin);
+    let mut status = PgDatalakeReadStatus::ReadOk;
+    let mut err = [0 as std::ffi::c_char; 256];
+
+    let mark = origin.mark();
+    let head = args.open(&mut status, &mut err, None);
+    assert!(!head.is_null());
+    assert_eq!(status, PgDatalakeReadStatus::ReadOk);
+    assert!(!unsafe { pg_datalake_stats_head_hit(head) });
+    let (saved, mut out) = assert_missed_head_reports_the_table(head);
     assert!(
         origin
             .since(mark)

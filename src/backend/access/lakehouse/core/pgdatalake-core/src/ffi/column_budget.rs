@@ -99,14 +99,26 @@ mod tests {
         assert!(admit(batch.columns(), usize::MAX).is_err());
     }
 
-    /// Few live rows take another pass than many. Both must give every live
-    /// row the value that went in, or its NULL, out of a sliced array too.
-    #[test]
-    fn a_batch_converts_to_the_values_that_went_in() {
+    const SKIP: u8 = 5;
+    const ROWS: u8 = 40;
+
+    /// Whether a row of the fixture holds a value; the others are NULL.
+    fn some(value: u8) -> bool {
+        value % 7 != 3
+    }
+
+    /// The fixture's numbers stand on both sides of zero.
+    fn signed(value: u8) -> i32 {
+        i32::from(value) - 20
+    }
+
+    /// The text of the value in a row of the fixture.
+    type TextOfRow = Box<dyn Fn(u8) -> String>;
+
+    /// One column of every kind the conversion takes, each with the text of
+    /// the value in a row.
+    fn columns_of_every_kind() -> [(ArrayRef, TextOfRow); 19] {
         use arrow::array::*;
-        const SKIP: u8 = 5;
-        const ROWS: u8 = 40;
-        let some = |value: u8| value % 7 != 3;
         macro_rules! column {
             ($array:ty, $value:expr, $text:expr) => {
                 (
@@ -121,7 +133,6 @@ mod tests {
         }
         // Numbers on both sides of zero, texts longer than a length byte holds,
         // with blanks at both ends, both cases, control and wide characters.
-        let signed = |value: u8| i32::from(value) - 20;
         let number = |value: u8| signed(value).to_string();
         let second = |value: u8| match value {
             0..=19 => format!("1969-12-31 23:59:{:02}.000000+00", value + 40),
@@ -156,7 +167,7 @@ mod tests {
             format!("{two}{two}-{two}-{two}-{two}-{two}{two}{two}")
         };
         let long = |value: u8| i64::from(signed(value));
-        let columns = [
+        [
             column!(BooleanArray, |value| value & 1 == 0, |value: u8| {
                 ["t", "f"][usize::from(value & 1)].into()
             }),
@@ -194,7 +205,15 @@ mod tests {
             decimal(None),
             decimal(Some(35)),
             decimal(Some(36)),
-        ];
+        ]
+    }
+
+    /// Few live rows take another pass than many. Both must give every live
+    /// row the value that went in, or its NULL, out of a sliced array too.
+    #[test]
+    fn a_batch_converts_to_the_values_that_went_in() {
+        use arrow::array::*;
+        let columns = columns_of_every_kind();
         let every: Vec<u32> = (0..u32::from(ROWS)).collect();
         for (column, text) in columns {
             let kind = column.data_type().clone();
@@ -223,12 +242,11 @@ mod tests {
         }
     }
 
-    /// The numbers PostgreSQL reads at the ends of each type and below its
-    /// unit, with every row live and with one row in many.
-    #[test]
-    fn a_batch_converts_the_ends_of_each_type() {
+    /// Numbers at the ends of each type, and the number PostgreSQL reads for
+    /// each.
+    fn numbers_at_the_ends_of_each_type() -> [(ArrayRef, Vec<i64>); 7] {
         use arrow::array::*;
-        let numbers: [(ArrayRef, Vec<i64>); 7] = [
+        [
             (
                 Arc::new(Int32Array::from(vec![i32::MIN, -1, 65_536, i32::MAX])),
                 vec![i32::MIN.into(), -1, 65_536, i32::MAX.into()],
@@ -289,7 +307,15 @@ mod tests {
                 ])),
                 vec![i64::MIN / 1_000, -1, 1_234_567, i64::MAX / 1_000],
             ),
-        ];
+        ]
+    }
+
+    /// The numbers PostgreSQL reads at the ends of each type and below its
+    /// unit, with every row live and with one row in many.
+    #[test]
+    fn a_batch_converts_the_ends_of_each_type() {
+        use arrow::array::*;
+        let numbers = numbers_at_the_ends_of_each_type();
         // Alone, each row is less than a quarter of the batch only when the
         // batch is longer: repeat the values.
         let sparse = |array: &ArrayRef| {
