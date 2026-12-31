@@ -623,6 +623,10 @@ are unchanged.
 keeps a zero-byte batch slot until the last wrapper drops.
 It checks both release orders and a fresh read to completion.
 
+2026-12-31 UTC · The [contracts test][sequence06p] runs all twelve dispatch
+sets and the two-scan statement against recorded tile ends. Core
+replays the same cases with boundaries from the planner.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

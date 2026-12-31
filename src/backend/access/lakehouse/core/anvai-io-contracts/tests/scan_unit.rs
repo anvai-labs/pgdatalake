@@ -10,6 +10,9 @@ use anvai_io_contracts::scan_unit::{
 use serde_json::Value;
 use std::cell::Cell;
 
+#[path = "scan_unit/dispatch.rs"]
+mod dispatch;
+
 const FIXTURE: &str = include_str!("fixtures/scan-unit-v1.json");
 
 fn fixture(key: &str) -> String {
@@ -1282,4 +1285,37 @@ fn no_unit_can_be_built_around_its_checks() {
     <ScanUnit as Closed<_>>::check();
     <SealedScanUnit as Closed<_>>::check();
     <ScanUnitClaims as Unread<_>>::check();
+}
+
+#[test]
+fn replay_dispatch_with_recorded_tile_boundaries() {
+    let case = dispatch::tile_case();
+    // Fixed test facts. The planner suite separately reconstructs this digest
+    // from the data and delete files and computes the ends from the sizes.
+    let expected = ScanUnitClaims {
+        predicate: None,
+        inventory: hex("4f3bed43bd8da05ea84b088b38546df5615e1917b899ceb67f4083f33e1b3c37")
+            .try_into()
+            .unwrap(),
+        tasks: 14,
+        end: 14,
+        target_file_bytes: 10,
+        ..claims()
+    };
+    assert_eq!(case.unit.claims(), &expected);
+    assert_eq!(case.sizes.len(), 14);
+    assert_eq!(case.ends, [2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14]);
+    let trusted = TrustedInventory {
+        table_uuid: expected.input.table_uuid,
+        snapshot_id: 9_007_199_254_740_993,
+        schema_id: 2,
+        metadata_identity: expected.input.metadata_identity.as_ref().unwrap(),
+        sha256: expected.inventory,
+        tasks: expected.tasks,
+    };
+    case.unit
+        .check_inventory(&trusted, case.ends.iter().copied())
+        .unwrap();
+    dispatch::replay_dispatches(case.unit.claims(), &trusted, &case.ends);
+    dispatch::replay_statement(case.unit.claims(), &trusted, &case.ends);
 }

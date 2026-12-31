@@ -1071,6 +1071,16 @@ host with synthetic approval.
 assignments reuse the dispatch example's unsigned decimal strings.
 Check byte equality with both source archives.
 
+**2026-12-31 · Dispatch without the planner.** Keep the two
+dispatch and statement inputs in the contracts crate. Its isolated
+test fixes the expected claims, 14-file inventory digest and all
+eleven recorded ends. Check every refusal, number of ends consumed
+and statement dispatch outcome with those facts. The core test
+independently reconstructs the inventory and computes the ends
+with the planner. Both call the same test module. This adds no
+dependency or execution capability. The
+[kit paths](reader-conformance.md) remain unchanged.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal

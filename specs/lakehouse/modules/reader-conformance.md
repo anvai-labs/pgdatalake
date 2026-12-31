@@ -56,6 +56,16 @@ in the seed file or is null for none. Check evidence before the
 inventory. Feed synthetic `ends` from task zero and compare both
 `result` and the number `consumed`.
 
+For the next two examples, run the contracts tests on their own
+from the unpacked workspace's `src/backend/access/lakehouse/core`
+directory. They use the recorded ends in `tiles`. Then repeat
+the checks with ends computed by the planner in the core test.
+
+```sh
+cargo test --locked -p anvai-io-contracts
+cargo test --locked -p pgdatalake-core --test scan_unit_tiles
+```
+
 For `scan-unit-dispatch-v1.json`, start each assignment from
 `tiles.unit` in the seed file. For each of the twelve sets, use
 canonical unsigned 64-bit decimal strings for partition, start,
