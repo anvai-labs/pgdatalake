@@ -21,6 +21,7 @@ mod links;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
 mod node_cost;
 mod oracle;
+mod paired;
 mod peers;
 mod privacy;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
