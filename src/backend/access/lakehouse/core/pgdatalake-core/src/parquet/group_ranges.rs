@@ -12,6 +12,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::DecodeResult;
 
 use super::{BatchReader, RangeBatch, RangedReader, StorageError};
+use crate::num::addressable;
 use crate::read_profile::ParquetRangePath;
 
 pub(crate) use anvai_io_plan::parquet::groups::GroupPolicy as GroupReadPolicy;
@@ -212,9 +213,9 @@ fn start_group(
     };
     for (window, bytes) in plan.windows.into_iter().zip(fetched) {
         while let Some(range) = ranges.next_if(|range| range.end <= window.end) {
-            parts.push(Bytes::copy_from_slice(
-                &bytes[(range.start - window.start) as usize..(range.end - window.start) as usize],
-            ));
+            let start = addressable(range.start - window.start, "Parquet window offset")?;
+            let end = addressable(range.end - window.start, "Parquet window offset")?;
+            parts.push(Bytes::copy_from_slice(&bytes[start..end]));
         }
     }
     decoder

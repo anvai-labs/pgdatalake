@@ -7,6 +7,7 @@ use super::{
     StorageError,
 };
 use crate::cache::descriptors::{Kind, Physical, Section};
+use crate::num::addressable;
 use crate::read_profile::{observe_metadata, ParquetRangePath};
 use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::record_batch::RecordBatch;
@@ -823,7 +824,9 @@ fn fetch(ranged: &RangedReader, due: &[Range<u64>]) -> Result<Vec<Bytes>, Storag
                 .and_then(|held| reads.get(held).zip(fetched.get(held)))
                 .filter(|(read, _)| range.end <= read.end)
                 .ok_or_else(|| StorageError::Decode("Parquet page outside its read".into()))?;
-            Ok(bytes.slice((range.start - read.start) as usize..(range.end - read.start) as usize))
+            let start = addressable(range.start - read.start, "Parquet read offset")?;
+            let end = addressable(range.end - read.start, "Parquet read offset")?;
+            Ok(bytes.slice(start..end))
         })
         .collect()
 }

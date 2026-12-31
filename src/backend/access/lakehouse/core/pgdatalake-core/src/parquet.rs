@@ -35,6 +35,7 @@ use crate::catalog::metadata::IcebergType;
 #[cfg(feature = "host-integration")]
 use crate::memory::front::{self, ExecutionPermit};
 use crate::memory::read::{BufferPermit, ReadBudget};
+use crate::num::addressable;
 use crate::read_parallel::{read_footer, FooterFetch};
 use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{StorageError, StorageIo};
@@ -653,7 +654,7 @@ impl RangedReader {
         else {
             return Ok(None);
         };
-        let visible = bytes.slice(..(demand.end - start) as usize);
+        let visible = bytes.slice(..addressable(demand.end - start, "Parquet range length")?);
         *self.ahead.funded.lock().unwrap() =
             Some(FundedWindow::Projection(ReadWindow { start, bytes }));
         Ok(Some(visible))
@@ -686,9 +687,10 @@ impl RangedReader {
             }
             Some(FundedWindow::Projection(window)) => {
                 if range.start >= window.start && range.end <= window.end() {
-                    let start = (range.start - window.start) as usize;
+                    let start = addressable(range.start - window.start, "Parquet window offset")?;
                     let length = range.end - range.start;
-                    let bytes = window.bytes.slice(start..start + length as usize);
+                    let end = start + addressable(length, "Parquet range length")?;
+                    let bytes = window.bytes.slice(start..end);
                     *self.ahead.funded.lock().unwrap() = Some(FundedWindow::Projection(window));
                     if matches!(path, ParquetRangePath::Exact) {
                         read_profile::add_exact_overlap(length, 0);
@@ -793,7 +795,7 @@ impl RangedReader {
             return Ok(None);
         };
         let filled = prefix.len() as u64;
-        let mut body = Vec::with_capacity(length as usize);
+        let mut body = Vec::with_capacity(addressable(length, "Parquet range length")?);
         body.extend_from_slice(&prefix);
         drop(prefix);
         if filled < length {
@@ -1238,7 +1240,7 @@ impl RangedReader {
             }
         }
         let start = range.start;
-        let visible_len = (range.end - start) as usize;
+        let visible_len = addressable(range.end - start, "Parquet range length")?;
         if self.prefetch_enabled() {
             if let (Some(budget), Some(demanded)) = (budget, self.chunk_for(start)) {
                 if let Some(chunks) = self.ahead.projected_chunks.get() {
@@ -1355,13 +1357,15 @@ impl RangedReader {
         if fetch_end <= body.end {
             return Ok(None);
         }
-        let prefix = &window.bytes[(body.start - window.start) as usize..];
+        let length = addressable(body.end - body.start, "Parquet range length")?;
+        let prefix =
+            &window.bytes[addressable(body.start - window.start, "Parquet window offset")?..];
         let suffix = self.fetch(window_end..fetch_end, ParquetRangePath::Window)?;
         let bytes = Bytes::from(prepend_range(suffix, prefix).into_boxed_slice());
         read_profile::add_exact_overlap(prefix.len() as u64, 0);
         // A decoder can retain the exact page after advancing this slot.
         // Give it just that page so it cannot pin the speculative allocation.
-        let result = Bytes::copy_from_slice(&bytes[..(body.end - body.start) as usize]);
+        let result = Bytes::copy_from_slice(&bytes[..length]);
         *window = ReadWindow {
             start: body.start,
             bytes,
@@ -1388,7 +1392,10 @@ impl RangedReader {
         if body.start < window_start || body.start >= window_end || body.end <= window_end {
             return Ok(None);
         }
-        let prefix = existing.bytes.slice((body.start - window_start) as usize..);
+        let length = addressable(body.end - body.start, "Parquet range length")?;
+        let prefix = existing
+            .bytes
+            .slice(addressable(body.start - window_start, "Parquet window offset")?..);
         let fetch_end = body
             .start
             .saturating_add(budget.bytes_per_slot)
@@ -1437,7 +1444,7 @@ impl RangedReader {
         let slot = windows.slot(Some(chunk_end), budget.slots);
         let bytes = Bytes::from(prepend_range(suffix, &prefix).into_boxed_slice());
         read_profile::add_exact_overlap(prefix.len() as u64, 0);
-        let result = Bytes::copy_from_slice(&bytes[..(body.end - body.start) as usize]);
+        let result = Bytes::copy_from_slice(&bytes[..length]);
         *slot = Some(ReadWindow {
             start: body.start,
             bytes,
@@ -1506,8 +1513,8 @@ impl RangedReader {
             }
         }
         let bytes = pair.bytes.lock().unwrap();
-        let start = (demand.start - pair.range.start) as usize;
-        let end = (demand.end - pair.range.start) as usize;
+        let start = addressable(demand.start - pair.range.start, "Parquet pair offset")?;
+        let end = addressable(demand.end - pair.range.start, "Parquet pair offset")?;
         // A retained decoder page must not keep both compressed chunks alive.
         Ok(Some(Bytes::copy_from_slice(&bytes[start..end])))
     }
@@ -1787,7 +1794,9 @@ impl ChunkReader for RangedReader {
                 if let Some(next) = windows.take_contiguous_queued(chunk_end, first_end) {
                     let prefix = {
                         let w = windows.find_slot(chunk_end).unwrap();
-                        w.bytes.slice((start - w.start) as usize..)
+                        let offset = addressable(start - w.start, "Parquet window offset")
+                            .map_err(external)?;
+                        w.bytes.slice(offset..)
                     };
                     let mut assembled = Vec::with_capacity(length);
                     assembled.extend_from_slice(&prefix);
