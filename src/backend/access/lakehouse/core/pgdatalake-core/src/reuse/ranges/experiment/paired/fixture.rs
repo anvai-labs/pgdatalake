@@ -4,6 +4,8 @@ use super::super::{fill, Binding, Error, Owner, OVERHEAD};
 use super::{Demand, Peer};
 use std::sync::Arc;
 
+mod cold;
+
 const READER: u8 = 1;
 const PEER: u8 = 2;
 const DATA: &[u8; 4] = b"abcd";
@@ -21,12 +23,7 @@ fn request(owner: &mut Owner) -> Result<(bool, Vec<u8>), Error> {
     Ok((cold, owner.deliver(pin).ok_or(Error::Stale)?))
 }
 
-pub(super) fn run<T>(
-    limit: usize,
-    peer: Peer,
-    demand: Demand,
-    measure: impl FnOnce(&mut dyn FnMut()) -> T,
-) -> T {
+fn setup(limit: usize, peer: Peer, demand: Demand) -> Owner {
     let mut owner = Owner::explicit_hosted(16_384, 32, 25).unwrap();
     owner.set_limit(limit);
     owner.install_grant(PEER, 10);
@@ -47,7 +44,16 @@ pub(super) fn run<T>(
             fill(&mut owner, READER, 0, DATA).unwrap();
         }
     }
+    owner
+}
 
+pub(super) fn run<T>(
+    limit: usize,
+    peer: Peer,
+    demand: Demand,
+    measure: impl FnOnce(&mut dyn FnMut()) -> T,
+) -> T {
+    let mut owner = setup(limit, peer, demand);
     let state = |o: &Owner| (o.order.clone(), o.logical.snapshot(), o.physical.snapshot());
     // Expose even transient credit taken by a denied request.
     let delay = |o: &Owner, enabled| {
@@ -88,12 +94,16 @@ pub(super) fn run<T>(
         owner.physical.stats().1.total(),
         logical - 4 * u64::from(linked)
     );
+    drain(owner);
+    sample
+}
+
+fn drain(mut owner: Owner) {
     owner.discard(READER);
     owner.discard(PEER);
     for book in [&owner.logical, &owner.physical, &owner.pins] {
         assert_eq!(book.snapshot(), Vec::new());
     }
-    sample
 }
 
 #[test]

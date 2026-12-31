@@ -1078,6 +1078,43 @@ controls. Test success means collection completed. Examine the screen
 output separately. A functional failure, lost sample or interruption
 invalidates the receipt. Never splice two runs.
 
+### Cold comparison and settlement
+
+**2026-12-31 · C2v, untimed.** In the [paired fixture](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/fixture.rs),
+zero fanout prevents a second edge. It still allows the owner to
+find and compare a candidate. Treat that distinction as part of the
+control when interpreting a difference between peers.
+
+The [cold test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/fixture/cold.rs)
+starts with one peer and a scoped miss. The reader stages its own
+four bytes. All four combinations reserve a four-byte logical
+comparison allowance before inspecting the peer. The same bytes at
+a different path supply no candidate. Change just the final byte in
+a separate zero-limit check. A contradiction at the same identity
+fences the peer and rejects publication. The unrelated path permits
+the independent fill.
+
+```text
+  Peer path   Limit   Candidate   Reader body after comparison
+  different    0,2       no       incoming
+  same          0        yes      incoming
+  same          2        yes      peer
+
+                          logical records   physical records
+  Staged                         7                  6
+  Compared                       7                  6
+  Published, refunds held        7                  6
+  Settled                        6           linked 5, else 6
+```
+
+Observe body identity without extending ownership. Swapping keeps
+the displaced body alive through comparison. Hold acknowledgements
+across publication. Only the linked case retires a physical body.
+Every case releases comparison credit at the settlement barrier,
+including when there are no physical releases to acknowledge.
+Check delivery and drain the books. This control changes the release
+schedule outside the pilot. It cannot assign time to a stage.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
