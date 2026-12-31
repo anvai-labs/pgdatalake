@@ -6523,7 +6523,7 @@ mod tests {
             "suffix",
         ] {
             values.extend_from_slice(value.as_bytes());
-            offsets.push(values.len() as i64);
+            offsets.push(i64::try_from(values.len()).unwrap());
         }
         let batch = RecordBatch::try_from_iter([
             (
@@ -6663,7 +6663,9 @@ mod tests {
             ),
             (
                 "b",
-                Arc::new(BinaryArray::from_iter_values((0..n).map(|r| [r as u8 + 1]))) as ArrayRef,
+                Arc::new(BinaryArray::from_iter_values(
+                    (0..n).map(|r| [u8::try_from(r).unwrap() + 1]),
+                )) as ArrayRef,
             ),
         ])
         .unwrap();
@@ -9124,7 +9126,10 @@ mod tests {
         let mut rows = open();
         for (i, val) in ["a", "b", "c"].into_iter().enumerate() {
             assert!(rows.advance().unwrap(), "row {i}");
-            assert_eq!(rows.value(0), CellValue::Int64(i as i64 + 1));
+            assert_eq!(
+                rows.value(0),
+                CellValue::Int64(i64::try_from(i).unwrap() + 1)
+            );
             assert_eq!(
                 rows.value(1),
                 CellValue::Null,
@@ -9997,7 +10002,7 @@ mod tests {
             }
             let expected: Vec<_> = (59..100)
                 .filter(|i| *i != position)
-                .map(|i| (i, i as i64 + 1))
+                .map(|i| (i, i64::try_from(i).unwrap() + 1))
                 .collect();
             assert_eq!(got, expected);
         }
@@ -10959,7 +10964,7 @@ mod pos_delete_applicability_tests {
             Field::new("pad", DataType::Utf8, true),
         ]);
         let n = 2000usize;
-        let ids: Vec<i64> = (0..n as i64).collect();
+        let ids: Vec<i64> = (0..i64::try_from(n).unwrap()).collect();
         let pad: Vec<String> = (0..n).map(|i| format!("{i:0>120}")).collect();
         let batch = RecordBatch::try_new(
             Arc::new(schema),
@@ -11052,7 +11057,7 @@ mod pos_delete_applicability_tests {
             Field::new("name", DataType::Utf8, true),
         ]);
         let n = 500usize;
-        let ids: Vec<i64> = (0..n as i64).collect();
+        let ids: Vec<i64> = (0..i64::try_from(n).unwrap()).collect();
         let names: Vec<Option<String>> = (0..n)
             .map(|i| {
                 if i % 7 == 0 {
@@ -11106,8 +11111,8 @@ mod pos_delete_applicability_tests {
             };
             got.push((id, name));
         }
-        let want: Vec<(i64, Option<String>)> = (0..n as i64)
-            .map(|i| (i, names[i as usize].clone()))
+        let want: Vec<(i64, Option<String>)> = (0..i64::try_from(n).unwrap())
+            .map(|i| (i, names[usize::try_from(i).unwrap()].clone()))
             .collect();
         assert_eq!(got, want, "ranged rows differ from the whole-file oracle");
     }
@@ -11445,7 +11450,7 @@ mod pos_delete_applicability_tests {
             while let Some(batch) = cursor.next_batch().unwrap() {
                 assert_eq!(batch.start_abs, seen as u64);
                 assert_eq!(batch.rows, rows.min(131_089 - seen));
-                assert_eq!(batch.cols[1].i64s[0], seen as i64);
+                assert_eq!(batch.cols[1].i64s[0], i64::try_from(seen).unwrap());
                 assert_eq!(batch.live_idx.len(), batch.rows);
                 seen += batch.rows;
             }
@@ -11460,7 +11465,9 @@ mod pos_delete_applicability_tests {
         use parquet::basic::{Compression, ZstdLevel};
         use parquet::file::properties::WriterProperties;
 
-        let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
+        let id = Arc::new(Int64Array::from_iter_values(
+            0..i64::try_from(rows).unwrap(),
+        )) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("id", id.clone()), ("score", id)]).unwrap();
         let properties = WriterProperties::builder()
             .set_max_row_group_row_count(Some(1024))
@@ -11498,7 +11505,8 @@ mod pos_delete_applicability_tests {
     }
 
     fn corrupt_zstd_frame(data: &mut [u8], start: u64, len: u64) {
-        let chunk = &mut data[start as usize..(start + len) as usize];
+        let chunk =
+            &mut data[usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()];
         let zstd_magic = [0x28, 0xb5, 0x2f, 0xfd];
         let magic = chunk
             .windows(zstd_magic.len())
@@ -11541,7 +11549,10 @@ mod pos_delete_applicability_tests {
             .unwrap();
             for row in 0..rows.min(1024) {
                 assert!(deletes.advance().unwrap());
-                assert_eq!(deletes.value(0), CellValue::Int64(row as i64));
+                assert_eq!(
+                    deletes.value(0),
+                    CellValue::Int64(i64::try_from(row).unwrap())
+                );
                 if row == 0 {
                     // Model cancellation while the caller builds delete membership
                     // from this batch. The next checkpoint is a physical pull.
@@ -11672,7 +11683,8 @@ mod pos_delete_applicability_tests {
             "{error}"
         );
         let failed_reads = fixture.ranges();
-        let expected_union = first_byte as usize..(last_start + last_len) as usize;
+        let expected_union =
+            usize::try_from(first_byte).unwrap()..usize::try_from(last_start + last_len).unwrap();
         assert_eq!(
             &failed_reads[footer_reads..],
             std::slice::from_ref(&expected_union)
@@ -11862,7 +11874,7 @@ mod pos_delete_applicability_tests {
             ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&data)).unwrap();
         let column_range = |index| {
             let (start, len) = builder.metadata().row_group(0).column(index).byte_range();
-            start as usize..(start + len) as usize
+            usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()
         };
         let expected = [column_range(0), column_range(2)];
 
@@ -11925,7 +11937,8 @@ mod pos_delete_applicability_tests {
     fn funded_range_gap_must_fit_beside_the_demand() {
         use crate::memory::front::set_enabled;
         // Keep the full demand below the loopback server’s chunked threshold.
-        const DEMAND: u64 = 16_384;
+        const LENGTH: usize = 16_384;
+        const DEMAND: u64 = LENGTH as u64;
         const GAP: u64 = DEMAND - 4096;
         for (spare, first) in [(0, 0), (GAP - 1, 0), (GAP, 4096)] {
             let (origin, io, key) = crate::reuse::ranges::funded_range_fixture();
@@ -11934,14 +11947,14 @@ mod pos_delete_applicability_tests {
             reader.read_budget = Some(window.clone());
             let mark = origin.mark();
             set_enabled(true);
-            let reply = reader.get_bytes(0, DEMAND as usize);
+            let reply = reader.get_bytes(0, LENGTH);
             set_enabled(false);
             let body = reply.unwrap();
             let requests = origin.since(mark);
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].byte_range, Some((first, Some(DEMAND - 1))));
             assert!(requests[0].if_match.is_some());
-            assert_eq!(&body[..], &[17; DEMAND as usize]);
+            assert_eq!(&body[..], &[17; LENGTH]);
             assert_eq!(window.free(), spare);
             drop(body);
             assert_eq!(window.free(), DEMAND + 1 + spare);
@@ -12221,7 +12234,7 @@ mod pos_delete_applicability_tests {
         for group in metadata.metadata().row_groups() {
             let bounds = |index| {
                 let (start, len) = group.column(index).byte_range();
-                start as usize..(start + len) as usize
+                usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()
             };
             projected.push(bounds(0));
             unprojected.push(bounds(1));
@@ -12466,7 +12479,12 @@ mod pos_delete_applicability_tests {
                     );
                     let parts = pages
                         .iter()
-                        .map(|range| data.slice(range.start as usize..range.end as usize))
+                        .map(|range| {
+                            data.slice(
+                                usize::try_from(range.start).unwrap()
+                                    ..usize::try_from(range.end).unwrap(),
+                            )
+                        })
                         .collect();
                     limited.push_ranges(pages, parts).unwrap();
                     let DecodeResult::Data(batch) = limited.try_decode().unwrap() else {
@@ -12523,7 +12541,8 @@ mod pos_delete_applicability_tests {
         let group = meta.metadata().row_group(1);
         let (start, _) = group.column(0).byte_range();
         let (end_start, end_size) = group.column(1).byte_range();
-        let expected = start as usize..(end_start + end_size) as usize;
+        let expected =
+            usize::try_from(start).unwrap()..usize::try_from(end_start + end_size).unwrap();
         let fixture = RangeFixture::new(bytes);
         let mut io = fixture.io.clone();
         let read = |io: &StorageIo, rows_to_read| {
@@ -12653,8 +12672,10 @@ mod pos_delete_applicability_tests {
                 .parse_and_finish(&bytes::Bytes::from(bytes.clone()))
                 .unwrap();
             for (group, columns) in (0..).zip(metadata.row_groups()) {
-                let start = columns.column(1).bloom_filter_offset().unwrap() as usize;
-                let length = columns.column(1).bloom_filter_length().unwrap() as usize;
+                let start =
+                    usize::try_from(columns.column(1).bloom_filter_offset().unwrap()).unwrap();
+                let length =
+                    usize::try_from(columns.column(1).bloom_filter_length().unwrap()).unwrap();
                 let block = &mut bytes[start..start + length];
                 // The header is shorter than the smallest filter.
                 let bits = length - (1 << length.ilog2());
@@ -12938,7 +12959,7 @@ mod pos_delete_applicability_tests {
             let batches: Vec<_> = (0..groups)
                 .map(|group| {
                     let text = numbers(group).map(|n| Some(format!("{n:0width$}")));
-                    let number = numbers(group).map(|n| n as i64);
+                    let number = numbers(group).map(|n| i64::try_from(n).unwrap());
                     RecordBatch::try_from_iter([
                         ("t", Arc::new(StringArray::from_iter(text)) as ArrayRef),
                         ("n", Arc::new(Int64Array::from_iter_values(number)) as _),
@@ -13133,7 +13154,7 @@ mod pos_delete_applicability_tests {
         const ROWS: usize = 150_000;
         // The filters of all columns lie side by side: one request for those of
         // the wide `t` and `u`, one for each of `n`.
-        let numbers = || (0..3 * ROWS).map(|n| (n * 7919 % ROWS * 2) as i64);
+        let numbers = || (0..3 * ROWS).map(|n| i64::try_from(n * 7919 % ROWS * 2).unwrap());
         let texts = StringArray::from_iter_values(numbers().map(|n| format!("{n:040}")));
         let texts: ArrayRef = Arc::new(texts);
         let batch = RecordBatch::try_from_iter([
@@ -13203,8 +13224,8 @@ mod pos_delete_applicability_tests {
         let md = ArrowReaderMetadata::load(&data, ArrowReaderOptions::new()).unwrap();
         let filter = |group: usize, column: usize| {
             let column = md.metadata().row_group(group).column(column);
-            let start = column.bloom_filter_offset().unwrap() as u64;
-            start..start + column.bloom_filter_length().unwrap() as u64
+            let start = u64::try_from(column.bloom_filter_offset().unwrap()).unwrap();
+            start..start + u64::try_from(column.bloom_filter_length().unwrap()).unwrap()
         };
         let (texts, one) = (filter(0, 0).start..filter(2, 0).end, filter(0, 1));
         let ranged = RangedReader::new(
@@ -13242,7 +13263,9 @@ mod pos_delete_applicability_tests {
     #[test]
     fn requests_for_filters_overlap() {
         use std::sync::atomic::AtomicBool;
-        let bytes: Vec<u8> = (0..4096_u32).map(|n| (n / 16) as u8).collect();
+        let bytes: Vec<u8> = (0..4096_u32)
+            .map(|n| u8::try_from(n / 16).unwrap())
+            .collect();
         let spans = [16..48, 1600..1632, 3200..3232];
         for slots in [2, 4] {
             let fixture = RangeFixture::new(bytes.clone());
@@ -13266,7 +13289,11 @@ mod pos_delete_applicability_tests {
                 let read = read.join().unwrap();
                 assert_eq!(count, together);
                 for (span, found) in spans.iter().zip(read) {
-                    assert_eq!(found, bytes[span.start as usize..span.end as usize]);
+                    assert_eq!(
+                        found,
+                        bytes[usize::try_from(span.start).unwrap()
+                            ..usize::try_from(span.end).unwrap()]
+                    );
                 }
             });
         }
@@ -13382,7 +13409,7 @@ mod pos_delete_applicability_tests {
         // A group holds more than 1 MiB of `n`: the filters of `t` lie
         // between those of `n`, so each needs a request.
         const ROWS: i64 = 480_000;
-        let mixed = |n: i64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64);
+        let mixed = |n: i64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed());
         let batch = RecordBatch::try_from_iter([
             (
                 "n",
@@ -13468,7 +13495,7 @@ mod pos_delete_applicability_tests {
             let group = meta.metadata().row_group(group);
             let (start, _) = group.column(0).byte_range();
             let (end, size) = group.column(1).byte_range();
-            start as usize..(end + size) as usize
+            usize::try_from(start).unwrap()..usize::try_from(end + size).unwrap()
         };
         let fixture = RangeFixture::new(bytes);
         let mut io = fixture.io.clone();
@@ -13506,7 +13533,10 @@ mod pos_delete_applicability_tests {
             while let Some(view) = rows.next_batch().unwrap() {
                 for &row in &view.live_idx {
                     let position = view.start_abs + u64::from(row);
-                    assert_eq!(view.cols[0].i64s[row as usize], position as i64);
+                    assert_eq!(
+                        view.cols[0].i64s[row as usize],
+                        i64::try_from(position).unwrap()
+                    );
                     got.push(position);
                 }
             }
@@ -13590,7 +13620,7 @@ mod pos_delete_applicability_tests {
                 (0..group)
                     .chain(second..end)
                     .chain(group..second)
-                    .map(|id| id as i64),
+                    .map(|id| i64::try_from(id).unwrap()),
             ));
             let batch = RecordBatch::try_from_iter([
                 ("id", id.clone() as arrow::array::ArrayRef),
@@ -13598,7 +13628,7 @@ mod pos_delete_applicability_tests {
             ])
             .unwrap();
             let properties = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(group as usize))
+                .set_max_row_group_row_count(Some(usize::try_from(group).unwrap()))
                 .build();
             let mut writer =
                 ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
@@ -13608,13 +13638,13 @@ mod pos_delete_applicability_tests {
             let middle = builder.metadata().row_group(1);
             let (start, _) = middle.column(0).byte_range();
             let (last, len) = middle.column(1).byte_range();
-            let skipped = start as usize..(last + len) as usize;
+            let skipped = usize::try_from(start).unwrap()..usize::try_from(last + len).unwrap();
             let fixture = RangeFixture::new(data.to_vec());
             let mut io = fixture.io.clone();
             io.group_read_policy = GroupReadPolicy::from_settings(32_768, 9_000);
             let pred = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Lt {
                 field: "id".into(),
-                value: (second as i64).into(),
+                value: i64::try_from(second).unwrap().into(),
             }));
             // The same delete state and
             // residual are applied to full coverage and to the first and last groups.
@@ -13642,7 +13672,7 @@ mod pos_delete_applicability_tests {
                     for row in batch.live_idx {
                         let index = row as usize;
                         let id = batch.cols[0].i64s[index];
-                        if id < second as i64 {
+                        if id < i64::try_from(second).unwrap() {
                             result.push((
                                 batch.start_abs + u64::from(row),
                                 id,
@@ -13672,7 +13702,7 @@ mod pos_delete_applicability_tests {
                 .chain(second..end)
                 .filter(|pos| ![3, 4, second + 4, second + 5].contains(pos))
                 .map(|pos| {
-                    let id = if pos < group { pos } else { pos - group } as i64;
+                    let id = i64::try_from(if pos < group { pos } else { pos - group }).unwrap();
                     (pos, id, id)
                 })
                 .collect();
@@ -13735,7 +13765,8 @@ mod pos_delete_applicability_tests {
         assert_eq!(batch.cols[0].i64s, (1024..2048).collect::<Vec<_>>());
         assert_eq!(batch.cols[1].i64s, batch.cols[0].i64s);
         assert!(rows.next_batch().unwrap().is_none());
-        let expected = start as usize..(end_start + end_size) as usize;
+        let expected =
+            usize::try_from(start).unwrap()..usize::try_from(end_start + end_size).unwrap();
         assert_eq!(&fixture.ranges()[before..], std::slice::from_ref(&expected));
     }
 
@@ -13923,9 +13954,12 @@ mod pos_delete_applicability_tests {
             let full = (2 * size_of::<(Range<u64>, usize, bool)>()) as u64;
             let credit = ReadBudget::for_test(full);
             front::install_helper(Some(credit.clone()));
-            for (offset, size, count) in
-                [(start, 0, 1), (start, 1, 0), (3, 1, 0), (end as i64, 1, 0)]
-            {
+            for (offset, size, count) in [
+                (start, 0, 1),
+                (start, 1, 0),
+                (3, 1, 0),
+                (i64::try_from(end).unwrap(), 1, 0),
+            ] {
                 let mut columns = group.columns().to_vec();
                 columns[1] = columns[1]
                     .clone()
@@ -13972,7 +14006,7 @@ mod pos_delete_applicability_tests {
         columns[1] = columns[1]
             .clone()
             .into_builder()
-            .set_total_compressed_size((file_len - start) as i64)
+            .set_total_compressed_size(i64::try_from(file_len - start).unwrap())
             .build()
             .unwrap();
         let overlong = group
@@ -14129,7 +14163,9 @@ mod pos_delete_applicability_tests {
         let end = start + 5 * page_bytes;
         let next = end + 4096;
         let file_len = next + 1024;
-        let payload: Vec<u8> = (0..file_len).map(|offset| (offset % 127) as u8).collect();
+        let payload: Vec<u8> = (0..file_len)
+            .map(|offset| u8::try_from(offset % 127).unwrap())
+            .collect();
         let mut attempts = Vec::new();
 
         for growth in [false, true] {
@@ -14161,7 +14197,7 @@ mod pos_delete_applicability_tests {
                 if page == 0 {
                     assert_eq!(
                         fixture.ranges(),
-                        vec![start..start + PARQUET_READ_AHEAD as usize]
+                        vec![start..start + usize::try_from(PARQUET_READ_AHEAD).unwrap()]
                     );
                 }
                 assert_eq!(
@@ -14200,7 +14236,7 @@ mod pos_delete_applicability_tests {
     #[test]
     fn live_page_header_does_not_pin_a_replaced_window() {
         let end = 2 * PARQUET_WINDOW_CAP;
-        let fixture = RangeFixture::new(vec![42; end as usize]);
+        let fixture = RangeFixture::new(vec![42; usize::try_from(end).unwrap()]);
         let cache = Box::leak(Box::new(BlockCache::new(0)));
         let reader = RangedReader::new(&fixture.io, cache, "data", end);
         reader.ahead.growth.set(WindowBudget::ORDINARY).unwrap();
@@ -14260,7 +14296,7 @@ mod pos_delete_applicability_tests {
             let page = reader.get_bytes(body_start as u64, body_len).unwrap();
             assert!(page.iter().all(|&byte| byte == 42));
             assert_eq!(page.len(), body_len);
-            let first_end = start + PARQUET_READ_AHEAD as usize;
+            let first_end = start + usize::try_from(PARQUET_READ_AHEAD).unwrap();
             assert_eq!(
                 fixture.ranges(),
                 [start..first_end, first_end..body_end + expected_tail]
@@ -14310,7 +14346,7 @@ mod pos_delete_applicability_tests {
                 assert!(body.iter().all(|value| *value == 42));
             }
         }
-        let initial = PARQUET_READ_AHEAD as usize;
+        let initial = usize::try_from(PARQUET_READ_AHEAD).unwrap();
         assert_eq!(
             fixture.ranges(),
             vec![
@@ -14325,7 +14361,7 @@ mod pos_delete_applicability_tests {
     #[test]
     fn window_growth_refusal_preserves_prefix_and_oversized_body_stays_exact() {
         let start = 8;
-        let length = 2 * PARQUET_WINDOW_CAP as usize;
+        let length = 2 * usize::try_from(PARQUET_WINDOW_CAP).unwrap();
         let body_end = start + 4 + length;
         let file_end = body_end + 16 * 1024;
         let fixture = RangeFixture::new(vec![42; file_end]);
@@ -14346,7 +14382,7 @@ mod pos_delete_applicability_tests {
             reader
         };
         let reader = read_prefix();
-        let initial_end = start + PARQUET_READ_AHEAD as usize;
+        let initial_end = start + usize::try_from(PARQUET_READ_AHEAD).unwrap();
         fixture
             .fail_next
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -14398,7 +14434,7 @@ mod pos_delete_applicability_tests {
             .read_exact(&mut header)
             .unwrap();
         assert_eq!(header, [42; 4]);
-        let first_end = start + PARQUET_READ_AHEAD as usize;
+        let first_end = start + usize::try_from(PARQUET_READ_AHEAD).unwrap();
         let first = fixture.ranges();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0], start..first_end);
@@ -14459,7 +14495,9 @@ mod pos_delete_applicability_tests {
         let batch = RecordBatch::try_from_iter([
             (
                 "id",
-                Arc::new(Int64Array::from_iter_values(0..count as i64)) as _,
+                Arc::new(Int64Array::from_iter_values(
+                    0..i64::try_from(count).unwrap(),
+                )) as _,
             ),
             (
                 "payload",
@@ -14692,7 +14730,7 @@ mod pos_delete_applicability_tests {
                 .iter()
                 .map(|column| {
                     let (start, len) = column.byte_range();
-                    start as usize..(start + len) as usize
+                    usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()
                 })
                 .collect();
 
@@ -14746,9 +14784,12 @@ mod pos_delete_applicability_tests {
                 continued_budgeted <= ncols && continued_budgeted * 4 < continued_off,
                 "{ncols} cols: expected <= {ncols} continued GETs (<1/4 of off={continued_off}), got budgeted={continued_budgeted}"
             );
-            let slot_cap = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, ncols, u64::MAX)
-                .unwrap()
-                .bytes_per_slot as usize;
+            let slot_cap = usize::try_from(
+                WindowBudget::for_projection(ReadWindowGrowth::Budgeted, ncols, u64::MAX)
+                    .unwrap()
+                    .bytes_per_slot,
+            )
+            .unwrap();
             let continued = &ranges[2][first_pull[2].len()..];
             for range in continued {
                 assert!(
@@ -14798,7 +14839,7 @@ mod pos_delete_applicability_tests {
             .iter()
             .map(|column| {
                 let (start, len) = column.byte_range();
-                start as usize..(start + len) as usize
+                usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()
             })
             .collect();
 
@@ -14990,7 +15031,7 @@ mod pos_delete_applicability_tests {
         let group = metadata.metadata().row_group(0);
         let chunk = |index| {
             let (start, len) = group.column(index).byte_range();
-            start as usize..(start + len) as usize
+            usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()
         };
         let span = |first, last| {
             let (first, last) = (chunk(first), chunk(last));
@@ -15001,7 +15042,7 @@ mod pos_delete_applicability_tests {
         }
         let pairs = [span(0, 1), span(3, 6)];
         assert!((1_048_577..=2_097_152).contains(&pairs[0].len()));
-        assert!(pairs[1].len() <= PAIRED_PREFETCH_CAP as usize);
+        assert!(pairs[1].len() <= usize::try_from(PAIRED_PREFETCH_CAP).unwrap());
         let hidden = chunk(2);
         let file_len = payload.len() as u64;
         let fixture = RangeFixture::new(payload);
@@ -15398,11 +15439,11 @@ mod pos_delete_applicability_tests {
     #[test]
     fn range_window_resumes_and_shares_bytes_after_the_stream_is_dropped() {
         let start = 8;
-        let window_end = start + PARQUET_READ_AHEAD as usize;
+        let window_end = start + usize::try_from(PARQUET_READ_AHEAD).unwrap();
         let chunk_end = window_end + 1024;
         let file_end = chunk_end + 12;
         let data: Vec<u8> = (0..file_end)
-            .map(|position| (position % 127) as u8)
+            .map(|position| u8::try_from(position % 127).unwrap())
             .collect();
         let fixture = RangeFixture::new(data.clone());
         let cache = Box::leak(Box::new(BlockCache::new(0)));
@@ -15503,7 +15544,7 @@ mod pos_delete_applicability_tests {
         let rows_n = 4096usize;
         let col = |base: i64| -> ArrayRef {
             Arc::new(Int64Array::from_iter_values(
-                (0..rows_n as i64).map(|i| base + i),
+                (0..i64::try_from(rows_n).unwrap()).map(|i| base + i),
             ))
         };
         let batch = RecordBatch::try_from_iter([
@@ -15590,7 +15631,7 @@ mod pos_delete_applicability_tests {
             let mut total = b0.live_idx.len();
             while let Some(batch) = rows.next_batch().unwrap() {
                 for &idx in &batch.live_idx {
-                    let r = (batch.start_abs + u64::from(idx)) as i64;
+                    let r = i64::try_from(batch.start_abs + u64::from(idx)).unwrap();
                     assert_eq!(batch.cols[0].i64s[idx as usize], r);
                     assert_eq!(batch.cols[1].i64s[idx as usize], 20_000 + r);
                     assert_eq!(batch.cols[2].i64s[idx as usize], 40_000 + r);
@@ -15622,7 +15663,7 @@ mod pos_delete_applicability_tests {
         let rows_n = 4096usize;
         let col = |base: i64| -> ArrayRef {
             Arc::new(Int64Array::from_iter_values(
-                (0..rows_n as i64).map(|i| base + i),
+                (0..i64::try_from(rows_n).unwrap()).map(|i| base + i),
             ))
         };
         let batch = RecordBatch::try_from_iter([
@@ -15716,7 +15757,9 @@ mod pos_delete_applicability_tests {
 
         // Single column > 2.5 MiB uncompressed so it spans multiple 1 MiB windows.
         let rows_n = 360_000usize;
-        let col: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows_n as i64));
+        let col: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            0..i64::try_from(rows_n).unwrap(),
+        ));
         let batch = RecordBatch::try_from_iter([("c0", col)]).unwrap();
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
@@ -15763,13 +15806,16 @@ mod pos_delete_applicability_tests {
             while let Some(batch) = rows.next_batch().unwrap() {
                 for &idx in &batch.live_idx {
                     let v = batch.cols[0].i64s[idx as usize];
-                    assert_eq!(v, (batch.start_abs + u64::from(idx)) as i64);
+                    assert_eq!(v, i64::try_from(batch.start_abs + u64::from(idx)).unwrap());
                     sum += v;
                 }
                 total += batch.live_idx.len();
             }
             assert_eq!(total, rows_n);
-            assert_eq!(sum, (rows_n as i64 - 1) * rows_n as i64 / 2);
+            assert_eq!(
+                sum,
+                (i64::try_from(rows_n).unwrap() - 1) * i64::try_from(rows_n).unwrap() / 2
+            );
             observer.join().unwrap()
         });
         assert!(
@@ -15790,7 +15836,7 @@ mod pos_delete_applicability_tests {
         let rows_n = 4096usize;
         let col = |base: i64| -> ArrayRef {
             Arc::new(Int64Array::from_iter_values(
-                (0..rows_n as i64).map(|i| base + i),
+                (0..i64::try_from(rows_n).unwrap()).map(|i| base + i),
             ))
         };
         let batch = RecordBatch::try_from_iter([
@@ -15880,7 +15926,7 @@ mod pos_delete_applicability_tests {
         let mut total = 0usize;
         while let Some(batch) = retry.next_batch().unwrap() {
             for &idx in &batch.live_idx {
-                let r = (batch.start_abs + u64::from(idx)) as i64;
+                let r = i64::try_from(batch.start_abs + u64::from(idx)).unwrap();
                 assert_eq!(batch.cols[0].i64s[idx as usize], r);
                 assert_eq!(batch.cols[1].i64s[idx as usize], 20_000 + r);
                 assert_eq!(batch.cols[2].i64s[idx as usize], 40_000 + r);
@@ -15902,7 +15948,7 @@ mod pos_delete_applicability_tests {
         let rows_n = 4096usize;
         let col = |base: i64| -> ArrayRef {
             Arc::new(Int64Array::from_iter_values(
-                (0..rows_n as i64).map(|i| base + i),
+                (0..i64::try_from(rows_n).unwrap()).map(|i| base + i),
             ))
         };
         let batch =
@@ -15975,12 +16021,14 @@ mod pos_delete_applicability_tests {
 
         // Gaps exceed 64 KiB. Only adjacent projected leaves can combine.
         let rows_n = 2048usize;
-        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows_n as i64));
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            0..i64::try_from(rows_n).unwrap(),
+        ));
         let gap: ArrayRef = Arc::new(StringArray::from_iter_values(
             (0..rows_n).map(|i| format!("{i:0>96}")),
         ));
         let scores: ArrayRef = Arc::new(Int64Array::from_iter_values(
-            (0..rows_n as i64).map(|i| i * 3),
+            (0..i64::try_from(rows_n).unwrap()).map(|i| i * 3),
         ));
         let mut columns = vec![
             ("id", ids.clone()),
@@ -16050,7 +16098,7 @@ mod pos_delete_applicability_tests {
             let b1 = rows.next_batch().unwrap().unwrap();
             assert_eq!(b1.live_idx.len(), 1024);
             for &idx in &b1.live_idx {
-                let r = (b1.start_abs + u64::from(idx)) as i64;
+                let r = i64::try_from(b1.start_abs + u64::from(idx)).unwrap();
                 assert_eq!(b1.cols[0].i64s[idx as usize], r);
                 assert_eq!(b1.cols[1].i64s[idx as usize], r * 3);
                 if merge {
@@ -16081,9 +16129,11 @@ mod pos_delete_applicability_tests {
 
         // 2 columns of ~2.8 MiB each (> 4 MiB combined) + position & equality deletes.
         let rows_n = 360_000usize;
-        let col0: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows_n as i64));
+        let col0: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            0..i64::try_from(rows_n).unwrap(),
+        ));
         let col1: ArrayRef = Arc::new(Int64Array::from_iter_values(
-            (0..rows_n as i64).map(|i| i % 97),
+            (0..i64::try_from(rows_n).unwrap()).map(|i| i % 97),
         ));
         let batch = RecordBatch::try_from_iter([("id", col0), ("tag", col1)]).unwrap();
         let props = WriterProperties::builder()
@@ -16123,14 +16173,17 @@ mod pos_delete_applicability_tests {
             for &idx in &batch.live_idx {
                 let abs = batch.start_abs + u64::from(idx);
                 assert!(!deletes.positions.contains(&abs));
-                assert_ne!(abs as i64 % 97, 13);
-                assert_eq!(batch.cols[0].i64s[idx as usize], abs as i64);
+                assert_ne!(i64::try_from(abs).unwrap() % 97, 13);
+                assert_eq!(
+                    batch.cols[0].i64s[idx as usize],
+                    i64::try_from(abs).unwrap()
+                );
                 live_count += 1;
-                checksum = checksum.wrapping_add(abs as i64);
+                checksum = checksum.wrapping_add(i64::try_from(abs).unwrap());
             }
         }
-        let expected_live: Vec<i64> = (0..rows_n as i64)
-            .filter(|&i| !deletes.positions.contains(&(i as u64)) && i % 97 != 13)
+        let expected_live: Vec<i64> = (0..i64::try_from(rows_n).unwrap())
+            .filter(|&i| !deletes.positions.contains(&u64::try_from(i).unwrap()) && i % 97 != 13)
             .collect();
         assert_eq!(live_count, expected_live.len());
         assert_eq!(
@@ -16151,7 +16204,7 @@ mod pos_delete_applicability_tests {
         let rows_n = 16_384usize;
         let col = |base: i64| -> ArrayRef {
             Arc::new(Int64Array::from_iter_values(
-                (0..rows_n as i64).map(|i| base + i),
+                (0..i64::try_from(rows_n).unwrap()).map(|i| base + i),
             ))
         };
         let batch = RecordBatch::try_from_iter([
@@ -16407,7 +16460,7 @@ mod pos_delete_applicability_tests {
             let mut total = 0usize;
             while let Some(view) = rows.next_batch().unwrap() {
                 for &idx in &view.live_idx {
-                    let r = (view.start_abs + u64::from(idx)) as i64;
+                    let r = i64::try_from(view.start_abs + u64::from(idx)).unwrap();
                     assert_eq!(view.cols[0].i64s[idx as usize], r);
                     assert_eq!(view.cols[1].i64s[idx as usize], 200_000 + r);
                     assert_eq!(view.cols[2].i64s[idx as usize], 400_000 + r);
@@ -16514,7 +16567,7 @@ mod pos_delete_applicability_tests {
         let rows_n = 16_384usize;
         let col = |base: i32| -> ArrayRef {
             Arc::new(Int32Array::from_iter_values(
-                (0..rows_n as i32).map(|i| base + i),
+                (0..i32::try_from(rows_n).unwrap()).map(|i| base + i),
             ))
         };
         let batch = RecordBatch::try_from_iter([
@@ -16564,7 +16617,7 @@ mod pos_delete_applicability_tests {
         let mut total = 0usize;
         while let Some(view) = rows.next_batch().unwrap() {
             for &idx in &view.live_idx {
-                let r = (view.start_abs + u64::from(idx)) as i64;
+                let r = i64::try_from(view.start_abs + u64::from(idx)).unwrap();
                 assert_eq!(view.cols[0].i64s[idx as usize], 1_000_000 + r);
                 assert_eq!(view.cols[3].i64s[idx as usize], r);
             }
@@ -16599,7 +16652,7 @@ mod pos_delete_applicability_tests {
         let rows_n = 16_384usize;
         let col = |base: i64| -> ArrayRef {
             Arc::new(Int64Array::from_iter_values(
-                (0..rows_n as i64).map(|i| base + i),
+                (0..i64::try_from(rows_n).unwrap()).map(|i| base + i),
             ))
         };
         let batch = RecordBatch::try_from_iter([
@@ -16657,7 +16710,7 @@ mod pos_delete_applicability_tests {
             let mut total = 0usize;
             while let Some(view) = rows.next_batch().unwrap() {
                 for &idx in &view.live_idx {
-                    let r = (view.start_abs + u64::from(idx)) as i64;
+                    let r = i64::try_from(view.start_abs + u64::from(idx)).unwrap();
                     assert_eq!(view.cols[0].i64s[idx as usize], r);
                     assert_eq!(view.cols[1].i64s[idx as usize], 200_000 + r);
                     assert_eq!(view.cols[2].i64s[idx as usize], 400_000 + r);
