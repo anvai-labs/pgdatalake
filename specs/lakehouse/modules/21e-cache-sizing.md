@@ -1102,8 +1102,51 @@ victim. Neither can admit more work solely from a shared body saving.
 
 Run `cargo test -p pgdatalake-core --lib experiment::sweep`. Cover
 record pressure alone, either deficit remaining after one victim,
-mixed and fully pinned queues and delayed refunds. Aggregate memory
-including indexes, recovery and overlapping transfers remains open.
+mixed and fully pinned queues and delayed refunds. The [combined sample](#both-indexes-during-reattachment)
+checks one overlap with recovery.
+
+### Both indexes during reattachment
+
+**2026-12-31 · C2r, Linux test only.** The
+[combined case](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/combined_recovery/aggregate.rs)
+uses the [heap probe](#requested-heap-bytes) in one thread. Keep two
+one-byte files in the real private index under synthetic reservations.
+A separate hosted test owner has two scoped four-byte ranges and two
+paused copies. Reattach a third, full ledger with unresolved holders,
+finish both copies, then drop everything inside the window. Check zero
+live bytes at the end.
+
+```text
+  Outside the recovering ledger, fund before use
+    +-- input table and alignment allowance, counted once
+    +-- 65,536 bytes for both pools, receipts and copies in this trace
+    +-- 384 bytes per recovery slot for surviving state
+    +-- 128 bytes per recovery slot for temporary work
+```
+
+Refuse scratch one byte short and admit at exact fit. These are
+synthetic test allowances. The outer book, the pre-existing input
+table and its preparation are outside the heap window. The window
+includes both accounting tables of the test owner. Do not add inner
+debits to those allocations again.
+
+Peak requested heap bytes across 16 processes, x86-64 Linux, Rust
+1.100.0, unoptimized. The same limits apply to both modes.
+
+| Recovery slots | Separate copies | Linked body |
+|---:|---:|---:|
+| 8 | 21,008 | 20,956 |
+| 64 | 39,576–40,488 | 39,524–39,980 |
+| 1,024 | 426,904–430,096 | 426,300–430,140 |
+
+Before attach, live requests were 15,064 and 15,012 bytes. The
+payload difference was only four bytes. At eight slots the peak
+came **after** attach. At 1,024 slots the ranges overlap. Recovery
+index shape can outweigh that payload difference. Do not infer net
+savings or an operator default. Real concurrency, allocator overhead,
+shared mappings and process memory require separate measurement.
+
+Run `cargo test -p pgdatalake-core --lib combined_recovery::aggregate -- --nocapture`.
 
 ## Delivery gates
 

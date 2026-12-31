@@ -1,6 +1,7 @@
 //! One external budget for a live flat index, a pre-existing host
 //! image and the successor's private recovery heap. The recovering
 //! ledger cannot authorize its own scratch before it exists.
+mod aggregate;
 mod contenders;
 
 use super::{index::FundedFlat, Book, Receipt};
