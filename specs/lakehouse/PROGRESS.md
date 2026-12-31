@@ -363,6 +363,10 @@ retain nine distinct keys.
 refund and terminal cursor failure when only the first column
 can be funded.
 
+2026-12-31 UTC · The [F2 fixture][sequence06p] binds both ranges in
+one Puffin file. A changed offset or length refuses before any
+payload request. The ordinary v3 read then applies both deletes.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

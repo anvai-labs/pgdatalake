@@ -958,6 +958,11 @@ compare a funded pair of timestamp columns to ordinary Arrow
 output and check refusal before index allocation. Keep host
 admission, 06l facts, preferences and 08d gates unchanged.
 
+**2026-12-31 · Deletion vector ranges.** The [F2 test][grant06o]
+checks two ranges in one shared Puffin file against a recorded
+manifest plan. No ScanUnit execution or change in 06l facts,
+preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

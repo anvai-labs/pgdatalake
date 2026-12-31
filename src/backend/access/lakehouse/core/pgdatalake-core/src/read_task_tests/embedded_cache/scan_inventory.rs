@@ -8,6 +8,8 @@ use anvai_io_contracts::scan_unit::{
     ScanUnitClaims, ScanUnitRefusal, TrustedInventory,
 };
 
+mod vectors;
+
 // Derive the expected record from the writer's inputs, independently of
 // the manifest decoder, planner and statistics head.
 fn expected(
@@ -16,10 +18,33 @@ fn expected(
     later_sequence: i64,
     predicate: Option<[u8; 32]>,
 ) -> ScanUnit {
+    expected_with_deletes(
+        objects,
+        witness,
+        later_sequence,
+        predicate,
+        &[InventoryDelete {
+            file: InventoryFile {
+                path: &format!("{ROOT}/{DELETE}"),
+                size: Some(objects[DELETE].len() as i64),
+                sequence_number: 2,
+            },
+            content_offset: None,
+            content_length: None,
+        }],
+    )
+}
+
+fn expected_with_deletes(
+    objects: &BTreeMap<&str, Vec<u8>>,
+    witness: &str,
+    later_sequence: i64,
+    predicate: Option<[u8; 32]>,
+    deletes: &[InventoryDelete<'_>],
+) -> ScanUnit {
     let (_, record) = assignment(1, witness, &[17]);
     let first = format!("{ROOT}/{FIRST}");
     let later = format!("{ROOT}/{LATER}");
-    let delete = format!("{ROOT}/{DELETE}");
     let mut bytes = Vec::new();
     write_inventory(
         UUID.parse().unwrap(),
@@ -37,15 +62,7 @@ fn expected(
                 sequence_number: later_sequence,
             },
         ],
-        [InventoryDelete {
-            file: InventoryFile {
-                path: &delete,
-                size: Some(objects[DELETE].len() as i64),
-                sequence_number: 2,
-            },
-            content_offset: None,
-            content_length: None,
-        }],
+        deletes.iter().copied(),
         |part| bytes.extend_from_slice(part),
     )
     .unwrap();
@@ -396,6 +413,18 @@ fn requested(fixture: &SignedFixture) -> Vec<&'static str> {
 
 fn check_ordinary_read(fixture: &SignedFixture, bound: BoundSnapshotPlan, fields: &[i64]) {
     assert_eq!(
+        ordinary_keys(fixture, bound, fields, DELETE),
+        [11, 12, 20, 21, 22]
+    );
+}
+
+fn ordinary_keys(
+    fixture: &SignedFixture,
+    bound: BoundSnapshotPlan,
+    fields: &[i64],
+    delete: &str,
+) -> Vec<i64> {
+    assert_eq!(
         requested(fixture),
         [
             CATALOG,
@@ -420,11 +449,11 @@ fn check_ordinary_read(fixture: &SignedFixture, bound: BoundSnapshotPlan, fields
     while let Some(batch) = stream.next_batch().unwrap() {
         rows.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
     }
-    assert_eq!(rows, [11, 12, 20, 21, 22]);
     let calls = fixture.requests();
-    for name in [DELETE, FIRST, LATER] {
+    for name in [delete, FIRST, LATER] {
         assert!(calls
             .iter()
             .any(|r| r.name == name && r.method == Method::Get));
     }
+    rows
 }

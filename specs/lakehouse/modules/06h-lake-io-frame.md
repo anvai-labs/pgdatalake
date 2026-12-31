@@ -1095,6 +1095,18 @@ must fail with `PinMismatch` before consuming a tile end. Check
 that the matching unit passes before the ordinary read loads the
 delete and returns five keys. This Rust host test runs no executor.
 
+**2026-12-31 · F2 shared Puffin file.** Plan a v3 snapshot
+with two data files and a vector for each in a single Puffin
+object. Build the expected inventory from the fixture inputs.
+Change only the second offset or only the first length in the
+record. Keep the witness, paths and counts fixed. Each stale
+record must return `InventoryMismatch` before consuming a tile
+end. The exact record consumes the end. Check the independent
+request recorder for metadata only through these checks. Then
+the ordinary Reader must apply both vectors and return keys
+10, 12 and 21. This tests the contract against a real plan.
+The embedded executor remains open.
+
 **2026-12-30 · F5 and F6 local acquisition.** In both Linux Rust
 profiles cancel a recorded open inside the directory callback while
 it holds the only stream slot. Return an acquisition failure from
