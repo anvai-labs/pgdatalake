@@ -1070,6 +1070,21 @@ Only the existing read control proceeds to load deletes and
 read its assigned tile. This exercises the Rust fixture host
 without changing the recorded Reader or activating an executor.
 
+**2026-12-31 · F2 pruned plan.** The recorded walk checks the
+manifest list witness and schema pin. Bind the matching evidence
+from the host fixture to that schema. On a second walk over the
+same immutable objects, use the manifest planner with the bound
+predicate. Only the recorded walk checks the witness. Expect three
+physical rows, one task and the equality delete in the inventory.
+
+Build two records from the writer inputs, one for each three-row
+file. Approve each separately. The record naming the other file
+must fail the inventory check without consuming a tile end. The
+matching record must consume the end at one. Both walks and both
+checks together read only catalog, metadata and manifests. This
+is a planning test. The published Reader continues to refuse
+prefiltered plans.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,

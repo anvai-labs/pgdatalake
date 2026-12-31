@@ -1109,6 +1109,10 @@ unbudgeted worker still has its existing cache permissions.
 checks interruption with a grant outstanding. A later grant cannot
 revive the cancelled handle. File scheduling stays in the host.
 
+**2026-12-31 · Pruned inventory.** The [F2 fixture][grant06o] checks
+the host's pruned assignment against the manifest planner on a
+fixed test snapshot. No filtered stream is opened.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

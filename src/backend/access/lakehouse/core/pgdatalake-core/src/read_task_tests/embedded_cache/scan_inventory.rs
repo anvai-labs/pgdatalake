@@ -19,10 +19,24 @@ fn expected(
     later_sequence: i64,
     predicate: Option<[u8; 32]>,
 ) -> ScanUnit {
-    expected_with_deletes(
+    expected_files(
         objects,
         witness,
-        later_sequence,
+        [(FIRST, 1), (LATER, later_sequence)],
+        predicate,
+    )
+}
+
+fn expected_files<const N: usize>(
+    objects: &BTreeMap<&str, Vec<u8>>,
+    witness: &str,
+    files: [(&str, i64); N],
+    predicate: Option<[u8; 32]>,
+) -> ScanUnit {
+    expected_inventory(
+        objects,
+        witness,
+        files,
         predicate,
         &[InventoryDelete {
             file: InventoryFile {
@@ -43,26 +57,38 @@ fn expected_with_deletes(
     predicate: Option<[u8; 32]>,
     deletes: &[InventoryDelete<'_>],
 ) -> ScanUnit {
+    expected_inventory(
+        objects,
+        witness,
+        [(FIRST, 1), (LATER, later_sequence)],
+        predicate,
+        deletes,
+    )
+}
+
+fn expected_inventory<const N: usize>(
+    objects: &BTreeMap<&str, Vec<u8>>,
+    witness: &str,
+    files: [(&str, i64); N],
+    predicate: Option<[u8; 32]>,
+    deletes: &[InventoryDelete<'_>],
+) -> ScanUnit {
     let (_, record) = assignment(1, witness, &[17]);
-    let first = format!("{ROOT}/{FIRST}");
-    let later = format!("{ROOT}/{LATER}");
+    let paths = files.map(|(name, _)| format!("{ROOT}/{name}"));
+    let tasks = u64::try_from(N).unwrap();
     let mut bytes = Vec::new();
     write_inventory(
         UUID.parse().unwrap(),
         PIN,
         0,
-        [
-            InventoryFile {
-                path: &first,
-                size: Some(i64::try_from(objects[FIRST].len()).unwrap()),
-                sequence_number: 1,
-            },
-            InventoryFile {
-                path: &later,
-                size: Some(i64::try_from(objects[LATER].len()).unwrap()),
-                sequence_number: later_sequence,
-            },
-        ],
+        files
+            .into_iter()
+            .zip(&paths)
+            .map(|((name, sequence_number), path)| InventoryFile {
+                path,
+                size: Some(i64::try_from(objects[name].len()).unwrap()),
+                sequence_number,
+            }),
         deletes.iter().copied(),
         |part| bytes.extend_from_slice(part),
     )
@@ -75,11 +101,11 @@ fn expected_with_deletes(
         input: record.inputs()["events"].clone(),
         predicate,
         inventory: sha256(&bytes),
-        tasks: 2,
-        max_files: 2,
+        tasks,
+        max_files: tasks,
         target_file_bytes: BYTE_BUDGET as u64,
         start: 0,
-        end: 2,
+        end: tasks,
         expires_at_ms: 1,
     })
     .unwrap()
@@ -103,6 +129,22 @@ fn trusted_inventory<'a>(
     plan: &crate::scan::ScanPlan,
     identity: &'a MetadataIdentity,
 ) -> TrustedInventory<'a> {
+    trusted_inventory_with_facts(
+        binding,
+        bound,
+        plan,
+        identity,
+        &ScanFacts::from_inventory(6, 2),
+    )
+}
+
+fn trusted_inventory_with_facts<'a>(
+    binding: &ReadBinding,
+    bound: &BoundSnapshotPlan,
+    plan: &crate::scan::ScanPlan,
+    identity: &'a MetadataIdentity,
+    expected_facts: &ScanFacts,
+) -> TrustedInventory<'a> {
     let (digest, facts) = crate::stats_head::compose(
         plan,
         bound.schema(),
@@ -112,7 +154,7 @@ fn trusted_inventory<'a>(
     )
     .scan
     .unwrap();
-    assert_eq!(facts, ScanFacts::from_inventory(6, 2));
+    assert_eq!(&facts, expected_facts);
     TrustedInventory {
         table_uuid: plan.table_uuid,
         snapshot_id: plan.snapshot_id,

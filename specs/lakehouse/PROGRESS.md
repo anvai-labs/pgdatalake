@@ -497,6 +497,10 @@ off. The caller can register but the worker cannot use its client.
 test interrupts a pending first open on either the next pull or
 the open call. Neither path sends a file request.
 
+2026-12-31 UTC · The [F2 planning fixture](modules/06h-lake-io-frame.md#reader-vectors)
+checks one pruned file and a retained equality delete. Approving
+the other file with the same task count fails before any tile end.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
