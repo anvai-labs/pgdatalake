@@ -967,6 +967,15 @@ the December baseline. They leave host qualification open.
   with the UUID fixed and expects refusal before the manifest list.
   Check that published streams report metadata versions 2 and 3.
 
+**2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
+pairs the original ScanUnit v1 example with twelve cases for
+steps 1 and 2. Check the accepted example, empty tag, tag refusal
+before version, audience or syntax checks, and each of those checks
+with the tag accepted. Exercise both signed snapshot overflows,
+a numeric snapshot and an overflowing epoch. Replay each against
+the original bytes. This fixture assigns the host's answer and
+tests no clock, live grant or object request.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,

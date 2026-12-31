@@ -95,6 +95,70 @@ fn edit(text: &str, from: &str, to: &str) -> String {
     text.replace(from, to)
 }
 
+/// Replay steps 1 and 2 on the exact bytes of the independent v1 vector.
+/// The host answer is an input, so replay needs no key or tag algorithm.
+#[test]
+fn replay_portable_scan_unit_refusals() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Case {
+        id: String,
+        replace: Option<[String; 2]>,
+        audience: String,
+        tag: Vec<u8>,
+        accept: bool,
+        result: String,
+        calls: usize,
+    }
+
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("fixtures/scan-unit-refusals-v1.json")).unwrap();
+    let seed = fixture("unit");
+    let mut replayed = Vec::new();
+    for case in cases {
+        let json = match case.replace {
+            Some([from, to]) => edit(&seed, &from, &to),
+            None => seed.clone(),
+        };
+        let mut calls = 0;
+        let opened =
+            SealedScanUnit::new(json.as_bytes().to_vec(), case.tag.clone()).and_then(|sealed| {
+                sealed.open(&case.audience, |message, tag| {
+                    calls += 1;
+                    assert_eq!(
+                        message.strip_prefix(b"anvai-lake-io/scan-unit/v1\0"),
+                        Some(json.as_bytes()),
+                        "{}",
+                        case.id
+                    );
+                    assert_eq!(tag, case.tag, "{}", case.id);
+                    case.accept.then_some(()).ok_or(Refusal::InvalidTag)
+                })
+            });
+        let result = opened.err().map_or("ok", Refusal::code);
+        assert_eq!(result, case.result, "{}", case.id);
+        assert_eq!(calls, case.calls, "{}", case.id);
+        replayed.push(case.id);
+    }
+    assert_eq!(
+        replayed,
+        [
+            "valid",
+            "empty_tag",
+            "tag_before_version",
+            "unsupported_version",
+            "tag_before_audience",
+            "wrong_audience",
+            "tag_before_malformed",
+            "malformed",
+            "snapshot_underflow",
+            "snapshot_overflow",
+            "numeric_snapshot",
+            "epoch_overflow",
+        ]
+    );
+}
+
 #[test]
 fn a_unit_is_written_and_read_byte_for_byte() {
     let json = fixture("unit");

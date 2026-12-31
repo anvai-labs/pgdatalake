@@ -367,6 +367,10 @@ can be funded.
 one Puffin file. A changed offset or length refuses before any
 payload request. The ordinary v3 read then applies both deletes.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md)
+adds twelve portable cases for ScanUnit tag and content checks.
+The Rust replay checks the exact message, result and call count.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

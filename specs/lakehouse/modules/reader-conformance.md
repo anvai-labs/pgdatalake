@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries four JSON examples under `specs/lakehouse/modules/fixtures`.
+carries five JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -26,6 +26,16 @@ used in both source archives. It rejects duplicate archive paths.
 The Rust tests and the independent ScanUnit generator remain in the
 workspace. These examples neither authorize execution nor qualify a
 host.
+
+For `scan-unit-refusals-v1.json`, start each case from the exact
+UTF-8 text in the top-level `unit` of `scan-unit-v1.json`. If
+`replace` is a pair, substitute its second string for the single
+occurrence of its first string. Do this before parsing. Supply
+the byte array `tag` and the requested `audience`. The test host
+checks the tagged message and tag bytes and uses `accept` to
+return success or `invalid_tag`. Compare `calls` with the host
+call count and `result` with `ok` or the stable refusal code.
+The case `id` identifies the check. No tag algorithm is specified.
 
 ## Prepare one source candidate
 
