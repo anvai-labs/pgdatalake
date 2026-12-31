@@ -1002,6 +1002,53 @@ a second handoff. A paused receiver keeps its original credit until
 release or confirmed exit. The test uses synthetic whole-file grants
 and an in-process provider. Live authentication and IPC remain open.
 
+### Refusal during resume and handoff
+
+**2026-12-31 · C2p, isolated Reader.** Use the same lease state
+machine for independent and linked retention. Separate optional
+cache allocations from the demand and its mandatory delivery budget.
+
+```text
+  1  confirm permission and file constraint
+  2  attempt funded cache copy -> if unavailable, fetch under pin
+  3  require successful provider result, exact binding and bounds
+  4  compare retained intersections before any optional reservation
+     +-- no room or already covered -> skip retention
+     +-- gaps funded -> compare candidate and recheck before commit
+     +-- any other failure -> stop lease
+  5  keep the pin for later demands
+```
+
+[Restart cases](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/provider_restart.rs)
+cross two retention modes, three histories and five outcomes. Try
+a cold resume beside a warm peer, validation of the reader's own
+file and a pinned miss after eviction. Denial, cancellation, changed
+generation at equal length, changed tag and expired proof each stop
+the lease. An independent lease on the same registration can succeed
+without reviving the failed one. Reject a matching response staged
+at the grant deadline or one tick later.
+
+At zero retention room and one byte short of comparison capacity,
+a verified response remains usable without publication. At exact
+fit retain it. When the copy no longer fits, check a conditional
+fetch against the resident bytes. A provider failure still ends the
+lease even when it uses the same `Full` error as optional staging.
+The scripted return value is a byte oracle. It does not model HTTP,
+positive validation ages or mandatory destination credit.
+
+[Handoff cases](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/revoked_handoff.rs)
+exercise that credit separately. With one four-byte sibling response
+held and seven receiver bytes available in total, refuse the second
+four-byte delivery. Keep the source pinned. Cancel, revoke, do both
+or replace the grant and refill. Raise the receiver limit to eight.
+Require the late handoff to return its tentative credit without
+delivering. Preserve the sibling's exact ID, output and remaining
+access. Cancellation alone leaves the registration valid. Compare
+logical receipts between modes at refusal and after settlement.
+Run `cargo test -p pgdatalake-core --lib experiment::issued` with
+default features and again with `--no-default-features`. Synthetic
+registration does not authenticate a live peer.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition

@@ -99,8 +99,14 @@ impl<'a> Lease<'a> {
         }
         let start = range.start;
         let (proof, bytes) = provider.data(range, pin)?;
-        let plan = self.opened.response(owner, &proof, start, bytes)?;
-        owner.commit(plan.compare())?;
+        // Only staging is optional. At this point the provider has
+        // supplied the demanded bytes. response checks authority, the
+        // exact pin and every retained intersection before staging.
+        match self.opened.response(owner, &proof, start, bytes) {
+            Ok(plan) => owner.commit(plan.compare())?,
+            Err(Error::Full | Error::Covered) => {}
+            Err(error) => return Err(error),
+        }
         self.state = State::Pinned(proof.generation);
         Ok(bytes.to_vec())
     }
@@ -186,3 +192,6 @@ fn refused_first_demand_cannot_fall_back_to_cached_bytes() {
 
 #[path = "transfer.rs"]
 mod transfer;
+
+#[path = "provider_restart.rs"]
+mod provider_restart;

@@ -316,3 +316,6 @@ fn a_fenced_file_cannot_be_mistaken_for_a_cold_miss() {
         assert_eq!(h.issue(&reader, &file).err(), Some(Error::Conflict));
     });
 }
+
+#[path = "revoked_handoff.rs"]
+mod revoked_handoff;
