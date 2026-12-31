@@ -13057,83 +13057,89 @@ mod pos_delete_applicability_tests {
         }
     }
 
-    /// Only a filter that holds the bounds of its group decides, in a file
-    /// whose writer is known to put every value into it.
-    #[test]
-    fn a_bloom_filter_that_may_lack_values_does_not_decide() {
+    #[derive(Clone, Copy)]
+    struct BloomCase<'a> {
+        writer: &'a str,
+        /// Keys of the footer.
+        marks: &'a [&'a str],
+        statistics: bool,
+        /// Values the filters lack, by their place in the group.
+        lacks: &'a [i64],
+    }
+
+    // Group g of four has 4g, 4g + 20, up to 4g + 1,260, each in 32 rows,
+    // behind a column that has one value.
+    fn bloom_value(group: i64, place: i64) -> i64 {
+        place * 20 + group * 4
+    }
+
+    /// Four groups whose filters on `a` are rewritten to hold all but the
+    /// values the case says they lack.
+    fn bloom_file(case: &BloomCase) -> RangeFixture {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
         use parquet::bloom_filter::Sbbf;
         use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
         use parquet::file::properties::{BloomFilterPosition, EnabledStatistics, WriterProperties};
-        #[derive(Clone, Copy)]
-        struct Case<'a> {
-            writer: &'a str,
-            /// Keys of the footer.
-            marks: &'a [&'a str],
-            statistics: bool,
-            /// Values the filters lack, by their place in the group.
-            lacks: &'a [i64],
-        }
-        // Group g of four has 4g, 4g + 20, up to 4g + 1,260, each in 32 rows,
-        // behind a column that has one value.
-        let value = |group: i64, place: i64| place * 20 + group * 4;
-        let file = |case: &Case| {
-            let a = Int64Array::from_iter_values((0..8192).map(|n| value(n / 2048, n % 64)));
-            let one = Int64Array::from_iter_values((0..8192).map(|_| 5));
-            let batch = RecordBatch::try_from_iter([
-                ("one", Arc::new(one) as ArrayRef),
-                ("a", Arc::new(a) as _),
-            ])
-            .unwrap();
-            let statistics = if case.statistics {
-                EnabledStatistics::Chunk
-            } else {
-                EnabledStatistics::None
-            };
-            let properties = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(2048))
-                .set_dictionary_enabled(false)
-                .set_statistics_enabled(statistics)
-                .set_column_bloom_filter_enabled("a".into(), true)
-                .set_column_bloom_filter_max_ndv("a".into(), 128)
-                .set_column_bloom_filter_fpp("a".into(), 0.00001)
-                .set_bloom_filter_position(BloomFilterPosition::End)
-                .set_created_by(case.writer.to_owned())
-                .set_key_value_metadata(Some(
-                    case.marks
-                        .iter()
-                        .map(|key| KeyValue::new((*key).to_owned(), String::from("{}")))
-                        .collect(),
-                ))
-                .build();
-            let mut writer =
-                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
-            writer.write(&batch).unwrap();
-            let mut bytes = writer.into_inner().unwrap();
-            let metadata = ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes::Bytes::from(bytes.clone()))
-                .unwrap();
-            for (group, columns) in (0..).zip(metadata.row_groups()) {
-                let start =
-                    usize::try_from(columns.column(1).bloom_filter_offset().unwrap()).unwrap();
-                let length =
-                    usize::try_from(columns.column(1).bloom_filter_length().unwrap()).unwrap();
-                let block = &mut bytes[start..start + length];
-                // The header is shorter than the smallest filter.
-                let bits = length - (1 << length.ilog2());
-                block[bits..].fill(0);
-                let mut filter = Sbbf::from_bytes(block).unwrap();
-                for place in (0..64).filter(|place| !case.lacks.contains(place)) {
-                    filter.insert(&value(group, place));
-                }
-                let mut changed = Vec::new();
-                filter.write(&mut changed).unwrap();
-                block.copy_from_slice(&changed);
-            }
-            RangeFixture::new(bytes)
+
+        let a = Int64Array::from_iter_values((0..8192).map(|n| bloom_value(n / 2048, n % 64)));
+        let one = Int64Array::from_iter_values((0..8192).map(|_| 5));
+        let batch = RecordBatch::try_from_iter([
+            ("one", Arc::new(one) as ArrayRef),
+            ("a", Arc::new(a) as _),
+        ])
+        .unwrap();
+        let statistics = if case.statistics {
+            EnabledStatistics::Chunk
+        } else {
+            EnabledStatistics::None
         };
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2048))
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(statistics)
+            .set_column_bloom_filter_enabled("a".into(), true)
+            .set_column_bloom_filter_max_ndv("a".into(), 128)
+            .set_column_bloom_filter_fpp("a".into(), 0.00001)
+            .set_bloom_filter_position(BloomFilterPosition::End)
+            .set_created_by(case.writer.to_owned())
+            .set_key_value_metadata(Some(
+                case.marks
+                    .iter()
+                    .map(|key| KeyValue::new((*key).to_owned(), String::from("{}")))
+                    .collect(),
+            ))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        let mut bytes = writer.into_inner().unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(bytes.clone()))
+            .unwrap();
+        for (group, columns) in (0..).zip(metadata.row_groups()) {
+            let start = usize::try_from(columns.column(1).bloom_filter_offset().unwrap()).unwrap();
+            let length = usize::try_from(columns.column(1).bloom_filter_length().unwrap()).unwrap();
+            let block = &mut bytes[start..start + length];
+            // The header is shorter than the smallest filter.
+            let bits = length - (1 << length.ilog2());
+            block[bits..].fill(0);
+            let mut filter = Sbbf::from_bytes(block).unwrap();
+            for place in (0..64).filter(|place| !case.lacks.contains(place)) {
+                filter.insert(&bloom_value(group, place));
+            }
+            let mut changed = Vec::new();
+            filter.write(&mut changed).unwrap();
+            block.copy_from_slice(&changed);
+        }
+        RangeFixture::new(bytes)
+    }
+
+    /// Only a filter that holds the bounds of its group decides, in a file
+    /// whose writer is known to put every value into it.
+    #[test]
+    fn a_bloom_filter_that_may_lack_values_does_not_decide() {
         let read = |fixture: &RangeFixture, value: i64| {
             let mut rows = ParquetRows::open_internal(
                 &fixture.io,
@@ -13154,8 +13160,8 @@ mod pos_delete_applicability_tests {
             }
             (rows.row_groups_pruned, found)
         };
-        let check = |case: Case, decides: bool| {
-            let fixture = file(&case);
+        let check = |case: BloomCase, decides: bool| {
+            let fixture = bloom_file(&case);
             let name = (case.writer, case.marks, case.statistics, case.lacks);
             // 784 is in the second group alone, 778 in none. Both lie within
             // the bounds of every group.
@@ -13163,7 +13169,7 @@ mod pos_delete_applicability_tests {
             assert_eq!(read(&fixture, 784), (one, 32), "{name:?}");
             assert_eq!(read(&fixture, 778), (none, 0), "{name:?}");
         };
-        let good = Case {
+        let good = BloomCase {
             writer: TRUSTED_WRITER,
             marks: &[],
             statistics: true,
@@ -13171,10 +13177,10 @@ mod pos_delete_applicability_tests {
         };
         let all: Vec<i64> = (0..64).collect();
         for lacks in [&all[..], &[0, 39], &[63, 39]] {
-            check(Case { lacks, ..good }, false);
+            check(BloomCase { lacks, ..good }, false);
         }
         check(
-            Case {
+            BloomCase {
                 statistics: false,
                 ..good
             },
@@ -13188,23 +13194,23 @@ mod pos_delete_applicability_tests {
             "parquet-rs version 60.1.0",
             "",
         ] {
-            check(Case { writer, ..good }, false);
+            check(BloomCase { writer, ..good }, false);
         }
-        let java = Case {
+        let java = BloomCase {
             writer: "parquet-mr version 1.18.2",
             marks: &["iceberg.schema"],
             ..good
         };
         check(java, true);
         check(
-            Case {
+            BloomCase {
                 lacks: &[0, 39],
                 ..java
             },
             false,
         );
         check(
-            Case {
+            BloomCase {
                 marks: &["iceberg.schema", "original.created.by"],
                 ..java
             },
@@ -14050,34 +14056,40 @@ mod pos_delete_applicability_tests {
         assert_eq!(first_pull(&io), ordinary);
     }
 
-    #[test]
-    fn experimental_ranges_keep_the_pruned_middle_group_unread() {
+    /// Three row groups of `group` rows. The file's middle group holds the
+    /// IDs from `second` to `end`.
+    fn middle_group_written_last(group: u64, second: u64, end: u64) -> Bytes {
         use arrow::array::Int64Array;
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::WriterProperties;
 
+        let id = Arc::new(Int64Array::from_iter_values(
+            (0..group)
+                .chain(second..end)
+                .chain(group..second)
+                .map(|id| i64::try_from(id).unwrap()),
+        ));
+        let batch = RecordBatch::try_from_iter([
+            ("id", id.clone() as arrow::array::ArrayRef),
+            ("score", id as arrow::array::ArrayRef),
+        ])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(usize::try_from(group).unwrap()))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        Bytes::from(writer.into_inner().unwrap())
+    }
+
+    #[test]
+    fn experimental_ranges_keep_the_pruned_middle_group_unread() {
         // Fit the original target, then cross two default batch boundaries per group.
         for group in [257_u64, 2049] {
             let second = 2 * group;
             let end = 3 * group;
-            let id = Arc::new(Int64Array::from_iter_values(
-                (0..group)
-                    .chain(second..end)
-                    .chain(group..second)
-                    .map(|id| i64::try_from(id).unwrap()),
-            ));
-            let batch = RecordBatch::try_from_iter([
-                ("id", id.clone() as arrow::array::ArrayRef),
-                ("score", id as arrow::array::ArrayRef),
-            ])
-            .unwrap();
-            let properties = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(usize::try_from(group).unwrap()))
-                .build();
-            let mut writer =
-                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).unwrap();
-            writer.write(&batch).unwrap();
-            let data = Bytes::from(writer.into_inner().unwrap());
+            let data = middle_group_written_last(group, second, end);
             let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
             let middle = builder.metadata().row_group(1);
             let (start, _) = middle.column(0).byte_range();
@@ -15027,6 +15039,55 @@ mod pos_delete_applicability_tests {
         eprintln!("window-growth fixture (requests, bytes), Off/On/Auto: {requests:?}");
     }
 
+    /// From five to sixty-four leaves a budgeted window has a slot for each
+    /// leaf, and the slots together keep within four window caps.
+    fn a_budgeted_window_fits_the_retained_budget() {
+        for leaves in 5..=PARQUET_WIDE_WINDOW_SLOTS {
+            let budget =
+                WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves, u64::MAX).unwrap();
+            assert_eq!(budget.slots, leaves);
+            assert_eq!(budget.bytes_per_slot, 512 * 1024);
+            assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
+        }
+        for leaves in (PARQUET_WIDE_WINDOW_SLOTS + 1)..=64 {
+            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves, u64::MAX)
+                .unwrap_or_else(|| panic!("expected budgeted window for {leaves} leaves"));
+            assert_eq!(budget.slots, leaves);
+            assert!(budget.bytes_per_slot >= PARQUET_GROWTH_PROBE);
+            assert_eq!(budget.bytes_per_slot % PARQUET_READ_AHEAD, 0);
+            assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
+            assert!(
+                WindowBudget::for_projection(ReadWindowGrowth::Auto, leaves, u64::MAX).is_none()
+            );
+            assert!(WindowBudget::for_projection(ReadWindowGrowth::On, leaves, u64::MAX).is_none());
+        }
+        assert_eq!(
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9, u64::MAX)
+                .unwrap()
+                .bytes_per_slot,
+            448 * 1024
+        );
+        assert_eq!(
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 16, u64::MAX)
+                .unwrap()
+                .bytes_per_slot,
+            256 * 1024
+        );
+        assert_eq!(
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 34, u64::MAX)
+                .unwrap()
+                .bytes_per_slot,
+            120 * 1024
+        );
+        assert_eq!(
+            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 64, u64::MAX)
+                .unwrap()
+                .bytes_per_slot,
+            64 * 1024
+        );
+        assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 65, u64::MAX).is_none());
+    }
+
     #[test]
     fn budgeted_window_growth_preserves_the_first_pull_and_reduces_wide_requests() {
         use arrow::array::{ArrayRef, StringArray};
@@ -15089,50 +15150,21 @@ mod pos_delete_applicability_tests {
         assert_eq!(ranges[2], ranges[0]);
         assert_eq!(first_pull[3], first_pull[0]);
         assert!(ranges[3].len() < ranges[0].len(), "{ranges:?}");
-        for leaves in 5..=PARQUET_WIDE_WINDOW_SLOTS {
-            let budget =
-                WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves, u64::MAX).unwrap();
-            assert_eq!(budget.slots, leaves);
-            assert_eq!(budget.bytes_per_slot, 512 * 1024);
-            assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
-        }
-        for leaves in (PARQUET_WIDE_WINDOW_SLOTS + 1)..=64 {
-            let budget = WindowBudget::for_projection(ReadWindowGrowth::Budgeted, leaves, u64::MAX)
-                .unwrap_or_else(|| panic!("expected budgeted window for {leaves} leaves"));
-            assert_eq!(budget.slots, leaves);
-            assert!(budget.bytes_per_slot >= PARQUET_GROWTH_PROBE);
-            assert_eq!(budget.bytes_per_slot % PARQUET_READ_AHEAD, 0);
-            assert!(budget.bytes_per_slot * budget.slots as u64 <= 4 * PARQUET_WINDOW_CAP);
-            assert!(
-                WindowBudget::for_projection(ReadWindowGrowth::Auto, leaves, u64::MAX).is_none()
-            );
-            assert!(WindowBudget::for_projection(ReadWindowGrowth::On, leaves, u64::MAX).is_none());
-        }
-        assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 9, u64::MAX)
-                .unwrap()
-                .bytes_per_slot,
-            448 * 1024
-        );
-        assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 16, u64::MAX)
-                .unwrap()
-                .bytes_per_slot,
-            256 * 1024
-        );
-        assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 34, u64::MAX)
-                .unwrap()
-                .bytes_per_slot,
-            120 * 1024
-        );
-        assert_eq!(
-            WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 64, u64::MAX)
-                .unwrap()
-                .bytes_per_slot,
-            64 * 1024
-        );
-        assert!(WindowBudget::for_projection(ReadWindowGrowth::Budgeted, 65, u64::MAX).is_none());
+        a_budgeted_window_fits_the_retained_budget();
+    }
+
+    /// Where each column chunk of the first row group lies in the file.
+    fn first_group_chunks(metadata: &ParquetRecordBatchReaderBuilder<Bytes>) -> Vec<Range<usize>> {
+        metadata
+            .metadata()
+            .row_group(0)
+            .columns()
+            .iter()
+            .map(|column| {
+                let (start, len) = column.byte_range();
+                usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()
+            })
+            .collect()
     }
 
     #[test]
@@ -15167,16 +15199,7 @@ mod pos_delete_applicability_tests {
             let payload = writer.into_inner().unwrap();
             let metadata =
                 ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&payload)).unwrap();
-            let chunks: Vec<_> = metadata
-                .metadata()
-                .row_group(0)
-                .columns()
-                .iter()
-                .map(|column| {
-                    let (start, len) = column.byte_range();
-                    usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()
-                })
-                .collect();
+            let chunks = first_group_chunks(&metadata);
 
             let mut ranges = Vec::new();
             let mut first_pull = Vec::new();
@@ -15247,13 +15270,76 @@ mod pos_delete_applicability_tests {
         }
     }
 
+    /// Cancels the read once the server holds its next range. The pull that
+    /// was waiting for the range reports the interruption.
+    fn cancel_at_the_next_range(
+        fixture: &RangeFixture,
+        cancellation: &crate::storage::ReadCancellation,
+        rows: &mut ParquetRows,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let started = Arc::new(AtomicBool::new(false));
+        let release = fixture.hold_next_range(started.clone());
+        std::thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !started.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cancellation.cancel();
+                assert!(started.load(Ordering::Acquire));
+            });
+            assert!(matches!(
+                rows.next_batch(),
+                Err(StorageError::ReadInterrupted)
+            ));
+            drop(release);
+            canceller.join().unwrap();
+        });
+    }
+
+    /// `continued` is the part of `scan` after the first pull.
+    fn bounded_windows_cover_each_chunk(
+        scan: &[Range<usize>],
+        continued: &[Range<usize>],
+        chunks: Vec<Range<usize>>,
+    ) {
+        assert!(
+            continued.iter().any(|range| range.len() == 512 * 1024),
+            "a continued miss should fetch a full bounded window ({} GETs)",
+            continued.len()
+        );
+        assert!(continued.len() <= 28, "{} continued GETs", continued.len());
+        for range in continued {
+            assert!(range.len() <= 512 * 1024);
+            assert!(chunks
+                .iter()
+                .any(|c| c.start <= range.start && range.end <= c.end));
+        }
+        for chunk in chunks {
+            let mut covered = chunk.start;
+            let mut data: Vec<_> = scan
+                .iter()
+                .filter(|r| r.start < chunk.end && chunk.start < r.end)
+                .collect();
+            data.sort_by_key(|r| r.start);
+            for range in data {
+                assert!(
+                    chunk.start <= range.start && range.start <= covered && range.end <= chunk.end
+                );
+                covered = covered.max(range.end);
+            }
+            assert_eq!(covered, chunk.end);
+        }
+    }
+
     #[test]
     fn continued_wide_scan_refills_bounded_chunk_windows() {
         use arrow::array::{ArrayRef, StringArray};
         use arrow::record_batch::RecordBatch;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
 
         let columns = ["a", "b", "c", "d", "e", "f"];
         let count = 8192;
@@ -15276,16 +15362,7 @@ mod pos_delete_applicability_tests {
         let metadata =
             ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&payload)).unwrap();
         assert_eq!(metadata.metadata().num_row_groups(), 1);
-        let chunks: Vec<_> = metadata
-            .metadata()
-            .row_group(0)
-            .columns()
-            .iter()
-            .map(|column| {
-                let (start, len) = column.byte_range();
-                usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap()
-            })
-            .collect();
+        let chunks = first_group_chunks(&metadata);
 
         let fixture = RangeFixture::new(payload);
         let cache = Box::leak(Box::new(BlockCache::new(0)));
@@ -15326,55 +15403,12 @@ mod pos_delete_applicability_tests {
         let scan = &ranges[prefix.len()..];
         assert_eq!(&scan[..prefix.len()], prefix);
         let continued = &scan[prefix.len()..];
-        assert!(
-            continued.iter().any(|range| range.len() == 512 * 1024),
-            "a continued miss should fetch a full bounded window ({} GETs)",
-            continued.len()
-        );
-        assert!(continued.len() <= 28, "{} continued GETs", continued.len());
-        for range in continued {
-            assert!(range.len() <= 512 * 1024);
-            assert!(chunks
-                .iter()
-                .any(|c| c.start <= range.start && range.end <= c.end));
-        }
-        for chunk in chunks {
-            let mut covered = chunk.start;
-            let mut data: Vec<_> = scan
-                .iter()
-                .filter(|r| r.start < chunk.end && chunk.start < r.end)
-                .collect();
-            data.sort_by_key(|r| r.start);
-            for range in data {
-                assert!(
-                    chunk.start <= range.start && range.start <= covered && range.end <= chunk.end
-                );
-                covered = covered.max(range.end);
-            }
-            assert_eq!(covered, chunk.end);
-        }
+        bounded_windows_cover_each_chunk(scan, continued, chunks);
 
         let cancellation = crate::storage::ReadCancellation::default();
         let mut interrupted = open(&io.clone().with_cancellation(cancellation.clone()));
         assert_eq!(interrupted.next_batch().unwrap().unwrap().rows, 1024);
-        let started = Arc::new(AtomicBool::new(false));
-        let release = fixture.hold_next_range(started.clone());
-        std::thread::scope(|scope| {
-            let canceller = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while !started.load(Ordering::Acquire) && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                cancellation.cancel();
-                assert!(started.load(Ordering::Acquire));
-            });
-            assert!(matches!(
-                interrupted.next_batch(),
-                Err(StorageError::ReadInterrupted)
-            ));
-            drop(release);
-            canceller.join().unwrap();
-        });
+        cancel_at_the_next_range(&fixture, &cancellation, &mut interrupted);
         let after_cancel = fixture.ranges();
         assert!(matches!(
             interrupted.next_batch(),
@@ -15436,16 +15470,15 @@ mod pos_delete_applicability_tests {
         assert_eq!(ordinary, initial);
     }
 
-    #[test]
-    fn requested_later_file_merges_touching_chunks_in_one_bounded_window() {
+    /// `a` and `b` are wide, the others narrow, and `hidden` lies between
+    /// `b` and `c`.
+    fn two_wide_columns_and_a_hidden_one(
+        count: usize,
+    ) -> (arrow::record_batch::RecordBatch, Vec<u8>) {
         use arrow::array::{ArrayRef, StringArray};
         use arrow::record_batch::RecordBatch;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
 
-        let columns = ["a", "b", "c", "d", "e", "f"];
-        let count = 2048;
         let batch =
             RecordBatch::try_from_iter(["a", "b", "hidden", "c", "d", "e", "f"].into_iter().map(
                 |column| {
@@ -15470,6 +15503,41 @@ mod pos_delete_applicability_tests {
             parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
         let payload = writer.into_inner().unwrap();
+        (batch, payload)
+    }
+
+    /// A read of one byte of a touching pair fetches and keeps the whole pair.
+    fn a_touching_pair_is_retained_whole(
+        io: &StorageIo,
+        cache: &'static BlockCache,
+        file_len: u64,
+        pair: &Range<usize>,
+    ) {
+        let reader = RangedReader::new(io, cache, "data", file_len);
+        let range = pair.start as u64..pair.end as u64;
+        assert!(reader
+            .ahead
+            .touching_pairs
+            .set(vec![TouchingPair {
+                range: range.clone(),
+                bytes: Mutex::default(),
+            }])
+            .is_ok());
+        reader
+            .read_touching_pair(range.start..range.start + 1)
+            .unwrap();
+        let retained = reader.ahead.touching_pairs.get().unwrap()[0]
+            .bytes
+            .lock()
+            .unwrap();
+        assert_eq!(retained.len(), pair.len());
+    }
+
+    #[test]
+    fn requested_later_file_merges_touching_chunks_in_one_bounded_window() {
+        let columns = ["a", "b", "c", "d", "e", "f"];
+        let count = 2048;
+        let (batch, payload) = two_wide_columns_and_a_hidden_one(count);
         let metadata =
             ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&payload)).unwrap();
         let group = metadata.metadata().row_group(0);
@@ -15523,24 +15591,7 @@ mod pos_delete_applicability_tests {
         let cancellation = crate::storage::ReadCancellation::default();
         let mut rows = open(&io.clone().with_cancellation(cancellation.clone()));
         let footer_end = fixture.ranges().len();
-        let started = Arc::new(AtomicBool::new(false));
-        let release = fixture.hold_next_range(started.clone());
-        std::thread::scope(|scope| {
-            let canceller = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while !started.load(Ordering::Acquire) && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                cancellation.cancel();
-                assert!(started.load(Ordering::Acquire));
-            });
-            assert!(matches!(
-                rows.next_batch(),
-                Err(StorageError::ReadInterrupted)
-            ));
-            drop(release);
-            canceller.join().unwrap();
-        });
+        cancel_at_the_next_range(&fixture, &cancellation, &mut rows);
         let cancelled = fixture.ranges();
         assert_eq!(&cancelled[footer_end..], &pairs[..1]);
         assert!(matches!(
@@ -15568,24 +15619,7 @@ mod pos_delete_applicability_tests {
             .iter()
             .all(|p| p.end <= hidden.start || p.start >= hidden.end));
 
-        let reader = RangedReader::new(&io, cache, "data", file_len);
-        let range = pairs[0].start as u64..pairs[0].end as u64;
-        assert!(reader
-            .ahead
-            .touching_pairs
-            .set(vec![TouchingPair {
-                range: range.clone(),
-                bytes: Mutex::default(),
-            }])
-            .is_ok());
-        reader
-            .read_touching_pair(range.start..range.start + 1)
-            .unwrap();
-        let retained = reader.ahead.touching_pairs.get().unwrap()[0]
-            .bytes
-            .lock()
-            .unwrap();
-        assert_eq!(retained.len(), pairs[0].len());
+        a_touching_pair_is_retained_whole(&io, cache, file_len, &pairs[0]);
     }
 
     #[test]
@@ -15973,33 +16007,23 @@ mod pos_delete_applicability_tests {
         );
     }
 
-    #[test]
-    fn range_prefetch_overlaps_continued_column_windows_and_preserves_first_pull() {
+    /// One uncompressed row group in pages of 8 KiB. Row `i` of a column
+    /// holds the column's base plus `i`.
+    fn uncompressed_int_columns(rows_n: usize, columns: &[(&str, i64)]) -> Vec<u8> {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-        use std::sync::atomic::AtomicBool;
 
-        // 4 projected columns separated by an unprojected gap column so
-        // coalescing cannot merge them; 4096 rows => multiple 1024-row batches
-        // and multiple 8 KiB pages per column.
-        let rows_n = 4096usize;
         let col = |base: i64| -> ArrayRef {
             Arc::new(Int64Array::from_iter_values(
                 (0..i64::try_from(rows_n).unwrap()).map(|i| base + i),
             ))
         };
-        let batch = RecordBatch::try_from_iter([
-            ("c0", col(0)),
-            ("gap0", col(10_000)),
-            ("c1", col(20_000)),
-            ("gap1", col(30_000)),
-            ("c2", col(40_000)),
-            ("c3", col(50_000)),
-        ])
-        .unwrap();
+        let batch =
+            RecordBatch::try_from_iter(columns.iter().map(|&(name, base)| (name, col(base))))
+                .unwrap();
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
             .set_dictionary_enabled(false)
@@ -16008,7 +16032,28 @@ mod pos_delete_applicability_tests {
             .build();
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
-        let data = writer.into_inner().unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    #[test]
+    fn range_prefetch_overlaps_continued_column_windows_and_preserves_first_pull() {
+        use std::sync::atomic::AtomicBool;
+
+        // 4 projected columns separated by an unprojected gap column so
+        // coalescing cannot merge them; 4096 rows => multiple 1024-row batches
+        // and multiple 8 KiB pages per column.
+        let rows_n = 4096usize;
+        let data = uncompressed_int_columns(
+            rows_n,
+            &[
+                ("c0", 0),
+                ("gap0", 10_000),
+                ("c1", 20_000),
+                ("gap1", 30_000),
+                ("c2", 40_000),
+                ("c3", 50_000),
+            ],
+        );
 
         let projection = ["c0", "c1", "c2", "c3"];
 
@@ -16270,36 +16315,19 @@ mod pos_delete_applicability_tests {
 
     #[test]
     fn range_prefetch_cancellation_aborts_in_flight_wave_and_retries_cleanly() {
-        use arrow::array::{ArrayRef, Int64Array};
-        use arrow::record_batch::RecordBatch;
-        use parquet::arrow::ArrowWriter;
-        use parquet::basic::Compression;
-        use parquet::file::properties::WriterProperties;
         use std::sync::atomic::AtomicBool;
 
         let rows_n = 4096usize;
-        let col = |base: i64| -> ArrayRef {
-            Arc::new(Int64Array::from_iter_values(
-                (0..i64::try_from(rows_n).unwrap()).map(|i| base + i),
-            ))
-        };
-        let batch = RecordBatch::try_from_iter([
-            ("c0", col(0)),
-            ("gap0", col(10_000)),
-            ("c1", col(20_000)),
-            ("gap1", col(30_000)),
-            ("c2", col(40_000)),
-        ])
-        .unwrap();
-        let props = WriterProperties::builder()
-            .set_compression(Compression::UNCOMPRESSED)
-            .set_dictionary_enabled(false)
-            .set_data_page_size_limit(8 * 1024)
-            .set_max_row_group_row_count(Some(rows_n))
-            .build();
-        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
-        writer.write(&batch).unwrap();
-        let data = writer.into_inner().unwrap();
+        let data = uncompressed_int_columns(
+            rows_n,
+            &[
+                ("c0", 0),
+                ("gap0", 10_000),
+                ("c1", 20_000),
+                ("gap1", 30_000),
+                ("c2", 40_000),
+            ],
+        );
 
         let fixture = RangeFixture::new(data);
         let cache = Box::leak(Box::new(BlockCache::new(0)));
