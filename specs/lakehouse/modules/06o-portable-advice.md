@@ -1165,6 +1165,10 @@ that also cancels the read must discard the pending batch. The
 test](06m-scan-helpers.md) keeps the grant through three terminal
 paths and verifies one receipt after the last slice drops.
 
+**2026-12-31 · Late filtering.** The [F2 test host][hold06o] checks
+the approved inventory and boundary on a metadata preview. One
+recorded plan supplies both that preview and the ordinary read.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

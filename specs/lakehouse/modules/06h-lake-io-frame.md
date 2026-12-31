@@ -1106,6 +1106,26 @@ does not encode delete kind or equality field IDs. Inspect the
 pruned plan directly for exactly one equality delete using field
 11. Do this before comparing the ordered inventory digest.
 
+**2026-12-31 · F2 late filter.** In a separate Rust test, approve
+each one-file assignment and check its live grant and evidence.
+For each attempt make one recorded observation with the schema
+pin and list witness. Validate the projection and compare the
+typed hint with the bound integer offer for field 17 equal to 12.
+Preview the matching tasks in order with `may_match`, keeping
+the deletes. Require one equality delete on field 11 before
+comparing digests. Use the preview for both digest and tile ends. With
+room for two files the full tile ends at two and the preview at
+one. Reject the wrong file before consuming an end. Neither check
+may fetch delete or data payloads.
+
+Only after acceptance pass the original unfiltered plan to
+visible preparation with that integer offer. Require one of two
+files selected, one assigned tile and reads of the equality
+delete and first data file alone. Require keys 11 and 12. The
+delete removes 10 and the host still has to filter out 11.
+This exercises a single hint in a synthetic host. It supplies
+neither general hint translation nor an installed executor.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,

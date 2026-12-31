@@ -540,6 +540,10 @@ from the slice that the caller already owns.
 Arrow slice across denial, panic and cancellation, then checks
 the last release and reacquires the entire helper grant.
 
+2026-12-31 UTC · The [F2 test host][ftile06p] checks the pruned file digest
+and tile end before reading from the same witness-checked plan.
+It keeps the delete and returns both surviving candidate rows.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
