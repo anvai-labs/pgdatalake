@@ -1192,6 +1192,39 @@ mod tests {
         assert_eq!(wire["updates"][1]["snapshot-id"], 101);
     }
 
+    /// A catalog that accepts the one POST, lets a later commit land on top
+    /// of it and answers 504; every other request reads the table as it then
+    /// is. Joins to the counts of POSTs and reads.
+    fn accept_with_lost_reply(
+        listener: std::sync::Arc<tiny_http::Server>,
+        mut loaded: LoadTableResult,
+    ) -> std::thread::JoinHandle<(i32, i32)> {
+        std::thread::spawn(move || {
+            let mut posts = 0;
+            let mut reads = 0;
+            for mut req in listener.incoming_requests() {
+                let response = if req.method() == &tiny_http::Method::Post {
+                    let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+                    let snapshot =
+                        serde_json::from_value(body["updates"][0]["snapshot"].clone()).unwrap();
+                    let md = loaded.metadata.as_mut().unwrap();
+                    let mut later = snap(102, Some(101));
+                    later.sequence_number = Some(3);
+                    md.snapshots.extend([snapshot, later]);
+                    md.refs.get_mut("main").unwrap().snapshot_id = 102;
+                    md.current_snapshot_id = Some(102);
+                    posts += 1;
+                    tiny_http::Response::from_string("").with_status_code(504)
+                } else {
+                    reads += 1;
+                    tiny_http::Response::from_string(serde_json::to_string(&loaded).unwrap())
+                };
+                req.respond(response).unwrap();
+            }
+            (posts, reads)
+        })
+    }
+
     #[test]
     fn staged_lookup_recovers_one_accepted_append_after_lost_reply() {
         use crate::catalog::publication::{
@@ -1236,31 +1269,7 @@ mod tests {
             request_body: &body,
         };
 
-        let listener = server.clone();
-        let worker = std::thread::spawn(move || {
-            let mut posts = 0;
-            let mut reads = 0;
-            for mut req in listener.incoming_requests() {
-                let response = if req.method() == &tiny_http::Method::Post {
-                    let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
-                    let snapshot =
-                        serde_json::from_value(body["updates"][0]["snapshot"].clone()).unwrap();
-                    let md = loaded.metadata.as_mut().unwrap();
-                    let mut later = snap(102, Some(101));
-                    later.sequence_number = Some(3);
-                    md.snapshots.extend([snapshot, later]);
-                    md.refs.get_mut("main").unwrap().snapshot_id = 102;
-                    md.current_snapshot_id = Some(102);
-                    posts += 1;
-                    tiny_http::Response::from_string("").with_status_code(504)
-                } else {
-                    reads += 1;
-                    tiny_http::Response::from_string(serde_json::to_string(&loaded).unwrap())
-                };
-                req.respond(response).unwrap();
-            }
-            (posts, reads)
-        });
+        let worker = accept_with_lost_reply(server.clone(), loaded);
 
         // The original request can still arrive after an inconclusive lookup.
         assert_eq!(
