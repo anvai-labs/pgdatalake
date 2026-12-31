@@ -32,8 +32,12 @@ impl CatalogRunBinding<'_> {
     /// another generation, and the error of `authorize` unchanged. Returns
     /// `VisibleReadError::Unsupported` when the input was not resolved by a
     /// catalog with a manifest list digest, is not a retained `main` snapshot
-    /// with its schema, or the grant requires governed execution. Otherwise
-    /// fails as [`PublishedTable::prepare`] does for the recorded snapshot.
+    /// with its schema, or the grant requires governed execution. Returns
+    /// `VisibleReadError::BindingChanged` also when the manifest list read is
+    /// not of the recorded digest. Otherwise fails as
+    /// [`PublishedTable::prepare`] does for the recorded snapshot, except that
+    /// a refused read of the metadata is `VisibleReadError::PermissionDenied`
+    /// here.
     pub fn open<'a>(
         &'a self,
         run: RecordedRun<'_>,

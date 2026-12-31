@@ -28,9 +28,9 @@ impl DirectParquet {
     /// Returns `StorageError::Precondition` when the length or the SHA-256 of
     /// `bytes` is not that of `pin`, `StorageError::Decode` when they are not a
     /// Parquet file, and `StorageError::Config` when `projection` names a
-    /// column that the file lacks or names one twice, or the file has ambiguous
-    /// names. Returns the error of the cancellation check when the read is
-    /// cancelled.
+    /// column that the file lacks or names one twice, the file has ambiguous
+    /// names, or a selected column has a type the reader does not convert.
+    /// Returns the error of the cancellation check when the read is cancelled.
     pub fn open(
         bytes: Vec<u8>,
         pin: DirectFilePin,
@@ -194,8 +194,8 @@ where
     ///
     /// Returns the error of the cancellation check when the read is already
     /// cancelled, and `StorageError::Config` when `projection` names a column
-    /// that `physical` lacks or names one twice, or `physical` has ambiguous
-    /// names.
+    /// that `physical` lacks or names one twice, `physical` has ambiguous
+    /// names, or a selected column has a type the reader does not convert.
     pub fn open(
         inventory: &'a DirectInventory,
         physical: &'a SchemaRef,
