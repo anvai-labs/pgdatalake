@@ -315,6 +315,34 @@ coverage checks still precede delivery.
 for emitted rules. The sparse range test retains two slots for
 two comparisons in both profiles.
 
+2026-12-31 UTC · [ScanUnit records][sequence06p] release oversized
+tag buffers on receipt and after signing. The bytes passed to
+the host stay unchanged.
+
+2026-12-31 UTC · The [F2 host fixture][sequence06p] rejects the
+wrong manifest-list witness even with identical data and delete
+tasks. The matching record passes before the ordinary read.
+
+2026-12-31 UTC · [Helper filter tests][pred06p] require credit for
+projected UTF-8 literals before copying. The debit lasts through
+batch discard. Host admission stays closed for budgeted helpers.
+
+2026-12-31 UTC · The [kit check](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+requires the packaged core to depend directly on the checked
+local contracts and planning crates.
+
+2026-12-31 UTC · The [F5 test][ftile06p] offers 11 bytes and gets
+10 back. All three classes check refusal and recovery while
+the worker holds the remaining credit.
+
+2026-12-31 UTC · The [helper transfer test][batch06p] checks both
+last-slice orders. An Arrow field outlives the returned payload
+credit. Funding that metadata remains open.
+
+2026-12-31 UTC · The [INT96 helper test][batch06p] checks exact
+timestamp output credit. Either the last value or validity
+slice keeps both buffers charged.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

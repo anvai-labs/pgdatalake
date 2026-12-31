@@ -1824,6 +1824,22 @@ makes three. Check both edges, a second alternative and a NULL.
 The host still applies residuals. Compiled storage still needs
 bounds before budgeted helpers can run.
 
+**2026-12-31 · Filter text on a funded helper.** Before compiling
+the final Arrow filter, reserve local execution credit for the UTF-8
+contents of projected text comparisons. Count the base, join and
+admitted guarded roots. Include duplicates and the rest of an OR
+even if an earlier alternative prevents compilation. Skip pruning-only
+trees, integer hints and comparisons outside the projection. Refuse
+overflow or insufficient credit before copying literals. Keep the
+conservative debit through batch discard until cursor drop.
+
+The Rust fixture uses repeated multibyte literals and a second
+root. Check one byte short, exact credit, the surviving row and
+release on drop or unwind. Unprojected and pruning-only text adds
+no debit. This leaves rule slots, lookup tables, prepared metadata,
+escaping fields and decoder storage open. Real budgeted helpers
+still refuse before starting.
+
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 
 ### Transfer the projected batch
@@ -1858,6 +1874,32 @@ file, spare and insufficient slots, and an oversized vector. They
 check field metadata after cursor release. The shared cursor performs
 augmentation. Only the PostgreSQL helper takes this projected vector.
 These tests add no supported transport types or admission credit.
+
+**2026-12-31 · Field lifetime after transfer.** Transfer a full
+ordered projection in the Rust helper fixture. Keep the Arrow field
+and slices of the detached array and live indices. Drop the output.
+The schema can go away but either last slice keeps all 1,536 bytes
+charged. Refuse another index reservation. Release the slice on a
+different thread and spend the full credit again while the original
+field name and field ID remain readable. The payload grant cannot
+bound this separate field lifetime. Real budgeted helpers stay off.
+
+**2026-12-31 · INT96 timestamp buffers.** Keep one scalar
+decoder for both the ordinary Arrow builder and the funded
+helper. On a funded helper, take execution credit before advancing
+the INT96 column. Cover eight bytes per output value plus one
+validity bit per row rounded up to bytes. Keep this conservative
+charge even when the batch has no nulls. Attach the same permit
+to the values and any validity buffer so either can outlive the
+decoder. The decoder's input scratch has a separate debit.
+
+The in-memory Rust test decodes nine timestamps with nulls
+across a bitmap byte boundary. Refuse 73 bytes without advancing,
+accept 74, then release the last slice of either buffer on another
+thread. Reject an invalid time of day and recover the credit.
+Check overflow and a retry across all-valid and all-null batches.
+Other decoder internals, filter evaluation scratch and escaping
+schema metadata still need bounds. Keep real budgeted helpers off.
 
 ### Decision evidence
 

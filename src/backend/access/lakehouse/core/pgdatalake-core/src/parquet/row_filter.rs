@@ -74,6 +74,18 @@ pub(super) struct RowFilter {
 }
 
 impl RowFilter {
+    /// Bound the UTF-8 contents copied before OR alternatives can be
+    /// deduplicated or discarded. Include even a suffix the compiler may skip.
+    #[cfg(feature = "host-integration")]
+    pub(super) fn text_bytes(
+        predicates: super::FilePredicates<'_>,
+        projection: &[&str],
+    ) -> Option<usize> {
+        predicates
+            .iter()
+            .try_fold(0, |size, part| Rule::add_text_bytes(size, part, projection))
+    }
+
     /// Compile each root into the same flat conjunction as a nested AND.
     pub(super) fn compile_all(predicates: super::FilePredicates<'_>, projection: &[&str]) -> Self {
         Self {
@@ -136,6 +148,44 @@ fn all_keep(rules: &[Rule], batch: &RecordBatch, columns: &[usize]) -> Option<Bo
 }
 
 impl Rule {
+    /// Compare only fields the compiled filter can see. Use the same
+    /// classification when charging for literal copies before compilation.
+    fn projected_comparison<'a>(
+        predicate: &'a ScanPredicate,
+        projection: &[&str],
+    ) -> Option<(usize, Op, &'a serde_json::Value)> {
+        use ScanPredicate as P;
+        let (field, op, value) = match predicate {
+            P::Eq { field, value } => (field, Op::Eq, value),
+            P::Lt { field, value } => (field, Op::Lt, value),
+            P::Le { field, value } => (field, Op::Le, value),
+            P::Gt { field, value } => (field, Op::Gt, value),
+            P::Ge { field, value } => (field, Op::Ge, value),
+            P::PruningOnly(_)
+            | P::IntegerIn { .. }
+            | P::IsNull { .. }
+            | P::NotNull { .. }
+            | P::And(_)
+            | P::Or(_) => return None,
+        };
+        let column = projection.iter().position(|name| name == field)?;
+        Some((column, op, value))
+    }
+
+    #[cfg(feature = "host-integration")]
+    fn add_text_bytes(size: usize, part: &ScanPredicate, projection: &[&str]) -> Option<usize> {
+        use ScanPredicate as P;
+        if let P::And(parts) | P::Or(parts) = part {
+            return parts.iter().try_fold(size, |total, child| {
+                Self::add_text_bytes(total, child, projection)
+            });
+        }
+        match Self::projected_comparison(part, projection) {
+            Some((_, _, serde_json::Value::String(text))) => size.checked_add(text.len()),
+            _ => Some(size),
+        }
+    }
+
     fn all<'a>(
         mut parts: impl Iterator<Item = &'a ScanPredicate>,
         projection: &[&str],
@@ -174,9 +224,7 @@ impl Rule {
     /// stands for beside it.
     fn compile(predicate: &ScanPredicate, projection: &[&str]) -> Option<Self> {
         use ScanPredicate as P;
-        let place = |field: &String| projection.iter().position(|name| name == field);
-        let (field, op, value) = match predicate {
-            P::PruningOnly(_) | P::IntegerIn { .. } => return None,
+        let (column, op, value) = match predicate {
             P::And(parts) => {
                 let mut rules = Self::all(parts.iter(), projection);
                 return if rules.len() > 1 {
@@ -188,17 +236,12 @@ impl Rule {
             P::Or(parts) => return Self::any(parts, projection),
             P::IsNull { field } | P::NotNull { field } => {
                 return Some(Self::Null {
-                    column: place(field)?,
+                    column: projection.iter().position(|name| name == field)?,
                     wanted: matches!(predicate, P::IsNull { .. }),
                 })
             }
-            P::Eq { field, value } => (field, Op::Eq, value),
-            P::Lt { field, value } => (field, Op::Lt, value),
-            P::Le { field, value } => (field, Op::Le, value),
-            P::Gt { field, value } => (field, Op::Gt, value),
-            P::Ge { field, value } => (field, Op::Ge, value),
+            _ => Self::projected_comparison(predicate, projection)?,
         };
-        let column = place(field)?;
         let literal = match value {
             serde_json::Value::Number(n) => n.as_i64().map(Literal::Integer),
             serde_json::Value::Bool(b) => Some(Literal::Boolean(*b)),
@@ -763,6 +806,41 @@ mod tests {
             &literals,
             |s| json!(s),
         );
+    }
+
+    #[cfg(feature = "host-integration")]
+    #[test]
+    fn text_bytes_cover_every_projected_copy_before_or_grouping() {
+        use super::super::FilePredicates;
+        use ScanPredicate as P;
+
+        let base = P::And(OPS.map(|op| leaf(op, "a", json!("é"))).into());
+        let repeated = leaf(Op::Eq, "b", json!("猫"));
+        let join = P::Or(vec![repeated.clone(), repeated]);
+        let guarded = P::And(vec![
+            P::PruningOnly(Box::new(leaf(Op::Eq, "a", json!("no")))),
+            leaf(Op::Gt, "b", json!(3)),
+            P::IntegerIn {
+                field: "b".into(),
+                keys: anvai_io_contracts::predicate::IntegerSet::try_from(vec![2, 3]).unwrap(),
+            },
+            P::Or(vec![
+                leaf(Op::Eq, "b", json!("🦀")),
+                leaf(Op::Eq, "outside", json!("skip")),
+                leaf(Op::Eq, "b", json!("x")),
+            ]),
+        ]);
+        let roots = FilePredicates::new(Some(&base), Some(&join)).with_guarded(Some(&guarded));
+        // The OR can discard earlier copies and skip later ones. Bound both.
+        assert_eq!(RowFilter::text_bytes(roots, &["a", "b"]), Some(10 + 6 + 5));
+        assert_eq!(RowFilter::text_bytes(roots, &["a", "a"]), Some(10));
+        assert_eq!(RowFilter::text_bytes(roots, &[]), Some(0));
+        assert_eq!(RowFilter::compile(&guarded, &["a", "b"]).rules.len(), 1);
+        assert_eq!(
+            Rule::add_text_bytes(usize::MAX - 10, &base, &["a"]),
+            Some(usize::MAX)
+        );
+        assert_eq!(Rule::add_text_bytes(usize::MAX - 9, &base, &["a"]), None);
     }
 
     #[test]

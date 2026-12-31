@@ -904,6 +904,37 @@ reuse the first nonempty result buffer. Keep host scheduling,
 nested AND terms together and keep each OR alternative intact.
 No change to 06l evidence, preferences or 08d gates.
 
+**2026-12-31 · Tag storage.** The [ScanUnit record][grant06o]
+keeps at most 8 KiB of tag capacity, including after signing.
+Host authority, 06l evidence, preferences and 08d gates stay
+unchanged.
+
+**2026-12-31 · Manifest identity.** The [F2 host test][grant06o]
+distinguishes manifest lists with equal inventories. The trusted
+witness still comes from the host. No change to 06l evidence,
+preferences or 08d gates.
+
+**2026-12-31 · Filter text.** The [helper test][pred06o] charges
+projected text before the final Arrow filter copies it. Keep
+budgeted helpers disabled. No change to 06l evidence, preferences
+or 08d gates.
+
+**2026-12-31 · Local crates.** The [kit check][kit06o] follows the
+core's direct edges to the two checked local roots. No change
+to 06l evidence, preferences or 08d gates.
+
+**2026-12-31 · Partial returns.** The [F5 host][hold06o] can spend
+only what the host returned after a partial grant reduction.
+No change to 06l evidence, preferences or 08d gates.
+
+**2026-12-31 · Escaping fields.** A [helper transfer](06m-scan-helpers.md#transfer-the-projected-batch)
+can leave field metadata alive after the payload grant ends.
+Keep the same 06l evidence, preferences and 08d gates.
+
+**2026-12-31 · INT96 output.** The [helper decoder](06m-scan-helpers.md#transfer-the-projected-batch)
+funds timestamp values and validity before advancing its column.
+No change to host admission, 06l evidence, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

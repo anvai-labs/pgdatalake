@@ -90,7 +90,61 @@ impl Column {
         count: usize,
         scratch: &mut Scratch,
     ) -> Result<ArrayRef, StorageError> {
+        #[cfg(feature = "host-integration")]
+        if crate::memory::front::on_helper() && crate::memory::front::enabled() {
+            use crate::memory::front::ExecutionPermit;
+            use crate::retained_batch::retain_buffer;
+            use arrow::array::TimestampMicrosecondArray;
+            use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+
+            // These output allocations can escape the decoder independently.
+            // Reserve both before reading or advancing the column.
+            let bitmap = count.div_ceil(8);
+            let bytes = std::alloc::Layout::array::<i64>(count)
+                .ok()
+                .and_then(|layout| layout.size().checked_add(bitmap))
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| {
+                    StorageError::MemoryBudgetExhausted("helper INT96 output too large".into())
+                })?;
+            let permit = Arc::new(ExecutionPermit::take(bytes)?);
+            let mut values = Vec::with_capacity(count);
+            let mut validity = vec![0_u8; bitmap];
+            let mut has_nulls = false;
+            self.decode(source, metadata, groups, count, scratch, |value| {
+                if value.is_some() {
+                    arrow::util::bit_util::set_bit(&mut validity, values.len());
+                } else {
+                    has_nulls = true;
+                }
+                values.push(value.unwrap_or_default());
+            })?;
+            let values = retain_buffer(Buffer::from_vec(values), &permit);
+            let nulls = has_nulls.then(|| {
+                let bits = retain_buffer(Buffer::from_vec(validity), &permit);
+                NullBuffer::new(BooleanBuffer::new(bits, 0, count))
+            });
+            return Ok(Arc::new(TimestampMicrosecondArray::new(
+                values.into(),
+                nulls,
+            )));
+        }
         let mut batch = TimestampMicrosecondBuilder::with_capacity(count);
+        self.decode(source, metadata, groups, count, scratch, |value| {
+            batch.append_option(value);
+        })?;
+        Ok(Arc::new(batch.finish()))
+    }
+
+    fn decode<T: ChunkReader + 'static>(
+        &mut self,
+        source: &Arc<T>,
+        metadata: &ParquetMetaData,
+        groups: Option<&[usize]>,
+        count: usize,
+        scratch: &mut Scratch,
+        mut append: impl FnMut(Option<i64>),
+    ) -> Result<(), StorageError> {
         let mut needed = count;
         let Scratch { values, levels, .. } = scratch;
         while needed != 0 {
@@ -144,10 +198,10 @@ impl Column {
             let mut iter = values.iter();
             for at in 0..take {
                 match levels.get(at).copied().unwrap_or(1) {
-                    0 => batch.append_null(),
-                    1 => batch.append_value(micros(
+                    0 => append(None),
+                    1 => append(Some(micros(
                         iter.next().ok_or_else(|| invalid("missing value"))?,
-                    )?),
+                    )?)),
                     _ => return Err(invalid("invalid definition level")),
                 }
             }
@@ -160,7 +214,7 @@ impl Column {
                 self.reader = None;
             }
         }
-        Ok(Arc::new(batch.finish()))
+        Ok(())
     }
 }
 
@@ -250,6 +304,9 @@ pub(super) fn open<T: ChunkReader + 'static>(
     });
     Ok(Box::new(batches))
 }
+
+#[cfg(all(test, feature = "host-integration"))]
+mod credit_tests;
 
 #[cfg(test)]
 mod tests {

@@ -172,6 +172,62 @@ fn releasing_output_on_another_thread_admits_the_refused_execution() -> Result<(
 }
 
 #[test]
+fn only_returned_pages_fund_other_credits() -> Result<(), CreditUnavailable> {
+    use CreditClass::{Execution, Output, Retention};
+
+    let v = envelope();
+    let pool = Pool::new(v.capacity_bytes);
+    let owner = host(&pool);
+    let balances = || CLASSES.map(|class| owner.reserved_bytes(class));
+    let output = owner.reserve(Output, v.output_bytes)?;
+    let execution = owner.reserve(Execution, v.execution_bytes)?;
+    let mut retention = owner.reserve(Retention, v.retention_bytes)?;
+    assert_eq!(pool.free(), 0);
+
+    // Offer 11 bytes. The worker keeps its remaining credit while each
+    // class tries to spend first the full offer and then one returned page.
+    let (report, returned) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        let back = retention.shrink_to(v.retention_bytes - v.output_bytes);
+        report.send((back, retention.bytes())).unwrap();
+        wait.recv().unwrap();
+        drop(retention);
+    });
+    let (page, held) = returned.recv().unwrap();
+    assert_eq!((page, held), (10, 20));
+    let charges = [v.output_bytes, v.execution_bytes, held];
+    for (i, class) in CLASSES.into_iter().enumerate() {
+        let refused = owner.reserve(class, v.output_bytes).unwrap_err();
+        assert_eq!((refused.class, refused.bytes), (class, v.output_bytes));
+        assert_eq!(balances(), charges);
+        assert_eq!((pool.free(), owner.retained_batches()), (page, 1));
+
+        let retry = owner.reserve(class, page)?;
+        let mut full = charges;
+        full[i] += page;
+        assert_eq!(balances(), full);
+        assert_eq!(
+            (pool.free(), owner.retained_batches()),
+            (0, 1 + usize::from(class == Output))
+        );
+        drop(retry);
+    }
+    assert_eq!(owner.peak_retained_bytes(), v.output_bytes + page);
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(balances(), [v.output_bytes, v.execution_bytes, 0]);
+    assert_eq!(pool.free(), v.retention_bytes);
+    drop((output, execution));
+    assert_eq!(balances(), [0; 3]);
+    assert_eq!(
+        (pool.free(), owner.retained_batches()),
+        (v.capacity_bytes, 0)
+    );
+    Ok(())
+}
+
+#[test]
 fn releasing_retention_admits_the_refused_output() -> Result<(), CreditUnavailable> {
     use CreditClass::{Execution, Output, Retention};
 

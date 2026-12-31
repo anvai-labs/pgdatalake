@@ -578,6 +578,15 @@ At the local `anvai-io-plan` root require no edges. Resolve each
 root at its own declared or inherited version. This checks names
 and graph shape. It does not authenticate a source.
 
+**2026-12-31 · Core dependencies.** Check that the packaged core
+names the two local crates in its manifest and uses their relative
+paths. For each one require a single direct lock edge from the
+local core to the same local root checked above. A disconnected
+registry copy is allowed. A missing, duplicate, ambiguous or
+wrong-version edge fails, as does selecting the registry copy
+at the same version. This checks the packaged graph. It leaves
+the independent Group 5 graph open.
+
 Follow dependencies and Cargo replacement edges, including their
 version and source qualifiers. Keep packages with the same name
 and version from different sources distinct.
@@ -1077,6 +1086,15 @@ require no delete or data request before these checks. The ordinary
 read of pinned field 17 still returns all five keys. This Rust host
 test exercises no ScanUnit executor.
 
+**2026-12-31 · F2 manifest identity.** Exchange the data and
+delete descriptors in a manifest list. Both encodings yield equal
+scan plans and ordered inventory digests. The recorded planner
+must reject a stale witness at the list before requesting either
+child. Against the live plan's witness, a unit for the other list
+must fail with `PinMismatch` before consuming a tile end. Check
+that the matching unit passes before the ordinary read loads the
+delete and returns five keys. This Rust host test runs no executor.
+
 **2026-12-30 · F5 and F6 local acquisition.** In both Linux Rust
 profiles cancel a recorded open inside the directory callback while
 it holds the only stream slot. Return an acquisition failure from
@@ -1119,6 +1137,14 @@ each digest from a fixed 64-byte array. Test a parser that lends
 temporary text and JSON with escaped digits. The parser can still
 allocate scratch for escapes. The tag still covers the original
 bytes and the v1 limits and refusal codes stay in force.
+
+**2026-12-31 · F2 tag storage.** A short tag may arrive in a
+large host buffer. On receipt and after signing, check the length
+first. Keep the supplied vector if its capacity is at most 8 KiB.
+Otherwise copy just the valid tag. Test two bytes in buffers at
+the capacity limit and one byte above it, then check the bytes
+seen by the host on open. This bounds retained tag capacity and
+leaves caller scratch outside the bound.
 
 **2026-12-30 · F5 repeated fields.** During visible plan preparation,
 the Rust Reader resolves each projected ID against the selected schema.
@@ -1420,6 +1446,15 @@ overlap only on cancellation during partial byte acquisition. Then
 the peaks are two requests and eight bytes. Otherwise they are one
 request and five bytes. Recover all slots and bytes. This checks the
 Rust admission component in both profiles without a transport.
+
+**2026-12-31 · F5 partial returns.** Fill the Rust host's
+60-byte pool using the F5 fixture. A worker offers 11 bytes of
+retention back. The test host takes whole ten-byte pages, so the
+worker still holds 20 bytes. For each class in turn refuse 11,
+accept 10 and drop the new credit. Check all balances, output slots
+and the 21-byte output peak. Release the worker and recover the
+entire pool after final drop. This grant policy belongs to the
+test host.
 
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.
