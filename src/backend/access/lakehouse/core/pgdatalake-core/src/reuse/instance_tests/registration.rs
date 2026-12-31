@@ -5,9 +5,14 @@ use super::child::Child;
 use super::{Budget, GrantClass, Server, Table};
 use crate::memory::admission::BackendGeneration;
 use crate::memory::host::{probe_generation, start_ticks, Liveness};
+use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::time::Duration;
+
+#[path = "registration/handoff.rs"]
+mod handoff;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Approval {
@@ -16,13 +21,15 @@ struct Approval {
     serial: u64,
     scope: u64,
     pin: u64,
+    whole_file: bool,
+    policy_dependent: bool,
     expires: u64,
 }
 
 // Borrow the owner so a previous registration cannot outlive it.
 // Keep the host serial high-water mark even when a slot is revoked.
 struct Slot<'owner> {
-    _owner: &'owner Server,
+    owner: &'owner Server,
     epoch: u64,
     last: u64,
     current: Option<Approval>,
@@ -31,7 +38,7 @@ struct Slot<'owner> {
 impl<'owner> Slot<'owner> {
     fn new(server: &'owner Server) -> Self {
         Self {
-            _owner: server,
+            owner: server,
             epoch: server.memory()["epoch"].as_u64().unwrap(),
             last: 0,
             current: None,
@@ -40,6 +47,8 @@ impl<'owner> Slot<'owner> {
 
     fn install(&mut self, peer: Option<BackendGeneration>, issued: Approval, now: u64) -> bool {
         if self.current.is_some()
+            || !issued.whole_file
+            || issued.policy_dependent
             || issued.serial <= self.last
             || issued.epoch != self.epoch
             || peer != Some(issued.peer)
@@ -80,12 +89,16 @@ impl<'owner> Slot<'owner> {
 const OWNER: &str = "PGDL_TEST_REGISTRATION_OWNER";
 const CONTROL: &str = "PGDL_TEST_REGISTRATION_CONTROL";
 
-fn hold(path: &str) {
+fn fund_receiver(path: &str) -> OsString {
     set_owner(Some(path));
     let client = owner_client().unwrap();
     assert_eq!(client.register(), Some(Budget::On));
     let _credit = client.reserve(GrantClass::Execution, 4).unwrap();
-    let socket = std::env::var_os(CONTROL).unwrap();
+    std::env::var_os(CONTROL).unwrap()
+}
+
+fn hold(path: &str) {
+    let socket = fund_receiver(path);
     let mut first = UnixStream::connect(&socket).unwrap();
     let _second = UnixStream::connect(&socket).unwrap();
     first.read_exact(&mut [0]).unwrap();
@@ -103,7 +116,44 @@ fn accept(child: &mut Child, listener: &UnixListener) -> UnixStream {
         Err(error) if error.kind() == ErrorKind::WouldBlock => false,
         Err(error) => panic!("{error}"),
     });
-    connection.unwrap()
+    let stream = connection.unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+}
+
+fn spawn_peer(test: &str, server: &Server) -> (tempfile::TempDir, UnixListener, Child) {
+    let root = tempfile::tempdir().unwrap();
+    let control = root.path().join("peer");
+    let listener = UnixListener::bind(&control).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = Child::spawn(
+        test,
+        &[(OWNER, Path::new(&server.path)), (CONTROL, &control)],
+    );
+    (root, listener, child)
+}
+
+fn approval(first: &UnixStream, child: &Child, server: &Server) -> Approval {
+    let peer = test_peer_generation(first).unwrap();
+    assert_eq!(peer.pid.get(), child.id());
+    assert_eq!(peer.started_at, start_ticks(child.id()).unwrap());
+    let memory = server.memory();
+    assert_eq!(memory["holders"][0]["pid"], peer.pid.get());
+    assert_eq!(memory["holders"][0]["started_at"], peer.started_at);
+    assert_eq!(memory["execution_bytes"], 4);
+
+    Approval {
+        peer,
+        epoch: 1,
+        serial: 1,
+        scope: 7,
+        pin: 9,
+        whole_file: true,
+        policy_dependent: false,
+        expires: 10,
+    }
 }
 
 #[test]
@@ -112,35 +162,14 @@ fn only_the_registered_incarnation_can_finish_a_paused_read() {
     if let Ok(path) = std::env::var(OWNER) {
         return hold(&path);
     }
-    let root = tempfile::tempdir().unwrap();
-    let control = root.path().join("peer");
-    let listener = UnixListener::bind(&control).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let table = Table::new();
     let server = Server::start(1, 8, 0, table.bytes(), &table);
-    let mut child = Child::spawn(
-        TEST,
-        &[(OWNER, Path::new(&server.path)), (CONTROL, &control)],
-    );
+    let (_root, listener, mut child) = spawn_peer(TEST, &server);
     let mut first = accept(&mut child, &listener);
     let second = accept(&mut child, &listener);
-    let peer = test_peer_generation(&first).unwrap();
-    assert_eq!(peer.pid.get(), child.id());
-    assert_eq!(peer.started_at, start_ticks(child.id()).unwrap());
-    let memory = server.memory();
-    assert_eq!(memory["holders"][0]["pid"], peer.pid.get());
-    assert_eq!(memory["holders"][0]["started_at"], peer.started_at);
-    assert_eq!(memory["execution_bytes"], 4);
-
+    let old = approval(&first, &child, &server);
+    let peer = old.peer;
     let mut slot = Slot::new(&server);
-    let old = Approval {
-        peer,
-        epoch: 1,
-        serial: 1,
-        scope: 7,
-        pin: 9,
-        expires: 10,
-    };
     assert!(!slot.permits(Some(peer), old, 1));
     assert!(!slot.install(None, old, 1));
     let reused = BackendGeneration {

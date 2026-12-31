@@ -739,7 +739,47 @@ The parent explicitly revokes on EOF. The test uses successive owner
 threads, one table and synthetic policy, scope, pin and time. It
 does not send file bytes on the auxiliary sockets or install a live
 authorization protocol. A check of liveness alone cannot serialize
-revocation with delivery. Keep the combined interruption test open.
+revocation with delivery. The [handoff test](#checking-a-paused-send)
+adds that serialization in the test host.
+
+### Checking a paused send
+
+**2026-12-31 · C2r, Linux Reader.** The
+[paused send](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/registration/handoff.rs)
+connects registration to a real partitioned lookup. The same test
+thread decides cancellation, reissue and whether to write. The host
+supplies whole-file and policy flags, scope and pin. A child with a
+four-byte execution reservation counts what arrived over a separate
+Unix connection per attempt.
+
+```text
+  1  Authenticate peer -> verify file grant -> fund lookup buffer
+  2  Pause before send                      sender 5 + receiver 4
+  3  Cancel, reissue or restart? ---> reject old copy, send EOF
+             | continue
+  4  Recheck peer, grant and epoch -> send four bytes, then EOF
+  5  Child acknowledges count -> free sender buffer -> release 5
+```
+
+Check zero bytes after cancellation, a later serial, owner replacement
+and a repeated cancellation after reissue. An old cancellation cannot
+clear the first decision. Require the original scope and pin
+on resume. Refuse partial access and policy-dependent results. Only
+a fresh lookup after repopulation delivers four bytes.
+
+The new directory is cold, yet three charges survive the restart.
+Both execution reservations remain and the original 2,052-byte entry
+stays charged. A server thread stopped while its process stayed
+alive. The next owner cannot infer a dead process from a lost
+directory. After the refill and child exit, reattach and check zero
+execution bytes and two retention charges. Do not spend either
+refund without evidence.
+
+Run `cargo test -p pgdatalake-core --lib instance_tests::registration`.
+The accounting service and sockets are real. Owner replacement uses
+successive server threads and one table. This does not establish
+cross-process ordering in a deployed host, evaluate catalog policy
+or send linked data through the serving protocol.
 
 ### Conditional HTTP requests with independent grants
 
