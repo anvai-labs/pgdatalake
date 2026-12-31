@@ -4,6 +4,8 @@
 mod child;
 #[path = "instance_tests/disconnect.rs"]
 mod disconnect;
+#[path = "instance_tests/key_limit.rs"]
+mod key_limit;
 #[path = "instance_tests/owner_loss.rs"]
 mod owner_loss;
 #[path = "instance_tests/parquet_retention.rs"]

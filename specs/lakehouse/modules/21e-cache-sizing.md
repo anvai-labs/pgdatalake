@@ -1027,6 +1027,48 @@ stops before issuing it. Keep this collision as a negative control.
 Require distinct key domains at admission before adopting the model.
 Run `cargo test -p pgdatalake-core --lib admission::routing` on Linux.
 
+### Ordinary keys and drain replay after restart
+
+**2026-12-31 · C2p, Linux test only.** Keep the C2o parity check as
+the baseline. Its [stricter counterpart](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/admission/routing/separation.rs)
+takes exclusive control of the bounded book and remembers the validated
+next ID at entry, one fixed `u64` per book. Preserve the same indexes.
+Check the epoch first. Reserve `u32::MAX` exclusively for drain.
+
+```text
+ current epoch
+    +-- ordinary with reserved key ------------------> mismatch
+    +-- ordinary with other key ---------------------> usual checks
+    +-- drain
+         +-- no row -----------------> ordinary byte limits, drain slot
+         +-- ID below initial next ID ---------------> keep charged, refuse
+         +-- new ID, execution and size match -------> replay same ID
+         +-- other shape ----------------------------> mismatch
+```
+
+A recovered execution row has no record of which request path wrote
+it. An ordinary allocation and a drain can have identical stored
+fields. Refuse even a genuine recovered drain in this model. Another
+PID generation can still use its own key. Check exact release before
+reuse, refusal and replay under debt, unchanged next ID, record count,
+balances and queue front on a refusal, and zero allocation requests
+during decisions. No persistent format or host behavior changes.
+
+The [client limit test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/key_limit.rs)
+moves the real counter near exhaustion in a separate process. Its
+last two ordinary keys are `MAX - 2` and `MAX - 1`. The normal client
+then refuses **all** new requests, including drains, even with bytes
+and records free. Release by ID still works. A test request with an
+explicit drain key confirms that the host still has capacity. The
+[owner sequence](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host_tests.rs)
+wraps past the sentinel and skips occupied keys instead.
+
+Before adoption, require a way to reconcile an ambiguous grant whose
+reply and ID were lost without relying on the paused holder to exit.
+Require an explicit decision on client key exhaustion. Enlarging a
+memory budget cannot solve either problem. Run `admission::routing`,
+`key_limit` and `wrapping_an_owner_key` in the Linux Reader tests.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)

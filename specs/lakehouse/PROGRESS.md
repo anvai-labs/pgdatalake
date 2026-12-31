@@ -106,6 +106,15 @@ and requires independent authorization. Check reserved-key separation
 and live IPC before adoption. Serving and operator settings stay
 unchanged.
 
+**C2p · 2026-12-31.** A [Linux receiver](modules/21d-payload-tests.md#paused-reply-across-four-linux-owners)
+holds its funded response across two lost replies. A fourth owner
+rechecks replacement credit. The [admission model](modules/21e-cache-sizing.md#ordinary-keys-and-drain-replay-after-restart)
+refuses ambiguous recovered drains. In the [issued lease tests](modules/21c-range-payloads.md#refusal-during-resume-and-handoff),
+verified reads survive optional retention refusal, while cancellation
+and revocation stop a waiting delivery. The [C2 exit checks](modules/06o-portable-advice.md#c2-exit-checks)
+keep live registration, provider parity, aggregate pressure and privacy
+open. No serving or operator change.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)

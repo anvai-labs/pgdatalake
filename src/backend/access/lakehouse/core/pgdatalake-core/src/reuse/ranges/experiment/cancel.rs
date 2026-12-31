@@ -21,11 +21,11 @@ fn claim(state: &AtomicU8, outcome: u8) -> bool {
 #[derive(Default)]
 pub(super) struct Cancellation(Option<Arc<AtomicU8>>);
 
-struct Signal(Arc<AtomicU8>);
+pub(super) struct Signal(Arc<AtomicU8>);
 
 impl Cancellation {
     // Only the test driver allocates a signal. Ordinary requests carry None.
-    fn handle(&mut self) -> Signal {
+    pub(super) fn handle(&mut self) -> Signal {
         let state = self.0.get_or_insert_with(|| Arc::new(AtomicU8::new(OPEN)));
         Signal(Arc::clone(state))
     }
@@ -42,7 +42,7 @@ impl Cancellation {
 }
 
 impl Signal {
-    fn cancel(&self) -> bool {
+    pub(super) fn cancel(&self) -> bool {
         claim(&self.0, CANCELLED)
     }
 }

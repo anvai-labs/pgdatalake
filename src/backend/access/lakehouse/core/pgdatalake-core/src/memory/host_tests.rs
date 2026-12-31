@@ -651,6 +651,11 @@ fn wrapping_an_owner_key_does_not_replay_a_live_allocation() {
     let second = owner.reserve_for_owner(Class::Execution, sized(5)).unwrap();
     assert_ne!(first, second);
     assert_eq!(owner.usage().execution, 10);
+    let drain = owner.reserve_drain(Holder::Owner, sized(5)).unwrap();
+    assert_ne!(drain, first);
+    assert_ne!(drain, second);
+    assert_eq!(owner.usage().execution, 15);
+    assert_eq!(owner.release(Holder::Owner, drain), Ok(true));
     owner.release(Holder::Owner, second).unwrap();
     assert_eq!(owner.usage().execution, 5);
 }

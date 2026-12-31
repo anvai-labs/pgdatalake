@@ -38,8 +38,15 @@ pub(super) fn start() -> (tempfile::TempDir, File, Mapped) {
     (root, table, owner)
 }
 
-fn launch(dir: &Path, table: &File) -> Child {
-    Child::with_input(TEST, &[(DIRECTORY, dir)], table.try_clone().unwrap().into())
+const BUDGET: &str = "PGDL_TEST_MAPPED_BUDGET";
+
+fn launch(dir: &Path, table: &File, total: u64) -> Child {
+    let budget = total.to_string();
+    Child::with_input(
+        TEST,
+        &[(DIRECTORY, dir), (BUDGET, Path::new(&budget))],
+        table.try_clone().unwrap().into(),
+    )
 }
 
 // Give this child a separate directory so the next process may retry
@@ -48,7 +55,7 @@ pub(super) fn interrupt_recovery(root: &Path, table: &File, edge: Edge) {
     let dir = root.join("interrupted/2");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join(trigger(edge)), []).unwrap();
-    let mut child = launch(&dir, table);
+    let mut child = launch(&dir, table, 7);
     child.until(|| dir.join("parked").exists() || dir.join("ready").exists());
     assert!(dir.join("parked").exists());
     assert!(!dir.join("ready").exists());
@@ -57,9 +64,13 @@ pub(super) fn interrupt_recovery(root: &Path, table: &File, edge: Edge) {
 
 impl Mapped {
     pub(super) fn spawn(root: &Path, table: &File, epoch: u64) -> Self {
+        Self::with_budget(root, table, epoch, if epoch == 1 { 8192 } else { 7 })
+    }
+
+    pub(super) fn with_budget(root: &Path, table: &File, epoch: u64, total: u64) -> Self {
         let dir = root.join(epoch.to_string());
         fs::create_dir(&dir).unwrap();
-        let mut child = launch(&dir, table);
+        let mut child = launch(&dir, table, total);
         child.until(|| dir.join("ready").exists());
         let client = Client {
             path: Some(dir.join("socket").to_str().unwrap().into()),
@@ -90,7 +101,7 @@ pub(super) fn serve(dir: &Path) {
         static CLEANUP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
     let epoch = dir.file_name().unwrap().to_str().unwrap().parse().unwrap();
-    let total = if epoch == 1 { 8192 } else { 7 };
+    let total = std::env::var(BUDGET).unwrap().parse().unwrap();
     OBSERVER.set(Some(|edge| {
         stop_at(edge);
         if edge == Edge::Published {
