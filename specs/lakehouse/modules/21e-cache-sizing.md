@@ -1102,9 +1102,37 @@ a known ID consumes no new key. Run
 
 This models the additional notice by reading the committed sequence
 under exclusive submission. The current wire supplies no such notice.
-Missing proof, loss of a settlement reply, ledger replacement and
-coordination between concurrent clients need a host decision. Keep
-ambiguous rows charged and the proposed protocol off the serving path.
+Missing proof, ledger replacement and coordination between concurrent
+clients need a host decision. Keep ambiguous rows charged and the
+proposed protocol off the serving path.
+
+### Losing the release reply too
+
+**2026-12-31 · C2s, Linux model.** The
+[second interruption](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/admission/routing/separation/interrupted.rs)
+keeps one pending slot per surviving client on the same continuous
+ledger. Issuing a release does not reopen the client. Keep its exact
+generation and reservation ID until the current host confirms retirement.
+
+```text
+  Epoch 1  Published drain, grant reply lost       pending grant
+  Epoch 2  Identify unspent grant, release cut    pending release
+  Epoch 3  Still booked, retry commits, no reply  pending release
+  Epoch 4  Confirm exact retirement               open for new work
+  Epoch 5  New release pending, old reply arrives keep new receipt
+```
+
+On a retry, an already released ID is possible. Require a matching
+receipt, a valid host at the requested epoch, an ID below the next
+ID and no live reservation with that ID. Reject a stale epoch, another
+generation or an earlier ID. A pending release blocks both ordinary
+submissions and drains without consuming the last ordinary key.
+Exhausting that counter does not block settlement in the model.
+
+Run `cargo test -p pgdatalake-core --lib admission::routing::separation`.
+This uses an injected pre-commit interruption and direct inspection of
+the attached ledger. It still assumes the separate publication notice.
+A replacement ledger or lost client state cannot supply that evidence.
 
 ### Evicting against both deficits
 
