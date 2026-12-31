@@ -473,6 +473,41 @@ binary (bounds may be shortened), decimals, dates, timestamps and `sum`.
 such a value. Managed tables keep their own aggregates.
 [Checks](../../../src/test/lakehouse/fixtures/metadata-aggregates-check.py).
 
+## Files beyond a top N cutoff
+
+`lakehouse.top_n_pruning`, off by default, serves `ORDER BY key LIMIT n`.
+A bounded Sort directly above a scan keeps the best n rows. The scan keeps the
+n best keys among the rows it passed up, after its own filter. Once it holds n,
+the worst of them is the cutoff. A file or row group whose bounds lie strictly
+beyond it holds no row of the result, since n rows at least that good are in the
+Sort already. A file that touches the cutoff is read: a later sort column may
+prefer its row.
+
+| Case | Rule |
+| --- | --- |
+| Key | The first sort column, a plain `smallint`, `integer`, `bigint` or `date` column in its type's own order |
+| NULLs | `NULLS LAST` only. A NULL never counts. `NULLS FIRST`, the default of `DESC`, reads every file |
+| Bound | The Sort's own, `OFFSET` included, read again in each pass. More than 10,000 rows, or `WITH TIES`, take no cutoff |
+| Scan | The rules of a join's probe: no expression or filter that can fail, no row security, no other role |
+| Workers | Each has its own Sort and uses its own cutoff. It takes one only where the leader did |
+| Rescan | Starts without keys and without a cutoff |
+
+The cutoff changes between files, as a range that replaces the last one. A file
+already open keeps the range it opened with. The PostgreSQL adapter owns the
+keys, for they come from rows PostgreSQL has filtered. The core's range over file
+and row group bounds is the one a join build installs. No scan has both.
+`EXPLAIN ANALYZE` counts the files skipped, and so does the telemetry record.
+
+The result has the same keys. Rows that tie on every sort column can come in
+another order, or another of them can fill the last places, as SQL allows. An
+error that only a skipped file would raise, such as a date outside PostgreSQL's
+range, does not appear. Join pruning has the same effect.
+
+Files are read in plan order. Where the worst keys come first, every file
+tightens the cutoff and none is skipped. Open: `NULLS FIRST`, reading the file
+with the best bounds first, and a cutoff shared by workers.
+[Checks](../../../src/test/lakehouse/fixtures/top-n-pruning-check.py).
+
 ## Adapter boundaries
 
 | Face | Allowed optimization after proof | Required control |

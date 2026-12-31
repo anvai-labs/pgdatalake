@@ -4072,6 +4072,7 @@ lakehouse_managed_scan_report(TableScanDesc bscan, const LakehouseReadPolicy *at
 	if (at_start != NULL)
 	{
 		report->policy.join_pruning = at_start->join_pruning;
+		report->policy.top_n_pruning = at_start->top_n_pruning;
 		if (!scan->capture_bound)
 			report->policy.rowgroup_pruning = at_start->rowgroup_pruning;
 	}

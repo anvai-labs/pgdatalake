@@ -9,6 +9,7 @@
 
 #include "helper_source.h"
 #include "read_planning.h"
+#include "top_filter.h"
 
 /*
  * What may wait in the queue for each helper the scan can get. One batch of any
@@ -230,6 +231,7 @@ helper_next(LakehouseBatchSource *source)
 	 */
 	if (source->join != NULL && !helpers->bounds_final)
 	{
+		lakehouse_top_filter_publish(source->join);
 		helpers->bounds_final = source->join->join_bound_done;
 		if (source->join->join_bound_active)
 			pg_datalake_scan_helpers_narrow(helpers->grant.handle, source->session);

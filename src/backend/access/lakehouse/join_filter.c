@@ -100,6 +100,7 @@
 #include "join_filter.h"
 #include "lakehouse.h"
 #include "reader_quals.h"
+#include "top_filter.h"
 
 bool		lakehouse_join_key_pruning;
 static ExecutorStart_hook_type previous_start;
@@ -188,8 +189,8 @@ integer_key_type(Oid typid)
 	return typid == INT2OID || typid == INT4OID || typid == INT8OID;
 }
 
-static bool
-supported_key_type(Oid typid)
+bool
+lakehouse_join_filter_key_type(Oid typid)
 {
 	return integer_key_type(typid) || typid == DATEOID;
 }
@@ -213,8 +214,8 @@ clause_operator_matches(Oid opno, Oid outer_type, Oid build_type)
 	return false;
 }
 
-static bool
-extract_key_value(Datum value, Oid typid, int64 *out)
+bool
+lakehouse_join_filter_key(Datum value, Oid typid, int64 *out)
 {
 	switch (typid)
 	{
@@ -310,8 +311,8 @@ lakehouse_scan(PlanState *node, bool allow_params,
 /*
  * The filter of a scan the module has wrapped: only a lakehouse scan is.
  */
-static LakehouseJoinFilter *
-scan_filter(PlanState *node)
+LakehouseJoinFilter *
+lakehouse_join_filter_of(PlanState *node)
 {
 	for (int i = 0; i < n_join_faces; i++)
 		if (join_faces[i].owns(node))
@@ -331,7 +332,7 @@ hash_key_var(Expr *key)
 		Var		   *v = (Var *) node;
 
 		if (v->varno == OUTER_VAR && v->varattno > 0 &&
-			supported_key_type(v->vartype))
+			lakehouse_join_filter_key_type(v->vartype))
 			return v;
 	}
 	return NULL;
@@ -477,7 +478,7 @@ probe_scan(PlanState *node, AttrNumber att, bool parallel_hash,
 static TupleTableSlot *
 observe_build(PlanState *node)
 {
-	LakehouseJoinFilter *scan = scan_filter(node);
+	LakehouseJoinFilter *scan = lakehouse_join_filter_of(node);
 	LakehouseJoinBuild *build = scan->build_hook;
 	LakehouseJoinFilter *probe = build->probe;
 	LakehouseJoinFilterShared *shared;
@@ -528,7 +529,7 @@ observe_build(PlanState *node)
 				build->paired = false;
 				continue;
 			}
-			if (!extract_key_value(value, k->build_type, &key))
+			if (!lakehouse_join_filter_key(value, k->build_type, &key))
 			{
 				k->nonfinite = true;
 				continue;
@@ -558,6 +559,22 @@ observe_build(PlanState *node)
 			filter_slot_merge(&slots[k->slot], k->lo, k->hi, k->keys);
 	}
 	return slot;
+}
+
+/*
+ * The filter of "node" if it is a scan that may skip files, by the rules of a
+ * join's probe, and passes a column of its relation up as output "att".
+ */
+LakehouseJoinFilter *
+lakehouse_join_filter_direct_scan(PlanState *node, AttrNumber att, AttrNumber *column)
+{
+	const LakehouseJoinFilterFace *face;
+	int			hops;
+
+	if (lakehouse_scan(node, false, &face) == NULL ||
+		probe_scan(node, att, false, column, &hops, &face) == NULL)
+		return NULL;
+	return face->filter_of(node);
 }
 
 static void
@@ -696,14 +713,20 @@ join_filter_start(QueryDesc *desc, int flags)
 	else
 		standard_ExecutorStart(desc, flags);
 
-	if (lakehouse_join_key_pruning && lakehouse_rowgroup_pruning &&
+	if ((lakehouse_join_key_pruning || lakehouse_top_n_pruning) &&
+		lakehouse_rowgroup_pruning &&
 		!(flags & EXEC_FLAG_EXPLAIN_ONLY) &&
 		desc->operation == CMD_SELECT &&
 		!desc->plannedstmt->hasModifyingCTE &&
 		role_allows_pruning(desc->plannedstmt) &&
 		desc->plannedstmt->rowMarks == NIL &&
 		desc->planstate != NULL)
-		find_hash_joins(desc->planstate, NULL);
+	{
+		if (lakehouse_join_key_pruning)
+			find_hash_joins(desc->planstate, NULL);
+		if (lakehouse_top_n_pruning)
+			lakehouse_top_filter_attach(desc->planstate);
+	}
 }
 
 static void
@@ -742,6 +765,7 @@ lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 	filter->dsm_epoch++;
 	shared->dsm_epoch = filter->dsm_epoch;
 	shared->n_join_filters = (uint32) filter->n_join_filters;
+	shared->top_n = lakehouse_top_filter_usable(filter);
 	pg_atomic_init_u64(&shared->join_disagreed, 0);
 	pg_atomic_init_u64(&shared->join_files_skipped, 0);
 	pg_atomic_init_u64(&shared->join_bound_mask, 0);
@@ -821,6 +845,8 @@ lakehouse_join_filter_dsm_worker(LakehouseJoinFilter *filter,
 		pg_atomic_write_u64(&shared->join_disagreed, 1);
 		filter->join_retired = true;
 	}
+	if (!shared->top_n)
+		lakehouse_top_filter_retire(filter);
 	filter->join_bound_done = false;
 	filter->consumed_epoch = 0;
 }
@@ -972,6 +998,8 @@ lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task)
 	ScanSession *session;
 	LakehouseJoinFilterShared *shared;
 
+	if (filter != NULL)
+		lakehouse_top_filter_publish(filter);
 	if (filter == NULL || !filter->join_bound_active)
 		return true;
 	session = filter->face->session_of(filter->node);
@@ -1020,6 +1048,8 @@ lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *sessi
 	uint64		next;
 	uint64		window = LAKEHOUSE_JOIN_TASK_WINDOW;
 
+	if (filter != NULL)
+		lakehouse_top_filter_publish(filter);
 	if (filter == NULL || !filter->join_bound_active)
 		return true;
 	keys = complete_pair_keys(filter);
@@ -1045,6 +1075,7 @@ lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *sessi
 void
 lakehouse_join_filter_retire(LakehouseJoinFilter *filter)
 {
+	lakehouse_top_filter_retire(filter);
 	if (filter->build_hook != NULL)
 		filter->build_hook->stopped = true;
 	if (filter->join_bound_active)
@@ -1091,6 +1122,7 @@ lakehouse_join_filter_rescan(LakehouseJoinFilter *filter)
 	LakehouseJoinFilterShared *join_shared = filter->face->shared_of(filter->node);
 	ListCell   *lc;
 
+	lakehouse_top_filter_rescan(filter);
 	if (filter->build_hook != NULL)
 	{
 		LakehouseJoinBuild *build = filter->build_hook;
@@ -1183,6 +1215,7 @@ lakehouse_join_filter_init(void)
 							 "Use completed hash build keys or their range to skip files and row groups of an Iceberg probe scan.",
 							 NULL, &lakehouse_join_key_pruning, true,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
+	lakehouse_top_filter_init();
 	previous_start = ExecutorStart_hook;
 	ExecutorStart_hook = join_filter_start;
 }

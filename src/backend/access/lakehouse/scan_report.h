@@ -47,6 +47,7 @@ typedef struct LakehouseReadPolicy
 	bool		parallel_ranges;
 	bool		cache_enabled;
 	bool		join_pruning;
+	bool		top_n_pruning;
 	bool		rowgroup_pruning;
 	bool		read_coalescing;
 } LakehouseReadPolicy;
@@ -90,6 +91,11 @@ struct LakehouseScanReport
 	uint64		page_rows_skipped;
 	uint64		decode_rows_skipped;
 	LakehouseMaskCounts mask;
+
+	/* The cutoff of a Sort above (top_filter.c), when one is attached. */
+	bool		top;
+	bool		top_cutoff;
+	uint64		top_files_skipped;
 
 	/* The runtime join filter (join_filter.c), when one is attached. */
 	bool		join;

@@ -504,7 +504,9 @@ observations in the installed slots across passes. A build row contributing
 to two slots can count twice. Active and complete flags describe the most
 recent pass. A retry can reopen a previously skipped file, so derive actual
 savings from the matching request controls. Other scan counters retain their
-existing scope. See [module 02d](modules/02d-embedded-published-reader.md#physical-tile-selection).
+existing scope. `files.top_n_skipped` counts the files left out by a
+[top N cutoff](modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff), of all
+participants. Where it is not zero, the scan's actual rows are not the table's. See [module 02d](modules/02d-embedded-published-reader.md#physical-tile-selection).
 
 **Scans of either face (2026-12-22).** The `scans` array describes foreign
 scans and managed scans, and `face` in each entry is `foreign` or `managed`.
@@ -526,9 +528,9 @@ Three keys need care when the faces are compared:
   call that comes before its first read, because core opens that scan only then.
 - `policy` holds the settings a scan ran under. A foreign scan takes them at
   executor start. A managed scan takes them when it opens, except
-  `join_key_pruning` and, on a table without a capture binding,
-  `rowgroup_pruning`: the custom scan takes those two at executor start, where
-  the join filter is attached. With `lakehouse.rowgroup_pruning = off`, both
+  `join_key_pruning`, `top_n_pruning` and, on a table without a capture binding,
+  `rowgroup_pruning`: the custom scan takes those at executor start, where
+  the join filter and the cutoff are attached. With `lakehouse.rowgroup_pruning = off`, both
   the foreign scan and the ordinary managed custom scan withhold the static
   predicate from the reader. PostgreSQL still evaluates the quals. Each
   execution of a prepared plan reads the switch again. For a cursor, the

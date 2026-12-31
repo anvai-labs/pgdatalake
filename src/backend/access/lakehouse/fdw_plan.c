@@ -64,6 +64,7 @@
 #include "cte_pred_pushdown.h"
 #include "pg_datalake_core.h"
 #include "read_planning.h"
+#include "top_filter.h"
 
 /*
  * COUNT(*) elision (spec 15 §6.6) is GATED OFF (spec 16, "COUNT must be
@@ -346,6 +347,7 @@ lakehouse_read_policy_capture(LakehouseReadPolicy *policy)
 	policy->parallel_ranges = lakehouse_parallel_small_ranges;
 	policy->cache_enabled = lakehouse_cache_enabled();
 	policy->join_pruning = lakehouse_join_key_pruning;
+	policy->top_n_pruning = lakehouse_top_n_pruning;
 	policy->rowgroup_pruning = lakehouse_rowgroup_pruning;
 	policy->read_coalescing = lakehouse_read_coalescing;
 }
