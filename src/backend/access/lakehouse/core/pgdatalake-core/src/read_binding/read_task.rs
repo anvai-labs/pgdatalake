@@ -907,7 +907,16 @@ impl PreparedReadPlan {
                     None => {}
                 }
                 Ok(ParquetRows::open_with_guarded_row_groups(
-                    &io, &key, projection, deletes, predicate, fields, columns, guarded,
+                    &io,
+                    &key,
+                    crate::parquet::FileRead {
+                        projection,
+                        deletes,
+                        predicate,
+                        binding: fields,
+                        columns,
+                        guarded,
+                    },
                 )?)
             }
         }

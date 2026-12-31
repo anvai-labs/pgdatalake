@@ -2825,6 +2825,18 @@ pub(crate) struct GuardedRowGroups<'a> {
     pub(crate) schema: &'a crate::catalog::metadata::Schema,
 }
 
+/// What one open reads of a data file: the columns it returns, the deletes
+/// and predicates that decide its rows, and the table schema its names and
+/// field IDs are resolved against.
+pub(crate) struct FileRead<'a> {
+    pub(crate) projection: &'a [&'a str],
+    pub(crate) deletes: RowDeletes,
+    pub(crate) predicate: FilePredicates<'a>,
+    pub(crate) binding: Option<ScopedFields<'a>>,
+    pub(crate) columns: Option<SchemaColumns<'a>>,
+    pub(crate) guarded: Option<GuardedRowGroups<'a>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ScopedFieldMode {
     Stable,
@@ -3895,37 +3907,23 @@ impl ParquetRows {
         Self::open_with_guarded_row_groups(
             io,
             key,
-            projection,
-            deletes,
-            FilePredicates::new(predicate, None),
-            binding,
-            columns,
-            None,
+            FileRead {
+                projection,
+                deletes,
+                predicate: FilePredicates::new(predicate, None),
+                binding,
+                columns,
+                guarded: None,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_guarded_row_groups(
         io: &StorageIo,
         key: &str,
-        projection: &[&str],
-        deletes: RowDeletes,
-        predicate: FilePredicates<'_>,
-        binding: Option<ScopedFields<'_>>,
-        columns: Option<SchemaColumns<'_>>,
-        guarded: Option<GuardedRowGroups<'_>>,
+        read: FileRead<'_>,
     ) -> Result<Self, StorageError> {
-        Self::open_internal_columns(
-            io,
-            key,
-            projection,
-            deletes,
-            predicate,
-            crate::cache::global(),
-            binding,
-            columns,
-            guarded,
-        )
+        Self::open_internal_columns(io, key, read, crate::cache::global())
     }
 
     /// Decode physical types as in an ordinary scan. For a rewrite, also
@@ -3978,12 +3976,14 @@ impl ParquetRows {
         Self::open_projected(
             ranged,
             builder,
-            projection,
-            RowDeletes::default(),
-            FilePredicates::default(),
-            Some(binding),
-            None,
-            None,
+            FileRead {
+                projection,
+                deletes: RowDeletes::default(),
+                predicate: FilePredicates::default(),
+                binding: Some(binding),
+                columns: None,
+                guarded: None,
+            },
         )
     }
 
@@ -4011,7 +4011,16 @@ impl ParquetRows {
         drop(footer);
         drop(slot);
         Self::open_with_metadata(
-            ranged, metadata, projection, deletes, predicate, binding, columns, guarded,
+            ranged,
+            metadata,
+            FileRead {
+                projection,
+                deletes,
+                predicate,
+                binding,
+                columns,
+                guarded,
+            },
         )
     }
 
@@ -4071,22 +4080,14 @@ impl ParquetRows {
             .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open_with_metadata(
         ranged: RangedReader,
         parsed: ParsedFooter,
-        projection: &[&str],
-        deletes: RowDeletes,
-        predicate: FilePredicates<'_>,
-        binding: Option<ScopedFields<'_>>,
-        columns: Option<SchemaColumns<'_>>,
-        guarded: Option<GuardedRowGroups<'_>>,
+        read: FileRead<'_>,
     ) -> Result<Self, StorageError> {
         let builder =
             ParquetRecordBatchReaderBuilder::new_with_metadata(ranged.clone(), parsed.metadata);
-        let mut rows = Self::open_projected(
-            ranged, builder, projection, deletes, predicate, binding, columns, guarded,
-        )?;
+        let mut rows = Self::open_projected(ranged, builder, read)?;
         rows.footer_pin = parsed.pin;
         Ok(rows)
     }
@@ -4105,13 +4106,15 @@ impl ParquetRows {
         Self::open_internal_columns(
             io,
             key,
-            projection,
-            deletes,
-            FilePredicates::new(predicate, None),
+            FileRead {
+                projection,
+                deletes,
+                predicate: FilePredicates::new(predicate, None),
+                binding,
+                columns: None,
+                guarded: None,
+            },
             cache,
-            binding,
-            None,
-            None,
         )
     }
 
@@ -4119,17 +4122,11 @@ impl ParquetRows {
     /// column the schema lets a file lack reads as NULL, or as its initial
     /// default, for the file's rows when the file's field IDs prove the
     /// absence; any other absence is an error ([`logical_field_index`]).
-    #[allow(clippy::too_many_arguments)]
     fn open_internal_columns(
         io: &StorageIo,
         key: &str,
-        projection: &[&str],
-        deletes: RowDeletes,
-        predicate: FilePredicates<'_>,
+        read: FileRead<'_>,
         cache: &'static BlockCache,
-        binding: Option<ScopedFields<'_>>,
-        columns: Option<SchemaColumns<'_>>,
-        guarded: Option<GuardedRowGroups<'_>>,
     ) -> Result<Self, StorageError> {
         // P0b (spec 15 §6.3a): ranged, cached, projection-pruned open.
         // The builder reads ONLY the footer/metadata (two small ranged
@@ -4146,9 +4143,7 @@ impl ParquetRows {
             let mut ranged = RangedReader::new(io, cache, key, file_len);
             ranged.read_budget = read_budget;
             let builder = ranged.finish_read(file_reader(ranged.clone()), "parquet open")?;
-            return Self::open_projected(
-                ranged, builder, projection, deletes, predicate, binding, columns, guarded,
-            );
+            return Self::open_projected(ranged, builder, read);
         }
         let file_len = declared.expect("the declared-length path requires a length");
         // The manifest declares the length (spec 23 §5): no HEAD. The footer
@@ -4171,22 +4166,22 @@ impl ParquetRows {
         let ranged = RangedReader::new(io, cache, key, footer.file_len);
         ranged.observe_declared_footer(&footer);
         let metadata = Self::parse_footer(&ranged, &footer)?;
-        Self::open_with_metadata(
-            ranged, metadata, projection, deletes, predicate, binding, columns, guarded,
-        )
+        Self::open_with_metadata(ranged, metadata, read)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open_projected(
         mut ranged: RangedReader,
         builder: ParquetRecordBatchReaderBuilder<RangedReader>,
-        projection: &[&str],
-        mut deletes: RowDeletes,
-        predicate: FilePredicates<'_>,
-        binding: Option<ScopedFields<'_>>,
-        columns: Option<SchemaColumns<'_>>,
-        guarded: Option<GuardedRowGroups<'_>>,
+        read: FileRead<'_>,
     ) -> Result<Self, StorageError> {
+        let FileRead {
+            projection,
+            mut deletes,
+            predicate,
+            binding,
+            columns,
+            guarded,
+        } = read;
         if deletes
             .equality
             .iter()
@@ -7082,15 +7077,17 @@ mod tests {
             let mut rows = ParquetRows::open_with_guarded_row_groups(
                 &io,
                 file,
-                &["id"],
-                RowDeletes::default(),
-                ordinary,
-                None,
-                None,
-                Some(GuardedRowGroups {
-                    predicate: guard,
-                    schema: &schema,
-                }),
+                FileRead {
+                    projection: &["id"],
+                    deletes: RowDeletes::default(),
+                    predicate: ordinary,
+                    binding: None,
+                    columns: None,
+                    guarded: Some(GuardedRowGroups {
+                        predicate: guard,
+                        schema: &schema,
+                    }),
+                },
             )
             .unwrap();
             let mut ids = Vec::new();
@@ -7230,15 +7227,17 @@ mod tests {
                 ParquetRows::open_with_guarded_row_groups(
                     &io,
                     "ids.parquet",
-                    &[],
-                    RowDeletes::default(),
-                    FilePredicates::new((!guarded).then_some(&predicate), None),
-                    None,
-                    (!guarded).then_some(&columns),
-                    guarded.then_some(GuardedRowGroups {
-                        predicate: &predicate,
-                        schema: &schema,
-                    }),
+                    FileRead {
+                        projection: &[],
+                        deletes: RowDeletes::default(),
+                        predicate: FilePredicates::new((!guarded).then_some(&predicate), None),
+                        binding: None,
+                        columns: (!guarded).then_some(&columns),
+                        guarded: guarded.then_some(GuardedRowGroups {
+                            predicate: &predicate,
+                            schema: &schema,
+                        }),
+                    },
                 )
             };
             let names = 2 * size_of::<&str>();
@@ -7672,12 +7671,14 @@ mod tests {
         let rows = ParquetRows::open_projected(
             ranged,
             builder,
-            &["extra", "val", "val"],
-            RowDeletes::default(),
-            FilePredicates::default(),
-            None,
-            Some(&columns),
-            None,
+            FileRead {
+                projection: &["extra", "val", "val"],
+                deletes: RowDeletes::default(),
+                predicate: FilePredicates::default(),
+                binding: None,
+                columns: Some(&columns),
+                guarded: None,
+            },
         )
         .unwrap();
         let schema = rows.null_schema.as_ref().unwrap();
@@ -13829,12 +13830,14 @@ mod pos_delete_applicability_tests {
                         metadata,
                         pin: None,
                     },
-                    &["id"],
-                    RowDeletes::default(),
-                    FilePredicates::default(),
-                    None,
-                    None,
-                    None,
+                    FileRead {
+                        projection: &["id"],
+                        deletes: RowDeletes::default(),
+                        predicate: FilePredicates::default(),
+                        binding: None,
+                        columns: None,
+                        guarded: None,
+                    },
                 )?;
                 Ok::<_, StorageError>((rows, ahead))
             };
@@ -13965,12 +13968,14 @@ mod pos_delete_applicability_tests {
         let _rows = ParquetRows::open_projected(
             ranged.clone(),
             builder,
-            &["id", "score"],
-            RowDeletes::default(),
-            FilePredicates::default(),
-            None,
-            None,
-            None,
+            FileRead {
+                projection: &["id", "score"],
+                deletes: RowDeletes::default(),
+                predicate: FilePredicates::default(),
+                binding: None,
+                columns: None,
+                guarded: None,
+            },
         )
         .unwrap();
         assert_eq!(ranged.ahead.projected_chunks.get().unwrap().len(), 0);

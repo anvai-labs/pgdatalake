@@ -1,6 +1,6 @@
 //! Final Arrow filters on the Rust helper path with local execution credit.
 use super::tests::{evolution_io, write_evolution_file};
-use super::{FilePredicates, ParquetRows, RowDeletes, ScanPredicate as P, StorageError};
+use super::{FilePredicates, FileRead, ParquetRows, RowDeletes, ScanPredicate as P, StorageError};
 use crate::memory::{front, read::ReadBudget};
 use std::ops::Range;
 
@@ -32,12 +32,14 @@ fn helper_holds_text_credit_until_filter_drop() {
             ParquetRows::open_with_guarded_row_groups(
                 &io,
                 "data",
-                &["val"],
-                RowDeletes::default(),
-                FilePredicates::new(Some(base), join),
-                None,
-                None,
-                None,
+                FileRead {
+                    projection: &["val"],
+                    deletes: RowDeletes::default(),
+                    predicate: FilePredicates::new(Some(base), join),
+                    binding: None,
+                    columns: None,
+                    guarded: None,
+                },
             )
         };
 
