@@ -3,6 +3,7 @@
 import json
 import os
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +35,26 @@ def observed_calls(aws):
         yield calls
 
 
+def stock_diagnostics(sql):
+    """Bind the two uninstalled diagnostics only in this disposable stock database."""
+    if int(sql("SHOW server_version_num")) // 10000 != 19:
+        raise ValueError("stock diagnostics require PostgreSQL 19")
+    handler = sql("""
+        SELECT p.probin FROM pg_foreign_data_wrapper f
+        JOIN pg_proc p ON p.oid = f.fdwhandler
+        WHERE f.fdwname = 'lakehouse_fdw'
+    """)
+    if handler != "$libdir/anvai_lake_fdw":
+        raise ValueError("expected the installed stock lakehouse FDW")
+    # Other connections must never see the default PUBLIC execute grant.
+    ddl = "".join(f"""
+        CREATE FUNCTION lakehouse.{name}() RETURNS jsonb
+        AS '$libdir/anvai_lake_fdw', 'pg_lakehouse_{name}' LANGUAGE C VOLATILE;
+        REVOKE ALL ON FUNCTION lakehouse.{name}() FROM PUBLIC;
+    """ for name in ("cache_memory_stats", "request_stats"))
+    sql(f"BEGIN;{ddl}COMMIT;")
+
+
 @contextmanager
 def installed_fixture(layout, *, observe=False):
     """Isolate one layout's emulator, SDK clients and PostgreSQL server environment."""
@@ -44,6 +65,10 @@ def installed_fixture(layout, *, observe=False):
     aws = import_module("glue-emulator-read-check")
     binary = Path(os.environ["AWS_EMULATOR_BIN"]).resolve(strict=True)
     bindir = Path(os.environ["PARQUET_FORK_BIN"]).resolve(strict=True)
+    if os.getenv("PARQUET_STOCK_19") == "1":
+        # Scope the alternate startup to these callers, leaving the study untouched.
+        study = SimpleNamespace(**vars(study))
+        study.start = partial(study.start, stock_diagnostics=stock_diagnostics)
     with ExitStack() as stack:
         ready, env, work = stack.enter_context(aws.emulator(binary))
         env["AWS_DEFAULT_REGION"] = aws.REGION

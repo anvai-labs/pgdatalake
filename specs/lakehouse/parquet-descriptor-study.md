@@ -868,3 +868,49 @@ for [S3](https://aws.amazon.com/s3/pricing/),
 and [Glue](https://aws.amazon.com/glue/pricing/).
 Live authorization, write races, failures, deployment workloads and
 pressure, and provider bills remain open.
+
+## Credential rotation and competing writes
+
+On December 31, 2026 the [local adapter checks](../../src/test/lakehouse/README.md#native-aws-emulator)
+used AWS Emulator 1.0.580 and the two pinned SF10 projections on the
+fork and stock PostgreSQL 19.0. Both adapters used the same shared
+reader archive built from `10713b874c2d0666a1e7210f634bff0c0ad51c93`.
+The combined PostgreSQL and module digests were
+`07890857ed0c3481775e973bd7fdde915a6920b875fbbd46f73c9a0406c58343`
+and `3db2fc792f1d6874f3127687f54207e4bc11ccb0c6699d79982919b8e2d62f72`
+respectively. Registering the extension matters. The stock control
+that loaded the SQL by hand could not establish extension ownership
+and issued additional catalog and manifest requests. With the
+extension installed the signed relay matched the archived operation
+and status sequence outside setup on both adapters.
+
+Each case covers off, shadow, footer and full on both layouts. The
+checks compare typed row multiplicities, require zero pinned metadata
+bytes on failure and exercise recovery in the same session.
+
+* **Key rotation.** In a preliminary check the emulator still allowed
+  reads with an inactive key. The [direct S3 test](../../scripts/perf/test_parquet_descriptor_emulator.py)
+  deletes the old key after creating a second key for the same reader.
+  The next query returned 08000 with no additional recorded footer opens.
+  After the host changed the mapping, all eight footers parsed afresh
+  with no matches or index hits. The following warm scan reused
+  footers only in footer and full mode.
+* **Competing writes.** The [writer test](../../scripts/perf/test_parquet_descriptor_writers.py)
+  holds a warm validation probe at the relay while two clients submit
+  different Parquet payloads with the same original ETag as a condition.
+  One PUT returned 200 and the other 412. The old conditional GET
+  then returned 412 and PostgreSQL reported 58030. The test reads
+  back the winning bytes and restores the original using the winner's
+  ETag. The clients start together. Their execution inside the service
+  may be serial.
+* **Unread trailer.** The [relay](../../scripts/perf/test_parquet_descriptor_providers.py)
+  replaces the object after receiving headers for its eight-byte tail
+  and before reading that response body through the SDK. The response
+  still delivered the original trailer. The next range carried the
+  old validator, returned 412 and failed the scan with 58030. This
+  orders SDK operations without establishing when network bytes arrived.
+
+These untimed checks are outside the archived cost model. They do
+not establish live IAM enforcement, races inside a provider request,
+deployment performance or actual charges. Keep reuse off by default
+and retain the 13% ceiling.

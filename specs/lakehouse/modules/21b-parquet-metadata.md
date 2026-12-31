@@ -165,6 +165,13 @@ pointer check does not establish permission. The host must still
 authorize access even when the emulator serves a denied catalog request.
 Keep modeled request and compute charges separate from provider bills.
 
+The [adapter checks](../parquet-descriptor-study.md#credential-rotation-and-competing-writes)
+cover credential replacement, conditional writers and an unread trailer.
+Require a fresh scope after the host changes credentials. A successful
+trailer response cannot authorize a later range from another generation.
+On a failed probe, check the provider status and release of pins before
+repairing the object. A disconnected relay alone cannot prove rejection.
+
 ### Experimental physical descriptors
 
 `lakehouse.parquet_metadata_cache` defaults to `off`. With `shadow` the

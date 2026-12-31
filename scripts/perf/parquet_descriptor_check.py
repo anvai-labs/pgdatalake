@@ -117,15 +117,16 @@ def origins(metadata, objects, events):
 
 
 def start(stack, bindir, endpoint, storage, pin, *, identify=False, columns="score bigint",
-          memory_budget=False):
+          memory_budget=False, stock_diagnostics=None):
     lib = Path(subprocess.check_output([bindir / "pg_config", "--pkglibdir"], text=True).strip())
+    module = lib / ("anvai_lake_fdw.so" if stock_diagnostics else "lakehouse.so")
     build = None
     if identify:
         digest = hashlib.sha256()
-        for binary in (bindir / "postgres", lib / "lakehouse.so"):
+        for binary in (bindir / "postgres", module):
             digest.update(hashlib.sha256(binary.read_bytes()).digest())
         build = digest.hexdigest()
-    sql = stack.enter_context(fixture.cluster(bindir, lib / "lakehouse.so", 2, memory_budget=memory_budget))
+    sql = stack.enter_context(fixture.cluster(bindir, module, 2, memory_budget=memory_budget))
     sql(f"""
         CREATE EXTENSION lakehouse;
         CREATE SERVER source FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
@@ -135,6 +136,8 @@ def start(stack, bindir, endpoint, storage, pin, *, identify=False, columns="sco
         CREATE FOREIGN TABLE events({columns}) SERVER source
             OPTIONS (table 'ns.events', snapshot_id '{pin}');
     """)
+    if stock_diagnostics:
+        stock_diagnostics(sql)
     return sql("SHOW unix_socket_directories"), build
 
 

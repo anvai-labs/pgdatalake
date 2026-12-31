@@ -170,10 +170,25 @@ export SF10_ROOT=/path/to/sf10
 python3 -B -m unittest discover -s scripts/perf -p 'test_parquet_descriptor*.py' -v
 ```
 
-Both tests start disposable loopback endpoints and PostgreSQL clusters.
-Check that `test_direct_s3` and `test_conditional_mutation` ran. They
-skip when any of the three inputs is unset. Replay the archived charges
-offline with only the Python standard library.
+For stock PostgreSQL 19, keep the emulator and SF10 variables above
+and use a separate invocation. Point the bin directory at an installation
+with the stock `lakehouse` extension and `anvai_lake_fdw.so`. Select only
+the four emulator cases because other installed tests require the fork.
+
+```sh
+PARQUET_STOCK_19=1 PARQUET_FORK_BIN=/path/to/stock19/bin \
+  python3 -B -m unittest discover -s scripts/perf -p 'test_parquet_descriptor*.py' \
+  -k EmulatorReaderTest -k ProviderTest -k ConditionalWriterTest -v
+```
+
+Check that `test_direct_s3`, `test_conditional_mutation`,
+`test_unread_trailer` and `test_competing_replacements` ran without
+skips on each installation. They start disposable loopback endpoints
+and PostgreSQL clusters. The stock fixture uses `CREATE EXTENSION`
+and binds two diagnostics with public execution revoked in the same
+transaction. These bindings exist only in the disposable test database.
+
+Replay the archived charges offline with only the Python standard library.
 
 ```sh
 python3 -B -S scripts/perf/parquet_descriptor_emulator_cost.py
