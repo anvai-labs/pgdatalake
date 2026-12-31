@@ -37,9 +37,15 @@ The [stock README](stock/README.md) describes the packages.
   - A filter, join or top N on it opens each file and reads its footer first.
     Flat files with distinct positive IDs can then still be skipped.
     Other files proceed to the normal read checks.
-  - The query fails if such a file lacks a selected column, has it under an
-    older name or stores another type. Skipping the file used to hide that. A
-    managed table checks every column. Rewrite the file with field IDs to read it.
+  - The query fails if a column it needs has no field ID in such a file and is
+    missing there, has an older name or stores another type. Skipping the file
+    used to hide that. The key columns of equality deletes count as needed. A
+    managed table needs every column.
+  - With a `storage_root`, the query also fails if only some columns of the
+    file have IDs and a needed one has none, or if the file has no IDs and the
+    table sets `schema.name-mapping.default`.
+  - Rewrite such a file with field IDs to read it. A file that is missing from
+    storage or denied also fails the query now, since its footer is read.
   - With `lakehouse.metadata_aggregates = on`, `min`, `max` and `count(column)`
     read the data files there. They fail if a file has the column under an older
     name.

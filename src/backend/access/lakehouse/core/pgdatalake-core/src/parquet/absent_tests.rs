@@ -205,3 +205,30 @@ fn a_ruled_out_file_resolves_no_name() {
         }
     }
 }
+
+/// Metrics share one ID space, so only a flat file with one ID per field
+/// shows which column a metric describes.
+#[test]
+fn only_a_flat_file_with_its_own_ids_is_ruled_out() {
+    let ruled_out = |fields: &str| {
+        let message = format!("message m {{ {fields} }}");
+        let root = parquet::schema::parser::parse_message_type(&message).unwrap();
+        let file = parquet::schema::types::SchemaDescriptor::new(Arc::new(root));
+        FilePredicates::default()
+            .with_ruled_out(true)
+            .rules_out(&file)
+            .unwrap()
+    };
+    assert!(ruled_out(
+        "optional int64 a = 1; optional int64 b = 2; optional int64 c = 3;"
+    ));
+    for fields in [
+        "optional int64 a = 1; optional int64 b = 2; optional int64 c = 1;",
+        "optional int64 a = 1; optional int64 b;",
+        "optional int64 a; optional int64 b;",
+        "optional int64 a = 1; optional group g = 2 { optional int64 b = 3; }",
+        "optional int64 a = 1; optional group g = 2 { optional int64 b = 1; }",
+    ] {
+        assert!(!ruled_out(fields), "{fields}");
+    }
+}

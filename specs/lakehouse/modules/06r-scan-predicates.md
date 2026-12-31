@@ -131,15 +131,24 @@ costs its footer. A filter admitted for file exclusion after planning, as in
 base-only managed and published reads, follows the same steps, and so does
 the range of a join or a top N. A mixed managed v2 predicate remains
 task-only on the leader and its workers. Every file must pass the full
-schema check before that predicate can filter rows. The task checks ignore its undecided parts. A schema that uses a name or an ID
-twice proves nothing at the open either. A nested file or repeated physical
+schema check before that predicate can filter rows. The task checks ignore
+the undecided parts of a condition. A schema that uses a name or an ID twice
+proves nothing at the open either. A nested file or repeated physical
 ID cannot establish identity here. Neither prevents the reader from using
 the file's own row group and page statistics after binding.
 
-A file without field IDs is opened. The read refuses it, also where its values
-could not match, if it lacks a selected column, has it under an older name or
-stores a type that does not convert. A managed read checks every column. A
-column that such a file holds and no kept schema lists is not seen here.
+Any other undecided file is opened. The read can refuse it, also where its
+values could not match:
+
+| Read | It refuses a file when |
+| --- | --- |
+| Any | A column it needs has no field ID and is missing, has an older name or stores a type that does not convert |
+| Bound | A column it needs has no field ID while another one has, or the file has no field IDs and the table sets a name mapping |
+
+A read needs its selected columns and the key columns of the file's equality
+deletes. A managed read needs every column. The open also needs the footer
+itself, so an object that is missing or denied now fails the query. A column
+that a file without IDs holds and no kept schema lists is not seen here.
 
 Parquet row groups and pages keep their own check, because the footer describes
 the values it stores.

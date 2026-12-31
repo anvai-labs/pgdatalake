@@ -76,6 +76,7 @@ MODES = {
 LATE = [[tuple(None if n == NAMES.index("w") and part == 1 else v for n, v in enumerate(row)) for row in rows]
         for part, rows in enumerate(FILES)]
 SAYS = "Lakehouse aggregate from"
+ONE_UNPROVED = {"mapped": "name mapping", "one_marked": "in parquet schema"}
 LATER = ("late_expired", "late_unmarked", "widened_unmarked")
 STAMPS = [datetime(2020, 5, day, 5) for day in (1, 9, 17)]
 EVOLVED = "i integer, l2 bigint, w bigint"
@@ -133,7 +134,7 @@ def build(root, db, objects):
     with patch.object(pruning.pq, "write_table", without_w):
         for name in ("late_column", "late_expired"):
             table(name, lambda b: [kept.pop(w, None) for kept in b], files=LATE)
-    def reschema(name, change, only=None, pin_current=False):
+    def reschema(name, change, only=None, pin_current=False, properties=None):
         """Add a current schema 1, or keep only the new one, with this ID. The reader takes the stored metadata file."""
         key = f"/warehouse/{db}/{name}/metadata.json"
         metadata = json.loads(objects[key])
@@ -141,6 +142,7 @@ def build(root, db, objects):
         current = 1 if only is None else only
         metadata["schemas"][1 if only is None else 0:] = [{"type": "struct", "schema-id": current, "fields": fields}]
         metadata["current-schema-id"] = current
+        metadata.setdefault("properties", {}).update(properties or {})
         if only is not None or pin_current:
             metadata["snapshots"][0]["schema-id"] = current
         objects[key] = json.dumps(metadata).encode()
@@ -244,6 +246,20 @@ def build(root, db, objects):
     for name, only in (("stamped", None), ("stamped_expired", 1)):
         reschema(name, lambda fields: [dict(f, id=9) if f["name"] == "d" else f for f in fields], only=only)
     table("stamped_keys", files=[[row(d=18391)]])
+    # Only the older file cannot prove its columns. Its names and types are right.
+    def unproved(table, path, **options):
+        if Path(path).name == "part-0.parquet":
+            table = table.cast(pa.schema([f if f.name == "l" and "one_marked" in str(path) else pa.field(f.name, f.type)
+                                          for f in table.schema]))
+        pq_write(table, path, **options)
+
+    mapping = json.dumps([{"field-id": n, "names": [name]} for n, name in enumerate(NAMES, 1)])
+    for name in ONE_UNPROVED:
+        properties = {"schema.name-mapping.default": mapping} if name == "mapped" else {}
+        for known in ("", "_known"):
+            with patch.object(pruning.pq, "write_table", unproved):
+                table(name + known, files=[[row(1)], [row(5)]])
+            reschema(name + known, lambda fields: fields, only=0 if known else 1, properties=properties)
     table("renamed_expired")
     reschema("renamed_expired", respell("l", "l2"), only=1)
     # Only `l` has an ID. Then `i` and `w` still go by name.
@@ -348,7 +364,7 @@ def main(db, root):
             CREATE FOREIGN TABLE pinned ({declared}) SERVER catalog OPTIONS (table '{db}.moved', snapshot_id '7');
             CREATE FOREIGN TABLE renamed (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed');
             CREATE FOREIGN TABLE renamed_pin (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed', snapshot_id '1');
-            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked", "past_duplicate"))}
+            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked", "past_duplicate", *ONE_UNPROVED))}
             CREATE FOREIGN TABLE nested_same (i integer) SERVER catalog OPTIONS (table '{db}.nested_same');
             CREATE FOREIGN TABLE nested_past (l bigint, i integer) SERVER catalog OPTIONS (table '{db}.nested_past');
             CREATE FOREIGN TABLE evolved ({EVOLVED}) SERVER catalog OPTIONS (table '{db}.evolved');
@@ -357,7 +373,8 @@ def main(db, root):
             {"".join(f"CREATE FOREIGN TABLE {t} (d date) SERVER catalog OPTIONS (table '{db}.{t}');" for t in ("stamped", "stamped_expired", "stamped_keys"))}
             CREATE FOREIGN TABLE renamed_expired (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed_expired');
             {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint, w bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in LATER)}
-            {"".join(bound_table(t) for t in ("expired", "changed_expired", "evolved", "nested_past", *LATER))}
+            {"".join(bound_table(t) for t in ("expired", "changed_expired", "evolved", "nested_past", *LATER, *ONE_UNPROVED,
+                                                    *(t + "_known" for t in ONE_UNPROVED)))}
             CREATE VIEW seen AS SELECT l AS top, i FROM proved;""")
 
         # Off unless asked for; the rest of this fixture asks.
@@ -529,6 +546,11 @@ def main(db, root):
                 assert sql(db, settings + query) == "2020-05-17", (settings, t)
             # With the older schema gone, statistics answer no aggregate, and
             # the scan refuses the renamed column.
+            # A bound read cannot use names here, so the kept file is refused.
+            for t, message in ONE_UNPROVED.items():
+                query = settings + "SELECT i FROM {} WHERE i = 5"
+                assert sql(db, query.format(t)) == sql(db, query.format(t + "_known_bound")) == "5", (settings, t)
+                refused(db, query.format(t + "_bound"), "58030", message)
             refused(db, settings + "SELECT max(l2) FROM renamed_expired", "58030")
             assert sql(db, settings + "SELECT max(i) FROM renamed_expired") == str(SMALL)
             # The scan reads the old i by name. Bounds for its replacement
