@@ -1,9 +1,11 @@
 //! Fixed-capacity shadow of the two host indexes and FIFO. Consume
 //! committed records only. Admission and publication stay with the host.
 use super::*;
+use crate::memory::admission::{Debt, Limits};
 use crate::memory::host::tests::{
     attach, backend, limits, sized, table, BackendGeneration, NonZeroUsize, ReservationId,
 };
+use crate::memory::host::Liveness;
 use std::collections::VecDeque;
 
 fn layout(slots: usize) -> Option<NonZeroU64> {
@@ -18,6 +20,8 @@ struct Lookup {
     by_key: Vec<usize>,
     free: VecDeque<usize>,
     backing: ReservationId,
+    usage: Usage,
+    retention_slots: usize,
 }
 
 fn key(row: Record) -> (Holder, BackendGeneration, u32) {
@@ -50,7 +54,7 @@ impl Lookup {
     }
 
     fn build(image: &[u8], slots: usize, backing: ReservationId) -> Result<Self, Failure> {
-        let (rows, _) = decode(image, slots)?;
+        let (rows, usage, retention_slots) = decode(image, slots)?;
         let mut by_id = storage(slots)?;
         let mut by_key = storage(slots)?;
         let mut free = VecDeque::from(storage(slots)?);
@@ -70,6 +74,8 @@ impl Lookup {
             by_key,
             free,
             backing,
+            usage,
+            retention_slots,
         })
     }
 
@@ -114,6 +120,12 @@ impl Lookup {
         let Err(identity) = self.replay(key(row)) else {
             return Err(Failure::Records);
         };
+        charge(
+            &mut self.usage,
+            &mut self.retention_slots,
+            self.rows.len(),
+            row,
+        )?;
         self.free.pop_front();
         self.rows[slot] = row;
         self.by_id.insert(id, slot);
@@ -143,9 +155,28 @@ impl Lookup {
         let identity = self.replay(key(row)).map_err(|_| Failure::Records)?;
         self.by_key.remove(identity);
         self.by_id.remove(at);
-        self.rows[slot] = Record::empty(slot);
+        self.clear_slot(slot);
         self.free.push_back(slot);
         Ok(true)
+    }
+
+    fn clear_slot(&mut self, slot: usize) {
+        let row = std::mem::replace(&mut self.rows[slot], Record::empty(slot));
+        match row.class {
+            Class::Retention => {
+                self.retention_slots -= 1;
+                self.usage.retention -= row.bytes;
+            }
+            Class::Execution => self.usage.execution -= row.bytes,
+        }
+    }
+
+    fn debt(&self, limits: Limits) -> Debt {
+        let retained = limits.total() - limits.execution_reserve();
+        Debt {
+            total: self.usage.total().saturating_sub(limits.total()),
+            retention: self.usage.retention.saturating_sub(retained),
+        }
     }
 
     fn retire(self) -> ReservationId {
@@ -169,6 +200,7 @@ pub(super) fn check_replay(image: &[u8], slots: usize, expected: &Result<Census,
                 Class::Execution => usage.execution += row.bytes,
             }
         }
+        assert_eq!(index.usage, usage);
         let records = index.len();
         assert_eq!(index.by_key.len(), records);
         assert_eq!(index.free.len(), slots - records);
@@ -276,3 +308,13 @@ fn failed_updates_preserve_the_slot_and_both_lookups() {
 mod funding;
 #[path = "lookup/oracle.rs"]
 mod oracle;
+
+#[path = "lookup/balances.rs"]
+mod balances;
+
+#[path = "lookup/overlap.rs"]
+mod overlap;
+#[path = "lookup/settle.rs"]
+mod settle;
+#[path = "lookup/takeover.rs"]
+mod takeover;

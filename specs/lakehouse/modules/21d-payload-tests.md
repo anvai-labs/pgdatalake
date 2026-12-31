@@ -545,6 +545,42 @@ Run from the Reader workspace on Linux with
 This checks index state on a single owner thread. Production ledger
 allocation, liveness reconciliation and live takeover remain open.
 
+### Takeover balances and probe failure
+
+**2026-12-31 · C2m.** Exercise the [lookup balance and liveness model](21e-cache-sizing.md#balances-and-liveness-within-the-lookup-grant)
+on Linux. Check byte totals, retention row count and both debts
+through the C2l mutation cases. Refuse zero and overflowing charges
+without consuming a free slot. Preserve room for execution and admit
+an exact combined total of the largest unsigned 64-bit value in the
+synthetic accounting case.
+
+1. [Compare three epoch changes](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/takeover.rs)
+   with the real host on 16 slots and twelve grants. Supply the
+   same ordered observations, including PID reuse and a generation
+   present in both roles. Keep current owner credit. Check every
+   original key and ID, surviving balances and free slot multiplicity.
+   Hash iteration can change the host's release order. This comparison
+   checks the free set with multiplicity, without requiring the same
+   FIFO order after takeover.
+2. Interrupt each of six generation probes in turn after staging
+   all preceding groups as gone. Require the original queue order,
+   counters and lookups on each error. Retry to empty, then repeat
+   without a probe. This exercises explicit callback errors before
+   settlement, excluding process death and unwinding.
+3. [Hold two populated images](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/overlap.rs)
+   at 8, 64 and 1,024 slots each. Compare one generation per slot
+   with one for the entire image. Refuse the second layout one byte
+   short before allocation or probing, then admit at exact capacity.
+   Keep all bookings on unknown observations. Shrink to one layout.
+   Settling the first image and dropping its storage leaves the
+   external debt booked until acknowledgement. The peer retains its
+   own credit even after its last booked row is cleared.
+
+Require zero allocation requests during the measured sweeps. The
+fixtures run on one thread with overlapping grants on distinct
+images. Run from the Reader workspace with
+`cargo test --locked --offline -p pgdatalake-core --lib recovery_cost::bounded`.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

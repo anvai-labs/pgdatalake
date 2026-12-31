@@ -71,7 +71,31 @@ fn sort_unique<T, K: Ord>(values: &mut [T], key: impl Fn(&T) -> K) -> Result<(),
     Ok(())
 }
 
-fn decode(bytes: &[u8], slots: usize) -> Result<(Vec<Record>, Usage), Failure> {
+// Check the combined balance before either class can overflow.
+// Replayed rows may be in debt. Only reject structurally invalid rows.
+fn charge(
+    usage: &mut Usage,
+    retained: &mut usize,
+    slots: usize,
+    row: Record,
+) -> Result<(), Failure> {
+    if row.bytes == 0 || usage.total().checked_add(row.bytes).is_none() {
+        return Err(Failure::Records);
+    }
+    match row.class {
+        Class::Retention => {
+            if *retained >= slots - 1 {
+                return Err(Failure::Records);
+            }
+            *retained += 1;
+            usage.retention += row.bytes;
+        }
+        Class::Execution => usage.execution += row.bytes,
+    }
+    Ok(())
+}
+
+fn decode(bytes: &[u8], slots: usize) -> Result<(Vec<Record>, Usage, usize), Failure> {
     let mut rows = storage(slots)?;
     let commit = u64_at(bytes, O_COMMIT);
     let next_id = u64_at(bytes, O_NEXT_ID);
@@ -83,28 +107,16 @@ fn decode(bytes: &[u8], slots: usize) -> Result<(Vec<Record>, Usage), Failure> {
         if record.state != STATE_FUNDED {
             continue;
         }
-        if record.id >= next_id
-            || record.bytes == 0
-            || usage.total().checked_add(record.bytes).is_none()
-        {
+        if record.id >= next_id {
             return Err(Failure::Records);
         }
-        match record.class {
-            Class::Retention => {
-                retained += 1;
-                usage.retention += record.bytes;
-            }
-            Class::Execution => usage.execution += record.bytes,
-        }
+        charge(&mut usage, &mut retained, slots, record)?;
     }
-    if retained == slots {
-        return Err(Failure::Records);
-    }
-    Ok((rows, usage))
+    Ok((rows, usage, retained))
 }
 
 fn scan(bytes: &[u8], slots: usize) -> Result<Census, Failure> {
-    let (mut rows, usage) = decode(bytes, slots)?;
+    let (mut rows, usage, _) = decode(bytes, slots)?;
     rows.retain(|row| row.state == STATE_FUNDED);
     sort_unique(&mut rows, |r| (r.holder, r.generation, r.key))?;
     sort_unique(&mut rows, |r| r.id)?;

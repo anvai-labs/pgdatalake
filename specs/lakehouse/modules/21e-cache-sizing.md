@@ -888,6 +888,58 @@ memory and movement for predictable capacity. Keep the production
 maps and tree. No latency result, operator knob or live host bound
 follows from this test.
 
+### Balances and liveness within the lookup grant
+
+**2026-12-31 · C2m, Linux test only.** The C2l lookup already
+holds every booked row by reservation ID. Keep the two byte totals
+and the number of retention rows with it. The same checked addition
+serves decode and insertion. Reject zero bytes, combined overflow
+and retention consuming the drain before changing counters or indexes.
+Use the booked row for release. A limit change leaves the rows intact.
+
+```text
+  total debt     = max(0, retention + execution - total limit)
+  retention debt = max(0, retention - (total limit - execution reserve))
+```
+
+These can describe the same bytes. Never add them together. A
+[control](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/balances.rs)
+restores six reservations through the existing admission ledger,
+which requests additional heap storage. The test representation
+reuses the four C2l buffers. Its counters add fixed inline state.
+The measured heap layouts stay at 88 bytes per slot on the sampled
+x86-64 Linux build.
+
+The [liveness pass](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/settle.rs)
+runs after the host decides who may take over. The replay index
+orders slots by holder, generation and key. Walk adjacent groups
+once, skipping the current owner. A prior owner and a backend with
+the same generation are separate observations. Keep live and unknown
+groups. Stage only confirmed exits.
+
+```text
+1  S slots = F free + B booked
+   free queue   | existing F |         B spare         |
+2  probe groups | existing F | G confirmed | B-G spare |
+                             |
+   probe error  +------------+ truncate back to F
+   success                   v
+3  clear G rows, subtract balances, keep F+G free
+4  compact both sorted indexes in place, preserving survivor order
+```
+
+Each booked slot occurs once. Even if every holder is gone, F+G
+cannot exceed S. The sweep visits O(S) entries with constant extra
+state and no new heap request for the recorded probes. Keep the
+whole layout charged until its own acknowledgement. See the
+[takeover controls](21d-payload-tests.md#takeover-balances-and-probe-failure).
+
+This models booked balances and an in-memory sweep. The outer
+admission ledger funding the buffers is separate. The production
+ledger still owns admission, identifiers, epochs and recovery freezes.
+Its maps, real process probes, store ordering and durable restart are
+outside this bound. Keep the current host and operator settings.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
