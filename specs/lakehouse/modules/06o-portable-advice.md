@@ -1198,6 +1198,11 @@ selection takes no assignment and rejects an invented end.
 test][hold06o] checks the original grant across two reopens.
 Only denial and generation change force renewed probes.
 
+**2026-12-31 · Contracts alone.** Rust CI tests the
+[packaged contracts](06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+in a separate Cargo invocation so other members cannot supply
+missing dependency features.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

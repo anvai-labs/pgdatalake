@@ -576,6 +576,10 @@ coverage and the absence of data and delete reads on refusal.
 authorization and verifies the resulting error and conditional
 reads through a second view of the same cache.
 
+2026-12-31 UTC · The [contracts crate](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+now runs by itself from the unpacked workspace in Rust CI. This
+checks the features available without the rest of the workspace.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

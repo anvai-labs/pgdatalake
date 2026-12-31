@@ -600,6 +600,15 @@ At the local `anvai-io-plan` root require no edges. Resolve each
 root at its own declared or inherited version. This checks names
 and graph shape. It does not authenticate a source.
 
+**2026-12-31 · Contracts in isolation.** After testing the
+unpacked workspace, run the locked release tests offline with
+only `anvai-io-contracts` selected. A workspace build can
+combine features requested by different packages. For example,
+the core enables UUID generation while the contracts crate
+requests serialization. A direct consumer cannot depend on the
+core enabling a feature. Keep the separate dependency checks
+and the standalone Reader tests.
+
 **2026-12-31 · Core dependencies.** Check that the packaged core
 names the two local crates in its manifest and uses their relative
 paths. For each one require a single direct lock edge from the

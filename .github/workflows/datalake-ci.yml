@@ -196,6 +196,9 @@ jobs:
           cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core"
           cargo test --locked --workspace --release
 
+          # Direct consumers cannot rely on features enabled by the core.
+          cargo test --locked --offline --release -p anvai-io-contracts
+
           # Keep the combined workspace defaults out of the standalone Reader tests.
           # Cargo fingerprints the profile. Never patch the candidate's source.
           cargo test --locked --offline --release -p pgdatalake-core --no-default-features --lib --tests

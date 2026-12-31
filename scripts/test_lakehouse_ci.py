@@ -301,6 +301,16 @@ class Qualification(unittest.TestCase):
             self.assertEqual(install.get("env", {}).get("POSTGRES_BUILD"), "${{ inputs.postgres-build }}")
             self.assertNotEqual(run(install, PATH=path, POSTGRES_BUILD="typo").returncode, 0)
 
+    def test_packaged_contracts_run_without_workspace_features(self):
+        step = next(s for s in JOBS["rust-checks"]["steps"]
+                    if s.get("name") == "Rust checks (pgdatalake-core)")
+        lines = [line.strip() for line in step["run"].splitlines()]
+        package = 'cd "$RUNNER_TEMP/io/src/backend/access/lakehouse/core"'
+        workspace = "cargo test --locked --workspace --release"
+        contracts = "cargo test --locked --offline --release -p anvai-io-contracts"
+        self.assertLess(lines.index(package), lines.index(workspace))
+        self.assertIn(contracts, lines[lines.index(workspace) + 1:])
+
     def test_rust_checks_skip_unused_header_generator(self):
         commands = "\n".join(step.get("run", "") for step in JOBS["rust-checks"]["steps"])
         self.assertNotIn("cargo install cbindgen", commands)
