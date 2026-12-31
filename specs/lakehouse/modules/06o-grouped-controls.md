@@ -1,5 +1,53 @@
 # 06o · Grouped PostgreSQL observations
 
+## Pinned PostgreSQL controls
+
+The [ordered Iceberg fixture](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+feeds one snapshot to both PostgreSQL adapters. It adds two full batches
+of repeated orders to the original edge cases. Each adapter agrees
+with DuckDB on 130 orders, 4,114.00 shipping and −2,030.00 profit.
+
+For the original SQL, automatic foreign grouping reads 2,059 producer
+rows and returns 131 keys. Managed logs the same cost choice but retains
+the 16,392 pairs under its observation gate. Supplying the grouped SQL
+explicitly gives both adapters the same producer counts. None of these
+four checks enables Arrow selection in the server.
+
+## Producer selection before conversion
+
+The [test cursor](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/membership_batch.rs)
+translates the two projected ordinals into physical Arrow columns. It
+asks for witnesses after the final predicate and both delete masks.
+The reducer charges its temporary selection to the test budget. It
+copies the chosen positions into the cursor’s existing live index
+vector and releases the scratch credit before building the typed view.
+The cursor allocates that vector separately, just as it does for an
+ordinary batch. The test budget covers only the reducer’s scratch.
+
+A refused reduction passes all live rows through. Invalid ordinals,
+unsupported columns and cancellation stop the cursor. Hidden equality
+columns stay hidden.
+
+The [host test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/membership_shadow.rs)
+opens independent cursors on the same file. The producer exports eight
+positions across two batches. The outer cursor exports 1,027 and keeps
+all 515 matching rows. Only the test producer selects positions. The
+ordinary batch entry point and public ABI stay unchanged.
+
+## Standalone Parquet membership
+
+The [five-table check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/q99_direct.rs)
+opens six synthetic Parquet files by length and digest. One order gains
+its second warehouse in the next file. Another has warehouse IDs that
+differ only above bit 31. Full grouping and adaptive selection agree on
+the keys and on two orders, 28,830 cents of shipping and −27 cents of
+profit. Null warehouses can still contribute to the outer sums. Both
+date boundaries and duplicate address matches count.
+
+The test host evaluates the joins over decoded batches. This checks Q99
+semantics independently of the PostgreSQL adapters. It grants no access
+to the underlying files of an Iceberg table.
+
 ## Catalog-current foreign membership
 
 2026-12-31 · The [PostgreSQL membership regression](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)

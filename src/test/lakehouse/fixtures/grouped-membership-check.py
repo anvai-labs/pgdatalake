@@ -409,6 +409,66 @@ def check_reader_vector(sql, db, root, objects):
     print("shared Reader vector matched both SQL plans on membership keys and outer identities")
 
 
+def check_ordered_membership(sql, db, root, objects):
+    # Exercise two full producer batches plus the original edge cases.
+    db.execute("""
+        CREATE TABLE tail_sales AS SELECT * FROM web_sales;
+        DELETE FROM web_sales;
+        INSERT INTO web_sales SELECT 100+i//16, 1+i%2, 1, 1, 1, 1.00, -0.50
+          FROM range(2048) t(i);
+        INSERT INTO web_sales SELECT * FROM tail_sales;
+        INSERT INTO web_returns SELECT 100+i FROM range(128) t(i);
+    """)
+    answer = "130|4114.00|-2030.00"
+    row, = db.execute(query).fetchall()
+    assert "|".join(map(str, row)) == answer, row
+    bounds = {name: [{"key": i, "value": n.to_bytes(8, "little", signed=True)}
+                     for i, n in enumerate(values, 1)]
+              for name, values in [("lower_bounds", [1, 1]), ("upper_bounds", [227, 4294967297])]}
+    files, ddl = stock.iceberg("ordered", db, root, tables[:5], {"web_sales": bounds})
+    objects.update(files)
+    sql("CREATE SCHEMA ordered_fdw; CREATE SCHEMA ordered_am; " +
+        ddl.replace("remote.", "ordered_fdw."))
+    for name in tables[:5]:
+        sql(f"""
+            CREATE TABLE ordered_am.{name} (LIKE ordered_fdw.{name}) USING lakehouse
+                WITH (write_mode='cow');
+            SELECT lakehouse.attach_table('ordered_am.{name}', 'ordered.{name}', 'catalog');
+            UPDATE lakehouse.managed_tables SET snapshot_id='501'
+              WHERE relid='ordered_am.{name}'::regclass;
+        """)
+
+    def walk(node):
+        yield node
+        for child in node.get("Plans", []):
+            yield from walk(child)
+
+    # A separate SQL control shows that either scan can feed the same
+    # grouped producer. Only the foreign planner applies the rewrite.
+    grouped = """WITH ws_wh AS (
+        SELECT ws_order_number FROM web_sales WHERE ws_order_number IS NOT NULL
+        GROUP BY ws_order_number HAVING count(DISTINCT ws_warehouse_sk) > 1)
+        SELECT """ + query[query.index("count(distinct ws_order_number)"):]
+    for schema, scan in (("ordered_fdw", "Foreign Scan"), ("ordered_am", "Custom Scan")):
+        for statement in (query, grouped):
+            prefix = (f"SET search_path={schema}; SET lakehouse.stats_source=dynamic; "
+                      "SET max_parallel_workers_per_gather=0; SET lakehouse.scan_helpers=0; "
+                      "SET lakehouse.reader_shadow=on; SET client_min_messages=debug1; "
+                      "SET lakehouse.grouped_membership=auto; ")
+            messages = []
+            explain = "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, FORMAT JSON) "
+            plan = json.loads(sql(prefix + explain + statement, messages=messages))[0]["Plan"]
+            producer, = [n for n in walk(plan) if n.get("Subplan Name", "").startswith("CTE ")]
+            reads = [n["Actual Rows"] for n in walk(producer) if n["Node Type"] == scan]
+            if schema == "ordered_am" and statement == query:
+                assert any("grouped membership shadow choice=grouped" in m for m in messages)
+                assert len(reads) == 2 and producer["Actual Rows"] == 16392, producer
+            else:
+                assert reads == [2059] and producer["Actual Rows"] == 131, producer
+            assert sql(prefix + statement) == answer
+    print("ordered membership matched both pinned adapters and explicit grouping")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bindir", type=Path, required=True)
@@ -440,6 +500,8 @@ def main():
             check(sql, endpoint, ddl, calls, objects,
                   fork=args.module.name == "lakehouse.so" and int(sql("SHOW server_version_num")) >= 200000)
             check_reader_vector(sql, db, Path(tmp) / "parity", objects)
+            if args.module.name == "lakehouse.so" and int(sql("SHOW server_version_num")) >= 200000:
+                check_ordered_membership(sql, db, Path(tmp) / "ordered", objects)
 
 
 if __name__ == "__main__":

@@ -91,6 +91,8 @@ const _: () = assert!(DecodeBatchRows::MAX == PG_DATALAKE_BATCH_ROWS_MAX as usiz
 #[cfg(feature = "host-integration")]
 mod batch_parts;
 mod membership;
+#[cfg(test)]
+mod membership_batch;
 mod pages;
 #[cfg(test)]
 pub(crate) use membership::TRUSTED_WRITER;

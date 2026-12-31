@@ -312,6 +312,13 @@ because the pull request carried none.
 [serial803]: modules/06q-postgres-batch-aggregates.md#serial-observer
 [rows803]: modules/06l-scan-controls.md#observing-selected-rows
 
+**2026-12-31 · Adapter comparison.** The owner authorized an isolated
+opt-in execution experiment on pinned read-only inputs. Keep production
+behavior, the public ABI and release gates unchanged. The committed
+[controls](modules/06o-grouped-controls.md#pinned-postgresql-controls)
+exercise both default adapters and explicit grouping. Standalone
+Parquet remains a separate Reader input.
+
 **2026-12-31 · SIMD follow-up.** The owner requested
 [vector comparisons](modules/06o-grouped-controls.md#simd-for-ordered-membership)
 for ordered Arrow batches after #907. Keep this experiment in the Reader
@@ -763,8 +770,6 @@ and release artifacts.
 | **Gate** | Open | The audit lists what is missing: the isolation, mixed-delete and evolution matrices; each production catalog; ADLS and GCS transports; one live governed row and column policy. The isolation suite that [10-testing §3](10-testing.md#3-postgresql-regression-suites) requires is not in the tree. |
 
 ## M4 — Maintenance & production hardening
-
-[Sort-aware rewrite prerequisites and remaining work](TD-sort-aware-rewrite.md).
 - Autovacuum integration, compaction (binpack+sort), expire_snapshots,
   remove_orphan_files, ANALYZE two-phase statistics
 - `lakehouse.optimize` orchestrator (doc 08 §2.1, designed 2026-11-19):

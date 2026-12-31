@@ -1,9 +1,20 @@
 # 06o · Scan evidence delivery ledger
 
-2026-12-31 · [Sorted rewrite](08-sort-aware-rewrite.md#implemented-operator-slice)
-writes files whose bounds let the existing file and group pruning leave more
-out. The declared order is not a scan fact here: no reader uses it, and the
-06l input, the preferences wire and the 08d gates are unchanged.
+2026-12-31 · The [cursor budget](06o-grouped-controls.md#producer-selection-before-conversion)
+covers temporary witness selection. The ordinary live index vector has
+a separate lifetime.
+
+2026-12-31 · [Pinned PostgreSQL controls](06o-grouped-controls.md#pinned-postgresql-controls)
+compare the original query and an explicit grouped producer through
+both adapters. Managed auto remains observational in the fork.
+
+2026-12-31 · [Producer selection](06o-grouped-controls.md#producer-selection-before-conversion)
+now exercises the final live positions before typed conversion in the
+Reader test build. An independent outer cursor retains every visible row.
+
+2026-12-31 · [Direct membership](06o-grouped-controls.md#standalone-parquet-membership)
+checks the five-table result across pinned Parquet files in the Reader
+test build. The host retains joins and exact sums.
 
 2026-12-31 · [SIMD results](06o-grouped-controls.md#simd-synthetic-result)
 show lower medians for both ordered shapes at two batch sizes. Only
@@ -65,6 +76,11 @@ the original gate. Live adapter shadow, cost and serving remain open.
 2026-12-31 · [Arrow membership proposal](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 keeps just enough distinct values per key in each visible producer batch.
 The proposed gates were kernel tests, adapter shadow checks and serving approval.
+
+2026-12-31 · [Sorted rewrite](08-sort-aware-rewrite.md#implemented-operator-slice)
+writes files whose bounds let the existing file and group pruning leave more
+out. The declared order is not a scan fact here: no reader uses it, and the
+06l input, the preferences wire and the 08d gates are unchanged.
 
 2026-12-31 · [Catalog-current membership](06o-grouped-controls.md#catalog-current-foreign-membership)
 supersedes the [earlier pin requirement](../19-query-shape-taxonomy-and-cost-model.md#superseded)
