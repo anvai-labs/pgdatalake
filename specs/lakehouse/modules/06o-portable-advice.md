@@ -1,5 +1,10 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Adaptive results](06o-grouped-controls.md#adaptive-synthetic-result)
+show lower medians than full grouping on four reduced inputs. Four
+others passed through with overlapping timing ranges. No serving gate
+or cost model changes.
+
 2026-12-31 · The [three-arm comparison](06o-grouped-controls.md#manual-arrow-membership-comparison)
 rotates the full caller, the original hash and the adaptive reducer.
 Three additional inputs check narrow keys, descending runs and late
