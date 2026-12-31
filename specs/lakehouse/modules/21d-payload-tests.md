@@ -973,6 +973,74 @@ four bytes. Run `cargo test -p pgdatalake-core --lib issued::origin::timeout`.
 This distinguishes a stalled response from an early EOF. It supplies
 no latency measurement, provider billing estimate or positive-age proof.
 
+### Paired visibility dry run
+
+**2026-12-31 · C2u, test build.** The
+[paired test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired.rs)
+runs actual test-owner requests with **synthetic clock marks** by
+default. This exercise accesses no provider and authorizes no sharing. Keep C3
+and serving off.
+
+```text
+  Limit      0 separate, 2 linking permitted
+  Request    denied, permitted cold, permitted warm
+  Each of the six combinations uses fresh owners for both orders
+
+  round 1    absent  -> matching -> unrelated -> evicted
+  round 2    evicted -> unrelated -> matching -> absent
+                         |            |
+                   same peer bytes and demand
+                   compare these two, preserve arm labels
+```
+
+The [fixture](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/fixture.rs)
+prepares a peer holding the same four bytes at either the same path
+or a different path. Absent and evicted peers are context controls.
+Set up each owner outside the request. Use one grant per admitted
+scope and one call per observation. A denied caller has no grant.
+Delay refunds to detect transient charges. Check denial, order, book
+snapshots and revision. A cold request supplies its own simulated
+verified bytes. A warm request must find its scoped hit. Verify output,
+logical cost and final release. Only a permitted match with linking
+enabled saves four physical bytes.
+
+Keep each metric and combination separate. Queue delay runs from
+submission to dispatch. Completion runs from the same submission
+through the request. The two dry rounds supply 48 requests and cannot
+decide a timing result. Reverse order on alternate rounds, then restore
+matching and unrelated labels before comparing. A missing, reversed
+or tied interval must never be silently dropped. A non-increasing
+triple anywhere invalidates both metrics for its round.
+
+#### Diagnostic bounds
+
+The [screen](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/bounds.rs)
+flags a large disagreement for investigation. The [sample cap](../RULES.md#10-cloud-and-runtime-evidence)
+permits at most **three timed samples per arm**. This proposal cannot
+establish a low probability of disclosure. A persistent smaller shift
+could still distinguish peers. No tolerance has been approved for
+exposing peer state.
+
+1. Use three attempts per arm with no replacements or optional
+   retries. Alternate the first arm by attempt. Record the order,
+   counts, individual values, median and minimum to maximum for
+   each arm and metric. Never infer tail percentiles from three.
+2. Compare the two equal-load observations within each pair. Flag
+   either direction when the absolute difference exceeds **5% of
+   the smaller duration**. This pilot-only relative margin scales
+   with request cost. Apply it to each pair so an isolated slow
+   request cannot disappear in the median. It is a diagnostic
+   threshold, with no assumed statistical or security guarantee.
+3. Require all three pairs and positive intervals. A missing or
+   invalid sample makes the cell inconclusive. Even one excess
+   in a complete cell falls outside the diagnostic band. Check all
+   twelve cells separately. Keep absent and evicted observations
+   for interpreting load and order effects.
+4. Block on any functional discrepancy, outside result, inconclusive
+   result, unexplained control difference or unapproved observation.
+   Check clock resolution, drift and order effects. Even if all cells
+   fall within the band, keep linking off pending privacy review.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

@@ -1,0 +1,104 @@
+//! One scoped request per fresh owner. Only the request crosses the
+//! observation boundary. Grants, peer state and checks stay outside.
+use super::super::{fill, Binding, Error, Owner, OVERHEAD};
+use super::{Demand, Peer};
+use std::sync::Arc;
+
+const READER: u8 = 1;
+const PEER: u8 = 2;
+const DATA: &[u8; 4] = b"abcd";
+
+fn request(owner: &mut Owner) -> Result<(bool, Vec<u8>), Error> {
+    let binding = Binding::approved();
+    let lookup = |o: &mut Owner| o.access_bound(READER, &binding, 0, 4);
+    let (cold, pin) = if let Some(pin) = lookup(owner)? {
+        (false, pin)
+    } else {
+        // The four bytes stand for this reader's own verified response.
+        fill(owner, READER, 0, DATA)?;
+        (true, lookup(owner)?.ok_or(Error::Full)?)
+    };
+    Ok((cold, owner.deliver(pin).ok_or(Error::Stale)?))
+}
+
+pub(super) fn run<T>(
+    limit: usize,
+    peer: Peer,
+    demand: Demand,
+    measure: impl FnOnce(&mut dyn FnMut()) -> T,
+) -> T {
+    let mut owner = Owner::explicit_hosted(16_384, 32, 25).unwrap();
+    owner.set_limit(limit);
+    owner.install_grant(PEER, 10);
+    if peer != Peer::Absent {
+        let binding = Binding {
+            path: if peer == Peer::Unrelated { 2 } else { 1 },
+            ..Binding::approved()
+        };
+        let pending = owner.stage(PEER, &binding, 0, DATA).unwrap();
+        owner.commit(pending.compare()).unwrap();
+        if peer == Peer::Evicted {
+            assert_eq!(owner.evict_oldest(), Some(PEER));
+        }
+    }
+    if demand != Demand::Denied {
+        owner.install_grant(READER, 10);
+        if demand == Demand::Warm {
+            fill(&mut owner, READER, 0, DATA).unwrap();
+        }
+    }
+
+    let state = |o: &Owner| (o.order.clone(), o.logical.snapshot(), o.physical.snapshot());
+    // Expose even transient credit taken by a denied request.
+    let delay = |o: &Owner, enabled| {
+        for book in [&o.logical, &o.physical, &o.pins] {
+            book.delay_releases(enabled);
+        }
+    };
+    let before = state(&owner);
+    if demand == Demand::Denied {
+        delay(&owner, true);
+    }
+    let revision = Arc::clone(&owner.revision);
+    let mut outcome = None;
+    let mut calls = 0;
+    let sample = measure(&mut || {
+        calls += 1;
+        outcome = Some(request(&mut owner));
+    });
+    assert_eq!(calls, 1);
+    let result = outcome.unwrap();
+    if demand == Demand::Denied {
+        delay(&owner, false);
+        assert_eq!(result, Err(Error::Denied));
+        assert_eq!(state(&owner), before);
+        assert!(Arc::ptr_eq(&owner.revision, &revision));
+    } else {
+        let (cold, bytes) = result.unwrap();
+        assert_eq!(cold, demand == Demand::Cold);
+        assert_eq!(bytes, DATA);
+    }
+
+    let resident = matches!(peer, Peer::Resident | Peer::Unrelated);
+    let files = u64::from(resident) + u64::from(demand != Demand::Denied);
+    let logical = files * (2 * OVERHEAD + 4);
+    let linked = limit > 1 && peer == Peer::Resident && demand != Demand::Denied;
+    assert_eq!(owner.logical.stats().1.total(), logical);
+    assert_eq!(
+        owner.physical.stats().1.total(),
+        logical - 4 * u64::from(linked)
+    );
+    owner.discard(READER);
+    owner.discard(PEER);
+    for book in [&owner.logical, &owner.physical, &owner.pins] {
+        assert_eq!(book.snapshot(), Vec::new());
+    }
+    sample
+}
+
+#[test]
+fn equal_peer_load_links_only_the_matching_path() {
+    for peer in [Peer::Resident, Peer::Unrelated] {
+        run(2, peer, Demand::Cold, |request| request());
+    }
+}
