@@ -117,10 +117,13 @@ mod tests {
             [("w/t/data/a.parquet", 18), ("w/t/data/b.parquet", 18)]
         );
         // milliseconds since the epoch, not seconds and not a constant
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
         assert!(listed
             .iter()
             .all(|o| (now_ms - o.last_modified_ms).abs() < 3_600_000));

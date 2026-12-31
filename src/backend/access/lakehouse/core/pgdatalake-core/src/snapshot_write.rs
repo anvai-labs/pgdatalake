@@ -865,7 +865,7 @@ mod tests {
         .unwrap();
         let bytes = build_manifest_list_bytes(&[crate::manifest::ManifestListEntry {
             manifest_path: "file://w/t/metadata/m0.avro".into(),
-            manifest_length: manifest_bytes.len() as i64,
+            manifest_length: i64::try_from(manifest_bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: 42,
@@ -884,7 +884,10 @@ mod tests {
         assert_eq!(list.len(), 1);
         let e = &list[0];
         assert_eq!(e.manifest_path, "file://w/t/metadata/m0.avro");
-        assert_eq!(e.manifest_length, manifest_bytes.len() as i64);
+        assert_eq!(
+            e.manifest_length,
+            i64::try_from(manifest_bytes.len()).unwrap()
+        );
         assert_eq!(e.partition_spec_id, 0);
         assert_eq!(e.added_snapshot_id, 42);
     }
@@ -1553,7 +1556,7 @@ mod carried_count_tests {
             .unwrap();
         let entry = |count: Option<i64>, rows: Option<i64>| ManifestListEntry {
             manifest_path: format!("{location}/metadata/earlier-spec.avro"),
-            manifest_length: bytes.len() as i64,
+            manifest_length: i64::try_from(bytes.len()).unwrap(),
             partition_spec_id: 1,
             content: Some(0),
             added_snapshot_id: 50,
@@ -1685,7 +1688,7 @@ mod carried_count_tests {
             .unwrap();
         let entry = |count: Option<i64>, rows: Option<i64>| ManifestListEntry {
             manifest_path: format!("{location}/metadata/inherit.avro"),
-            manifest_length: bytes.len() as i64,
+            manifest_length: i64::try_from(bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: 50,
@@ -1899,7 +1902,7 @@ mod uncountable_manifest_tests {
             out.push((z & 0x7f) as u8 | 0x80);
             z >>= 7;
         }
-        out.push(z as u8);
+        out.push(u8::try_from(z).unwrap());
         out
     }
 
@@ -1990,7 +1993,7 @@ mod uncountable_manifest_tests {
         );
         let entry = |count: Option<i64>| ManifestListEntry {
             manifest_path: format!("{location}/metadata/uuid-spec.avro"),
-            manifest_length: manifest.len() as i64,
+            manifest_length: i64::try_from(manifest.len()).unwrap(),
             partition_spec_id: 1,
             content: Some(0),
             added_snapshot_id: 50,
@@ -2091,7 +2094,10 @@ mod older_list_names_tests {
                 "manifest_path".into(),
                 V::String(format!("{location}/metadata/java.avro")),
             ),
-            ("manifest_length".into(), V::Long(manifest.len() as i64)),
+            (
+                "manifest_length".into(),
+                V::Long(i64::try_from(manifest.len()).unwrap()),
+            ),
             ("partition_spec_id".into(), V::Int(0)),
             ("content".into(), V::Int(0)),
             ("sequence_number".into(), V::Long(1)),

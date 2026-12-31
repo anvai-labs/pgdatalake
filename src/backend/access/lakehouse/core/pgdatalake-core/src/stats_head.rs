@@ -729,7 +729,7 @@ mod tests {
             .into_iter()
             .map(|mut entry| {
                 if entry.manifest_path == MANIFEST {
-                    entry.manifest_length = manifest.len() as i64;
+                    entry.manifest_length = i64::try_from(manifest.len()).unwrap();
                 }
                 entry
             })

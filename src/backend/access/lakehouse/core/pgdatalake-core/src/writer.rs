@@ -829,7 +829,7 @@ mod tests {
         drop(w);
         let mut w2 = BatchWriter::new(cols.clone()).unwrap();
         let t1 = std::time::Instant::now();
-        for i in 0..nrows as i64 {
+        for i in 0..i64::try_from(nrows).unwrap() {
             w2.push(&[
                 CellValue::Int64(i),
                 CellValue::Str(format!("row-{i}")),
@@ -1268,7 +1268,7 @@ mod tests {
             let days = days_from_civil(y, m, d);
             let text = format_date_days(days);
             assert_eq!(text, format!("{y:04}-{m:02}-{d:02}"), "{y}-{m}-{d}");
-            assert_eq!(parse_date_days(&text), Some(days as i32));
+            assert_eq!(parse_date_days(&text), Some(i32::try_from(days).unwrap()));
         }
     }
 
@@ -1284,7 +1284,11 @@ mod tests {
         ] {
             let days = days_from_civil(astronomical, 1, 1);
             assert_eq!(format_date_days(days), spelled);
-            assert_eq!(parse_date_days(spelled), Some(days as i32), "{spelled}");
+            assert_eq!(
+                parse_date_days(spelled),
+                Some(i32::try_from(days).unwrap()),
+                "{spelled}"
+            );
         }
         assert_eq!(parse_date_days("0001-01-01"), Some(-719_162));
         // no year 0 in PostgreSQL's spelling, and nothing else trailing
@@ -1293,7 +1297,7 @@ mod tests {
         // the same digits without ` BC` are a different, AD day
         assert_eq!(
             parse_date_days("4713-01-01"),
-            Some(days_from_civil(4713, 1, 1) as i32)
+            Some(i32::try_from(days_from_civil(4713, 1, 1)).unwrap())
         );
         assert_ne!(parse_date_days("4713-01-01"), Some(-2_440_550));
     }

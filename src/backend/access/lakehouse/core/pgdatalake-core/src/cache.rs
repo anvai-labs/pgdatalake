@@ -797,7 +797,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 got,
-                &truth[off as usize..(off + len) as usize],
+                &truth[usize::try_from(off).unwrap()..usize::try_from(off + len).unwrap()],
                 "{off}+{len}"
             );
         }

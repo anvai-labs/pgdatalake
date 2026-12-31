@@ -591,11 +591,11 @@ mod tests {
             assert!(encode_deletion_vector(target, row_count, &positions).is_err());
         }
         // JSON escaping alone puts this location over the footer limit.
-        let escaped = "\"".repeat(MAX_FOOTER_PAYLOAD_BYTES as usize / 2);
+        let escaped = "\"".repeat(usize::try_from(MAX_FOOTER_PAYLOAD_BYTES).unwrap() / 2);
         assert!(encode_deletion_vector(&escaped, 1, &[0].into()).is_err());
         let bitmap: RoaringBitmap = (0..8194).step_by(2).collect();
         let positions = RoaringTreemap::from_bitmaps((0..2048).map(|key| (key, bitmap.clone())));
-        assert!(positions.serialized_size() > MAX_DV_BLOB_BYTES as usize);
+        assert!(positions.serialized_size() > usize::try_from(MAX_DV_BLOB_BYTES).unwrap());
         assert!(encode_deletion_vector(TRINO_TARGET, i64::MAX as u64, &positions).is_err());
     }
 
@@ -654,7 +654,7 @@ mod tests {
         let footer = serde_json::to_vec(&serde_json::json!({"blobs": blobs})).unwrap();
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&footer);
-        bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
         bytes.extend_from_slice(&[0; 4]);
         bytes.extend_from_slice(MAGIC);
     }
@@ -662,7 +662,7 @@ mod tests {
     #[test]
     fn rejects_malformed_footer_ranges_flags_and_selected_blob() {
         let (_dir, io) = local_fixture();
-        let trailer = TRINO.len() - FOOTER_TRAILER_BYTES as usize;
+        let trailer = TRINO.len() - usize::try_from(FOOTER_TRAILER_BYTES).unwrap();
         let footer = 48;
         for index in [0, footer, trailer + 4, trailer + 6, TRINO.len() - 1] {
             let mut malformed = TRINO.to_vec();
@@ -675,8 +675,11 @@ mod tests {
             ));
         }
         let mut oversized = TRINO.to_vec();
-        oversized[trailer..trailer + 4]
-            .copy_from_slice(&((MAX_FOOTER_PAYLOAD_BYTES + 1) as u32).to_le_bytes());
+        oversized[trailer..trailer + 4].copy_from_slice(
+            &u32::try_from(MAX_FOOTER_PAYLOAD_BYTES + 1)
+                .unwrap()
+                .to_le_bytes(),
+        );
         io.put_bytes(KEY, oversized).unwrap();
         assert!(matches!(
             PuffinDvReader::open(io.clone(), KEY.into(), TRINO.len() as u64, false),
@@ -785,7 +788,7 @@ mod tests {
         }
 
         fn trailer_start(&self) -> usize {
-            self.size() - FOOTER_TRAILER_BYTES as usize
+            self.size() - usize::try_from(FOOTER_TRAILER_BYTES).unwrap()
         }
 
         /// Answer `expected`: a HEAD (None) or the range `bytes=start-end`
@@ -937,7 +940,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             // the trailer where the manifest misplaces it: past the object
-            let misplaced = size + 1 - FOOTER_TRAILER_BYTES as usize;
+            let misplaced = size + 1 - usize::try_from(FOOTER_TRAILER_BYTES).unwrap();
             EnrolledFixture::respond(request, Some(misplaced..size + 1), &bytes);
             assert!(server
                 .recv_timeout(Duration::from_millis(100))

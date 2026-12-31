@@ -3150,8 +3150,14 @@ mod tests {
         );
         assert!(store.candidate(&id(3)).is_none());
         assert_eq!(store.spans, MAX_INDEX_SPANS);
-        assert_eq!(store.mounts[0].order.len(), spans as usize / SLOTS);
-        assert_eq!(store.order.len(), 2 * (spans as usize / SLOTS) - 2);
+        assert_eq!(
+            store.mounts[0].order.len(),
+            usize::try_from(spans).unwrap() / SLOTS
+        );
+        assert_eq!(
+            store.order.len(),
+            2 * (usize::try_from(spans).unwrap() / SLOTS) - 2
+        );
         assert_eq!(
             store.mounts.iter().map(|m| m.order.len()).sum::<usize>(),
             store.order.len()

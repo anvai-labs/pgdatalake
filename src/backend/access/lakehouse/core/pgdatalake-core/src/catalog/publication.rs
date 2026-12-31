@@ -975,9 +975,13 @@ mod legacy_marker_tests {
         assert!(!snapshot.summary.contains_key(SEGMENT_DIGESTS_KEY));
 
         let member = |id: i64| (id, 1, payload);
-        let full: Vec<_> = (1..=MAX_BOUND_MEMBERS as i64).map(member).collect();
+        let full: Vec<_> = (1..=i64::try_from(MAX_BOUND_MEMBERS).unwrap())
+            .map(member)
+            .collect();
         assert!(BoundMemberStamps::from_members("42", &full).is_some());
-        let over: Vec<_> = (1..=MAX_BOUND_MEMBERS as i64 + 1).map(member).collect();
+        let over: Vec<_> = (1..=i64::try_from(MAX_BOUND_MEMBERS).unwrap() + 1)
+            .map(member)
+            .collect();
         assert!(BoundMemberStamps::from_members("42", &over).is_none());
         assert!(BoundMemberStamps::from_members("42", &[]).is_none());
         assert!(BoundMemberStamps::from_members("42", &[member(12), member(11)]).is_none());

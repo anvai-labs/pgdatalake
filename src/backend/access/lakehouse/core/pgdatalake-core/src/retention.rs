@@ -534,10 +534,12 @@ mod tests {
         entries: &[ManifestEntry],
     ) -> (ManifestListEntry, Vec<u8>) {
         let bytes = build_manifest_bytes_entries(entries).unwrap();
-        let count = |status| Some(entries.iter().filter(|e| e.status == status).count() as i64);
+        let count = |status| {
+            Some(i64::try_from(entries.iter().filter(|e| e.status == status).count()).unwrap())
+        };
         let declared = ManifestListEntry {
             manifest_path: uri(path),
-            manifest_length: bytes.len() as i64,
+            manifest_length: i64::try_from(bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(content),
             added_snapshot_id: 2,
@@ -984,7 +986,7 @@ mod tests {
 
         let mut declared = manifests();
         declared[1].1 = bytes;
-        declared[1].0.manifest_length = declared[1].1.len() as i64;
+        declared[1].0.manifest_length = i64::try_from(declared[1].1.len()).unwrap();
         declared[1].0.added_files_count = Some(1);
         declared[1].0.existing_files_count = Some(0);
         declared[1].0.deleted_files_count = Some(0);

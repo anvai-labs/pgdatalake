@@ -1330,10 +1330,10 @@ mod tests {
                 spec_id: 0,
                 fields: vec![],
             });
-        let members: Vec<(i64, i32, [u8; 32])> = (0..MAX_BOUND_MEMBERS as i64)
+        let members: Vec<(i64, i32, [u8; 32])> = (0..i64::try_from(MAX_BOUND_MEMBERS).unwrap())
             .map(|i| {
                 (
-                    i64::MAX - MAX_BOUND_MEMBERS as i64 + 1 + i,
+                    i64::MAX - i64::try_from(MAX_BOUND_MEMBERS).unwrap() + 1 + i,
                     i32::MAX,
                     [0xff; 32],
                 )

@@ -2096,7 +2096,7 @@ mod scoped_v3_delete_tests {
         let list = crate::manifest::encode::build_manifest_list_bytes(&[
             crate::manifest::ManifestListEntry {
                 manifest_path: format!("{ROOT}/manifest.avro"),
-                manifest_length: manifest.len() as i64,
+                manifest_length: i64::try_from(manifest.len()).unwrap(),
                 partition_spec_id: 0,
                 content: Some(0),
                 added_snapshot_id: 11,
@@ -2378,7 +2378,7 @@ mod scoped_v3_delete_tests {
                 partitioned_manifest([tagged.then_some(1000), tagged.then_some(1001)], Some(b"1"));
             let list = crate::manifest::ManifestListEntry {
                 manifest_path: format!("{ROOT}/manifest.avro"),
-                manifest_length: bytes.len() as i64,
+                manifest_length: i64::try_from(bytes.len()).unwrap(),
                 partition_spec_id: 0,
                 content: Some(0),
                 added_snapshot_id: 11,
@@ -2669,7 +2669,7 @@ mod scoped_v3_delete_tests {
                                         match logical {
                                             "timestamp-micros" => Value::TimestampMicros(moment),
                                             "timestamp-millis" => Value::TimestampMillis(moment),
-                                            _ => Value::Date(moment as i32),
+                                            _ => Value::Date(i32::try_from(moment).unwrap()),
                                         },
                                     )]),
                                 ),
@@ -3172,24 +3172,24 @@ mod scoped_v3_delete_tests {
         let mut task = vector();
         for (path, pos) in [(other.as_str(), 0_u64), (DATA, 1)] {
             let dv = encode_deletion_vector(path, 4, &[pos].into_iter().collect()).unwrap();
-            let start = dv.content_offset as usize;
-            let length = dv.content_size_in_bytes as usize;
+            let start = usize::try_from(dv.content_offset).unwrap();
+            let length = usize::try_from(dv.content_size_in_bytes).unwrap();
             let offset = bytes.len();
             blobs.push(serde_json::json!({
                 "type":"deletion-vector-v1", "offset":offset, "length":length,
                 "properties":{"referenced-data-file":path,"cardinality":"1"}
             }));
             bytes.extend_from_slice(&dv.bytes[start..start + length]);
-            task.entry.data_file.content_offset = Some(offset as i64);
-            task.entry.data_file.content_size_in_bytes = Some(length as i64);
+            task.entry.data_file.content_offset = Some(i64::try_from(offset).unwrap());
+            task.entry.data_file.content_size_in_bytes = Some(i64::try_from(length).unwrap());
         }
         let footer = serde_json::to_vec(&serde_json::json!({"blobs":blobs})).unwrap();
         bytes.extend_from_slice(b"PFA1");
         bytes.extend_from_slice(&footer);
-        bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
         bytes.extend_from_slice(&[0; 4]);
         bytes.extend_from_slice(b"PFA1");
-        task.entry.data_file.file_size_in_bytes = bytes.len() as i64;
+        task.entry.data_file.file_size_in_bytes = i64::try_from(bytes.len()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("shared.puffin"), bytes).unwrap();
         crate::storage::test_allow_local_stores();
@@ -3346,7 +3346,7 @@ mod scoped_v3_delete_tests {
         // This structurally valid range has no matching footer entry.
         // Resolving it would fail if the pruned target reached the loader.
         pruned.entry.data_file.content_offset =
-            Some((descriptor.offset + descriptor.length) as i64);
+            Some(i64::try_from(descriptor.offset + descriptor.length).unwrap());
         let selected_data = ScopedDataFile {
             file_format: "PARQUET".into(),
             record_count: 6,
@@ -4142,7 +4142,7 @@ mod tests {
             }
             list[0].sequence_number = Some(manifest_seq);
             list[0].min_sequence_number = Some(0);
-            list[0].manifest_length = bytes.len() as i64;
+            list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
             std::fs::write(
                 dir.path().join("sequence-list.avro"),
                 crate::manifest::encode::build_manifest_list_bytes(&list).unwrap(),
@@ -6725,7 +6725,7 @@ mod dv_fixture_tests {
             .join("metadata/duplicate-live.avro")
             .display()
             .to_string();
-        data.manifest_length = manifest.len() as i64;
+        data.manifest_length = i64::try_from(manifest.len()).unwrap();
         data.added_files_count = Some(2);
         data.added_rows_count = Some(12);
         std::fs::write(&data.manifest_path, manifest).unwrap();

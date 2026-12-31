@@ -1337,7 +1337,7 @@ mod tests {
         std::fs::write(dir.join("metadata").join("m0.avro"), &manifest_bytes).unwrap();
         let list_bytes = build_manifest_list_bytes(&[crate::manifest::ManifestListEntry {
             manifest_path: format!("{location}/metadata/m0.avro"),
-            manifest_length: manifest_bytes.len() as i64,
+            manifest_length: i64::try_from(manifest_bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: 42,

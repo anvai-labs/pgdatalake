@@ -637,7 +637,9 @@ mod tests {
     }
 
     fn parquet_bytes(rows: usize) -> Vec<u8> {
-        let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
+        let id = Arc::new(Int64Array::from_iter_values(
+            0..i64::try_from(rows).unwrap(),
+        )) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("id", id)]).unwrap();
         let mut writer =
             parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
@@ -871,7 +873,9 @@ mod tests {
 
         // 1. Large object (>= 128 KiB) with ordinary (< 16 KiB) footer: 1 GET.
         let rows = 32_768usize;
-        let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
+        let id = Arc::new(Int64Array::from_iter_values(
+            0..i64::try_from(rows).unwrap(),
+        )) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("id", id)]).unwrap();
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
@@ -903,7 +907,7 @@ mod tests {
             ))
             .unwrap()
             .expect("single-GET suffix footer");
-        assert_eq!(rows_of(&footer), rows as i64);
+        assert_eq!(rows_of(&footer), i64::try_from(rows).unwrap());
         // Exactly ONE cache miss (1 GET) and ZERO HEADs.
         assert_eq!(cache.counters(), (0, 1));
         assert_eq!(heads.load(Ordering::Relaxed), 0);
@@ -924,7 +928,7 @@ mod tests {
             ))
             .unwrap()
             .unwrap();
-        assert_eq!(rows_of(&tail), rows as i64);
+        assert_eq!(rows_of(&tail), i64::try_from(rows).unwrap());
         assert_eq!(owner.stats().peak_bytes, 4096);
         assert_eq!(owner.stats().admitted, 1);
 
@@ -1067,7 +1071,9 @@ mod tests {
         }
 
         let rows = 32_768usize;
-        let id = Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef;
+        let id = Arc::new(Int64Array::from_iter_values(
+            0..i64::try_from(rows).unwrap(),
+        )) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("id", id)]).unwrap();
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
@@ -1099,7 +1105,7 @@ mod tests {
                 .take(0, 2, |_| true, |_| Ok((io.clone(), "f.parquet".into())))
                 .unwrap()
                 .expect("queue prepared first footer");
-            assert_eq!(rows_of(&first.footer), rows as i64);
+            assert_eq!(rows_of(&first.footer), i64::try_from(rows).unwrap());
             let second = queue
                 .take(
                     1,
@@ -1109,7 +1115,7 @@ mod tests {
                 )
                 .unwrap()
                 .expect("queue prepared second footer");
-            assert_eq!(rows_of(&second.footer), rows as i64);
+            assert_eq!(rows_of(&second.footer), i64::try_from(rows).unwrap());
             assert_eq!(heads.load(Ordering::Relaxed), 0);
             assert_eq!(
                 gets.load(Ordering::Relaxed),

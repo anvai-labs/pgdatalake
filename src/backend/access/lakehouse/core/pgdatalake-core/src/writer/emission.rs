@@ -183,8 +183,9 @@ mod tests {
             .take_batch(&pg.required_ids)
             .unwrap()
             .schema();
-        let label =
-            |i: i64| (i % 7 != 0).then(|| format!("{i:0width$}", width = (i % 93) as usize));
+        let label = |i: i64| {
+            (i % 7 != 0).then(|| format!("{i:0width$}", width = usize::try_from(i % 93).unwrap()))
+        };
         let mut expected = Vec::new();
         let describe = |f: Encoded| {
             (
