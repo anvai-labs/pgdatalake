@@ -772,6 +772,8 @@ jobs:
             test "$core" = 'pgdatalake_core|'
             maturin build --release --locked -m pgdatalake-python/Cargo.toml -o "$RUNNER_TEMP/wheels"
           )
+          RUSTUP_TOOLCHAIN="$RUST_PIN" RUSTFLAGS="-C relocation-model=pic" \
+            python src/test/lakehouse/fixtures/direct-parquet-check.py
           python -m pip install "$RUNNER_TEMP"/wheels/pgdatalake_embedded-*.whl
           python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/embedded-package-check.py"
           python "$RUNNER_TEMP/kit/src/test/lakehouse/fixtures/glue-emulator-read-check.py" \

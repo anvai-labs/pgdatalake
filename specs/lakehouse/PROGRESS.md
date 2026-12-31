@@ -1,5 +1,11 @@
 # Lakehouse progress and release gates
 
+## Direct Parquet membership regression
+
+2026-12-31 · The [file regression](modules/02f-file-reader-dispatch.md#current-read-support)
+now checks membership and outer row identities for bare and field-ID
+Parquet in CI. No new file profile or serving adapter is enabled.
+
 ## Isolated range lifetimes
 
 2026-12-30 · [C1b through C2c](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)

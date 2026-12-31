@@ -11,6 +11,15 @@ Never fall back to raw Parquet on a table planning failure.
 
 ## Current read support
 
+The [direct Parquet regression](../../../src/test/lakehouse/fixtures/direct-parquet-check.py)
+runs in the stock CI job as a standalone Arrow consumer. The host
+authorizes a file by digest. Reader projects both bare and field-ID
+schemas, Writer emits a set and Reader reopens it by inventory. The
+host compares grouped membership against the source pairs across
+multiple batches, including nulls, duplicates and wide discriminators.
+Missing or replaced members must fail. This exercises no Iceberg
+catalog and adds no PostgreSQL file binding.
+
 | Iceberg file role | Encoding | Reader status |
 |---|---|---|
 | Manifest list and manifest (v2/v3) | Avro | Supported |

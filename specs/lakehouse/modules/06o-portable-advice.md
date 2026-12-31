@@ -1,5 +1,10 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Direct Parquet](02f-file-reader-dispatch.md#current-read-support)
+now checks grouped membership in an independent host over projected
+Arrow batches. File authorization stays with that host. No scan wire or
+adapter gate changes.
+
 **2026-12-27 · Revised scope.** This page tracks the
 [06l evidence input](06l-scan-controls.md#scan-evidence) and
 [08d gates](08d-join-cardinality.md#implementation-gates).

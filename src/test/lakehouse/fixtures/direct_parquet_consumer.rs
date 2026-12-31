@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 use anvai_io_writer::{emit_parquet, emit_parquet_set, DirectLimits, WritePolicy};
 use pgdatalake_core::parquet::{DirectFilePin, DirectParquet, DirectSetReader};
+use pgdatalake_core::storage::StorageError;
 use std::fs::{read, File};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -12,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = DirectParquet::open(
         read("input.parquet")?,
         pin,
-        &["amount", "label", "id"],
+        &["amount", "label", "id", "channel", "device"],
         Default::default(),
         Default::default(),
     )
@@ -22,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema = input.schema().clone();
     let inventory = emit_parquet_set(
         schema.clone(),
-        policy,
+        policy.clone(),
         input.map(|batch| batch.map_err(|e| e.to_string())),
         DirectLimits {
             max_files: 1,
@@ -42,16 +43,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema = std::sync::Arc::new(schema.as_ref().clone().with_metadata(
         std::collections::HashMap::from([("source".into(), "table".into())]),
     ));
+    let projection = ["id", "label", "device", "channel"];
     let reader = DirectSetReader::open(
         &inventory,
         &schema,
-        &["id", "label"],
+        &projection,
         Default::default(),
         Default::default(),
-        |part| {
-            read(&part.object)
-                .map_err(|e| pgdatalake_core::storage::StorageError::Config(e.to_string()))
-        },
+        |part| read(&part.object).map_err(|e| StorageError::Config(e.to_string())),
     )
     .map_err(|e| e.to_string())?;
     if reader.schema().metadata() != schema.metadata() {
@@ -61,10 +60,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         reader.schema().clone(),
         policy,
         reader.map(|b| b.map_err(|e| e.to_string())),
-        |_| Ok(()),
+        |mut file| {
+            let mut out = File::create_new("readback.parquet").map_err(|e| e.to_string())?;
+            std::io::copy(&mut file.spool, &mut out).map_err(|e| e.to_string())?;
+            Ok(())
+        },
     )?;
     if count != inventory.rows() {
         return Err("wrong readback count".into());
+    }
+    // A second consumer needs the same content. Neither a missing
+    // object nor a same-length replacement may produce a batch.
+    for missing in [true, false] {
+        let mut rejected = DirectSetReader::open(
+            &inventory,
+            &schema,
+            &projection,
+            Default::default(),
+            Default::default(),
+            |part| {
+                let path = if missing {
+                    "absent.parquet"
+                } else {
+                    &part.object
+                };
+                let mut bytes = read(path).map_err(|e| StorageError::Config(e.to_string()))?;
+                bytes[0] ^= 1;
+                Ok(bytes)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        match (missing, rejected.next()) {
+            (true, Some(Err(StorageError::Config(_))))
+            | (false, Some(Err(StorageError::Precondition(_)))) => {}
+            _ => return Err("expected missing or replaced object refusal".into()),
+        }
+        if rejected.next().is_some() {
+            return Err("resumed after member refusal".into());
+        }
     }
     Ok(())
 }
