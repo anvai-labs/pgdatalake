@@ -205,29 +205,16 @@ fn with_label_delete(
     ])
 }
 
-/// The fixture with the column its equality delete is keyed on dropped:
-/// `label` (ID 11) was added in schema 1 and dropped again, and the catalog
-/// recorded the drop by setting the current schema back to schema 0 — so the
-/// pinned snapshot, written under schema 0, carries the LOWER schema ID while
-/// its parent's snapshot was written under schema 1, whose files carry the
-/// column. `later.parquet` is written without the column, from before it
-/// existed, at the first sequence: the delete applies to it by sequence and
-/// its non-NULL key does not match the missing value.
-fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
-    let mut objects = fixture_objects(Some(7));
-    let later = parquet(vec![
-        (
-            "score",
-            Some(7),
-            Arc::new(Int64Array::from(vec![Some(99), Some(20), None])),
-        ),
-        (
-            "prefix",
-            Some(17),
-            Arc::new(Int64Array::from(vec![20, 21, 22])),
-        ),
-    ]);
-    let entry = |file, bytes: &[u8], content, sequence, rows, equality_ids| ManifestEntry {
+/// An entry the pinned snapshot added, with no statistics.
+fn added_entry(
+    file: &str,
+    bytes: &[u8],
+    content: DataContent,
+    sequence: i64,
+    rows: i64,
+    equality_ids: Option<Vec<i32>>,
+) -> ManifestEntry {
+    ManifestEntry {
         status: ManifestEntryStatus::Added,
         snapshot_id: PIN,
         sequence_number: Some(sequence),
@@ -253,7 +240,32 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
             content_offset: None,
             content_size_in_bytes: None,
         },
-    };
+    }
+}
+
+/// The fixture with the column its equality delete is keyed on dropped:
+/// `label` (ID 11) was added in schema 1 and dropped again, and the catalog
+/// recorded the drop by setting the current schema back to schema 0 — so the
+/// pinned snapshot, written under schema 0, carries the LOWER schema ID while
+/// its parent's snapshot was written under schema 1, whose files carry the
+/// column. `later.parquet` is written without the column, from before it
+/// existed, at the first sequence: the delete applies to it by sequence and
+/// its non-NULL key does not match the missing value.
+fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = fixture_objects(Some(7));
+    let later = parquet(vec![
+        (
+            "score",
+            Some(7),
+            Arc::new(Int64Array::from(vec![Some(99), Some(20), None])),
+        ),
+        (
+            "prefix",
+            Some(17),
+            Arc::new(Int64Array::from(vec![20, 21, 22])),
+        ),
+    ]);
+    let entry = added_entry;
     let mut first = entry(FIRST, &objects[FIRST], DataContent::Data, 1, 3, None);
     first.data_file.lower_bounds.insert(11, b"erase".to_vec());
     first.data_file.upper_bounds.insert(11, b"keep".to_vec());
@@ -320,11 +332,91 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
     objects
 }
 
+/// A manifest of `files` (name, sequence, rows, price) written by hand, so
+/// its partition tuple can be the decimal, the integer or none.
+fn hand_written_manifest(
+    objects: &BTreeMap<&'static str, Vec<u8>>,
+    (partitioned, integer_part): (bool, bool),
+    content: i32,
+    files: &[(&str, i64, i64, i32)],
+) -> Vec<u8> {
+    use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
+
+    let partition_fields = if partitioned && integer_part {
+        json!([{"name":"former_prefix","field-id":1000,"type":"long"}])
+    } else if partitioned {
+        json!([{"name":"price_part","field-id":1000,"type":{
+            "type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2
+        }}])
+    } else {
+        json!([])
+    };
+    let schema = AvroSchema::parse(&json!({
+        "type":"record", "name":"manifest_entry", "fields":[
+            {"name":"status","type":"int"},
+            {"name":"snapshot_id","type":"long"},
+            {"name":"sequence_number","type":"long"},
+            {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                {"name":"content","type":"int"},
+                {"name":"file_path","type":"string"},
+                {"name":"file_format","type":"string"},
+                {"name":"record_count","type":"long"},
+                {"name":"file_size_in_bytes","type":"long"},
+                {"name":"equality_ids","type":["null",{"type":"array","items":"int"}]},
+                {"name":"partition","type":{"type":"record","name":"r102","fields":partition_fields}}
+            ]}}
+        ]
+    })).unwrap();
+    let mut writer = Writer::new(&schema, Vec::new());
+    writer
+        .add_user_metadata("format-version".into(), b"2")
+        .unwrap();
+    for &(name, sequence, rows, price) in files {
+        let partition = if partitioned && integer_part {
+            vec![("former_prefix".into(), Value::Long(i64::from(price)))]
+        } else if partitioned {
+            vec![(
+                "price_part".into(),
+                Value::Decimal(Decimal::from(price.to_be_bytes())),
+            )]
+        } else {
+            vec![]
+        };
+        let keys = if content == 2 {
+            Value::Union(1, Box::new(Value::Array(vec![Value::Int(11)])))
+        } else {
+            Value::Union(0, Box::new(Value::Null))
+        };
+        writer
+            .append(Value::Record(vec![
+                ("status".into(), Value::Int(1)),
+                ("snapshot_id".into(), Value::Long(PIN)),
+                ("sequence_number".into(), Value::Long(sequence)),
+                (
+                    "data_file".into(),
+                    Value::Record(vec![
+                        ("content".into(), Value::Int(content)),
+                        ("file_path".into(), Value::String(format!("{ROOT}/{name}"))),
+                        ("file_format".into(), Value::String("PARQUET".into())),
+                        ("record_count".into(), Value::Long(rows)),
+                        (
+                            "file_size_in_bytes".into(),
+                            Value::Long(i64::try_from(objects[name].len()).unwrap()),
+                        ),
+                        ("equality_ids".into(), keys),
+                        ("partition".into(), Value::Record(partition)),
+                    ]),
+                ),
+            ]))
+            .unwrap();
+    }
+    writer.into_inner().unwrap()
+}
+
 fn partitioned_equality_objects(
     partitioned_delete: bool,
     integer_part: bool,
 ) -> BTreeMap<&'static str, Vec<u8>> {
-    use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
     use arrow::array::Decimal128Array;
 
     let mut objects = fixture_objects(Some(7));
@@ -365,75 +457,7 @@ fn partitioned_equality_objects(
         );
     }
     let manifest = |partitioned: bool, content: i32, files: &[(&str, i64, i64, i32)]| {
-        let partition_fields = if partitioned && integer_part {
-            json!([{"name":"former_prefix","field-id":1000,"type":"long"}])
-        } else if partitioned {
-            json!([{"name":"price_part","field-id":1000,"type":{
-                "type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2
-            }}])
-        } else {
-            json!([])
-        };
-        let schema = AvroSchema::parse(&json!({
-            "type":"record", "name":"manifest_entry", "fields":[
-                {"name":"status","type":"int"},
-                {"name":"snapshot_id","type":"long"},
-                {"name":"sequence_number","type":"long"},
-                {"name":"data_file","type":{"type":"record","name":"file","fields":[
-                    {"name":"content","type":"int"},
-                    {"name":"file_path","type":"string"},
-                    {"name":"file_format","type":"string"},
-                    {"name":"record_count","type":"long"},
-                    {"name":"file_size_in_bytes","type":"long"},
-                    {"name":"equality_ids","type":["null",{"type":"array","items":"int"}]},
-                    {"name":"partition","type":{"type":"record","name":"r102","fields":partition_fields}}
-                ]}}
-            ]
-        })).unwrap();
-        let mut writer = Writer::new(&schema, Vec::new());
-        writer
-            .add_user_metadata("format-version".into(), b"2")
-            .unwrap();
-        for &(name, sequence, rows, price) in files {
-            let partition = if partitioned && integer_part {
-                vec![("former_prefix".into(), Value::Long(i64::from(price)))]
-            } else if partitioned {
-                vec![(
-                    "price_part".into(),
-                    Value::Decimal(Decimal::from(price.to_be_bytes())),
-                )]
-            } else {
-                vec![]
-            };
-            let keys = if content == 2 {
-                Value::Union(1, Box::new(Value::Array(vec![Value::Int(11)])))
-            } else {
-                Value::Union(0, Box::new(Value::Null))
-            };
-            writer
-                .append(Value::Record(vec![
-                    ("status".into(), Value::Int(1)),
-                    ("snapshot_id".into(), Value::Long(PIN)),
-                    ("sequence_number".into(), Value::Long(sequence)),
-                    (
-                        "data_file".into(),
-                        Value::Record(vec![
-                            ("content".into(), Value::Int(content)),
-                            ("file_path".into(), Value::String(format!("{ROOT}/{name}"))),
-                            ("file_format".into(), Value::String("PARQUET".into())),
-                            ("record_count".into(), Value::Long(rows)),
-                            (
-                                "file_size_in_bytes".into(),
-                                Value::Long(i64::try_from(objects[name].len()).unwrap()),
-                            ),
-                            ("equality_ids".into(), keys),
-                            ("partition".into(), Value::Record(partition)),
-                        ]),
-                    ),
-                ]))
-                .unwrap();
-        }
-        writer.into_inner().unwrap()
+        hand_written_manifest(&objects, (partitioned, integer_part), content, files)
     };
     let data_manifest = manifest(true, 0, &[(FIRST, 1, 3, 1234), (LATER, 2, 3, 2500)]);
     let delete_manifest = manifest(partitioned_delete, 2, &[(DELETE, 2, 1, 1234)]);
@@ -518,6 +542,113 @@ struct SignedFixture {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Answers the catalog's one route, recording the request first.
+fn answer_catalog(
+    request: tiny_http::Request,
+    provider_response: &mut ProviderResponse,
+    log: &Mutex<Vec<SignedRequest>>,
+) {
+    assert_eq!(request.method(), &Method::Get);
+    assert!(request.headers().iter().any(|header| {
+        header.field.equiv("Authorization") && header.value.as_str() == "Bearer fixture"
+    }));
+    log.lock().unwrap().push(SignedRequest {
+        name: CATALOG,
+        method: Method::Get,
+        range: None,
+    });
+    if provider_response.hold(CATALOG) {
+        return;
+    }
+    if matches!(provider_response, ProviderResponse::DenyCatalog) {
+        request.respond(Response::empty(403)).unwrap();
+        return;
+    }
+    request
+        .respond(Response::from_string(
+            json!({
+                "metadata-location": format!("{ROOT}/metadata.json")
+            })
+            .to_string(),
+        ))
+        .unwrap();
+}
+
+/// Answers a signed request for an object, whole or by range, recording it
+/// before the provider's scripted refusal, if any, applies.
+fn answer_object(
+    request: tiny_http::Request,
+    objects: &BTreeMap<&'static str, Vec<u8>>,
+    provider_response: &mut ProviderResponse,
+    log: &Mutex<Vec<SignedRequest>>,
+) {
+    assert!(request.headers().iter().any(|header| {
+        header.field.equiv("Authorization")
+            && header.value.as_str().contains("Credential=test-key/")
+    }));
+    let object = request.url().strip_prefix("/warehouse/ns/events/").unwrap();
+    let (&name, bytes) = objects.get_key_value(object).unwrap();
+    let range = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|header| {
+            let (first, last) = header
+                .value
+                .as_str()
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let first = first.parse::<usize>().unwrap();
+            let last = last.parse::<usize>().unwrap().min(bytes.len() - 1);
+            (first, last)
+        });
+    log.lock().unwrap().push(SignedRequest {
+        name,
+        method: request.method().clone(),
+        range,
+    });
+    if request.method() == &Method::Get && provider_response.hold(name) {
+        return;
+    }
+    if matches!(*provider_response, ProviderResponse::Absent(absent) if name == absent) {
+        request.respond(Response::empty(404)).unwrap();
+        return;
+    }
+    if range.is_some()
+        && matches!(*provider_response, ProviderResponse::RetryRange(retry) if name == retry)
+    {
+        *provider_response = ProviderResponse::Available;
+        request.respond(Response::empty(503)).unwrap();
+        return;
+    }
+    if range.is_some()
+        && (matches!(*provider_response, ProviderResponse::DenyRange(denied) if name == denied)
+            || matches!(*provider_response, ProviderResponse::DenyOffset(denied, offset) if name == denied && range.is_some_and(|(start,_)| start == offset)))
+    {
+        request.respond(Response::empty(403)).unwrap();
+        return;
+    }
+    let mut response = if let Some((first, last)) = range {
+        Response::from_data(bytes[first..=last].to_vec())
+            .with_status_code(206)
+            .with_header(
+                Header::from_bytes(
+                    "Content-Range",
+                    format!("bytes {first}-{last}/{}", bytes.len()),
+                )
+                .unwrap(),
+            )
+    } else {
+        Response::from_data(bytes.clone())
+    };
+    response.add_header(Header::from_bytes("ETag", r#""fixture""#).unwrap());
+    response
+        .add_header(Header::from_bytes("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT").unwrap());
+    request.respond(response).unwrap();
+}
+
 impl SignedFixture {
     fn new(
         objects: BTreeMap<&'static str, Vec<u8>>,
@@ -531,99 +662,10 @@ impl SignedFixture {
         let worker = std::thread::spawn(move || {
             for request in provider.incoming_requests() {
                 if request.url() == CATALOG {
-                    assert_eq!(request.method(), &Method::Get);
-                    assert!(request.headers().iter().any(|header| {
-                        header.field.equiv("Authorization")
-                            && header.value.as_str() == "Bearer fixture"
-                    }));
-                    log.lock().unwrap().push(SignedRequest {
-                        name: CATALOG,
-                        method: Method::Get,
-                        range: None,
-                    });
-                    if provider_response.hold(CATALOG) {
-                        continue;
-                    }
-                    if matches!(provider_response, ProviderResponse::DenyCatalog) {
-                        request.respond(Response::empty(403)).unwrap();
-                        continue;
-                    }
-                    request
-                        .respond(Response::from_string(
-                            json!({
-                                "metadata-location": format!("{ROOT}/metadata.json")
-                            })
-                            .to_string(),
-                        ))
-                        .unwrap();
+                    answer_catalog(request, &mut provider_response, &log);
                     continue;
                 }
-                assert!(request.headers().iter().any(|header| {
-                    header.field.equiv("Authorization")
-                        && header.value.as_str().contains("Credential=test-key/")
-                }));
-                let object = request.url().strip_prefix("/warehouse/ns/events/").unwrap();
-                let (&name, bytes) = objects.get_key_value(object).unwrap();
-                let range = request
-                    .headers()
-                    .iter()
-                    .find(|h| h.field.equiv("Range"))
-                    .map(|header| {
-                        let (first, last) = header
-                            .value
-                            .as_str()
-                            .strip_prefix("bytes=")
-                            .unwrap()
-                            .split_once('-')
-                            .unwrap();
-                        let first = first.parse::<usize>().unwrap();
-                        let last = last.parse::<usize>().unwrap().min(bytes.len() - 1);
-                        (first, last)
-                    });
-                log.lock().unwrap().push(SignedRequest {
-                    name,
-                    method: request.method().clone(),
-                    range,
-                });
-                if request.method() == &Method::Get && provider_response.hold(name) {
-                    continue;
-                }
-                if matches!(provider_response, ProviderResponse::Absent(absent) if name == absent) {
-                    request.respond(Response::empty(404)).unwrap();
-                    continue;
-                }
-                if range.is_some()
-                    && matches!(provider_response, ProviderResponse::RetryRange(retry) if name == retry)
-                {
-                    provider_response = ProviderResponse::Available;
-                    request.respond(Response::empty(503)).unwrap();
-                    continue;
-                }
-                if range.is_some()
-                    && (matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
-                        || matches!(provider_response, ProviderResponse::DenyOffset(denied, offset) if name == denied && range.is_some_and(|(start,_)| start == offset)))
-                {
-                    request.respond(Response::empty(403)).unwrap();
-                    continue;
-                }
-                let mut response = if let Some((first, last)) = range {
-                    Response::from_data(bytes[first..=last].to_vec())
-                        .with_status_code(206)
-                        .with_header(
-                            Header::from_bytes(
-                                "Content-Range",
-                                format!("bytes {first}-{last}/{}", bytes.len()),
-                            )
-                            .unwrap(),
-                        )
-                } else {
-                    Response::from_data(bytes.clone())
-                };
-                response.add_header(Header::from_bytes("ETag", r#""fixture""#).unwrap());
-                response.add_header(
-                    Header::from_bytes("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT").unwrap(),
-                );
-                request.respond(response).unwrap();
+                answer_object(request, &objects, &mut provider_response, &log);
             }
         });
         Self {
