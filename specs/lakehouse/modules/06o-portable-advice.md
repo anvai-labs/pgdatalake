@@ -1072,6 +1072,10 @@ a check grants no new preference or execution capability.
 backend settlement and a worker's local ceiling with owner credit
 still free. No helper startup policy or 08d gate changes.
 
+**2026-12-31 · Backend probes.** The [F6 checks][hold06o] keep
+interrupt handling on the caller and check that the helper pool
+is gone after stop. No visibility or scheduling changes.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

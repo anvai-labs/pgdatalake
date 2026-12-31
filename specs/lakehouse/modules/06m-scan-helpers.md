@@ -818,6 +818,16 @@ require all 128 bytes available. A 71-byte owner must refuse
 startup with a single refusal, no worker and no pending release.
 This test does not enable budgeted scans.
 
+**2026-12-31 · F6 caller probe.** In the Rust FFI
+fixture use `reader-f6-probe-v1.json`. Before the grant,
+request an open without reading. Hold the read and cancel on
+the second caller probe that sees it held. Check for no probe
+on another thread. The failed open reports cancellation.
+Two pairs of cell reads and pulls must return the same error
+without polling again or sending another request. Check that
+stop releases the pool and a new begin still sees interruption.
+This verifies handle behavior. Range credit has its own test.
+
 ### Caller column views in funded pools (S4i)
 
 Before starting a funded pool, set aside part of its execution grant for

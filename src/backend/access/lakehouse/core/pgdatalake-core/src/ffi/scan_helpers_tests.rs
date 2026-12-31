@@ -427,40 +427,84 @@ fn binary_spans_survive_until_the_next_pull() {
 
 #[test]
 fn main_thread_probe_cancels_a_held_read_and_the_error_sticks() {
-    thread_local! {
-        static HELD: ReadCancellation = ReadCancellation::default();
+    use crate::read_root::PgDatalakeReadStatus::{ReadOk, ReadUnavailable};
+    use std::cell::Cell;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProbeVector {
+        version: u8,
+        projection: Vec<String>,
+        cancel_on_held_poll: usize,
+        terminal_pulls: usize,
     }
+
     static FOREIGN: AtomicBool = AtomicBool::new(false);
     thread_local! {
-        static HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static HELD: ReadCancellation = ReadCancellation::default();
+        // Only the calling thread has a nonzero cancellation threshold.
+        static CANCEL_AT: Cell<usize> = const { Cell::new(0) };
+        static HELD_POLLS: Cell<usize> = const { Cell::new(0) };
     }
     extern "C" fn probe() -> bool {
-        if !HOST.get() {
+        if CANCEL_AT.get() == 0 {
             FOREIGN.store(true, Ordering::Relaxed);
+            return false;
         }
-        POLLS.set(POLLS.get() + 1);
-        POLLS.get() >= 3 && HELD.with(ReadCancellation::is_cancelled)
+        if !HELD.with(ReadCancellation::is_cancelled) {
+            return false;
+        }
+        HELD_POLLS.set(HELD_POLLS.get() + 1);
+        HELD_POLLS.get() >= CANCEL_AT.get()
     }
-    HOST.set(true);
+
+    let json = include_str!("../../tests/fixtures/reader-f6-probe-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let case: ProbeVector = serde_json::from_str(json).unwrap();
+    assert_eq!(case.version, 1);
+    assert_eq!(case.projection, ["score"]);
+    assert_eq!((case.cancel_on_held_poll, case.terminal_pulls), (2, 2));
+    let projection = CString::new(serde_json::to_vec(&case.projection).unwrap()).unwrap();
+
+    CANCEL_AT.set(case.cancel_on_held_poll);
     let (release, held) = std::sync::mpsc::channel();
-    let (read, _server) = ffi_fixture(false, Some((HELD.with(Clone::clone), held)));
+    let (read, requests) = ffi_fixture(false, Some((HELD.with(Clone::clone), held)));
     let session = ScanSession::from_read_plan(read);
+    let before = requests();
     let mut err = Error::default();
-    let id = err.begin(&session, c"[\"score\"]", Some(probe));
-    assert_ne!(id, 0);
-    assert!(matches!(err.next(id), Err(2)));
+    let id = err.begin(&session, &projection, Some(probe));
+    assert_ne!(id, 0, "{}", err.text());
+    let _stop = StopOnDrop(id);
+    let gone = scan_helpers::release_probe(id);
+    assert_eq!(pg_datalake_scan_helpers_failure_status(id), ReadOk);
+    assert!(matches!(err.pull(id), Err(-1)));
+    assert_eq!(requests(), before);
+    assert_eq!(err.open(id, 1), 2);
+    let cancelled = requests();
+    assert!(cancelled > before);
     release.send(()).unwrap();
-    let message = err.text().to_owned();
-    assert!(message.contains("cancel"), "{message}");
-    assert_eq!(err.cell(id, 0, 0).unwrap_err(), message);
-    assert!(matches!(err.next(id), Err(2)));
-    assert_eq!(message, err.text());
+    assert_eq!(HELD_POLLS.get(), case.cancel_on_held_poll);
+    assert_eq!(err.text(), "scan helper cancelled");
+    assert_eq!(pg_datalake_scan_helpers_failure_status(id), ReadUnavailable);
     assert_eq!(stats(id), None);
+
+    for _ in 0..case.terminal_pulls {
+        assert_eq!(err.cell(id, 0, 0).unwrap_err(), "scan helper cancelled");
+        err.0.fill(0);
+        assert!(matches!(err.pull(id), Err(2)));
+        assert_eq!(err.text(), "scan helper cancelled");
+        assert_eq!(pg_datalake_scan_helpers_failure_status(id), ReadUnavailable);
+        assert_eq!(stats(id), None);
+    }
+    assert_eq!(HELD_POLLS.get(), case.cancel_on_held_poll);
     assert_eq!(err.stop(id), 0);
-    assert!(!FOREIGN.load(Ordering::Relaxed));
+    assert!(gone());
+    err.0.fill(0);
     assert_eq!(err.begin(&session, c"[]", Some(probe)), 0);
-    assert!(err.text().contains("cancel"));
+    assert_eq!(err.text(), "scan helper cancelled");
+    assert_eq!(HELD_POLLS.get(), case.cancel_on_held_poll + 1);
+    assert_eq!(requests(), cancelled);
+    assert!(!FOREIGN.load(Ordering::Relaxed));
 }
 
 #[test]

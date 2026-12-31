@@ -457,6 +457,10 @@ cuts after the test host accepts each message and grant.
 separates its 64-byte queue from a 72-byte execution grant.
 A 71-byte owner refuses the pool before spawning a worker.
 
+2026-12-31 UTC · The [FFI fixture](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+counts interrupt probes during a held read, checks the thread
+and repeats terminal calls without new fixture requests.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
