@@ -10355,3 +10355,154 @@ pub unsafe extern "C" fn pg_datalake_inventory_free(inventory: *mut FileInventor
         drop(unsafe { Box::from_raw(inventory) });
     }
 }
+
+// Linux host unit tests only. Leave other binaries and builds on their
+// normal allocator. Count requested layouts on one synchronous thread,
+// including library containers whose backing capacity is private.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod allocation_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Default, Debug)]
+    pub(crate) struct Sample {
+        pub(crate) live: usize,
+        pub(crate) peak: usize,
+        pub(crate) allocations: usize,
+    }
+
+    thread_local! {
+        // Const TLS with no destructor, formatting, locking or allocation.
+        static ACTIVE: Cell<Option<Result<Sample, ()>>> = const { Cell::new(None) };
+    }
+
+    // No panics from allocator callbacks. Detect invalid arithmetic here
+    // and report it only after the measurement has ended.
+    fn record(old: usize, new: usize) {
+        let _ = ACTIVE.try_with(|cell| {
+            if let Some(Ok(mut sample)) = cell.get() {
+                let live = sample
+                    .live
+                    .checked_sub(old)
+                    .and_then(|n| n.checked_add(new));
+                let count = sample.allocations.checked_add(usize::from(new != 0));
+                let (Some(live), Some(count)) = (live, count) else {
+                    cell.set(Some(Err(())));
+                    return;
+                };
+                sample.live = live;
+                sample.allocations = count;
+                sample.peak = sample.peak.max(live);
+                cell.set(Some(Ok(sample)));
+            }
+        });
+    }
+
+    struct Meter;
+    #[global_allocator]
+    static ALLOCATOR: Meter = Meter;
+
+    // SAFETY: Forward every allocation and free unmodified to System.
+    // The observer never accesses the buffers or unwinds into the caller.
+    unsafe impl GlobalAlloc for Meter {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                record(0, layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                record(0, layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe {
+                System.dealloc(ptr, layout);
+            }
+            record(layout.size(), 0);
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let new = unsafe { System.realloc(ptr, layout, size) };
+            // A failed resize leaves the original allocation live.
+            if !new.is_null() {
+                record(layout.size(), size);
+            }
+            new
+        }
+    }
+
+    struct Window;
+    impl Drop for Window {
+        fn drop(&mut self) {
+            ACTIVE.set(None);
+        }
+    }
+
+    // Use only for closed operations. All drops inside must release storage
+    // allocated in this window on this thread. An input may be borrowed or
+    // moved through intact. No cross-thread allocation transfer or nesting.
+    pub(crate) fn measure<T>(operation: impl FnOnce() -> T) -> (T, Sample) {
+        assert!(ACTIVE.get().is_none(), "nested heap measurement");
+        let guard = Window;
+        ACTIVE.set(Some(Ok(Sample::default())));
+        let result = operation();
+        let sample = ACTIVE.get();
+        drop(guard);
+        (
+            result,
+            sample.unwrap().expect("unbalanced heap measurement"),
+        )
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod allocation_probe_tests {
+    use super::allocation_probe::measure;
+    use std::hint::black_box;
+
+    #[test]
+    fn one_thread_counts_only_the_live_layout_and_retains_the_peak() {
+        let (survivor, sample) = measure(|| {
+            let mut retained = Vec::<u8>::with_capacity(8);
+            retained.extend_from_slice(&[1, 2, 3, 4]);
+            black_box(&retained);
+            let scratch = black_box(vec![0_u8; 64]);
+            retained.reserve_exact(28);
+            black_box(&retained);
+            drop(scratch);
+            retained
+        });
+        assert_eq!(survivor.capacity(), 32);
+        assert_eq!(sample.live, 32);
+        assert_eq!(sample.peak, 96);
+        assert_eq!(sample.allocations, 3);
+    }
+
+    #[test]
+    fn concurrent_windows_are_independent_and_unwind_closes_the_window() {
+        let barrier = std::sync::Barrier::new(2);
+        let trace = |len| {
+            barrier.wait();
+            let (bytes, sample) = measure(|| {
+                let bytes = black_box(vec![1_u8; len]);
+                barrier.wait();
+                bytes
+            });
+            assert_eq!(sample.live, bytes.len());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| trace(16));
+            trace(64);
+        });
+        assert!(std::panic::catch_unwind(|| measure(|| measure(|| ()))).is_err());
+        let ((), sample) = measure(|| ());
+        assert_eq!(sample.allocations, 0);
+    }
+}
