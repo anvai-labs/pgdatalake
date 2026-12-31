@@ -195,6 +195,35 @@ flowchart LR
     R1 --> R5[R5 breadth on demand]
 ```
 
+### Before the final 0.1.0 tag
+
+**2026-12-31 · Recorded on the owner's instruction of this date.**
+The TPC-DS part of the R1 gate rests on the
+[stock PostgreSQL 19 repeat][repeat] of #700. Before the final 0.1.0
+tag, repeat that SF10 result on the candidate commit, or record in
+this roadmap why the result of #700 still stands. Neither is done
+yet. The repeat ran on extension source `9d6d8cb3fcc` (#685). From
+that commit `lakehouse-dev` has taken 209 commits on its first-parent
+line up to `273c48766d4`, the commit this entry was written on, 170
+of them since the merge of #700. Among them, #870 removed the
+workspace-level clippy
+allows of the Rust core and moved code out of long functions, and #884
+changed [when a file is ruled out by its manifest entry][identity884].
+
+The same instruction says that the `image` job of the
+[package workflow](../../.github/workflows/stock-package.yml) has
+never run. Exercise it before the final release, on a release
+candidate that holds #884. The job pushes only when the workflow is
+started by hand on a release tag with `push_image` set, and the image
+it pushes is public and cannot be withdrawn.
+
+Neither `v0.1.0-rc.1` nor `v0.1.0-rc.2` holds #884, and the draft
+release of `v0.1.0-rc.2` is not promoted. The
+[notes for operators](../../src/backend/access/lakehouse/RELEASE-NOTES.md)
+name the candidates that lack the fix.
+
+[identity884]: modules/06r-scan-predicates.md#column-identity-in-manifests
+
 ### Where each milestone item goes
 
 | Milestone item | Train |
@@ -240,6 +269,7 @@ flowchart LR
 | M5 · `count` from metadata | R1, landed. |
 | M5 · Metadata cache tuning | After R2. Pull requests open on 2026-12-22 land under their own gates. |
 | M5 · `min` and `max` from statistics | R1, off by default. *(2026-12-30: the owner moved the opt-in path from "After R2" that day. It gates no train. The default stays off until [a receipt against other writers](modules/06r-scan-predicates.md#aggregates-from-file-statistics).)* *(2026-12-31: [the receipt](modules/06r-scan-predicates.md#aggregates-from-file-statistics) is in. Files imported with another writer’s footer keep the default off.)* |
+| No milestone item · Files beyond a top N cutoff (`lakehouse.top_n_pruning`) | R1, off by default. *(2026-12-31, recorded on the owner's instruction of that day: #871 landed the opt-in path without a row here and named no train. The R1 packages hold it from `v0.1.0-rc.2` on; `v0.1.0-rc.1` does not. It gates no train. [Rules](modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff). On a build without #884, keep it off.)* |
 | M5 · Variant, `map` and `struct` types | Frozen |
 | M5 · Logical decoding from the commit journal | Frozen |
 | M5 · `lakehouse.migrate_table` | R3 |
@@ -254,6 +284,67 @@ no milestone row holds. They are scheduled beside R2 and gate no train
 ([the bounded performance gate](#the-bounded-performance-gate)).
 
 ### Frozen tracks
+
+**2026-12-31 · Reader shadow diagnostics, recorded after the merge.**
+#803 merged on 2026-12-30 UTC and added no entry here. It put six
+diagnostic candidates behind existing PostgreSQL entry points. Four
+run under `lakehouse.reader_shadow`. The filtered semi and anti joins
+and the composite distinct overlap run in the existing join observer,
+which is `lakehouse.join_count_mode = shadow` since #807. Both are
+off by default. Three of them resume PostgreSQL planning observation
+under the planning stop of 2026-12-28: filtered semi and anti joins on
+two pinned inputs, composite distinct overlap, and grouped CTE ranking
+([membership][member803]). The filter before slot conversion and the
+scalar partials [observe][serial803] what the batch aggregates of 06q
+would compute, and task geometry reports a hypothetical tile count
+([scan observations][rows803]). The pull request names what it leaves
+unchanged: no PostgreSQL core patch, new serving path, changed default
+plan, worker assignment or validation policy; no preference wire
+change; no new feature on PostgreSQL 17 or 18; no Python or ProximaDB
+adapter activation. It establishes no latency, throughput, GET or
+cost improvement. The delivery ledger says the owner reopened
+observation for the six candidates. No entry in this section named
+that restart. The owner had this entry recorded on 2026-12-31,
+because the pull request carried none.
+[Delivery ledger](modules/06o-portable-advice.md#2026-12-30-utc--postgresql-shadow-checks).
+
+[member803]: modules/08d-join-cardinality.md#membership-observation
+[serial803]: modules/06q-postgres-batch-aggregates.md#serial-observer
+[rows803]: modules/06l-scan-controls.md#observing-selected-rows
+
+**2026-12-31 · Managed membership in shadow, recorded after the merge.**
+#819 merged on 2026-12-30 UTC and added no entry here. With
+`lakehouse.reader_shadow` on, one PostgreSQL matcher now visits both
+producer aliases and every membership input, foreign or managed. For a candidate with a managed input it compares
+costs after normal planning and rewrites nothing, also under `force`
+([fixture and scope][pinned819]). This resumes the grouped membership
+work of [spec 19][shadow819], which is PostgreSQL planning work under
+the planning stop of 2026-12-28. In the pull request's words it is a
+PostgreSQL planning observation that "does not authorize managed
+execution, a selector restart, new adapter adoption or release". The
+shared Arrow reader, scan preferences and serving defaults are
+unchanged, and it makes no benchmark or latency claim. Serving grouped
+plans for managed inputs stays gated. The owner had this entry
+recorded on 2026-12-31, because the pull request carried none.
+
+[pinned819]: modules/06o-grouped-controls.md#pinned-membership-in-shadow
+[shadow819]: 19-query-shape-taxonomy-and-cost-model.md#managed-membership-in-shadow
+
+**2026-12-31 · Capture-bound row security, recorded after the merge.**
+#789 merged on 2026-12-29 UTC: opt-in PostgreSQL row security on
+direct capture-bound reads. The server permission and the relation
+opt-in are both off by default. It admits a narrow serial
+invoker scan under active forced row security, keeps the metadata
+count refused and adds no stock-server opt-in. It restarted no frozen
+track: it is no item marked Frozen above and on none of the tracks
+listed below. It is managed-table work under
+[03c](modules/03c-managed-rls.md), which no train's row names; #789
+added the paragraph near the top of this document and the
+[phase ledger](PROGRESS.md#capture-bound-row-security), and no entry
+in this section. By the last paragraph of this section such a track
+starts only when the owner names it. Operational qualification and optimization remain
+separate, as the pull request says. The owner had this entry recorded
+on 2026-12-31, because the pull request carried none.
 
 **2026-12-28 UTC · Managed replay.** The owner authorized one
 untimed local [replay][arrival] after #740. Check the selected
@@ -587,7 +678,9 @@ and 85. File 1 reached the native time cap. An equivalent rewrite
 matched. Whether that satisfies R1 remains an owner decision in
 the receipt. *(Superseded 2026-12-29 for the decision being open: on 28
 December the owner decided that the equivalent query counts for file
-1.)* The older [performance pairs][perf] answer a different question.
+1.)* *(2026-12-31: the result is from 2026-12-27; see
+[before the final 0.1.0 tag](#before-the-final-010-tag).)*
+The older [performance pairs][perf] answer a different question.
 Hosted isolation and external TLS are operator work outside R1. The
 [release trains](#release-trains) still require the other stock checks
 and release artifacts.
