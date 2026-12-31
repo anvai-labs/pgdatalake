@@ -1778,6 +1778,7 @@ mod tests {
     /// A manifest read for a replacement holds data files and names the
     /// spec of its list entry in its header; one written for another spec is
     /// a conflict.
+    #[cfg(feature = "host-integration")]
     #[test]
     fn a_replacement_manifest_header_must_agree_with_its_list_entry() {
         let schema: anvai_io_contracts::metadata::Schema =
