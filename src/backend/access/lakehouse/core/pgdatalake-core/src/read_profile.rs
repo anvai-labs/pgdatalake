@@ -40,6 +40,14 @@ pub(crate) struct MetadataWork {
     pub offset_hits: u64,
     pub column_hits: u64,
     pub bloom_hits: u64,
+    pub identities: u64,
+    pub lookup_locks: u64,
+    pub sizing_attempts: u64,
+    pub input_copy_bytes: u64,
+    pub offset_locations_copied: u64,
+    pub page_columns_built: u64,
+    pub predicate_groups: u64,
+    pub decoder_group_copies: u64,
 }
 
 pub(crate) fn metadata_work() -> MetadataWork {

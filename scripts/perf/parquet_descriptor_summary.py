@@ -7,6 +7,37 @@ import sys
 LAYOUTS = ("sorted", "overlap", "pressure")
 MODES = ("baseline", "off", "shadow", "footer", "full")
 FULL_PAIR = ("previous_full", "full")
+SAME_LAYOUTS = ("sorted", "overlap", "constrained")
+SAME_MODES = ("off", "shadow", "footer", "full")
+
+
+def block_kb(layout):
+    return 256 if layout == "constrained" else 32 * 1024
+
+
+def check_controls(wave, build):
+    pressure = wave["layout"] == "constrained"
+    mode = wave["mode"]
+    if (wave["build"] != build or len(build) != 64 or wave["ttl_sec"] != 0
+            or wave["block_kb"] != block_kb(wave["layout"])):
+        raise ValueError("unexpected build, validation age or cache budget")
+    if set(wave["counts"]) != {"catalog", "HEAD", "GET", "LIST"}:
+        raise ValueError("unexpected request coverage")
+    if wave["turn"] != 2:
+        return
+    if any(len(wave[key]) != wave["clients"] for key in ("work", "memory")):
+        raise ValueError("missing per-client diagnostic")
+    for work, held in zip(wave["work"], wave["memory"]):
+        if (work["opens"] != 8 or work["hits"] + work["parses"] != 8
+                or work["parsed"] != work["parses"]
+                or (not pressure and mode == "shadow" and work["matches"] != 8)
+                or (mode in ("off", "shadow") and work["hits"])
+                or (not pressure and mode in ("footer", "full") and work["hits"] != 8)):
+            raise ValueError("unexpected warm footer coverage")
+        if held["pinned"] or held["charged"] > wave["block_kb"] * 1024 * 13 // 100:
+            raise ValueError("unexpected descriptor retention")
+        if pressure and mode != "off" and not work["evictions"]:
+            raise ValueError("missing descriptor pressure")
 
 
 def order(modes, rnd):
@@ -31,12 +62,19 @@ def summarize(records):
     # Validate the actual recorded order before reducing to medians.
     paired = any(key[0] == "dense" for key in waves)
     layouts, modes = (("dense",), FULL_PAIR) if paired else (LAYOUTS, MODES)
+    same = any("build" in w or w["layout"] == "constrained" for w in waves.values())
+    if same:
+        layouts, modes = SAME_LAYOUTS, SAME_MODES
+        build = next(iter(waves.values()))["build"]
     expected_keys = [(layout, clients, mode, rnd, turn)
                      for layout in layouts for clients in (1, 4)
                      for rnd in sorted(rounds) for mode in order(modes, rnd)
                      for turn in range(3)]
     if list(waves) != expected_keys:
         raise ValueError("incomplete or out-of-order comparison")
+    if same:
+        for wave in waves.values():
+            check_controls(wave, build)
     for layout in layouts:
         for clients in (1, 4):
             for mode in modes:
@@ -81,6 +119,9 @@ def summarize(records):
                                   warm_offset_hits=counter("offset_hits"), warm_column_hits=counter("column_hits"),
                                   warm_evictions=counter("evictions"),
                                   warm_charged=median(e["charged"] for e in memory) if memory else "")
+                    if same:
+                        result.update(block_kb=block_kb(layout),
+                                      list=per_client(w["counts"]["LIST"] for w in observed))
                     if timed:
                         for w in observed:
                             w["wave_qps"] = 1000 * clients / w["wave_ms"]

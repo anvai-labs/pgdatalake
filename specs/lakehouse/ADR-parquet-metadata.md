@@ -102,6 +102,25 @@ make overlapping bounds selective.
   aggregate and scoped. No new public cache backend abstraction until
   two implementations require it.
 
+## Work shared within an open
+
+**2026-12-31.** [Profile and qualification](parquet-descriptor-study.md#same-build-and-constrained-retention).
+Keep one lazy lookup identity in the existing per-open read state.
+Its clones have the same immutable handle, object key and length.
+A missing or failed pin at first lookup declines reuse for this open.
+Each new reader starts empty. The inline slot adds transient space to
+the read state in all modes. Off mode skips construction. No new
+retention owner, directory reference, authority or validation lifetime.
+
+Every descriptor lookup still checks the current mode, capacity,
+complete bytes and resident allocation. A miss takes the current
+directory epoch. Optional lookups still key by section. Each page
+predicate needs the column type and freshly validated page statistics
+only. Share the type descriptor and leave chunk locations and encoding
+metadata with the physical column. Rebuild the selection for every
+predicate. The decoder still gets its own offset vectors and private
+page index.
+
 ## Concurrent readers and writes
 
 ```text

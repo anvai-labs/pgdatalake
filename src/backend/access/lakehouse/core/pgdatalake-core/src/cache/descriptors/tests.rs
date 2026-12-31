@@ -169,9 +169,9 @@ fn optional_sections_cannot_spend_a_footer_and_refusal_preserves_it() {
         kind: Kind::Bloom,
     };
     let bytes = [0u8; 32];
-    let Lookup::Load(miss) = f
-        .cache
-        .lookup_descriptor(&f.io, "a", 128, &bytes, Some(section))
+    let Lookup::Load(miss) =
+        f.cache
+            .lookup_descriptor(|| OpenIdentity::new(&f.io, "a", 128), &bytes, Some(section))
     else {
         panic!("expected an empty section directory");
     };
@@ -235,7 +235,7 @@ fn replacement_during_funding_wins_without_losing_another_victim() {
 #[test]
 fn a_late_confirmation_cannot_promote_a_replacement_under_the_same_key() {
     let f = Fixture::new();
-    let key = Key::new(&f.io, "a", 128).unwrap();
+    let key = f.miss("a").key;
     let original = f.insert("a");
     f.cache.set_metadata_mode(MetadataMode::Footer);
     drop(f.insert("a"));
