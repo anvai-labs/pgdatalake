@@ -58,6 +58,14 @@ depend on index shape and ledger history. A zero balance can still
 leave capacity allocated. C2 stays open for bounded admission,
 live authorization and privacy controls. No serving or setting change.
 
+**C2j · 2026-12-31.** The [tree trace](modules/21e-cache-sizing.md#growth-between-steady-states)
+shows different node footprints for identical restored keys.
+[Replacement and recovery tests](modules/21d-payload-tests.md#capacity-during-replacement-and-recovery)
+fund both vector buffers through replacement and hold private host
+credit through shrink. Host allowances are test inputs. Bounding
+actual growth before allocation remains open. No change to serving,
+defaults, the shared Arrow boundary or consumer qualification.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
