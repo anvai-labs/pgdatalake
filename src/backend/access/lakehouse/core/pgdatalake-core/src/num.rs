@@ -171,3 +171,36 @@ mod tests {
         assert!(f32_from_f64(-f64::NAN).is_sign_negative());
     }
 }
+
+/// `value`, a count of bytes or rows in this process, as the `i64` that a
+/// manifest, a catalog or the host records. `quantity` names it in the
+/// error, which only a count of 2^63 or more can meet.
+pub(crate) fn recorded(value: usize, quantity: &str) -> Result<i64, StorageError> {
+    i64::try_from(value)
+        .map_err(|_| StorageError::Decode(format!("{quantity} exceeds a signed 64-bit count")))
+}
+
+#[cfg(test)]
+mod recorded_tests {
+    use super::recorded;
+
+    #[test]
+    fn a_count_below_two_to_the_63_is_recorded() {
+        assert_eq!(recorded(0, "length").unwrap(), 0);
+        assert_eq!(recorded(1, "length").unwrap(), 1);
+        assert_eq!(recorded(1 << 40, "length").unwrap(), 1 << 40);
+        let most = usize::try_from(i64::MAX).unwrap();
+        assert_eq!(recorded(most, "length").unwrap(), i64::MAX);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_count_from_two_to_the_63_is_refused() {
+        for past in [usize::try_from(i64::MAX).unwrap() + 1, usize::MAX] {
+            let error = recorded(past, "length").unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("length exceeds a signed 64-bit count"));
+        }
+    }
+}

@@ -101,7 +101,9 @@ fn parse_date_days(s: &str) -> Option<i32> {
     if bc {
         y = 1 - y;
     }
-    Some(days_from_civil(y, m, d) as i32)
+    // The low 32 bits, whatever the year.
+    let [b0, b1, b2, b3, ..] = days_from_civil(y, m, d).to_le_bytes();
+    Some(i32::from_le_bytes([b0, b1, b2, b3]))
 }
 
 /// Canonical date text from days since epoch — the write-side inverse of
@@ -133,11 +135,11 @@ pub fn format_time_us(us: i64) -> String {
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64; // [0, 399]
+    let yoe = (y - era * 400).cast_unsigned(); // [0, 399]
     let mp = u64::from(if m > 2 { m - 3 } else { m + 9 }); // [3, 14]
     let doy = (153 * mp + 2) / 5 + u64::from(d) - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe as i64 - 719_468
+    era * 146_097 + doe.cast_signed() - 719_468
 }
 
 /// Microseconds from `HH:MM:SS(.ffffff)` (fraction optional).
@@ -182,7 +184,7 @@ fn parse_decimal_parts(s: &str) -> Option<(i128, u32)> {
         unscaled = unscaled.checked_mul(10)?;
         unscaled = unscaled.checked_add(i128::from(c.to_digit(10)?))?;
     }
-    Some((sign * unscaled, frac_part.len() as u32))
+    Some((sign * unscaled, u32::try_from(frac_part.len()).ok()?))
 }
 
 fn hex_uuid_bytes(s: &str) -> Option<Vec<u8>> {
@@ -379,13 +381,15 @@ impl BatchWriter {
             match (&mut self.builders[i], v) {
                 (Builder::Bool(b), CellValue::Bool(x)) => b.append_value(*x),
                 (Builder::Bool(b), CellValue::Null) => b.append_null(),
-                (Builder::Int32(b), CellValue::Int64(x)) if i32::try_from(*x).is_ok() => {
-                    b.append_value(*x as i32);
+                (Builder::Int32(b), CellValue::Int64(x)) if let Ok(x) = i32::try_from(*x) => {
+                    b.append_value(x);
                 }
                 (Builder::Int32(b), CellValue::Null) => b.append_null(),
                 (Builder::Int64(b), CellValue::Int64(x)) => b.append_value(*x),
                 (Builder::Int64(b), CellValue::Null) => b.append_null(),
-                (Builder::Float32(b), CellValue::Float64(x)) => b.append_value(*x as f32),
+                (Builder::Float32(b), CellValue::Float64(x)) => {
+                    b.append_value(crate::num::f32_from_f64(*x));
+                }
                 (Builder::Float32(b), CellValue::Null) => b.append_null(),
                 (Builder::Float64(b), CellValue::Float64(x)) => b.append_value(*x),
                 (Builder::Float64(b), CellValue::Null) => b.append_null(),
@@ -551,7 +555,7 @@ impl BatchWriter {
     ) -> Result<WrittenFile, StorageError> {
         let rows = self.rows;
         let (bytes, stats) = self.flush_bytes_with_stats()?;
-        let size = bytes.len() as i64;
+        let size = crate::num::recorded(bytes.len(), "data file size")?;
         let flush_id = uuid::Uuid::new_v4();
         let key = format!(
             "{}/{}-{}-{}.parquet",
@@ -563,7 +567,7 @@ impl BatchWriter {
         io.put_bytes_new(&key, bytes)?;
         Ok(WrittenFile {
             key,
-            record_count: rows as i64,
+            record_count: crate::num::recorded(rows, "data file row count")?,
             file_size_in_bytes: size,
             column_sizes: stats.column_sizes,
             value_counts: stats.value_counts,
@@ -1270,6 +1274,17 @@ mod tests {
             assert_eq!(text, format!("{y:04}-{m:02}-{d:02}"), "{y}-{m}-{d}");
             assert_eq!(parse_date_days(&text), Some(i32::try_from(days).unwrap()));
         }
+    }
+
+    /// A day count past 32 bits is not refused: it keeps its low 32 bits.
+    /// PostgreSQL's own dates end before either limit.
+    #[test]
+    fn a_date_past_the_32_bit_day_count_wraps() {
+        assert_eq!(parse_date_days("5881580-07-11"), Some(i32::MAX));
+        assert_eq!(parse_date_days("5881580-07-12"), Some(i32::MIN));
+        assert_eq!(parse_date_days("5877642-06-23 BC"), Some(i32::MIN));
+        assert_eq!(parse_date_days("5877642-06-22 BC"), Some(i32::MAX));
+        assert_eq!(parse_date_days("11761191-01-21"), Some(0));
     }
 
     /// Years before 1 CE round-trip through PostgreSQL's spelling: the
