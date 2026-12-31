@@ -1076,6 +1076,10 @@ still free. No helper startup policy or 08d gate changes.
 interrupt handling on the caller and check that the helper pool
 is gone after stop. No visibility or scheduling changes.
 
+**2026-12-31 · Range refund.** The [F6 test][hold06o] checks
+actual slot and byte reuse before the delayed response. The host
+retains file grant and cancellation policy.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

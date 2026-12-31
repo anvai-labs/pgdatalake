@@ -461,6 +461,10 @@ A 71-byte owner refuses the pool before spawning a worker.
 counts interrupt probes during a held read, checks the thread
 and repeats terminal calls without new fixture requests.
 
+2026-12-31 UTC · The [partial helper grant](modules/06m-scan-helpers.md#file-opens-and-outstanding-helper-requests-s4c)
+test reacquires the full range budget before releasing the
+held response. It retries the four files with the first output live.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

@@ -642,6 +642,17 @@ The first batch from the canceled pool must keep its live positions
 and values through teardown. These are Rust checks without the
 PostgreSQL memory budget or the backend permit allocator.
 
+**2026-12-31 · F6 range refund.** Use
+`reader-f6-refund-v1.json` with four workers and one range slot.
+After delivering the first batch, grant one of three pending
+opens and cancel with a request held on the second file. Before
+the response, reacquire the entire 1 MiB immediately. While that
+reservation is live even a zero-byte request must wait for a
+slot. Drop the reservation. Retry all files on the same owner,
+check live row counts by file and verify both scores of 20 in
+the original output after dropping the cancelled pool. This
+checks a Rust fixture with no real budgeted helper startup.
+
 ### Memory credit across helper lifetimes (S4d)
 
 The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)

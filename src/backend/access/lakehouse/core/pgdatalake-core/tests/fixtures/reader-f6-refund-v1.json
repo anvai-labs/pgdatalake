@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "projection": ["score"],
+  "workers": 4,
+  "open_grant": 1,
+  "range_slots": 1,
+  "range_bytes": 1048576,
+  "first_live_idx": [1, 2],
+  "first_scores": [20, 20],
+  "retry_file_rows": [[0, 2], [1, 3], [2, 3], [3, 3]]
+}
