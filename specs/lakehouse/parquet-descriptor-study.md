@@ -671,3 +671,105 @@ the failed range on the next statement and returned all 18 rows.
 These checks collected no timings or bills. They cannot quantify
 lock wait, latency, throughput or savings. Deployment evidence remains
 open. Keep reuse off by default and the 13% ceiling.
+
+## Section lookup pressure
+
+**2026-12-31 UTC · PM14.** The [previous check](#retired-pins-and-footer-priority)
+still took a lookup lock for each demanded offset and column index.
+At 256 KiB, live footers left 1,306 bytes. No section can fit in
+that space or evict a footer. The [reader](ADR-parquet-metadata.md#one-retention-budget)
+now skips those lookups before requesting an identity. On each demand
+it reads the ceiling and the live footer charge. Publication and the
+last release of a footer each update one additional atomic counter.
+The ordinary parser still validates the bytes and uses the current
+predicate.
+
+### Local comparison
+
+Use the [same-build command](#postgresql-comparison) on each fork,
+then the [broader command](#broader-local-qualification) on the candidate.
+The control used `b69066ce5446d52ea2949bbcf7b9a4cd1bc68166`.
+To reproduce the candidate, apply this slice's changes to
+`pgdatalake-core/src/cache.rs` and `pgdatalake-core/src/cache/descriptors.rs`
+on that base. Other reader edits are tests. Use the same tool versions,
+pinned inputs and binary digest convention as in the PostgreSQL comparison.
+The recorded digests are
+`2b6ff6ef6d0bd3af58eb3d3c78a92e0260185475e161d953c616aa184a01f8b6`
+and `ebae240722a43479003add1ed00a9c7c35c17d8c7d651bafe3c96e55ea7c1980`.
+
+| Pass | Waves | Cold and warm cells | Reference launch | Client executions | GETs | Body bytes | Catalog requests |
+|---|---:|---:|---|---:|---:|---:|---:|
+| Control | [216](../../scripts/perf/parquet_descriptor_locks_20261231_control.jsonl) | [48](../../scripts/perf/parquet_descriptor_locks_20261231_control.csv) | [Cost](../../scripts/perf/parquet_descriptor_locks_20261231_control.cost.json) | 540 | 11,220 | 260,358,720 | 720 |
+| Candidate | [216](../../scripts/perf/parquet_descriptor_locks_20261231_candidate.jsonl) | [48](../../scripts/perf/parquet_descriptor_locks_20261231_candidate.csv) | [Cost](../../scripts/perf/parquet_descriptor_locks_20261231_candidate.cost.json) | 540 | 11,220 | 260,358,720 | 720 |
+| Candidate sales and returns | [144](../../scripts/perf/parquet_descriptor_locks_20261231_broad.jsonl) | [32](../../scripts/perf/parquet_descriptor_locks_20261231_broad.csv) | [Cost](../../scripts/perf/parquet_descriptor_locks_20261231_broad.cost.json) | 360 | 6,960 | 91,491,480 | 480 |
+
+Each pass compared off, shadow, footer and full on a single build.
+The owner granted up to 30 shared minutes on the Linux workspace.
+The reservation started at 05:02:47 UTC and ended at 05:04:07 UTC.
+PostgreSQL, Cargo, rustc, Python, browser, container and inference
+processes were present. Builds and tests overlapped the runs.
+One-minute load at wave boundaries ranged from 18.59 to 23.34.
+The control ran first. The builds were neither interleaved nor isolated.
+
+All 1,440 client executions matched expected results, including 480
+separate untimed diagnostics. The [offline replay](../../scripts/perf/test_parquet_descriptor_cost.py)
+checks that the first two passes agree on all deterministic wave fields
+except the following lock counts. Each of 15 full-mode diagnostic
+readers at 256 KiB took eight lookup locks on the candidate, down
+from 72 on the control. Each still parsed eight footers, built 512
+page statistics records and evicted eight entries. Both builds issued
+11 one-byte GETs per warm reader in that layout. The directory is
+private to each backend. The counter measures acquisitions. Wait time remains unknown.
+
+Four clients, warm at 256 KiB, median [min–max] of three waves per
+arm. CPU sums the backends. The CSVs include first row and maximum
+post-scan backend RSS, plus the single-client and cold results.
+
+| Build | Mode | Completion ms | Queries/s | Backend CPU ms |
+|---|---|---:|---:|---:|
+| Control | off | 63.787 [37.631–95.879] | 62.533 [41.678–105.183] | 34.396 [33.927–42.498] |
+| Control | full | 54.981 [33.362–62.281] | 72.715 [64.059–119.127] | 36.944 [29.692–37.209] |
+| Candidate | off | 36.001 [34.977–37.843] | 110.876 [105.441–113.698] | 36.281 [34.945–37.745] |
+| Candidate | shadow | 35.794 [35.735–36.025] | 111.033 [111.005–111.936] | 35.545 [34.773–36.142] |
+| Candidate | footer | 35.115 [33.859–38.799] | 112.919 [102.825–117.646] | 36.747 [34.013–38.857] |
+| Candidate | full | 37.224 [35.462–42.223] | 106.739 [94.587–112.215] | 36.170 [35.444–37.269] |
+
+Off also finished sooner in the second pass. The shift between
+passes cannot be attributed to the lookup change. On the candidate,
+full and off overlap on both completion and CPU. The observations
+do not establish a latency or throughput benefit.
+
+The [reference model](../../scripts/perf/aws-cost.md) treats each pass as
+one launch with a 60-second minimum. The elapsed intervals including
+setup, diagnostics and teardown were 30.031453865, 23.539651889 and
+25.493864200 seconds respectively. All three had zero HEADs and LISTs.
+At the archived US East r8id.4xlarge rates, each of the first two
+launches models USD 0.012281 Spot or 0.026723 On-Demand including
+0.004488 for requests. The broader launch models 0.010577 or 0.025019
+respectively including 0.002784 for requests. These partial totals
+assume a 32 GiB OS volume and same-region gateway. The workspace had
+no matching allocation. Object storage, catalog and external network
+pricing and live bills remain unavailable.
+
+### Pin release and validation
+
+On both builds the [suspended cursor check](../../scripts/perf/test_parquet_descriptor_pressure.py)
+ran the earlier 24 queries. In full mode, both while the pin was
+retired and after release at the same limit, sales took 56 lookup
+locks on the control and eight on the candidate. Returns took 40
+and eight. After release each scan admitted eight footers and kept
+one. Restoring 32 MiB brought back all demanded lookups on both
+builds. Sales took 57 locks on restoration and 112 warm. Returns
+took 41 and 80. The [savepoint case](../../scripts/perf/test_parquet_descriptor_transition.py)
+adds 18 queries on the candidate. Rolling back the temporary full
+mode and smaller budget restored footer mode and 32 MiB, then commit
+restored full mode. Both projections retained their rows and probes.
+
+The [FDW fixture](../../src/test/lakehouse/fixtures/fdw-file-open-admission-check.py)
+returned the real first byte with HTTP 206 but changed or omitted
+the ETag or increased the reported object length by one. In every
+mode the local fork and stock PostgreSQL 19 rejected all three
+responses with SQLSTATE 58030. On recovery the same session fetched a fresh range and
+returned all 18 values. Live write races, failures, deployment
+workloads and memory pressure, and billed costs remain open. Keep
+the default off and the 13% ceiling.

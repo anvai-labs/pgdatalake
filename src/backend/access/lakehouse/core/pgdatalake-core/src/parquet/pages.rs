@@ -2055,13 +2055,19 @@ mod tests {
         );
         assert_eq!(work.offset_locations_copied, 0);
         assert_eq!(work.sizing_attempts, 1);
+        // One footer miss, then a hit with a second lock for confirmation.
+        assert_eq!(work.lookup_locks, 3);
 
         cache.set_max_bytes(2 << 20);
-        for n in [19_999, 5] {
-            read_indexed_value(&io, cache, n);
-        }
+        // The first read hits the footer and misses both indexes.
+        // The next read confirms all three hits.
+        read_indexed_value(&io, cache, 19_999);
+        let restored = read_profile::metadata_work().lookup_locks;
+        assert_eq!(restored - work.lookup_locks, 4);
+        read_indexed_value(&io, cache, 5);
         let work = read_profile::metadata_work();
         read_profile::set_enabled(false);
+        assert_eq!(work.lookup_locks - restored, 6);
         assert_eq!((work.hits, work.offset_hits, work.column_hits), (3, 1, 1));
         assert_eq!(cache.metadata_stats().pinned, 0);
         cache.set_max_bytes(0);

@@ -176,7 +176,12 @@ construction and lookups while that limit holds. Keep the selected
 mode, ordinary byte cache and validation rules. Restoring capacity
 allows a fresh admission and cannot revive an old miss. At a larger
 limit, exclude retired charges from available capacity. For optional
-sections also exclude the charge of every resident footer. When
+sections also exclude the charge of every resident footer. If live
+footers alone leave less than the fixed 2 KiB, skip the optional
+lookup before requesting its identity or taking the directory lock.
+Count retired footers through the last pin. Recheck on every demand
+so a release can restore eligibility without a resize or reset.
+This shortcut can only select ordinary parsing. When
 input, scope and fixed cost alone cannot fit even with all eligible
 residents reclaimed, skip sizing the decoded object. Keep parsing,
 validating and binding the current inputs. A private offset index
