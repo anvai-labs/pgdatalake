@@ -666,6 +666,44 @@ uses ordinary stores and excludes real IPC, process death and durable
 recovery. The [bounded retry comparison](21e-cache-sizing.md#host-retry-and-drain-capacity)
 runs separately against the host.
 
+### Paused reply across four Linux owners
+
+**2026-12-31 · C2p, R5 and R6.** The
+[receiver](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/receiver.rs)
+uses the existing partitioned socket and one size-sealed table. Each
+successor starts after the previous owner has been killed and reaped.
+Register the real backend generation for accounting. The receiver
+holds the returned four-byte vector with five bytes of capacity after
+removing the tier byte. Fund that capacity before lookup. Use another
+key for the second five bytes. Never allocate a second reply on replay.
+
+```text
+  1  hold 5 + book 5 -> kill after reserve publication, lose reply
+  2  shrink to 7 -> 10 charged, 3 debt -> recover exact second ID
+                         |
+                 release second ID
+                 /               \
+       kill before publish    kill after publish
+  3    10 charged, 3 debt      5 charged, 0 debt
+        retry releases         already released
+                 \               /
+              5 charged, held vector intact
+              drop, release, reuse key with fresh ID
+  4  restore room -> retry fresh ID, reject old releases, refill
+```
+
+Check replies for stale reserve, changed size and stale release before
+client re-registration. The old client cannot fall back to private
+bytes. Check the fresh ID again after two delayed releases. Give the
+last owner exactly 2,061 bytes for the 2,052-byte entry, five-byte
+receiver and four-byte owner output. Refilling the same identity must
+start with a zero check even though the old owner had a positive one.
+Run `cargo test -p pgdatalake-core --lib owner_loss::commit` on Linux.
+These are real process exits and ledger exchanges. The test driver
+transfers the saved key and explicitly releases the undelivered grant.
+No automatic cursor migration, shared bytes across grants, provider
+authority or PostgreSQL takeover is implied.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

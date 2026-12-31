@@ -2,6 +2,8 @@
 use super::super::super::{reply, Operation, Request};
 #[path = "mapped.rs"]
 mod mapped;
+#[path = "receiver.rs"]
+mod receiver;
 use super::{Budget, Child, Client, GrantClass, ReleaseOutcome, ID, TAG};
 use crate::memory::host::commit_probe::{Edge, OBSERVER};
 use mapped::{start, Mapped};
@@ -46,14 +48,14 @@ fn lost_reply_at_each_ledger_edge() {
     }
 }
 
-fn replace_owner(
+fn replace_at(
     dir: &Path,
     mut owner: Mapped,
     table: &fs::File,
     request: &Request,
     edge: Edge,
 ) -> Mapped {
-    let first = dir.join("1");
+    let first = dir.join(request.epoch.to_string());
     fs::write(first.join(trigger(edge)), []).unwrap();
     std::thread::scope(|scope| {
         let pending = scope.spawn(|| owner.client.exchange_raw(request));
@@ -62,7 +64,7 @@ fn replace_owner(
         assert_eq!(pending.join().unwrap(), None);
     });
 
-    Mapped::spawn(dir, table, 2)
+    Mapped::spawn(dir, table, request.epoch + 1)
 }
 
 fn interrupted(release: bool, edge: Edge) {
@@ -83,7 +85,7 @@ fn interrupted(release: bool, edge: Edge) {
             ..Request::ledger(Operation::Reserve, 42, 0, class)
         },
     };
-    let successor = replace_owner(dir, owner, &table, &request, edge);
+    let successor = replace_at(dir, owner, &table, &request, edge);
     let published = edge == Edge::Published;
     let booked = release != published;
     let memory = successor.memory();
@@ -156,7 +158,7 @@ fn interrupted_batch(edge: Edge) {
         ..Request::ledger(Operation::Release, 0, ids[0], class)
     };
     fs::write(dir.join("1/skip-first"), []).unwrap();
-    let successor = replace_owner(dir, owner, &table, &request(), edge);
+    let successor = replace_at(dir, owner, &table, &request(), edge);
     let next = &successor.client;
     assert_eq!(next.register(), Some(Budget::On));
     let (charged, middle) = match edge {
