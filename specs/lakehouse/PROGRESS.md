@@ -6,6 +6,11 @@
 target the ordered path in the Reader test build. The original adaptive
 algorithm remains the control. No host serves the experiment.
 
+All [144 timed results](modules/06o-grouped-controls.md#simd-synthetic-result)
+matched the oracle. On clustered 8,192-row batches the SIMD candidate
+took 17.43% less median time than the adaptive control. This includes
+final grouping in Rust. Host conversion and spill remain unmeasured.
+
 ## Adaptive Arrow membership
 
 2026-12-31 · The [Reader experiment](modules/06o-grouped-controls.md#adaptive-arrow-membership)

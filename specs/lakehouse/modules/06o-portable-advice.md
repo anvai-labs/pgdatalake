@@ -1,5 +1,10 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [SIMD results](06o-grouped-controls.md#simd-synthetic-result)
+show lower medians for both ordered shapes at two batch sizes. Only
+clustered input at 8,192 rows separated the ordered timing ranges.
+No adoption or cost change follows.
+
 2026-12-31 · [Full blocks](06o-grouped-controls.md#simd-for-ordered-membership)
 must be checked in the selected vector loop. Exercise supported lower
 x86 levels as well as the baseline and detected level.
