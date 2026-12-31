@@ -652,6 +652,10 @@ the faults cannot preserve a passing test.
 now verifies data before deletes and runs the four row cases on
 both generations. The older score of 120 must be removed.
 
+2026-12-31 UTC · The [recorded projection](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+checks a repeated nullable score across direct and REST reads.
+Its batch charge lasts through the final array reference.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

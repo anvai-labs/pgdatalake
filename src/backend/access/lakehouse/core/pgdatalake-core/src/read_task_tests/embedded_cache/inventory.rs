@@ -31,7 +31,9 @@ struct Fixture {
 
 impl Fixture {
     fn new(bytes: u64) -> Self {
-        let objects = sibling_objects();
+        Self::from_objects(bytes, sibling_objects())
+    }
+    fn from_objects(bytes: u64, objects: BTreeMap<&'static str, Vec<u8>>) -> Self {
         let witness = hex_digest(sha256(&objects["list.avro"]));
         let origin = Origin::start(
             objects

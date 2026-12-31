@@ -574,6 +574,16 @@ observation. In both cases check released charges before dropping
 the stream. Repeat the terminal pull with no new grant check or
 request. Reopen the empty inventory after the refusal.
 
+**2026-12-31 · Repeated score projection.** Use the five-row
+native fixture with two physical layouts. Request fields 7, 17
+and 7 in that order through the direct and loopback REST routes.
+Apply the equality delete without exposing field 11. Check both
+score columns share one array, verify the field metadata and keep
+the null beside prefix 22. Hold both score references from the
+last batch through EOF. Dropping one must leave the retained
+charge intact. Drop the other and require all credit back. This
+is distinct from the six-row physical example in 02d.
+
 **2026-12-31 · Metadata ownership.** A clone of Arrow
 `Metadata` can keep the original map alive after the last
 field or schema expires. Test the field ID map after the

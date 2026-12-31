@@ -713,6 +713,78 @@ fn count_only_stream_and_batch_release_independently() {
 }
 
 #[test]
+fn recorded_projection_keeps_nullable_scores_until_the_last_alias_drops() {
+    use crate::published_reader::ReaderAdmission;
+
+    // The two files use different physical names and column orders.
+    // Field 11 is needed for equality deletes but must stay hidden.
+    let mut f = Fixture::from_objects(1 << 20, fixture_objects(Some(7)));
+    f.fields = vec![7, 17, 7];
+    f.max_outstanding_batches = 2;
+    let owner = ReaderAdmission::new(1, 2, BYTE_BUDGET);
+    f.admission = Some(owner.clone());
+    let expected = ArrowSchema::new(
+        [("score", "7"), ("prefix", "17"), ("score", "7")]
+            .map(|(name, id)| {
+                Field::new(name, DataType::Int64, true).with_metadata(
+                    std::collections::HashMap::from([(
+                        PARQUET_FIELD_ID_META_KEY.to_owned(),
+                        id.to_owned(),
+                    )]),
+                )
+            })
+            .to_vec(),
+    );
+    for rest in [false, true] {
+        f.rest = rest;
+        let mut rows = Vec::new();
+        let mut held = None;
+        f.with_stream(
+            f.key,
+            &f.token,
+            &S3RequestMeter::default(),
+            || grant(true),
+            |stream| {
+                while let Some(batch) = stream.next_batch()? {
+                    let view = batch.record_batch();
+                    assert_eq!(view.schema().as_ref(), &expected);
+                    assert!(Arc::ptr_eq(view.column(0), view.column(2)));
+                    rows.extend(long_column(view, 0).iter().zip(long_column(view, 1)));
+                    held = Some((view.column(0).clone(), view.column(2).clone()));
+                }
+                assert!(stream.completed_observation().is_some());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (Some(20), Some(11)),
+                (Some(20), Some(12)),
+                (Some(99), Some(20)),
+                (Some(20), Some(21)),
+                (None, Some(22)),
+            ]
+        );
+        assert_eq!(owner.active_streams(), 0);
+        assert_eq!(owner.retained_batches(), 1);
+        let charge = owner.retained_bytes();
+        assert!(charge > 0);
+        let (first, last) = held.unwrap();
+        drop(first);
+        assert_eq!(owner.retained_bytes(), charge);
+        let scores = last.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(
+            scores.iter().collect::<Vec<_>>(),
+            [Some(99), Some(20), None]
+        );
+        drop(last);
+        assert_eq!((owner.retained_batches(), owner.retained_bytes()), (0, 0));
+    }
+}
+
+#[test]
 fn funded_recorded_stream_release_follows_last_buffer() {
     use crate::published_reader::ReaderAdmission;
     use std::sync::Arc;
