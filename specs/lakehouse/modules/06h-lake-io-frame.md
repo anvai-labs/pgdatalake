@@ -1475,6 +1475,15 @@ Both are version 1 test inputs. They advertise no runtime capability.
   must read both files and return the expected keys. Check catalog
   traffic separately on each route.
 
+**2026-12-31 · Nested F6 calls.** On the recorded direct
+and REST bindings, refuse admission inside Tokio before calling
+the grant provider. Open a stream outside Tokio. Use
+`reader-f6-nested-v1.json` to pull twice inside the runtime
+and once after leaving. Require the same unsupported error each
+time, no completion, no more grants, requests or range charges
+and no surviving stream or output charge. A new stream must
+return all five keys. This exercises Rust host integration only.
+
 **2026-12-29 · F5 and F6 together.** With host integration enabled,
 `reader-f5-f6-v1.json` extends the F6 case to two batch slots.
 Hold a one-row slice of the first batch while canceling a conditional

@@ -409,6 +409,10 @@ budgeted helpers remain disabled.
 compare coverage with the planner's tile boundaries. Complete
 coverage alone can still split one tile.
 
+2026-12-31 UTC · The [F6 cases][ftile06p] check nested pulls on
+both recorded routes. Refusal sticks after leaving Tokio. Neither
+route can request more grants or bytes on that stream.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

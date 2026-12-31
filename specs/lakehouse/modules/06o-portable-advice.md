@@ -1029,6 +1029,10 @@ still control access. No new public output, 06l fact or 08d gate.
 with local planner ends. The host still owns submission, scheduling
 and costing. No executor is enabled.
 
+**2026-12-31 · Runtime refusal.** The [Rust fixture][hold06o]
+checks admission, repeated refusal, release and a fresh read on
+direct and REST opens. Scheduling stays in the host.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
