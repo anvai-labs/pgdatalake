@@ -50,6 +50,9 @@ struct FieldMaps {
 struct ReadInventory {
     plan: ScanPlan,
     schema: Schema,
+    // For name-based reads, None means no history proof was supplied.
+    #[cfg(feature = "host-integration")]
+    ambiguous_field_ids: Option<Box<[i64]>>,
     maps: FieldMaps,
     deletes: LoadedDeletes,
     predicate: Option<ScanPredicate>,
@@ -119,6 +122,8 @@ pub(crate) struct PreparedReadPlan {
 pub(crate) struct PlanExport {
     plan: ScanPlan,
     schema: Schema,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ambiguous_field_ids: Option<Box<[i64]>>,
     s3: S3Options,
     predicate: Option<ScanPredicate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,6 +335,15 @@ impl PreparedReadPlan {
             .ok_or_else(|| StorageError::Config("cannot modify a shared read inventory".into()))
     }
 
+    /// Bind late pruning and exact aggregates to the same schema history
+    /// before releasing the table observation.
+    pub(crate) fn with_schema_history(mut self, retained: &[Schema]) -> Result<Self, StorageError> {
+        let inventory = Self::exclusive_inventory(&mut self.inventory)?;
+        inventory.ambiguous_field_ids =
+            crate::stat_bounds::ambiguous_field_ids(&inventory.schema, retained);
+        Ok(self)
+    }
+
     pub(crate) fn with_guarded_row_groups(
         mut self,
         predicate: Option<ScanPredicate>,
@@ -378,6 +392,7 @@ impl PreparedReadPlan {
         PlanExport {
             plan: self.plan().clone(),
             schema: self.schema().clone(),
+            ambiguous_field_ids: self.inventory.ambiguous_field_ids.clone(),
             s3: self.s3.clone(),
             predicate: self.inventory.predicate.clone(),
             guarded_row_groups: self.inventory.guarded_row_groups.clone(),
@@ -485,6 +500,7 @@ impl PreparedReadPlan {
             inventory: Arc::new(ReadInventory {
                 plan: e.plan,
                 schema: e.schema,
+                ambiguous_field_ids: e.ambiguous_field_ids,
                 maps: maps.unwrap_or_default(),
                 deletes: e.deletes,
                 predicate: e.predicate,
@@ -532,6 +548,8 @@ impl PreparedReadPlan {
         let inventory = ReadInventory {
             plan,
             schema,
+            #[cfg(feature = "host-integration")]
+            ambiguous_field_ids: None,
             maps,
             deletes,
             predicate,
@@ -661,10 +679,34 @@ impl PreparedReadPlan {
         &self.inventory.plan
     }
 
+    /// Scoped admission requires a single stable schema or binds evolved
+    /// files by physical ID. A legacy worker without history evidence cannot
+    /// prove the name it reads describes the ID used for manifest metrics.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn metric_field(&self, name: &str) -> Option<&crate::catalog::metadata::Field> {
+        let fields = &self.schema().fields;
+        let field = fields.iter().find(|f| f.name == name)?;
+        if self.scope.is_none()
+            && self
+                .inventory
+                .ambiguous_field_ids
+                .as_ref()?
+                .contains(&field.id)
+        {
+            return None;
+        }
+        (fields
+            .iter()
+            .filter(|f| f.name == name || f.id == field.id)
+            .count()
+            == 1)
+            .then_some(field)
+    }
+
     /// No scalar or paired join coverage before decimal validation.
     #[cfg(feature = "host-integration")]
-    pub(crate) fn permits_join_coverage(&self) -> bool {
-        self.inventory.decimal_batch_mask.is_none()
+    pub(crate) fn permits_join_coverage(&self, name: &str) -> bool {
+        self.inventory.decimal_batch_mask.is_none() && self.metric_field(name).is_some()
     }
 
     /// Evaluate a late join hint without changing physical task indexes.
@@ -1252,6 +1294,7 @@ mod v3_position_tests {
             inventory: Arc::new(ReadInventory {
                 plan,
                 schema,
+                ambiguous_field_ids: None,
                 maps: FieldMaps::default(),
                 deletes,
                 predicate: None,
@@ -1502,6 +1545,40 @@ mod v3_position_tests {
     }
 
     #[test]
+    fn late_coverage_needs_field_identity_on_every_worker() {
+        let scoped = scoped_plan(AbsentFields::new());
+        let mut export = scoped.to_export();
+        // Evolved bound reads resolve physical IDs and need no name history.
+        assert!(PreparedReadPlan::from_export(scoped.to_export())
+            .unwrap()
+            .permits_join_coverage("id"));
+        export.root_uri = None;
+        export.field_mode = None;
+        let import =
+            |wire| PreparedReadPlan::from_export(serde_json::from_value(wire).unwrap()).unwrap();
+        let wire = serde_json::to_value(export).unwrap();
+        assert!(wire.get("ambiguous_field_ids").is_none());
+        let unproved = import(wire);
+        assert!(!unproved.permits_join_coverage("id"));
+
+        let history = [unproved.schema().clone()];
+        let stable = unproved.with_schema_history(&history).unwrap();
+        let wire = serde_json::to_value(stable.to_export()).unwrap();
+        assert_eq!(wire["ambiguous_field_ids"], serde_json::json!([]));
+        assert!(import(wire).permits_join_coverage("id"));
+        for (id, name) in [(1, "other"), (2, "id")] {
+            let mut duplicate = stable.to_export();
+            let mut field = duplicate.schema.fields[0].clone();
+            field.id = id;
+            field.name = name.into();
+            duplicate.schema.fields.push(field);
+            assert!(!PreparedReadPlan::from_export(duplicate)
+                .unwrap()
+                .permits_join_coverage("id"));
+        }
+    }
+
+    #[test]
     fn decimal_mask_never_becomes_a_storage_predicate() {
         let mut read = scoped_plan(AbsentFields::default());
         let inventory = Arc::get_mut(&mut read.inventory).unwrap();
@@ -1526,7 +1603,7 @@ mod v3_position_tests {
             let inv = &plan.inventory;
             assert_eq!(plan.plan(), &tasks);
             assert!(inv.predicate.is_none() && inv.guarded_row_groups.is_none());
-            assert!(!plan.permits_join_coverage());
+            assert!(!plan.permits_join_coverage("id"));
             assert_eq!(inv.decimal_batch_mask.as_deref(), Some(&hint));
         }
     }

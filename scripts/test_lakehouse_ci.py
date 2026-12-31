@@ -541,7 +541,8 @@ sh() {
         expected.extend("src/test/lakehouse/fixtures/" + name for name in (
             "publisher-scope-check.sh", "publisher-reload-check.sh", "publisher-deadline-check.sh",
             "publisher-standby-check.sh", "text-order-pushdown-check.py", "fixture_suite.py",
-            "condition-pushdown-check.py", "metadata-aggregates-check.py", "start-value-pushdown-check.py",
+            "condition-pushdown-check.py", "metadata-aggregates-check.py", "top-n-pruning-check.py",
+            "start-value-pushdown-check.py",
             "bloom-pushdown-check.py", "bloom-writer-check.py", "page-skipping-check.py",
         ))
         self.assertCountEqual(re.findall(pattern, "\n".join(observed)), expected)

@@ -61,6 +61,8 @@ typedef struct LakehouseJoinFilterShared
 {
 	uint64		dsm_epoch;
 	uint32		n_join_filters;
+	uint32		top_n;			/* leader permits a top N cutoff */
+	pg_atomic_uint32 top_cutoff_installed;	/* any participant this pass */
 	pg_atomic_uint64 join_disagreed;
 	pg_atomic_uint64 join_files_skipped;
 	pg_atomic_uint64 join_bound_mask;	/* one bit per installed slot */
@@ -69,6 +71,7 @@ typedef struct LakehouseJoinFilterShared
 } LakehouseJoinFilterShared;
 
 typedef struct LakehouseJoinFilter LakehouseJoinFilter;
+typedef struct LakehouseTopFilter LakehouseTopFilter;	/* top_filter.c */
 typedef struct LakehouseJoinBuild LakehouseJoinBuild;	/* one join's build,
 														 * observed for a probe */
 
@@ -141,6 +144,8 @@ struct LakehouseJoinFilter
 											 * lakehouse_join_filter_set_scan */
 	PlanState  *node;			/* the scan's plan state */
 
+	LakehouseTopFilter *top;	/* the cutoff of a Sort above, never with
+								 * join_deps */
 	LakehouseJoinBuild *build_hook;
 	List	   *join_deps;		/* LakehouseJoinBuild *, in es_query_cxt */
 	int			n_join_filters;
@@ -160,6 +165,7 @@ struct LakehouseJoinFilter
 	uint64		join_files_skipped;
 	bool		probe_started;
 	bool		join_bound_active;
+	bool		top_cutoff_installed;	/* EXPLAIN only, across all passes */
 	bool		preserve_first_slot;
 	bool		join_retried_unpruned;	/* an empty probe that owed its first
 										 * row was read again without the
@@ -176,6 +182,13 @@ extern bool lakehouse_join_key_pruning;
  * scan projects.
  */
 extern bool lakehouse_join_filter_column_native(Oid typid);
+
+/* For top_filter.c, which asks a scan and its key the same questions. */
+extern LakehouseJoinFilter *lakehouse_join_filter_of(PlanState *node);
+extern bool lakehouse_join_filter_key_type(Oid typid);
+extern bool lakehouse_join_filter_key(Datum value, Oid typid, int64 *out);
+extern LakehouseJoinFilter *lakehouse_join_filter_direct_scan(PlanState *node, AttrNumber att,
+															  AttrNumber *column);
 
 extern void lakehouse_join_filter_init(void);
 extern void lakehouse_join_filter_register(const LakehouseJoinFilterFace *face);

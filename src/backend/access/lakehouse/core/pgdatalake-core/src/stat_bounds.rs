@@ -24,7 +24,7 @@ use std::cmp::Ordering;
 
 use crate::catalog::metadata::IcebergType;
 #[cfg(any(test, feature = "host-integration"))]
-use crate::catalog::metadata::{Field, Schema};
+use crate::catalog::metadata::Schema;
 use crate::manifest::DataFile;
 
 const MICROS_PER_DAY: i128 = 86_400 * 1_000_000;
@@ -250,18 +250,44 @@ pub(crate) struct ExactColumn {
     pub range: ExactRange,
 }
 
-/// Whether every retained schema gives `field` this name, and the name to no
-/// other field.
+/// Current field IDs whose names changed or belonged to another field.
+/// Without the current schema in the history, no proof is available.
 ///
-/// Metrics are kept by field ID. The scan finds a column by its name and
-/// refuses a renamed one, or in a file without field IDs reads whatever had
-/// the name. Only for such a field do both speak of the same values.
+/// Manifest metrics use IDs. An unscoped scan reads by name and can see
+/// another field's values in a file without IDs. Index just the current
+/// fields while walking history once, keeping only conflicts for workers.
+/// The caller checks uniqueness within the current schema at lookup.
 #[cfg(any(test, feature = "host-integration"))]
-pub(crate) fn never_renamed(field: &Field, retained: &[Schema]) -> bool {
-    retained
-        .iter()
-        .flat_map(|schema| &schema.fields)
-        .all(|other| (other.id == field.id) == (other.name == field.name))
+pub(crate) fn ambiguous_field_ids(current: &Schema, retained: &[Schema]) -> Option<Box<[i64]>> {
+    use std::collections::{BTreeSet, HashMap};
+
+    if !retained.contains(current) {
+        return None;
+    }
+    if retained.len() == 1 {
+        return Some(Box::default());
+    }
+    let mut by_name = HashMap::with_capacity(current.fields.len());
+    let mut by_id = HashMap::with_capacity(current.fields.len());
+    for field in &current.fields {
+        by_name.insert(&field.name, field.id);
+        by_id.insert(field.id, &field.name);
+    }
+    let mut conflicts = BTreeSet::new();
+    for other in retained.iter().flat_map(|schema| &schema.fields) {
+        if by_id
+            .get(&other.id)
+            .is_some_and(|&name| name != &other.name)
+        {
+            conflicts.insert(other.id);
+        }
+        if let Some(&id) = by_name.get(&other.name) {
+            if id != other.id {
+                conflicts.insert(id);
+            }
+        }
+    }
+    Some(conflicts.into_iter().collect())
 }
 
 /// Prove the row count, the non-NULL count and the integer range of a field.
@@ -446,12 +472,15 @@ mod tests {
             .unwrap()
         };
         let current = schema(1, &[(1, "a"), (2, "b"), (4, "d")]);
+        assert_eq!(ambiguous_field_ids(&current, &[]), None);
+        assert_eq!(
+            ambiguous_field_ids(&current, &[schema(0, &[(1, "a")])]),
+            None
+        );
         let proved = |old: Schema| {
             let retained = [old, current.clone()];
-            let kept = current
-                .fields
-                .iter()
-                .filter(|f| never_renamed(f, &retained));
+            let conflicts = ambiguous_field_ids(&current, &retained).unwrap();
+            let kept = current.fields.iter().filter(|f| !conflicts.contains(&f.id));
             kept.map(|field| field.id).collect::<Vec<_>>()
         };
         // Added and dropped fields leave the others alone.

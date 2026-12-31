@@ -320,6 +320,12 @@ def main(db, root):
                 calls.clear()
                 assert sql(db, settings + f"SELECT max(i), count(i) FROM {table}") == f"{SMALL}|4"
                 assert not any(".parquet" in path for _, path in calls), calls
+            # The scan reads the old i by name. Bounds for its replacement
+            # describe w and would discard the file containing the maximum.
+            for switch in ("off", "on"):
+                query = f"SET lakehouse.top_n_pruning = {switch}; SELECT i FROM reused ORDER BY i DESC NULLS LAST LIMIT 1"
+                got = sql(db, settings + query)
+                assert got == str(SMALL), (settings, switch, got, SMALL)
             query = settings + "{}SELECT min(i), max(i), count(i), count(*) FROM reused"
             assert sql(db, query.format("")) == sql(db, query.format(OFF)) == f"{-SMALL - 1}|{SMALL}|4|7"
             calls.clear()

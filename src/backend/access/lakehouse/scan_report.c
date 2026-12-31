@@ -41,6 +41,12 @@ void
 lakehouse_scan_report_explain_join(const LakehouseScanReport *report,
 								   ExplainState *es)
 {
+	if (report->top)
+	{
+		ExplainPropertyBool("Iceberg top N cutoff", report->top_cutoff, es);
+		ExplainPropertyUInteger("Iceberg files skipped by top N", NULL,
+								report->top_files_skipped, es);
+	}
 	if (!report->join)
 		return;
 	ExplainPropertyBool("Iceberg retried empty bound probe",
@@ -142,6 +148,12 @@ void
 lakehouse_scan_report_join(LakehouseScanReport *report,
 						   const LakehouseJoinFilter *filter, bool retried)
 {
+	if (filter->top != NULL)
+	{
+		report->top = true;
+		report->top_files_skipped = filter->join_files_skipped;
+		report->top_cutoff = filter->top_cutoff_installed;
+	}
 	if (filter->join_deps == NIL)
 		return;
 	report->join = true;
@@ -224,16 +236,18 @@ lakehouse_scan_report_json(const LakehouseScanReport *report, const Plan *plan,
 					 report->fixed_width_fields, report->variable_width_fields, report->nullable_fields);
 	appendStringInfo(json,
 					 ",\"policy\":{\"read_window\":\"%s\",\"parallel_small_ranges\":%s,"
-					 "\"cache\":%s,\"join_key_pruning\":%s,\"rowgroup_pruning\":%s,\"read_coalescing\":%s}",
+					 "\"cache\":%s,\"join_key_pruning\":%s,\"top_n_pruning\":%s,\"rowgroup_pruning\":%s,\"read_coalescing\":%s}",
 					 window_mode_name(policy->window_mode), json_bool(policy->parallel_ranges),
 					 json_bool(policy->cache_enabled), json_bool(policy->join_pruning),
+					 json_bool(policy->top_n_pruning),
 					 json_bool(policy->rowgroup_pruning), json_bool(policy->read_coalescing));
 	appendStringInfo(json,
 					 ",\"files\":{\"opened_manifest_bytes\":" UINT64_FORMAT ",\"tasks\":" UINT64_FORMAT
-					 ",\"opened\":" UINT64_FORMAT ",\"join_skipped\":" UINT64_FORMAT "}"
+					 ",\"opened\":" UINT64_FORMAT ",\"join_skipped\":" UINT64_FORMAT ",\"top_n_skipped\":" UINT64_FORMAT "}"
 					 ",\"groups\":{\"examined\":" UINT64_FORMAT ",\"pruned\":" UINT64_FORMAT "}"
 					 ",\"file_open\":{\"requested\":%d,\"peak_grant\":%d,\"waits\":" UINT64_FORMAT "}",
 					 report->opened_bytes, report->tasks, report->files_opened, report->join_files_skipped,
+					 report->top_files_skipped,
 					 report->row_groups_examined, report->row_groups_pruned,
 					 report->file_open.requested, report->file_open.peak_grant, report->file_open.waits);
 	if (report->join)

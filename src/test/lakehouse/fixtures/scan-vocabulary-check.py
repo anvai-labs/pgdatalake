@@ -121,7 +121,7 @@ def check_record_facts(db, serial):
     """6.: facts both faces take from one place, so comparing them hides a loss."""
     # Every setting away from its default, one by one and then all.
     policy = {"read_window": "off", "parallel_small_ranges": True, "cache": False,
-              "join_key_pruning": False, "rowgroup_pruning": False, "read_coalescing": False}
+              "join_key_pruning": False, "top_n_pruning": True, "rowgroup_pruning": False, "read_coalescing": False}
     settings = {"read_window": "read_window_growth", "cache": "cache_max_bytes_kb"}
     for face, table in (("managed", "fact"), ("foreign", "f_fact")):
         total = f"SELECT sum(amt) FROM {table}"

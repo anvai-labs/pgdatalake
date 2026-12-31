@@ -412,6 +412,7 @@ def run(bindir, build):
                             "-Wl,--wrap=pg_datalake_join_clear", "-I", lake, "-I", build, "-I", includes, fixture / "scan-helper-backend.c",
                             lake / "scan_helper_admission.c", lake / "read_planning.c",
                             lake / "reader_admission.c",
+                            lake / "top_filter.c",
                             lake / "batch_fill.c", library,
                             "-lpthread", "-ldl", "-lm", "-o", module], check=True)
 

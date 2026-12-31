@@ -17,6 +17,14 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **`ORDER BY key LIMIT n` can skip files that cannot reach the result, if
+  you ask.** Set `lakehouse.top_n_pruning = on`. It works for a first sort
+  column of an integer or date type with `NULLS LAST`. Write that out for
+  `DESC`, whose default is `NULLS FIRST`. It helps where files hold separate
+  ranges of the key. The scan declines the cutoff when a reused column
+  name makes the key ambiguous. It is off by default.
+  [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff).
+
 - **`min`, `max` and `count(column)` of a whole foreign table can skip the
   data files, if you ask.** Set `lakehouse.metadata_aggregates = on`. For
   integer columns, and for `count` of the other types that always convert,
