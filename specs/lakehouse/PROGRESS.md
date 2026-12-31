@@ -124,6 +124,13 @@ The [remaining Reader checks](modules/06o-portable-advice.md#c2-exit-checks)
 include connecting these controls, total capacity and observable
 privacy. No serving or operator changes.
 
+**C2r · 2026-12-31.** The Linux [handoff](modules/21d-payload-tests.md#checking-a-paused-send)
+checks cancellation before sending. [Nine readers](modules/21d-payload-tests.md#nine-independent-http-readers)
+transfer the same bytes across retention modes. A [combined heap sample](modules/21e-cache-sizing.md#both-indexes-during-reattachment)
+includes recovery. [Drain settlement](modules/21e-cache-sizing.md#settling-a-drain-without-the-grant-reply)
+needs evidence absent from the current protocol. See the [open checks](modules/06o-portable-advice.md#c2-exit-checks).
+No serving or operator changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
