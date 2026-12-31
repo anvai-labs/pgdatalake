@@ -179,7 +179,11 @@ fn events() -> (Bytes, ParquetMetaData) {
                 levels.push(i16::from(defined));
                 if defined {
                     let mut time = Int96::new();
-                    time.set_data((100 * missing + id) as u32 * 1000, 0, 2_440_588);
+                    time.set_data(
+                        u32::try_from(100 * missing + id).unwrap() * 1000,
+                        0,
+                        2_440_588,
+                    );
                     values.push(time);
                 }
             }
@@ -391,7 +395,7 @@ fn helper_int96_second_output_refusal_stops_cursor() {
             assert_eq!(parts.start_abs, start as u64);
             assert_eq!(
                 parts.live_idx,
-                (0..batch.num_rows() as u32).collect::<Vec<_>>()
+                (0..u32::try_from(batch.num_rows()).unwrap()).collect::<Vec<_>>()
             );
             assert_eq!(parts.data, batch);
 
