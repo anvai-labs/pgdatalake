@@ -5,13 +5,17 @@
  *
  * A bounded Sort directly above a lakehouse scan keeps the best n rows.  This
  * module watches the rows the scan passes up, after the scan's own filter,
- * and keeps their n best keys.  Once it holds n, the worst of them is the
+ * and offers their keys to the reader, a batch at a time.  The reader keeps the
+ * n best (anvai-io-plan, top_n.rs).  Once it holds n, the worst of them is the
  * cutoff: n rows at least that good are already in the Sort, so a file or row
  * group whose bounds lie strictly beyond it holds no row of the result.  A key
  * equal to the cutoff is still read, since a later sort column may prefer it.
  *
- * The Sort stays exact.  Nothing here drops a row, only files and row groups,
- * and only through the range the runtime join filter offers a session.  The
+ * Which plans qualify, which rows count, n and the order are decided here.
+ * The n best keys and the cutoff are the reader's.
+ *
+ * The Sort stays exact.  Nothing here drops a row, only files, row groups and
+ * pages, and only through the range the runtime join filter offers a session.  The
  * two never meet on one scan: a scan below a Sort is no hash join's child.
  *
  * lakehouse.top_n_pruning (PGC_USERSET, default off) enables it, for a first
@@ -47,8 +51,8 @@
 
 bool		lakehouse_top_n_pruning = false;
 
-/* The kept keys cost 8 bytes each: a larger bound reads every file. */
-#define TOP_KEYS_MAX 10000
+/* Keys offered to the reader in one call. */
+#define TOP_BATCH 128
 
 struct LakehouseTopFilter
 {
@@ -62,122 +66,61 @@ struct LakehouseTopFilter
 	bool		retired;		/* never again */
 	bool		started;		/* this pass read its bound */
 	bool		watching;		/* this pass has a bound to use */
-	bool		tightened;		/* the session has an older cutoff, or none */
-	int			bound;			/* n, OFFSET included */
-	int			count;			/* keys held */
-	int			nulls;			/* NULLs held, with NULLS FIRST alone */
-	int			room;			/* keys allocated */
-	int64	   *keys;			/* a heap with the worst key on top */
+	bool		offered;		/* the reader has started this pass */
+	uint32		bound;			/* n, OFFSET included */
+	int			count;			/* keys not offered yet */
+	size_t		nulls;			/* NULLs not offered yet */
+	int64		keys[TOP_BATCH];
 };
-
-/*
- * Keys are held so that the best is the smallest.  Complement reverses the
- * order of all of int64; negation would overflow.
- */
-static inline int64
-key_rank(const LakehouseTopFilter * top, int64 key)
-{
-	return top->descending ? ~key : key;
-}
-
-static void
-sift_down(int64 *heap, int count, int64 value)
-{
-	int			at = 0;
-
-	for (;;)
-	{
-		int			child = 2 * at + 1;
-
-		if (child >= count)
-			break;
-		if (child + 1 < count && heap[child + 1] > heap[child])
-			child++;
-		if (heap[child] <= value)
-			break;
-		heap[at] = heap[child];
-		at = child;
-	}
-	heap[at] = value;
-}
-
-static void
-keep_key(LakehouseTopFilter * top, int64 rank)
-{
-	int			places = top->bound - top->nulls;
-	int			at;
-
-	if (top->count == places)
-	{
-		if (places == 0 || rank >= top->keys[0])
-			return;
-		sift_down(top->keys, top->count, rank);
-		top->tightened = true;
-		return;
-	}
-
-	at = top->count++;
-	while (at > 0 && top->keys[(at - 1) / 2] < rank)
-	{
-		top->keys[at] = top->keys[(at - 1) / 2];
-		at = (at - 1) / 2;
-	}
-	top->keys[at] = rank;
-	if (top->count == places)
-		top->tightened = true;
-}
-
-/* A NULL that sorts first takes a place, from the worst key if none is free. */
-static void
-keep_null(LakehouseTopFilter * top)
-{
-	if (top->nulls == top->bound)
-		return;
-	top->nulls++;
-	if (top->count + top->nulls > top->bound)
-	{
-		top->count--;
-		if (top->count > 0)
-			sift_down(top->keys, top->count, top->keys[top->count]);
-	}
-	if (top->count + top->nulls == top->bound)
-		top->tightened = true;
-}
 
 /*
  * Limit sets the Sort's bound before the Sort's first pull, and may change it
  * for a later pass.
  */
 static void
-start_pass(LakehouseTopFilter * top, PlanState *node)
+start_pass(LakehouseTopFilter * top)
 {
+	/* A row of an earlier pass would count twice. */
+	Assert(top->count == 0 && top->nulls == 0);
 	top->started = true;
 	top->watching = !top->retired && top->sort->bounded &&
-		top->sort->bound > 0 && top->sort->bound <= TOP_KEYS_MAX;
-	if (!top->watching)
-		return;
-	top->bound = (int) top->sort->bound;
-	if (top->room < top->bound)
-	{
-		if (top->keys != NULL)
-			pfree(top->keys);
-		top->keys = MemoryContextAlloc(node->state->es_query_cxt,
-									   top->bound * sizeof(int64));
-		top->room = top->bound;
-	}
+		top->sort->bound > 0 && top->sort->bound <= PG_DATALAKE_TOP_KEYS_MAX;
+	if (top->watching)
+		top->bound = (uint32) top->sort->bound;
+}
+
+/*
+ * Hand over the rows seen since the last call.  The scan has its session by
+ * its first row.  Without one, or if the reader declines the column, this pass
+ * goes on without a cutoff.
+ */
+static void
+offer_rows(LakehouseJoinFilter *filter)
+{
+	LakehouseTopFilter *top = filter->top;
+	ScanSession *session = filter->face->session_of(filter->node);
+
+	if (!top->offered)
+		top->offered = pg_datalake_top_start(session, top->column,
+											 top->type == DATEOID, top->bound,
+											 top->descending, top->nulls_first);
+	top->watching = top->offered &&
+		pg_datalake_top_offer(session, top->keys, top->count, top->nulls);
+	top->count = 0;
+	top->nulls = 0;
 }
 
 static TupleTableSlot *
 observe_top(PlanState *node)
 {
-	LakehouseTopFilter *top = lakehouse_join_filter_of(node)->top;
+	LakehouseJoinFilter *filter = lakehouse_join_filter_of(node);
+	LakehouseTopFilter *top = filter->top;
 	TupleTableSlot *slot;
 	Datum		value;
 	bool		isnull;
-	int64		key;
 
 	if (!top->started)
-		start_pass(top, node);
+		start_pass(top);
 	slot = top->child_next(node);
 	if (!top->watching || TupIsNull(slot))
 		return slot;
@@ -185,12 +128,11 @@ observe_top(PlanState *node)
 	/* A key left out only leaves the cutoff looser. */
 	value = slot_getattr(slot, top->att, &isnull);
 	if (isnull)
-	{
-		if (top->nulls_first)
-			keep_null(top);
-	}
-	else if (lakehouse_join_filter_key(value, top->type, &key))
-		keep_key(top, key_rank(top, key));
+		top->nulls++;
+	else if (lakehouse_join_filter_key(value, top->type, &top->keys[top->count]))
+		top->count++;
+	if (top->count == TOP_BATCH)
+		offer_rows(filter);
 	return slot;
 }
 
@@ -198,43 +140,27 @@ bool
 lakehouse_top_filter_publish(LakehouseJoinFilter *filter)
 {
 	LakehouseTopFilter *top = filter->top;
-	ScanSession *session;
-	bool		is_date;
-	int64		cutoff;
-	int64		lo;
-	int64		hi;
 
-	if (top == NULL || !top->watching || !top->tightened)
+	if (top == NULL || !top->watching)
 		return false;
-	top->tightened = false;
-	session = filter->face->session_of(filter->node);
-	is_date = top->type == DATEOID;
-	if (top->count == 0)
-	{
-		/* NULLs hold every place: an empty range. */
-		Assert(top->nulls_first && top->nulls == top->bound);
-		lo = 1;
-		hi = 0;
-	}
-	else
-	{
-		cutoff = key_rank(top, top->keys[0]);
-		lo = is_date ? PG_INT32_MIN : PG_INT64_MIN;
-		hi = is_date ? PG_INT32_MAX : PG_INT64_MAX;
-		if (top->descending)
-			lo = cutoff;
-		else
-			hi = cutoff;
-	}
+	if (top->count > 0 || top->nulls > 0)
+		offer_rows(filter);
+	if (!top->offered)
+		return false;
 
-	/* The new range takes the place of the last: ranges add up otherwise. */
-	pg_datalake_join_clear(session);
-	filter->join_bound_active = top->nulls_first ?
-		pg_datalake_top_set_nulls_first(session, top->column, lo, hi, is_date) :
-		pg_datalake_join_add_range(session, top->column, lo, hi, is_date);
-	if (!filter->join_bound_active)
-		lakehouse_top_filter_retire(filter);
-	else if (!filter->top_cutoff_installed)
+	switch (pg_datalake_top_install(filter->face->session_of(filter->node)))
+	{
+		case TopCutoffUnchanged:
+			return false;
+		case TopCutoffDeclined:
+			filter->join_bound_active = false;
+			lakehouse_top_filter_retire(filter);
+			return true;
+		case TopCutoffInstalled:
+			filter->join_bound_active = true;
+			break;
+	}
+	if (!filter->top_cutoff_installed)
 	{
 		LakehouseJoinFilterShared *shared = filter->face->shared_of(filter->node);
 
@@ -258,7 +184,7 @@ lakehouse_top_filter_rescan(LakehouseJoinFilter *filter)
 	filter->join_bound_active = false;
 	top->started = false;
 	top->watching = false;
-	top->tightened = false;
+	top->offered = false;
 	top->count = 0;
 	top->nulls = 0;
 }

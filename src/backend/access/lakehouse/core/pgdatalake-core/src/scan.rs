@@ -813,7 +813,6 @@ fn bounds_keep(
 /// leaves the current hint unchanged. A second range ANDs with the first.
 /// The result prunes files and row groups by their statistics and compiles
 /// to no row filter. The host's join stays exact.
-#[cfg(any(test, feature = "host-integration"))]
 pub(crate) fn narrow_join_hint(
     schema: &Schema,
     hint: &mut Option<std::sync::Arc<ScanPredicate>>,
@@ -848,8 +847,7 @@ pub(crate) fn narrow_join_hint(
     true
 }
 
-#[cfg(any(test, feature = "host-integration"))]
-fn join_domain_hint(
+pub(crate) fn join_domain_hint(
     schema: &Schema,
     field: &str,
     domain: &anvai_io_contracts::predicate::IntegerBuildDomain,
@@ -892,7 +890,6 @@ fn join_domain_hint(
 /// in `lo..=hi`. NULL alone remains when `lo > hi`. The field rules are those
 /// of [`narrow_join_hint`]. The whole condition only prunes: no row filter may
 /// come of it.
-#[cfg(any(test, feature = "host-integration"))]
 pub(crate) fn null_or_range_hint(
     schema: &Schema,
     field: &str,

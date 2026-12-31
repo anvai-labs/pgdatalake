@@ -1,5 +1,28 @@
 # Lakehouse progress and release gates
 
+## SIMD for ordered membership
+
+2026-12-31 · [Packed comparisons](modules/06o-grouped-controls.md#simd-for-ordered-membership)
+target the ordered path in the Reader test build. The original adaptive
+algorithm remains the control. No host serves the experiment.
+
+All [144 timed results](modules/06o-grouped-controls.md#simd-synthetic-result)
+matched the oracle. On clustered 8,192-row batches the SIMD candidate
+took 17.43% less median time than the adaptive control. This includes
+final grouping in Rust. Host conversion and spill remain unmeasured.
+
+## Adaptive Arrow membership
+
+2026-12-31 · The [Reader experiment](modules/06o-grouped-controls.md#adaptive-arrow-membership)
+can skip the per-row hash. The original reducer remains a control.
+Both require a host proof of positive membership. Neither serves queries.
+
+The [three-arm result](modules/06o-grouped-controls.md#adaptive-synthetic-result)
+covers eight synthetic shapes. All 72 samples matched the oracle.
+Four shapes benefited from reduction. The [adapter check](modules/06o-grouped-controls.md#adapter-batch-check)
+covers the Rust batch boundary. Live executor shadow, conversion costs
+and spill measurements remain open.
+
 ## Catalog-current membership
 
 2026-12-31 · [PostgreSQL membership](modules/06o-grouped-controls.md#catalog-current-foreign-membership)

@@ -5,6 +5,45 @@ writes files whose bounds let the existing file and group pruning leave more
 out. The declared order is not a scan fact here: no reader uses it, and the
 06l input, the preferences wire and the 08d gates are unchanged.
 
+2026-12-31 · [SIMD results](06o-grouped-controls.md#simd-synthetic-result)
+show lower medians for both ordered shapes at two batch sizes. Only
+clustered input at 8,192 rows separated the ordered timing ranges.
+No adoption or cost change follows.
+
+2026-12-31 · [Full blocks](06o-grouped-controls.md#simd-for-ordered-membership)
+must be checked in the selected vector loop. Exercise supported lower
+x86 levels as well as the baseline and detected level.
+
+2026-12-31 · The [SIMD comparison](06o-grouped-controls.md#manual-simd-comparison)
+keeps the adaptive control and changes batch boundaries on the same
+input. The ignored timing test requires its own reservation.
+
+2026-12-31 · [SIMD adapter checks](06o-grouped-controls.md#simd-visibility-checks)
+compare ordered witnesses before and after deletes and across the
+PostgreSQL batch view. No live SQL execution uses the reducer.
+
+2026-12-31 · [Vector comparisons](06o-grouped-controls.md#simd-for-ordered-membership)
+pack adjacent differences in the shared Reader test build. Host
+eligibility, selection order and funding stay unchanged.
+
+2026-12-31 · [Adaptive results](06o-grouped-controls.md#adaptive-synthetic-result)
+show lower medians than full grouping on four reduced inputs. Four
+others passed through with overlapping timing ranges. No serving gate
+or cost model changes.
+
+2026-12-31 · The [three-arm comparison](06o-grouped-controls.md#manual-arrow-membership-comparison)
+rotates the full caller, the original hash and the adaptive reducer.
+Three additional inputs check narrow keys, descending runs and late
+outliers. Timing needs an explicit reservation.
+
+2026-12-31 · The [adapter check](06o-grouped-controls.md#adapter-batch-check)
+compares the post-delete Arrow input with the PostgreSQL batch view
+in a Rust test. Live executor shadow remains open.
+
+2026-12-31 · [Adaptive membership](06o-grouped-controls.md#adaptive-arrow-membership)
+tests ordered runs and small key ranges in the Reader. It can decline
+a whole visible batch. No planner input or public capability changes.
+
 2026-12-31 · [Synthetic timing](06o-grouped-controls.md#first-synthetic-result)
 favored the reducer in one of five shapes. Keep serving disabled.
 Global distinct counts did not predict the effect of batch locality.
@@ -308,7 +347,7 @@ retain an enabled and disabled control.
 | SP10b.3b | SP10b.3a, 21b | [Validation before storage exclusion](06r-scan-predicates.md#where-to-apply-a-predicate). Require generation, stale, partial and wrong-field controls and measure avoided I/O | Open, no proof for unread bytes |
 | SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
 | SP11 | SP2 | [Integer min and max and count(column) from manifests](06r-scan-predicates.md#aggregates-from-file-statistics), with the scan's own plan as the fallback. Damaged, partial and deleted controls, zero data requests when proved | Fork and stock 17, 18 and 19 controls passed. Off by default. [Iceberg Java and PyIceberg](06r-scan-predicates.md#aggregates-from-file-statistics) record exact integers for values they write, and copy the footers of files they import or join by row groups. Dates, timestamps and decimals open |
-| SP12 | SP2, 02d | [Files beyond a top N cutoff](06r-scan-predicates.md#files-beyond-a-top-n-cutoff). The host keeps the keys. The core checks field identity before applying the range a join build uses. Cover reused names and worker-only row-group pruning | Both faces: fork controls passed. Off by default. NULLS FIRST uses null counts too. File order and a shared cutoff open |
+| SP12 | SP2, 02d | [Files beyond a top N cutoff](06r-scan-predicates.md#files-beyond-a-top-n-cutoff). The host offers the keys of rows it kept. The shared planner crate keeps the n best and the core turns them into a range, both tested without PostgreSQL. The core checks field identity before applying the range a join build uses. Cover reused names and worker-only row-group pruning | Both faces: fork controls passed. Off by default. NULLS FIRST uses null counts too. Only the PostgreSQL adapters use it. File order and a shared cutoff open |
 | SP10d | SP8, 06q | Aggregate execution requires profiling, permission, hook and error parity | Open, shadow only |
 
 ### Adapter checks

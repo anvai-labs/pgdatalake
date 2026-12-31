@@ -332,7 +332,8 @@ pub struct SortOrder {
 
 /// Orders with keys, by ID, since a catalog may list them in any order.
 /// An order this model cannot hold is left out, and so is every order whose ID
-/// occurs twice: no read depends on one, and a sort by its ID then fails.
+/// is the `order-id` of another entry: no read depends on one, and a sort by it
+/// then fails.
 fn sort_orders<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<SortOrder>, D::Error> {
     let orders = Option::<Vec<serde_json::Value>>::deserialize(from)?.unwrap_or_default();
     let mut seen = std::collections::BTreeMap::<Option<i64>, usize>::new();
