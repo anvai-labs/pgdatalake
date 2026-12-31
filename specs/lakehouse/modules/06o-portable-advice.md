@@ -1013,6 +1013,10 @@ preferences and 08d gates.
 follow cloned metadata past the last field or schema. Keep
 host limits, 06l facts, preferences and 08d gates unchanged.
 
+**2026-12-31 · Evidence order.** The [F2 replay][grant06o] holds
+inventory facts fixed while the record changes. Its synthetic tile
+ends add no planning evidence or host execution support.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

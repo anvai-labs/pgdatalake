@@ -392,6 +392,10 @@ width to restore the columns after admission.
 can release its credit while cloned Arrow metadata survives.
 The same applies to a count-only batch slot.
 
+2026-12-31 UTC · The [Reader vectors](modules/06h-lake-io-frame.md#reader-vectors)
+add 21 portable evidence, inventory and interval cases. The replay
+checks the first refusal and how many tile ends it reads.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

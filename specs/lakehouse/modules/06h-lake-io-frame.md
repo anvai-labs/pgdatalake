@@ -1000,6 +1000,14 @@ a numeric snapshot and an overflowing epoch. Replay each against
 the original bytes. This fixture assigns the host's answer and
 tests no clock, live grant or object request.
 
+**2026-12-31 · F2 record checks.** The 21 cases in
+`scan-unit-checks-v1.json` test steps 4–6 on the v1 example with
+an accepted tag. Keep the trusted inventory fixed and supply
+evidence separately. Check the first refusal and the exact number
+of synthetic tile ends read from task zero. Even the successful
+prefix leaves the next end unread. This test has no live grant
+check, planner, dispatcher or object access.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,
