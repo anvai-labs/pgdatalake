@@ -290,6 +290,16 @@ use the change. Existing compatibility and consumer gates still apply.
   posts, the merge still follows the gate, and the pull request's
   description, or failing that the coordinator's report, says the
   record is missing.
+- **A running review on a serving path (owner, 2026-12-31).** For a
+  change to serving paths, which is code that decides which rows or
+  files a query reads, do not merge while a review that was started on
+  the pull request is still running. Wait for its verdict, even when
+  another CLEAN verdict and green CI on the head are already there.
+  The case: #871 merged on a CLEAN verdict while a second review of the
+  same head was still running; that review then reported a High finding,
+  a top N that returned wrong rows once old schemas had left the table's
+  metadata, which #884 fixed where the missing schema leaves a gap in
+  the numbering.
 - Never force-push `main` or `lakehouse-dev` after they're shared.
 
 ### Read-planning guard ratchet (2026-12-19)

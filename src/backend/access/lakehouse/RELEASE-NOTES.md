@@ -17,6 +17,17 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **The release candidates `v0.1.0-rc.1` and `v0.1.0-rc.2` lack the fix of
+  the next entry** ([#884](https://github.com/anvai-labs/pgdatalake/pull/884)).
+  So does every build of a commit that does not hold #884. On either
+  candidate, with a table that the next entry describes, set
+  `lakehouse.rowgroup_pruning = off` and `lakehouse.join_key_pruning = off`,
+  and keep `lakehouse.metadata_aggregates` off. On `v0.1.0-rc.2` also keep
+  `lakehouse.top_n_pruning` off; `v0.1.0-rc.1` has no such setting
+  ([#871](https://github.com/anvai-labs/pgdatalake/pull/871)). No release
+  was made from `v0.1.0-rc.1`. The release of `v0.1.0-rc.2` is a draft and
+  will not be promoted. A candidate has the fix if its tag names a commit
+  that holds #884.
 - **Fixed: a filter or join could miss rows after a column name was reused.**
   This needs data files without Iceberg field IDs, such as imported files, and
   a table where a column was dropped and another was renamed to its name. File
