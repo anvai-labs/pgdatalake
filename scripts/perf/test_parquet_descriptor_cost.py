@@ -1,4 +1,4 @@
-"""Offline replay of the two local descriptor studies at reference prices."""
+"""Offline replay of local descriptor studies at reference prices."""
 import json
 from pathlib import Path
 import subprocess
@@ -57,12 +57,38 @@ class DescriptorCostTest(unittest.TestCase):
             [sys.executable, "-B", ROOT / "parquet_descriptor_summary.py"], input=raw)
         self.assertEqual(summary, stem.with_suffix(".csv").read_bytes())
         self.check_cost(waves, report)
+        return waves
 
     def test_same_receipt(self):
         self.check_study(SAME, 216)
 
     def test_broad_receipt(self):
         self.check_study(BROAD, 144)
+
+    def test_section_lookup_pressure(self):
+        def replay(name, count):
+            waves = self.check_study(ROOT / f"parquet_descriptor_locks_20261231_{name}", count)
+            self.assertEqual(len({w["build"] for w in waves}), 1)
+            return waves
+
+        before = replay("control", 216)
+        after = replay("candidate", 216)
+        broad = replay("broad", 144)
+        self.assertNotEqual(before[0]["build"], after[0]["build"])
+        self.assertEqual(after[0]["build"], broad[0]["build"])
+        # Every deterministic field must agree except the lookup count
+        # for full-mode pressure diagnostics, across all three rounds.
+        changed = 0
+        for old, new in zip(before, after, strict=True):
+            for wave in (old, new):
+                for key in ("build", "load", "first_ms", "complete_ms", "cpu_ms", "rss", "wave_ms"):
+                    wave.pop(key, None)
+            if old["layout"] == "constrained" and old["mode"] == "full" and old["diagnostic"]:
+                for left, right in zip(old["work"], new["work"], strict=True):
+                    self.assertEqual((left.pop("lookup_locks"), right.pop("lookup_locks")), (72, 8))
+                    changed += 1
+            self.assertEqual(old, new)
+        self.assertEqual(changed, 15)
 
     def test_diagnostic_attempts_belong_to_their_series(self):
         _, waves, report = load_study(SAME)

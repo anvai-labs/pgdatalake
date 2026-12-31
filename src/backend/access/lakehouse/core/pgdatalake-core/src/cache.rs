@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 /// entries pass through uncached.
 pub struct BlockCache {
     descriptor_mode: std::sync::atomic::AtomicU8,
+    descriptor_charges: Arc<descriptors::Charges>,
     inner: Arc<Mutex<CacheInner>>,
 }
 
@@ -86,10 +87,12 @@ impl BlockCache {
     /// API exists — by design (immutable-path law, spec 15 §6.2).
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
+        let metadata = descriptors::Directory::default();
         BlockCache {
             descriptor_mode: std::sync::atomic::AtomicU8::new(MetadataMode::Off as u8),
+            descriptor_charges: metadata.live.clone(),
             inner: Arc::new(Mutex::new(CacheInner {
-                metadata: descriptors::Directory::default(),
+                metadata,
                 #[cfg(test)]
                 metadata_percent: METADATA_PERCENT,
                 max_bytes,

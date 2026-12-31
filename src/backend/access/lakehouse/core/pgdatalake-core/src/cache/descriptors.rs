@@ -125,15 +125,38 @@ impl Key {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Charges {
+    total: AtomicU64,
+    footers: AtomicU64,
+    limit: AtomicU64,
+}
+
+impl Charges {
+    // Sections cannot displace footers. Include retired footers up to
+    // the last pin, but never subtract a section that could be a hit.
+    // Racing reads can only cost a parse or an extra locked lookup.
+    fn room_for_section(&self) -> bool {
+        self.limit
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.footers.load(Ordering::Relaxed))
+            >= ENTRY_OVERHEAD as u64
+    }
+}
+
 struct Charge {
-    live: Arc<AtomicU64>,
+    live: Arc<Charges>,
     cost: u64,
+    footer: bool,
     _credit: Option<ReleaseOnDrop>,
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.live.fetch_sub(self.cost, Ordering::Relaxed);
+        if self.footer {
+            self.live.footers.fetch_sub(self.cost, Ordering::Relaxed);
+        }
+        self.live.total.fetch_sub(self.cost, Ordering::Relaxed);
     }
 }
 
@@ -154,7 +177,7 @@ pub(super) struct Directory {
     scopes: HashMap<Arc<str>, HashSet<Arc<Key>>>,
     resident: u64,
     resident_sections: u64,
-    live: Arc<AtomicU64>,
+    pub(super) live: Arc<Charges>,
 }
 
 #[derive(serde::Serialize)]
@@ -187,7 +210,7 @@ impl Directory {
     }
 
     pub(super) fn charged(&self) -> u64 {
-        self.live.load(Ordering::Relaxed)
+        self.live.total.load(Ordering::Relaxed)
     }
 
     /// Optimistic room for a miss if every eligible resident were idle.
@@ -333,6 +356,9 @@ impl BlockCache {
         } else {
             inner.metadata.mode
         };
+        self.descriptor_charges
+            .limit
+            .store(inner.metadata_limit(), Ordering::Relaxed);
         self.descriptor_mode
             .store(effective as u8, Ordering::Relaxed);
     }
@@ -393,6 +419,7 @@ impl BlockCache {
     ) -> Lookup {
         if !super::enabled()
             || self.descriptor_mode.load(Ordering::Relaxed) == MetadataMode::Off as u8
+            || (section.is_some() && !self.descriptor_charges.room_for_section())
         {
             return Lookup::Parse;
         }
@@ -529,9 +556,13 @@ impl BlockCache {
         let charge = Charge {
             live: d.live.clone(),
             cost,
+            footer: key.section.is_none(),
             _credit: credit,
         };
-        d.live.fetch_add(cost, Ordering::Relaxed);
+        d.live.total.fetch_add(cost, Ordering::Relaxed);
+        if charge.footer {
+            d.live.footers.fetch_add(cost, Ordering::Relaxed);
+        }
         let entry = Arc::new(Entry {
             input,
             physical,

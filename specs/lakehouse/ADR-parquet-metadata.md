@@ -223,11 +223,22 @@ depends on another backend, and no process shares Rust pointers.
 The existing atomic mode check can also decline a lookup when the
 allowance is below the fixed entry charge. Refresh it under the same
 lock as a resize or mode change. Keep the configured mode in the
-directory. The hint can only decline work. A lookup that proceeds
-still checks capacity and mode under the lock. On a miss use the
-existing cost formula with zero decoded bytes as a lower bound.
-Compare that cost with the most room an eviction could make. Subtract
-outstanding charges from the ceiling after excluding potentially
+directory. The hint can only decline work.
+
+An optional section cannot displace a footer. Count outstanding footer
+bytes separately within the live charge, including retired footers
+until their last reader releases them. If the remaining allowance
+is below the fixed entry charge, no section can be resident or admitted
+under that budget. Skip the section identity and lookup lock. Check
+afresh on each demand. Subtracting all live bytes here would hide
+resident section hits and prevent one section from replacing another.
+The two atomic reads can race with resize, publication or release.
+A stale rejection costs a parse. A lookup that proceeds still checks
+capacity and mode under the lock.
+
+On a miss use the existing cost formula with zero decoded bytes as a
+lower bound. Compare that cost with the most room an eviction could
+make. Subtract outstanding charges from the ceiling after excluding potentially
 reclaimable bytes. For a footer these are all resident bytes. For an
 optional section they are only resident section bytes. Track that
 subtotal under the same lock on insertion, eviction, retirement and

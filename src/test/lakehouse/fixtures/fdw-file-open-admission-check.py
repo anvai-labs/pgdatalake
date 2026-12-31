@@ -84,7 +84,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
     # attachment qualifies for retained Parquet ranges in this fixture.
     conditional = []
     requests = []
-    reject_status = None
+    failure_status = None
     target = "/warehouse/ns/events/data/part-0.parquet"
     replacement = target.replace("part-0", "part-1")
     old, new = '"123456789abcdef0123456789abcdef0"', '"223456789abcdef0123456789abcdef0"'
@@ -108,15 +108,28 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
             return 412, [("Content-Length", "0")], b""
         status, response, body = objects(method, replacement if changed else path, headers)
         if status in (200, 206):
-            if reject_status and path == target:
+            tag = new if changed else old
+            response = [(key, tag if key == "ETag" else value) for key, value in response]
+            if failure_status and path == target:
                 if restored.exists():
                     if method == "GET" and status == 206:
                         reacquired.append(headers["Range"])
                 elif refused or (target in conditional if demand else headers.get("Range") == "bytes=0-0"):
+                    if failure_status == 206:
+                        # Return the real first byte. Change only one piece
+                        # of evidence about the object that supplied it.
+                        fields = dict(response)
+                        if phase == "changed-etag":
+                            fields["ETag"] = new
+                        elif phase == "missing-etag":
+                            del fields["ETag"]
+                        elif phase == "changed-size":
+                            size = int(fields["Content-Range"].split("/")[1])
+                            fields["Content-Range"] = f"bytes 0-0/{size + 1}"
+                        refused.append(request)
+                        return status, list(fields.items()), body
                     refused.append(request)
-                    return reject_status, [("Content-Length", "0")], b""
-            tag = new if changed else old
-            response = [(key, tag if key == "ETag" else value) for key, value in response]
+                    return failure_status, [("Content-Length", "0")], b""
             if method == "GET" and path in data_paths and headers.get("If-Match") == tag:
                 if headers.get("Range") == "bytes=0-0" and status == 206 and len(body) == 1:
                     conditional.append(path)
@@ -296,13 +309,14 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
         # Fail at the mandatory probe or on the next demand after a
         # successful probe. Restore only when psql opens the result file
         # after the error, so a retry cannot masquerade as recovery.
-        failures = (("probe", 403, "58030"), ("probe", 404, "LD001"), ("probe", 412, "58030"),
+        failures = (("changed-etag", 206, "58030"), ("missing-etag", 206, "58030"), ("changed-size", 206, "58030"),
+                    ("probe", 403, "58030"), ("probe", 404, "LD001"), ("probe", 412, "58030"),
                     ("demand", 403, "22000"), ("demand", 404, "LD001"))
-        for phase, reject_status, state in failures:
+        for phase, failure_status, state in failures:
             demand = phase == "demand"
             warm = "SELECT sum(disjoint_key) FROM age_events;" if demand else query
             for mode in ("off", "shadow", "footer", "full"):
-                restored = Path(tmp) / f"{phase}-{reject_status}-{mode}"
+                restored = Path(tmp) / f"{phase}-{failure_status}-{mode}"
                 refused.clear()
                 conditional.clear()
                 reacquired = []
@@ -325,7 +339,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
                 """, messages=messages).splitlines()
                 if diagnostic:
                     work = json.loads(output.pop())
-                assert len(output) == 2 and output[1] == state, (phase, mode, reject_status, output, messages)
+                assert len(output) == 2 and output[1] == state, (phase, mode, failure_status, output, messages)
                 assert json.loads(restored.read_text()) == expected, output
                 if demand:
                     assert output[0] == str(1000 * len(expected)), output
@@ -342,8 +356,8 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
                         assert work["matches"] == (opened if mode != "off" else 0), work
                 else:
                     assert json.loads(output[0]) == expected, output
-                    assert refused == [(target, "GET", "bytes=0-0", old)], (mode, reject_status, refused)
-                    assert any(span != "bytes=0-0" for span in reacquired), (mode, reject_status, reacquired)
+                    assert refused == [(target, "GET", "bytes=0-0", old)], (phase, mode, failure_status, refused)
+                    assert any(span != "bytes=0-0" for span in reacquired), (phase, mode, failure_status, reacquired)
 
 
 # What a foreign scan's EXPLAIN ANALYZE prints from the executor's own state,

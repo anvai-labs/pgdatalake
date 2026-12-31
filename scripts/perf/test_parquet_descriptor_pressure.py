@@ -63,14 +63,14 @@ class DescriptorPressureTest(unittest.TestCase):
                             host=host, port=5432, user="postgres", dbname="postgres",
                             autocommit=True, options="") as conn:
                         study.configure_local(conn, mode)
-                        check(conn, mode, query, expected, paths, probes)
+                        check(conn, layout, mode, query, expected, paths, probes)
 
     @staticmethod
     def stats(conn):
         report = conn.execute("SELECT lakehouse.cache_memory_stats()").fetchone()[0]
         return report["parquet_retention"], report["parquet_metadata"]
 
-    def check_retired_pin(self, conn, mode, query, expected, paths, probes):
+    def check_retired_pin(self, conn, layout, mode, query, expected, paths, probes):
         from parquet_descriptor_check import BIGINT_OID
 
         def rows(cursor, result):
@@ -92,6 +92,12 @@ class DescriptorPressureTest(unittest.TestCase):
 
         _, initial = scan(cold=True)
         self.assertEqual(initial["parsed"], len(paths))
+        # Count the demanded indexes independently of actual admissions.
+        lookups = len(paths)
+        if mode == "full":
+            lookups += {"sales_ship_date": 48, "returns_disjunction": 32}[layout]
+        self.assertEqual(initial["admissions"], lookups)
+        self.assertEqual(initial["lookup_locks"], lookups)
         probes.clear()
         with conn.transaction(), conn.cursor(name="held") as held:
             held.execute(query)
@@ -110,6 +116,8 @@ class DescriptorPressureTest(unittest.TestCase):
             memory, work = scan()
             self.assertEqual(memory, retired)
             self.assertEqual(work["parsed"], len(paths))
+            with self.subTest(phase="retired"):
+                self.assertEqual(work["lookup_locks"], len(paths))
             for key in ("admissions", "sizing_attempts", "input_copy_bytes", "offset_locations_copied"):
                 self.assertEqual(work[key], 0, key)
             probes.clear()
@@ -120,18 +128,27 @@ class DescriptorPressureTest(unittest.TestCase):
         memory, work = scan()
         self.assertTrue(0 < memory["charged"] <= cap)
         self.assertEqual(memory["entries"], 1)
+        # Each new resident footer leaves too little room for a section.
+        with self.subTest(phase="released"):
+            self.assertEqual(work["lookup_locks"], len(paths))
         self.assertEqual(work["admissions"], len(paths))
         self.assertEqual(work["sizing_attempts"], len(paths))
         self.assertEqual(work["offset_locations_copied"], 0)
         conn.execute("SET lakehouse.cache_max_bytes_kb=32768")
-        scan()
+        # Growth must restore all lookups immediately. The surviving footer
+        # needs a second lock to confirm its hit, as does every warm entry.
+        memory, work = scan()
+        self.assertEqual(work["hits"], 1)
+        self.assertEqual(work["lookup_locks"], lookups + 1)
+        self.assertEqual(memory["entries"], lookups)
         memory, work = scan()
         self.assertEqual(memory["pinned"], 0)
         self.assertEqual(work["hits"], len(paths))
+        self.assertEqual(work["lookup_locks"], 2 * lookups)
         for key in ("column_hits", "offset_hits"):
             self.assertEqual(work[key] > 0, mode == "full", key)
 
-    def check_session(self, conn, mode, query, expected, paths, probes):
+    def check_session(self, conn, _layout, mode, query, expected, paths, probes):
         def scan():
             probes.clear()
             rows = conn.execute(query).fetchall()

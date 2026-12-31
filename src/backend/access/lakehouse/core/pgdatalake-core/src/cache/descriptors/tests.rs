@@ -220,6 +220,49 @@ fn optional_sections_cannot_spend_a_footer_and_refusal_preserves_it() {
 }
 
 #[test]
+fn live_footers_can_rule_out_section_lookups_until_the_last_pin_drops() {
+    let f = Fixture::new();
+    let bytes = [0; 32];
+    let pin = f.insert("a");
+    let resize = |room: u64| {
+        let cap = pin.charge.cost + room;
+        f.cache
+            .set_max_bytes((100 * cap).div_ceil(super::super::METADATA_PERCENT));
+        assert_eq!(f.cache.lock().metadata_limit(), cap);
+    };
+    let expect_bypass = || {
+        crate::read_profile::set_enabled(true);
+        let before = crate::read_profile::metadata_work();
+        assert!(matches!(f.section(32, &bytes), Lookup::Parse));
+        let after = crate::read_profile::metadata_work();
+        crate::read_profile::set_enabled(false);
+        assert_eq!(after.identities, before.identities);
+        assert_eq!(after.lookup_locks, before.lookup_locks);
+    };
+
+    let Lookup::Load(miss) = f.section(32, &bytes) else {
+        panic!("expected an empty section directory");
+    };
+    resize(ENTRY_OVERHEAD as u64 - 1);
+    assert!(matches!(f.lookup("a"), Lookup::Hit(_)));
+    expect_bypass();
+    // Growth permits a candidate at the exact minimum for its key and input.
+    resize(miss.key.cost(bytes.len(), 0).unwrap());
+    assert!(matches!(f.section(32, &bytes), Lookup::Load(_)));
+    resize(ENTRY_OVERHEAD as u64 - 1);
+
+    // Across a reset the charge follows the readers, not the directory.
+    let other = pin.clone();
+    f.cache.set_metadata_mode(MetadataMode::Off);
+    f.cache.set_metadata_mode(MetadataMode::Full);
+    assert_eq!(f.cache.metadata_stats().resident, 0);
+    drop(pin);
+    expect_bypass();
+    std::thread::spawn(move || drop(other)).join().unwrap();
+    assert!(matches!(f.section(32, &bytes), Lookup::Load(_)));
+}
+
+#[test]
 fn only_resident_sections_can_make_room_for_another_section() {
     let f = Fixture::new();
     let bytes = [0u8; 32];
