@@ -16,6 +16,7 @@ struct Census {
 enum Failure {
     Layout,
     Budget,
+    Full,
     Allocation,
     Records,
 }
@@ -29,11 +30,7 @@ fn price(slots: usize) -> Option<NonZeroU64> {
 
 fn inspect(bytes: &[u8], slots: usize, ledger: &mut AdmissionLedger) -> Result<Census, Failure> {
     let cost = price(slots).ok_or(Failure::Layout)?;
-    if Some(bytes.len()) != table_bytes(slots)
-        || usize::try_from(u32_at(bytes, O_SLOTS)) != Ok(slots)
-    {
-        return Err(Failure::Layout);
-    }
+    check_image(bytes, slots)?;
     let id = ledger
         .reserve(1, Holder::Owner, Class::Execution, cost)
         .map_err(|_| Failure::Budget)?;
@@ -47,19 +44,42 @@ fn inspect(bytes: &[u8], slots: usize, ledger: &mut AdmissionLedger) -> Result<C
     answer
 }
 
-fn scan(bytes: &[u8], slots: usize) -> Result<Census, Failure> {
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(slots)
+fn check_image(bytes: &[u8], slots: usize) -> Result<(), Failure> {
+    if Some(bytes.len()) != table_bytes(slots)
+        || usize::try_from(u32_at(bytes, O_SLOTS)) != Ok(slots)
+    {
+        return Err(Failure::Layout);
+    }
+    Ok(())
+}
+
+fn storage<T>(slots: usize) -> Result<Vec<T>, Failure> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(slots)
         .map_err(|_| Failure::Allocation)?;
-    if rows.capacity() != slots {
+    if data.capacity() != slots {
         return Err(Failure::Allocation);
     }
+    Ok(data)
+}
+
+fn sort_unique<T, K: Ord>(values: &mut [T], key: impl Fn(&T) -> K) -> Result<(), Failure> {
+    values.sort_unstable_by_key(&key);
+    if values.windows(2).any(|pair| key(&pair[0]) == key(&pair[1])) {
+        return Err(Failure::Records);
+    }
+    Ok(())
+}
+
+fn decode(bytes: &[u8], slots: usize) -> Result<(Vec<Record>, Usage), Failure> {
+    let mut rows = storage(slots)?;
     let commit = u64_at(bytes, O_COMMIT);
     let next_id = u64_at(bytes, O_NEXT_ID);
     let mut usage = Usage::default();
     let mut retained = 0;
     for slot in 0..slots {
         let record = Record::read(bytes, slot, commit).ok_or(Failure::Records)?;
+        rows.push(record);
         if record.state != STATE_FUNDED {
             continue;
         }
@@ -76,22 +96,18 @@ fn scan(bytes: &[u8], slots: usize) -> Result<Census, Failure> {
             }
             Class::Execution => usage.execution += record.bytes,
         }
-        rows.push(record);
     }
     if retained == slots {
         return Err(Failure::Records);
     }
-    // Reuse the same storage for both uniqueness checks. Unstable sort
-    // works in place and the original slot is carried by each record.
-    let key = |r: &Record| (r.holder, r.generation, r.key);
-    rows.sort_unstable_by_key(key);
-    if rows.windows(2).any(|pair| key(&pair[0]) == key(&pair[1])) {
-        return Err(Failure::Records);
-    }
-    rows.sort_unstable_by_key(|r| r.id);
-    if rows.windows(2).any(|pair| pair[0].id == pair[1].id) {
-        return Err(Failure::Records);
-    }
+    Ok((rows, usage))
+}
+
+fn scan(bytes: &[u8], slots: usize) -> Result<Census, Failure> {
+    let (mut rows, usage) = decode(bytes, slots)?;
+    rows.retain(|row| row.state == STATE_FUNDED);
+    sort_unique(&mut rows, |r| (r.holder, r.generation, r.key))?;
+    sort_unique(&mut rows, |r| r.id)?;
     Ok(Census {
         records: rows.len(),
         usage,
@@ -121,6 +137,7 @@ mod tests {
         let mut copy = bytes.to_vec();
         assert_eq!(run(bytes, slots, cost - 1), Err(Failure::Budget));
         let actual = run(bytes, slots, cost);
+        super::lookup::check_replay(bytes, slots, &actual);
         assert_eq!(bytes, copy);
         // Keep the same epoch: compare the original committed population,
         // without any liveness cleanup.
@@ -313,3 +330,6 @@ mod tests {
         );
     }
 }
+
+#[path = "bounded/lookup.rs"]
+mod lookup;
