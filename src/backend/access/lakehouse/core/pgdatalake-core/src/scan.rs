@@ -1635,7 +1635,7 @@ fn load_row_deletes_from_files(
                         }
                     };
                     let pos = match rows.value(pos_i) {
-                        CellValue::Int64(p) if p >= 0 => p as u64,
+                        CellValue::Int64(p) if p >= 0 => p.cast_unsigned(),
                         v => {
                             return Err(StorageError::Decode(format!(
                                 "position delete file {}: pos is not a row number: {v:?}",

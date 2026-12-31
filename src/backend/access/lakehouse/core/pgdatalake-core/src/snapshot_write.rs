@@ -414,13 +414,16 @@ fn write_snapshot_impl(
             io.put_bytes_new(&keyed(new_rel.clone()), new_bytes.clone())?;
             rewritten.push(crate::manifest::ManifestListEntry {
                 manifest_path: format!("{loc}/{new_rel}"),
-                manifest_length: new_bytes.len() as i64,
+                manifest_length: crate::num::recorded(new_bytes.len(), "manifest length")?,
                 partition_spec_id: mle.partition_spec_id,
                 content: Some(0),
                 added_snapshot_id: snapshot_id,
                 added_files_count: Some(0),
-                existing_files_count: Some(live_count as i64),
-                deleted_files_count: Some(deleted_count as i64),
+                existing_files_count: Some(crate::num::recorded(live_count, "live file count")?),
+                deleted_files_count: Some(crate::num::recorded(
+                    deleted_count,
+                    "deleted file count",
+                )?),
                 added_rows_count: Some(0),
                 existing_rows_count: Some(live_rows),
                 deleted_rows_count: Some(deleted_rows),
@@ -537,11 +540,11 @@ fn write_snapshot_impl(
         );
         let list_entry = crate::manifest::ManifestListEntry {
             manifest_path,
-            manifest_length: manifest_bytes.len() as i64,
+            manifest_length: crate::num::recorded(manifest_bytes.len(), "manifest length")?,
             partition_spec_id,
             content: Some(0),
             added_snapshot_id: snapshot_id,
-            added_files_count: Some(new_files.len() as i64),
+            added_files_count: Some(crate::num::recorded(new_files.len(), "added file count")?),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),
             added_rows_count: Some(new_files.iter().map(|f| f.record_count).sum()),

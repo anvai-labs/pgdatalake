@@ -567,9 +567,9 @@ impl StagedScan {
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )
         .map_err(|e| e.to_string())?;
-        self.rows = self
-            .rows
-            .checked_add(rows as i64)
+        self.rows = i64::try_from(rows)
+            .ok()
+            .and_then(|rows| self.rows.checked_add(rows))
             .ok_or("too many staged rows")?;
         if !self.overflow {
             // Include array references and spare vector slots on growth.

@@ -399,12 +399,12 @@ fn merge_one_batch(
         .ok_or_else(|| StorageError::Config("merged manifest outside the table".into()))?;
     let entry = ManifestListEntry {
         manifest_path: path,
-        manifest_length: bytes.len() as i64,
+        manifest_length: crate::num::recorded(bytes.len(), "manifest length")?,
         partition_spec_id: target.header.spec_id,
         content: Some(0),
         added_snapshot_id: target.snapshot_id,
         added_files_count: Some(0),
-        existing_files_count: Some(entries.len() as i64),
+        existing_files_count: Some(crate::num::recorded(entries.len(), "merged file count")?),
         deleted_files_count: Some(0),
         added_rows_count: Some(0),
         existing_rows_count: Some(rows),

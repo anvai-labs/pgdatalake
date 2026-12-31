@@ -77,8 +77,8 @@ fn new_snapshot_id() -> i64 {
     let u = uuid::Uuid::new_v4().as_u128();
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |d| d.as_millis() as i64);
-    ((ms << 20) | ((u >> 44) as i64 & 0xF_FFFF)) & i64::MAX
+        .map_or(1, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    ((ms << 20) | ((u >> 44) & 0xF_FFFF) as i64) & i64::MAX
 }
 
 /// Only the dedicated maintenance path can request a replace summary.
@@ -388,7 +388,9 @@ impl CatalogClient {
                 snapshot_id,
                 timestamp_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_millis() as i64),
+                    .map_or(0, |elapsed| {
+                        i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                    }),
                 parent_snapshot_id: st.base_snapshot_id,
                 last_sequence_number: st.last_sequence_number,
                 schema_id: st.schema_id,
@@ -813,7 +815,7 @@ impl CatalogClient {
                         snapshot_id,
                         timestamp_ms: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as i64),
+                            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
                         parent_snapshot_id: parent,
                         last_sequence_number: base_seq,
                         schema_id: st.schema_id,
@@ -931,9 +933,9 @@ impl CatalogClient {
         }
         let fields = columns
             .iter()
-            .enumerate()
-            .map(|(i, (name, ty))| Field {
-                id: (i + 1) as i64,
+            .zip(1_i64..)
+            .map(|((name, ty), id)| Field {
+                id,
                 name: name.clone(),
                 required: false,
                 r#type: ty.clone(),
