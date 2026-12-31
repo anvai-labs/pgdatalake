@@ -324,6 +324,30 @@ compares the control and SIMD selection on ordered and interleaved
 inputs. It verifies the qualifying keys and every outer identity
 through the Rust owners of the PostgreSQL batch buffers.
 
+### Manual SIMD comparison
+
+The [ignored test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/manual.rs)
+uses the eight synthetic inputs above. For each case, slice the same
+input into 768 batches of 1,024 rows and then 96 batches of 8,192 rows.
+The original late outliers keep their positions. Slice before timing.
+Use a [reserved window](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)
+and run from the core workspace.
+
+```sh
+cargo test --locked --offline --release -p pgdatalake-core --no-default-features \
+  --lib shadow::membership::manual::compare_simd -- \
+  --ignored --exact --nocapture --test-threads=1
+```
+
+Give full grouping, the #907 algorithm and the SIMD candidate one
+warm-up each. Use three cyclic orders per case and batch size.
+Each sample includes any reduction and the same final Rust grouping.
+Outside the clock check exact qualifying keys against the independent
+map. Require both reducers to submit the same row and reduced batch
+counts. Report the detected CPU level, shape, batch size, round, arm,
+input and submitted rows, batches reduced, qualifying keys and elapsed
+nanoseconds. The original three-arm hash comparison remains available.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership

@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [SIMD comparison](06o-grouped-controls.md#manual-simd-comparison)
+keeps the adaptive control and changes batch boundaries on the same
+input. The ignored timing test requires its own reservation.
+
 2026-12-31 · [SIMD adapter checks](06o-grouped-controls.md#simd-visibility-checks)
 compare ordered witnesses before and after deletes and across the
 PostgreSQL batch view. No live SQL execution uses the reducer.
