@@ -2509,7 +2509,7 @@ fn batch_for_c(
     )
 }
 
-fn batch_parts_for_c(
+pub(crate) fn batch_parts_for_c(
     rows: usize,
     start_abs: u64,
     live_idx: &[u32],
@@ -2969,7 +2969,10 @@ pub(crate) fn text_at(col: &crate::parquet::BatchColumnView, row: usize) -> &str
 ///
 /// # Safety
 /// The batch backing the column's spans must remain alive through this call.
-unsafe fn render_batch_cell(cview: &crate::parquet::BatchColumnView, r: usize) -> CString {
+pub(crate) unsafe fn render_batch_cell(
+    cview: &crate::parquet::BatchColumnView,
+    r: usize,
+) -> CString {
     use crate::parquet::BatchKind;
     let rendered = match cview.kind {
         BatchKind::Bool => {

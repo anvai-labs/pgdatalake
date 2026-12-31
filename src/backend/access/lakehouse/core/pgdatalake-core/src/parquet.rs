@@ -44,6 +44,8 @@ use crate::storage::{StorageError, StorageIo};
 mod absent_tests;
 #[cfg(test)]
 mod batch_kind_tests;
+#[cfg(test)]
+mod batch_view_parity_tests;
 mod coalescing;
 #[cfg(feature = "host-integration")]
 pub(crate) mod column_budget;
