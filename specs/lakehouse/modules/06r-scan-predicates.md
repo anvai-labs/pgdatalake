@@ -128,8 +128,8 @@ cannot decide. Each open then decides from the footer:
 The open decides before it resolves a column or checks a type, so it skips a
 file that the read would refuse. This holds for bound reads too. Such a file
 costs its footer. A filter admitted for file exclusion after planning, as in
-base-only managed and published reads, follows the same steps, and so does
-the range of a join or a top N. A mixed managed v2 predicate remains
+base-only enrolled and published reads, follows the same steps, and so does
+the range of a join or a top N. A mixed enrolled v2 predicate remains
 task-only on the leader and its workers. Every file must pass the full
 schema check before that predicate can filter rows. The task checks ignore
 the undecided parts of a condition. A schema that uses a name or an ID twice
@@ -149,23 +149,28 @@ with a file that the manifest rules out:
 | History incomplete | Each open decides | Each open decides | Read the files |
 | Its name or ID is there twice in the current schema | File is read | File is read | Read the files |
 
-Bound and managed reads never answer an exact aggregate from statistics. For a
-filter, a range or key pairs, the read decides, not the column:
+The last column is about `lakehouse.metadata_aggregates`, which only an unbound
+foreign table can use. An ordinary managed table, attached or in staged write
+mode, follows the other columns. In staged write mode it takes no range or key
+pairs.
+
+In a bound read and in a table enrolled for managed capture, the read decides
+about a filter, a range or key pairs, not the column:
 
 | Read | A file that the manifest rules out |
 | --- | --- |
 | Bound, several schemas or v3 | Skipped without an open |
 | Bound, one v2 schema with number 0 | Skipped without an open |
 | Bound, one v2 schema with another number | Each open decides |
-| Managed v2, no staged rows | As the bound read, where the managed read admits the condition for skipping files |
-| Managed v2, staged rows | Read |
+| Enrolled v2, no staged rows | As the bound read, where the enrolled read admits the condition for skipping files |
+| Enrolled v2, staged rows | Read |
+| Enrolled v3 | Read, unless the enrolled read admits the condition for skipping files. Staged rows are refused with `55000` |
 
-A managed table in staged write mode takes no range, with or without staged
-rows.
-
-A bound read refuses a nested field with a selected root's ID, and a name or ID
-that is twice in the current schema, with `08000`. A managed read refuses such
-a nested field with `55000`.
+An enrolled table in staged write mode takes no range either, with or without
+staged rows. Two states are refused before any of this, with or without
+pruning. A bound read returns `08000` and an enrolled one `55000` for a nested
+field with a selected root's ID. A bound read also returns `08000` for a name
+or ID that is there twice in any kept schema.
 
 Any other undecided file is read. Skipping it used to hide whatever stops the
 reader from reading it, also where its values could not match. Every such
@@ -180,7 +185,7 @@ refusal now fails the query. Those known are:
 
 A file that its footer rules out is not checked for the last two rows. A read
 needs its selected columns and the key columns of the file's equality deletes.
-A managed read needs every column.
+A read of an enrolled table needs every column.
 
 A top N has no cutoff until its Sort is full. Until then it opens files that a
 filter would leave to their footer, and reads them, so an unbound read can

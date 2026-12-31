@@ -28,7 +28,8 @@ The [stock README](stock/README.md) describes the packages.
   Keep `lakehouse.top_n_pruning` and `lakehouse.metadata_aggregates` off.
 - **Bound reads reject conflicting IDs.** A bound read returns `08000`
   before opening the manifest list if a selected top-level ID belongs to
-  a nested field in any retained schema. A managed read returns `55000`.
+  a nested field in any retained schema. A read of a table enrolled for
+  managed capture returns `55000`.
 - **Some tables read more as a result, and some queries now fail.** This applies
   to a column whose name another column had. It applies to every column where old
   schemas were removed from the table's metadata, or where their numbers never
@@ -46,16 +47,16 @@ The [stock README](stock/README.md) describes the packages.
     in the file and is missing there, has an older name or stores another type.
     Without a `storage_root`, an older name also fails if any other field of
     the file has no ID. The key columns of equality deletes count as needed. A
-    managed table needs every column. With a `storage_root`, it is enough that
-    other columns have IDs, or that the table sets
-    `schema.name-mapping.default`.
+    table enrolled for managed capture needs every column. With a
+    `storage_root`, it is enough that other columns have IDs, or that the table
+    sets `schema.name-mapping.default`.
   - A top N can open a file before it has a cutoff. It can then fail on a
     renamed column, in a parallel plan depending on timing.
   - Rewrite such files as Parquet with field IDs to read them.
     The spec lists what happens in each state of a column and for each read.
   - With `lakehouse.metadata_aggregates = on`, `min`, `max` and `count(column)`
     read the data files there. They fail if a file has the column under an older
-    name.
+    name. Only foreign tables without a `storage_root` use this setting.
 
   [The rule](../../../../specs/lakehouse/modules/06r-scan-predicates.md#column-identity-in-manifests).
 
