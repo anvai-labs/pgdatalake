@@ -644,6 +644,10 @@ stale copies even when their bytes still agree.
 finishes an empty inventory without a batch slot. A zero-column
 batch containing rows still needs one.
 
+2026-12-31 UTC · The detached [stream cases](modules/02d-embedded-published-reader.md#portable-oracle-and-handoff)
+now have independent checks on their actions and outcomes. Swapping
+the faults cannot preserve a passing test.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

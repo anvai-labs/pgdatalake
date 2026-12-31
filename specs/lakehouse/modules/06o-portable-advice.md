@@ -1283,6 +1283,10 @@ for duplicate crate copies in the workspace and stock archives.
 compares a completed empty stream with a refused count-only batch.
 Neither terminal pull repeats requests or grant callbacks.
 
+**2026-12-31 · Stream case identity.** The [distribution test](02d-embedded-published-reader.md#portable-oracle-and-handoff)
+binds each case name to its group ordinals, actions and terminal
+evidence before any host replay.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
