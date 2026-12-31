@@ -1002,6 +1002,14 @@ the December baseline. They leave host qualification open.
   with the UUID fixed and expects refusal before the manifest list.
   Check that published streams report metadata versions 2 and 3.
 
+**2026-12-31 · Guide links in each archive.** Run the existing
+spec citation parser on the UTF-8 guide inside each candidate ZIP.
+For relative Markdown links and definitions require the target
+file or directory inside that same component. An adjacent checkout
+cannot supply a missing file. The distribution test checks paths,
+leaving anchors, external sites and literal command paths outside
+this check.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with twelve cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal

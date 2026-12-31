@@ -485,6 +485,10 @@ assignments, output isolation, helper funding and cancellation.
 check rejects nulls at either live position even when the backing
 values still equal the expected scores.
 
+2026-12-31 UTC · The [Reader distribution tests](../../scripts/test_reader_conformance.py)
+check relative Markdown links in each packaged guide against
+that archive alone. Source checkout files cannot satisfy them.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

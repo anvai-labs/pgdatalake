@@ -4,15 +4,17 @@ import hashlib
 from io import BytesIO
 import json
 import os
+import posixpath
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
+import check_spec_paths
 import reader_conformance as kit
 
 
@@ -240,6 +242,23 @@ class LockGraph(unittest.TestCase):
             contract_violations(lock, "1")
 
 
+GUIDE = "specs/lakehouse/modules/reader-conformance.md"
+
+
+def missing_guide_links(text, names):
+    """Check relative Markdown links against just one extracted component."""
+    members = set(names)
+    for name in names:
+        members.update(parent.as_posix() for parent in PurePosixPath(name).parents)
+    missing = []
+    for line, kind, target in check_spec_paths.citations(text):
+        if kind == "link":
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(GUIDE), target))
+            if path not in members:
+                missing.append((line, target))
+    return missing
+
+
 class Distribution(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -250,6 +269,27 @@ class Distribution(unittest.TestCase):
             self.pin = kit.build(self.output)
         self.manifest = self.output / "manifest.json"
         self.dest = self.root / "consumer"
+
+    def test_guide_links_resolve_inside_each_archive(self):
+        for archive in kit.ARCHIVES.values():
+            with self.subTest(archive=archive), ZipFile(self.output / archive) as bundle:
+                text = bundle.read(GUIDE).decode("utf-8")
+                self.assertEqual(missing_guide_links(text, bundle.namelist()), [])
+
+    def test_guide_cannot_borrow_links_from_the_checkout(self):
+        # Both referenced modules exist in Git but neither ships with the guide.
+        text = """[Here](#local) [Guide](./reader-conformance.md) [Notice](../../../COPYRIGHT)
+[Open](06h-lake-io-frame.md#reader-vectors) and [helper][pool].
+
+[pool]: 06m-scan-helpers.md
+
+```text
+[Example](not-a-link.md)
+```
+"""
+        self.assertEqual(missing_guide_links(text, [GUIDE, "COPYRIGHT"]), [
+            (2, "06h-lake-io-frame.md"), (4, "06m-scan-helpers.md"),
+        ])
 
     def test_repeatable_and_independently_extractable(self):
         with patch.dict(os.environ, TZ="Asia/Kolkata", GIT_CONFIG_COUNT="1",

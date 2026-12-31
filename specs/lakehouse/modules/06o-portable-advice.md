@@ -1097,6 +1097,10 @@ still owns policy, dispatch and scheduling. No 08d qualification.
 Arrow validity at both surviving rows after cancellation. A null on
 the deleted row leaves the result unchanged.
 
+**2026-12-31 · Detached guide links.** Each source archive and the
+[Reader kit](reader-conformance.md) must contain the local targets
+of the guide's relative Markdown links.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
