@@ -459,6 +459,16 @@ struct PrefetchItem {
     target: PrefetchTarget,
 }
 
+/// A prefetch wave being planned, with what it may still retain.
+struct WavePlan<'a> {
+    wave: &'a mut Vec<PrefetchItem>,
+    concurrency: usize,
+    max_retained: u64,
+    projected_retained: u64,
+    planned_new_slots: usize,
+    chunk_tail_end: Vec<(ProjectedChunk, u64)>,
+}
+
 /// A candidate is consumed by the first request, even on refusal.
 /// Either retain every projected column together, or keep only the
 /// demand header. A partial fill can displace the next column's demand
@@ -952,7 +962,7 @@ impl RangedReader {
         budget: WindowBudget,
         demanded: ProjectedChunk,
         demanded_covered_end: u64,
-        mut projected_retained: u64,
+        projected_retained: u64,
         wave: &mut Vec<PrefetchItem>,
     ) {
         let Some(chunks) = self.ahead.projected_chunks.get() else {
@@ -963,7 +973,7 @@ impl RangedReader {
             .range_prefetch_concurrency
             .clamp(1, PG_DATALAKE_RANGE_PREFETCH_MAX);
         let max_retained = self.max_window_retained_bytes(budget);
-        let mut planned_new_slots = usize::from(!windows.has_slot(demanded.end));
+        let planned_new_slots = usize::from(!windows.has_slot(demanded.end));
         let mut chunk_tail_end: Vec<(ProjectedChunk, u64)> = Vec::new();
         // No reading on behind a header whose body is not wanted yet.
         if demanded_covered_end - demanded.start > PARQUET_READ_AHEAD
@@ -971,11 +981,19 @@ impl RangedReader {
         {
             chunk_tail_end.push((demanded, demanded_covered_end));
         }
+        let mut plan = WavePlan {
+            wave,
+            concurrency,
+            max_retained,
+            projected_retained,
+            planned_new_slots,
+            chunk_tail_end,
+        };
 
         // Priority 1: sibling projected chunks in the same row group that need a
         // window fill or whose current window is at least half consumed.
         for chunk in self.ahead.group_chunks(chunks, demanded.group) {
-            if wave.len() >= concurrency {
+            if plan.wave.len() >= plan.concurrency {
                 break;
             }
             if chunk.end == demanded.end
@@ -987,102 +1005,124 @@ impl RangedReader {
             {
                 continue;
             }
-            let cursor = windows
-                .cursors
-                .get(&chunk.end)
-                .copied()
-                .unwrap_or(chunk.start)
-                .max(chunk.start);
-            // Skipped pages move the window on, not the cursor.
-            let cursor = windows
-                .find_slot(chunk.end)
-                .map_or(cursor, |window| window.start.max(cursor));
-            if cursor >= chunk.end || (self.body_is_late(cursor) && windows.has_slot(chunk.end)) {
-                continue;
+            self.plan_sibling_window(windows, budget, chunk, &mut plan);
+        }
+        self.plan_lookahead_windows(windows, budget, demanded, &mut plan);
+    }
+
+    /// Plan the window fill or growth of one sibling chunk, if it needs one.
+    fn plan_sibling_window(
+        &self,
+        windows: &ReadWindows,
+        budget: WindowBudget,
+        chunk: ProjectedChunk,
+        plan: &mut WavePlan<'_>,
+    ) {
+        let cursor = windows
+            .cursors
+            .get(&chunk.end)
+            .copied()
+            .unwrap_or(chunk.start)
+            .max(chunk.start);
+        // Skipped pages move the window on, not the cursor.
+        let cursor = windows
+            .find_slot(chunk.end)
+            .map_or(cursor, |window| window.start.max(cursor));
+        if cursor >= chunk.end || (self.body_is_late(cursor) && windows.has_slot(chunk.end)) {
+            return;
+        }
+        let has_queued = windows
+            .queued
+            .get(&chunk.end)
+            .is_some_and(|q| !q.is_empty());
+        if has_queued {
+            if let Some(last_q) = windows.queued.get(&chunk.end).and_then(|q| q.back()) {
+                plan.chunk_tail_end.push((chunk, last_q.end()));
             }
-            let has_queued = windows
-                .queued
-                .get(&chunk.end)
-                .is_some_and(|q| !q.is_empty());
-            if has_queued {
-                if let Some(last_q) = windows.queued.get(&chunk.end).and_then(|q| q.back()) {
-                    chunk_tail_end.push((chunk, last_q.end()));
-                }
-                continue;
-            }
-            let current = windows.find_slot(chunk.end);
-            let old_len = current.map_or(0, |w| w.bytes.len() as u64);
-            match current {
-                Some(w) if w.end() > cursor && cursor >= w.start => {
-                    let unread = w.end() - cursor;
-                    if unread <= budget.bytes_per_slot / 2 && w.end() < chunk.end {
-                        let new_end = cursor.saturating_add(budget.bytes_per_slot).min(chunk.end);
-                        if new_end > w.end() {
-                            let new_len = new_end - cursor;
-                            let next_retained = projected_retained
-                                .saturating_sub(old_len)
-                                .saturating_add(new_len);
-                            if next_retained <= max_retained {
-                                projected_retained = next_retained;
-                                wave.push(PrefetchItem {
-                                    range: w.end()..new_end,
-                                    target: PrefetchTarget::ExtendSlot {
-                                        chunk_end: chunk.end,
-                                        cursor,
-                                        prev_end: w.end(),
-                                    },
-                                });
-                                chunk_tail_end.push((chunk, new_end));
-                                continue;
-                            }
+            return;
+        }
+        let current = windows.find_slot(chunk.end);
+        let old_len = current.map_or(0, |w| w.bytes.len() as u64);
+        match current {
+            Some(w) if w.end() > cursor && cursor >= w.start => {
+                let unread = w.end() - cursor;
+                if unread <= budget.bytes_per_slot / 2 && w.end() < chunk.end {
+                    let new_end = cursor.saturating_add(budget.bytes_per_slot).min(chunk.end);
+                    if new_end > w.end() {
+                        let new_len = new_end - cursor;
+                        let next_retained = plan
+                            .projected_retained
+                            .saturating_sub(old_len)
+                            .saturating_add(new_len);
+                        if next_retained <= plan.max_retained {
+                            plan.projected_retained = next_retained;
+                            plan.wave.push(PrefetchItem {
+                                range: w.end()..new_end,
+                                target: PrefetchTarget::ExtendSlot {
+                                    chunk_end: chunk.end,
+                                    cursor,
+                                    prev_end: w.end(),
+                                },
+                            });
+                            plan.chunk_tail_end.push((chunk, new_end));
+                            return;
                         }
                     }
-                    chunk_tail_end.push((chunk, w.end()));
                 }
-                _ => {
-                    let needs_new_slot = !windows.has_slot(chunk.end);
-                    if needs_new_slot && windows.chunks.len() + planned_new_slots >= budget.slots {
-                        continue;
+                plan.chunk_tail_end.push((chunk, w.end()));
+            }
+            _ => {
+                let needs_new_slot = !windows.has_slot(chunk.end);
+                if needs_new_slot && windows.chunks.len() + plan.planned_new_slots >= budget.slots {
+                    return;
+                }
+                let fetch_end = self.window_end(cursor, chunk.end, budget);
+                let fetch_len = fetch_end - cursor;
+                let next_retained = plan
+                    .projected_retained
+                    .saturating_sub(old_len)
+                    .saturating_add(fetch_len);
+                if next_retained <= plan.max_retained {
+                    plan.projected_retained = next_retained;
+                    if needs_new_slot {
+                        plan.planned_new_slots += 1;
                     }
-                    let fetch_end = self.window_end(cursor, chunk.end, budget);
-                    let fetch_len = fetch_end - cursor;
-                    let next_retained = projected_retained
-                        .saturating_sub(old_len)
-                        .saturating_add(fetch_len);
-                    if next_retained <= max_retained {
-                        projected_retained = next_retained;
-                        if needs_new_slot {
-                            planned_new_slots += 1;
-                        }
-                        wave.push(PrefetchItem {
-                            range: cursor..fetch_end,
-                            target: PrefetchTarget::ReplaceSlot {
-                                chunk_end: chunk.end,
-                                start: cursor,
-                            },
-                        });
-                        if !self.body_is_late(cursor) {
-                            chunk_tail_end.push((chunk, fetch_end));
-                        }
+                    plan.wave.push(PrefetchItem {
+                        range: cursor..fetch_end,
+                        target: PrefetchTarget::ReplaceSlot {
+                            chunk_end: chunk.end,
+                            start: cursor,
+                        },
+                    });
+                    if !self.body_is_late(cursor) {
+                        plan.chunk_tail_end.push((chunk, fetch_end));
                     }
                 }
             }
         }
+    }
 
-        // Priority 2: when spare concurrency and spare per-file window budget
-        // remain (e.g. narrow/single-column or skewed-column scans), pipeline
-        // contiguous lookahead windows within active chunks of the same group.
-        // Late bodies still need their share of the budget, and so do the chunks
-        // that another reader of this group will ask for.
+    /// Priority 2: when spare concurrency and spare per-file window budget
+    /// remain (e.g. narrow/single-column or skewed-column scans), pipeline
+    /// contiguous lookahead windows within active chunks of the same group.
+    /// Late bodies still need their share of the budget, and so do the chunks
+    /// that another reader of this group will ask for.
+    fn plan_lookahead_windows(
+        &self,
+        windows: &ReadWindows,
+        budget: WindowBudget,
+        demanded: ProjectedChunk,
+        plan: &mut WavePlan<'_>,
+    ) {
         let reserved = if self.own_chunks.is_some() {
-            self.unfilled_windows(windows, budget, demanded, wave)
+            self.unfilled_windows(windows, budget, demanded, plan.wave)
         } else {
             0
         };
-        while wave.len() < concurrency && self.late_bodies.is_empty() {
+        while plan.wave.len() < plan.concurrency && self.late_bodies.is_empty() {
             let mut added = false;
-            for (chunk, tail_end) in &mut chunk_tail_end {
-                if wave.len() >= concurrency {
+            for (chunk, tail_end) in &mut plan.chunk_tail_end {
+                if plan.wave.len() >= plan.concurrency {
                     break;
                 }
                 if *tail_end >= chunk.end {
@@ -1092,15 +1132,16 @@ impl RangedReader {
                     .saturating_add(budget.bytes_per_slot)
                     .min(chunk.end);
                 let fetch_len = next_end - *tail_end;
-                if projected_retained
+                if plan
+                    .projected_retained
                     .saturating_add(fetch_len)
                     .saturating_add(reserved)
-                    > max_retained
+                    > plan.max_retained
                 {
                     continue;
                 }
-                projected_retained += fetch_len;
-                wave.push(PrefetchItem {
+                plan.projected_retained += fetch_len;
+                plan.wave.push(PrefetchItem {
                     range: *tail_end..next_end,
                     target: PrefetchTarget::QueueLookahead {
                         chunk_end: chunk.end,
@@ -1794,65 +1835,10 @@ impl ChunkReader for RangedReader {
         let key = budget.and(tracked_chunk);
         // Check queued contiguous lookahead windows before growing or hitting the wire.
         if let (Some(chunk_end), Some(budget)) = (key, budget) {
-            let mut windows = self.ahead.windows.lock().unwrap();
-            let needs_stitch = windows
-                .find_slot(chunk_end)
-                .is_some_and(|w| start >= w.start && start < w.end() && end > w.end());
-            if needs_stitch {
-                let first_end = windows.find_slot(chunk_end).unwrap().end();
-                if let Some(next) = windows.take_contiguous_queued(chunk_end, first_end) {
-                    let prefix = {
-                        let w = windows.find_slot(chunk_end).unwrap();
-                        let offset = addressable(start - w.start, "Parquet window offset")
-                            .map_err(external)?;
-                        w.bytes.slice(offset..)
-                    };
-                    let mut assembled = Vec::with_capacity(length);
-                    assembled.extend_from_slice(&prefix);
-                    let mut current_window = next;
-                    loop {
-                        let left = end - (start + assembled.len() as u64);
-                        let held = current_window.bytes.len();
-                        let take = usize::try_from(left).map_or(held, |left| left.min(held));
-                        assembled.extend_from_slice(&current_window.bytes[..take]);
-                        let covered = start + assembled.len() as u64;
-                        if covered >= end {
-                            *windows.slot(Some(chunk_end), budget.slots) = Some(current_window);
-                            windows.advance_cursor(chunk_end, end);
-                            read_profile::add_exact_overlap(length as u64, 0);
-                            return Ok(Bytes::from(assembled));
-                        }
-                        if let Some(more) =
-                            windows.take_contiguous_queued(chunk_end, current_window.end())
-                        {
-                            current_window = more;
-                        } else {
-                            let missing_start = current_window.end();
-                            *windows.slot(Some(chunk_end), budget.slots) = Some(current_window);
-                            drop(windows);
-                            let tail = self
-                                .fetch(missing_start..end, ParquetRangePath::Exact)
-                                .map_err(external)?;
-                            let overlap_len = assembled.len() as u64;
-                            assembled.extend_from_slice(&tail);
-                            read_profile::add_exact_overlap(overlap_len, 0);
-                            self.ahead
-                                .windows
-                                .lock()
-                                .unwrap()
-                                .advance_cursor(chunk_end, end);
-                            return Ok(Bytes::from(assembled));
-                        }
-                    }
-                }
-            }
-            if windows
-                .find_slot(chunk_end)
-                .is_none_or(|w| w.intersection(start..end).is_none())
+            if let Some(bytes) =
+                self.read_queued_lookahead(start..end, length, chunk_end, budget)?
             {
-                if let Some(queued) = windows.take_queued_covering(chunk_end, start) {
-                    *windows.slot(Some(chunk_end), budget.slots) = Some(queued);
-                }
+                return Ok(bytes);
             }
         }
         if self.prefetch_enabled() {
@@ -1903,13 +1889,104 @@ impl ChunkReader for RangedReader {
             windows.advance_cursor(chunk_end, end);
         }
         drop(windows);
+        self.read_around_overlap(start..end, length, overlap, key.is_some())
+    }
+}
+
+impl RangedReader {
+    /// Serve an exact read that runs past the chunk's window from the queued
+    /// lookahead windows behind it, or make the queued window that covers the
+    /// read the current one. `None` leaves the read to the caller.
+    fn read_queued_lookahead(
+        &self,
+        range: Range<u64>,
+        length: usize,
+        chunk_end: u64,
+        budget: WindowBudget,
+    ) -> parquet::errors::Result<Option<Bytes>> {
+        let Range { start, end } = range;
+        let external = |e| ParquetError::External(Box::new(e));
+        let mut windows = self.ahead.windows.lock().unwrap();
+        let needs_stitch = windows
+            .find_slot(chunk_end)
+            .is_some_and(|w| start >= w.start && start < w.end() && end > w.end());
+        if needs_stitch {
+            let first_end = windows.find_slot(chunk_end).unwrap().end();
+            if let Some(next) = windows.take_contiguous_queued(chunk_end, first_end) {
+                let prefix = {
+                    let w = windows.find_slot(chunk_end).unwrap();
+                    let offset =
+                        addressable(start - w.start, "Parquet window offset").map_err(external)?;
+                    w.bytes.slice(offset..)
+                };
+                let mut assembled = Vec::with_capacity(length);
+                assembled.extend_from_slice(&prefix);
+                let mut current_window = next;
+                loop {
+                    let left = end - (start + assembled.len() as u64);
+                    let held = current_window.bytes.len();
+                    let take = usize::try_from(left).map_or(held, |left| left.min(held));
+                    assembled.extend_from_slice(&current_window.bytes[..take]);
+                    let covered = start + assembled.len() as u64;
+                    if covered >= end {
+                        *windows.slot(Some(chunk_end), budget.slots) = Some(current_window);
+                        windows.advance_cursor(chunk_end, end);
+                        read_profile::add_exact_overlap(length as u64, 0);
+                        return Ok(Some(Bytes::from(assembled)));
+                    }
+                    if let Some(more) =
+                        windows.take_contiguous_queued(chunk_end, current_window.end())
+                    {
+                        current_window = more;
+                    } else {
+                        let missing_start = current_window.end();
+                        *windows.slot(Some(chunk_end), budget.slots) = Some(current_window);
+                        drop(windows);
+                        let tail = self
+                            .fetch(missing_start..end, ParquetRangePath::Exact)
+                            .map_err(external)?;
+                        let overlap_len = assembled.len() as u64;
+                        assembled.extend_from_slice(&tail);
+                        read_profile::add_exact_overlap(overlap_len, 0);
+                        self.ahead
+                            .windows
+                            .lock()
+                            .unwrap()
+                            .advance_cursor(chunk_end, end);
+                        return Ok(Some(Bytes::from(assembled)));
+                    }
+                }
+            }
+        }
+        if windows
+            .find_slot(chunk_end)
+            .is_none_or(|w| w.intersection(start..end).is_none())
+        {
+            if let Some(queued) = windows.take_queued_covering(chunk_end, start) {
+                *windows.slot(Some(chunk_end), budget.slots) = Some(queued);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Finish an exact read around the part of it that a window holds. A
+    /// `tracked` read copies a wholly held range out of its window.
+    fn read_around_overlap(
+        &self,
+        range: Range<u64>,
+        length: usize,
+        overlap: Option<(u64, Bytes)>,
+        tracked: bool,
+    ) -> parquet::errors::Result<Bytes> {
+        let Range { start, end } = range;
+        let external = |e| ParquetError::External(Box::new(e));
         let fetch = |range| self.fetch(range, ParquetRangePath::Exact).map_err(external);
         let Some((buffer_start, bytes)) = overlap else {
             return fetch(start..end).map(Bytes::from);
         };
         if bytes.len() == length {
             read_profile::add_exact_overlap(length as u64, 0);
-            return Ok(if key.is_some() {
+            return Ok(if tracked {
                 Bytes::copy_from_slice(&bytes)
             } else {
                 bytes
