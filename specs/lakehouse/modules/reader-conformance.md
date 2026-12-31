@@ -89,6 +89,13 @@ on each pull, no completion observation, no additional grants
 or requests and no outstanding stream, range or output charges.
 Reopen outside Tokio and compare all five `retry_keys`.
 
+**2026-12-31 · Archive consistency.** Before writing a
+candidate, the producer compares the four wire examples and
+all registered portable Reader inputs with the crate copies in
+both the workspace and PostgreSQL source ZIPs. Even a difference
+in whitespace fails this check. This verifies consistency within
+one build. Obtain the trusted manifest digest separately.
+
 ## Prepare one source candidate
 
 Use Linux, Git and Python 3.10 or newer. From the checkout run the following

@@ -437,6 +437,10 @@ against both source archives.
 includes the sort, copy and nested pull procedures. Consumers
 can read the instructions without opening repository-only specs.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md)
+checks every registered Reader input against both source archives
+before writing a candidate. A one-byte mismatch stops the build.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

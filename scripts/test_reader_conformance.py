@@ -1,6 +1,7 @@
 """Distribution tests for the Anvai Lake I/O Reader Conformance Kit."""
 
 import hashlib
+from io import BytesIO
 import json
 import os
 import subprocess
@@ -383,6 +384,29 @@ class Distribution(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "absent.py"):
                 kit.build(self.dest)
         self.assertFalse(self.dest.exists())
+
+    def test_portable_input_drift_stops_both_source_builds(self):
+        # Simulate a divergent crate copy in just one of the two source ZIPs.
+        original = kit.source_zip
+        name = "scan-unit-v1.json"
+        source = f"{kit.LAKE}/core/anvai-io-contracts/tests/fixtures/{name}"
+
+        def diverge(commit, paths, **kwargs):
+            data = original(commit, paths, **kwargs)
+            if paths != kit.INPUTS[component]:
+                return data
+            changed = BytesIO()
+            with ZipFile(BytesIO(data)) as old, ZipFile(changed, "w") as new:
+                for item in old.namelist():
+                    new.writestr(item, old.read(item) + (b" " if item == source else b""))
+            return changed.getvalue()
+
+        for component in ("workspace", "stock"):
+            with self.subTest(component=component), patch.object(kit, "source_zip", diverge):
+                target = self.root / component
+                with self.assertRaisesRegex(ValueError, name):
+                    kit.build(target)
+                self.assertFalse(target.exists())
 
     def test_reject_crate_vector_drift(self):
         with ZipFile(self.output / kit.ARCHIVES["reader"]) as reader:
