@@ -727,6 +727,30 @@ one combined limit before adopting a formula. Keep the estimates
 out of operator defaults. Neither a larger flat debit nor a custom
 tree follows from these observations alone.
 
+### Growth between steady states
+
+**2026-12-31 · C2j, isolated.** The [tree replay](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/tree_churn.rs)
+uses the same 128 funded one-byte extents in both schedules. Insert
+in increasing order, remove half, restore in increasing order, then
+remove all and drop the empty tree. Park values outside the tree
+until the last sample. Their receipts stay live. Measure only the
+inner tree with [the same Linux observer](#requested-heap-bytes).
+Each checkpoint reads live bytes and the cumulative peak without
+resetting the window.
+
+| Removed keys | First 128 | 64 left | Same 128 restored | Empty | Dropped | Adds with no allocation |
+|---|---:|---:|---:|---:|---:|---:|
+| First 64 | 13,560 | 6,416 | 14,192 | 632 | 0 | 164 / 192 |
+| Even offsets | 13,560 | 6,416 | 12,928 | 632 | 0 | 166 / 192 |
+
+On x86-64 Linux with Rust 1.100.0, inserting key 88 grew live
+layouts by 2,088 bytes across three requests. A 1,024-byte debit
+cannot bound a single insertion. Both schedules still had ample
+aggregate metadata credit for the inner tree. The restored layouts
+differed by 1,264 bytes at identical occupancy. Count capacity
+through removal and splits. A high-water mark alone can hide later
+requests. No allocation rate or latency inference follows.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)

@@ -10445,6 +10445,14 @@ pub(crate) mod allocation_probe {
         }
     }
 
+    // A snapshot neither resets the running peak nor allocates.
+    pub(crate) fn checkpoint() -> Sample {
+        ACTIVE
+            .get()
+            .expect("inactive heap measurement")
+            .expect("unbalanced heap measurement")
+    }
+
     // Use only for closed operations. All drops inside must release storage
     // allocated in this window on this thread. An input may be borrowed or
     // moved through intact. No cross-thread allocation transfer or nesting.
@@ -10453,18 +10461,15 @@ pub(crate) mod allocation_probe {
         let guard = Window;
         ACTIVE.set(Some(Ok(Sample::default())));
         let result = operation();
-        let sample = ACTIVE.get();
+        let sample = checkpoint();
         drop(guard);
-        (
-            result,
-            sample.unwrap().expect("unbalanced heap measurement"),
-        )
+        (result, sample)
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod allocation_probe_tests {
-    use super::allocation_probe::measure;
+    use super::allocation_probe::{checkpoint, measure};
     use std::hint::black_box;
 
     #[test]
@@ -10474,6 +10479,10 @@ mod allocation_probe_tests {
             retained.extend_from_slice(&[1, 2, 3, 4]);
             black_box(&retained);
             let scratch = black_box(vec![0_u8; 64]);
+            let before = checkpoint();
+            assert_eq!(before.live, 72);
+            assert_eq!(before.peak, 72);
+            assert_eq!(before.allocations, 2);
             retained.reserve_exact(28);
             black_box(&retained);
             drop(scratch);

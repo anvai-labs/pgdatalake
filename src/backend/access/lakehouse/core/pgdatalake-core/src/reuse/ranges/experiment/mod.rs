@@ -1,6 +1,8 @@
 //! Isolated owner experiments. No production entry point, lease or provider.
 mod cancel;
 mod capacity;
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+mod combined_recovery;
 mod copies;
 mod cutover;
 mod drain;
@@ -22,6 +24,8 @@ mod privacy;
 mod private_index_cost;
 mod recovery;
 mod traces;
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+mod tree_churn;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};

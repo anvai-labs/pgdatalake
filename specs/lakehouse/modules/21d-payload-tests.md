@@ -391,6 +391,81 @@ edge in the first case. The remaining count falls from two to one.
 This exercises repeated process loss on Linux, without concurrent
 owners, live PostgreSQL takeover or persistent crash durability.
 
+### Capacity during replacement and recovery
+
+**2026-12-31 · C2j, isolated.** Compare the [tree growth trace](21e-cache-sizing.md#growth-between-steady-states)
+with a [funded sorted vector](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/index/funded.rs).
+Use the existing ordered operations and the independent oracle over
+all 136 nonempty intervals in a 16-byte file. Reserve the full slot
+layout as retention in a separate test book. Payloads and metadata
+have their own receipts. Count empty slots and check multiplication
+before allocating. Require the requested capacity exactly.
+
+```text
+  1  keep old buffer funded and readable
+  2  refuse if requested capacity < live entries
+  3  reserve the full replacement while the old buffer is live
+                 |
+          denied or cancelled -> keep old buffer and original entries
+                 |
+  4  allocate -> move entries -> free old backing -> acknowledge refund
+  5  retire final entry -> keep slot funding until resize or drop
+```
+
+Exercise growth, shrink, no change and zero capacity. Require one
+byte short to refuse before allocation. Inject cancellation after
+reservation. Delayed credit cannot fund another replacement. Preserve
+the last execution slot even when retention bytes would fit. The
+vector is a control for tiny files. Its linear moves and simultaneous
+backings have real costs. Keep the standard tree in service.
+
+**Shared limit for overlapping lifetimes.** A recovering host cannot
+ask its own uninitialized ledger for scratch. The [combined fixture](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/combined_recovery.rs)
+uses a separate admission ledger for the existing table, an empty
+four-slot vector and the new host's private recovery heap. Test
+only S = 8, 64 and 1,024. Use whole byte counts.
+
+```text
+  B = table_bytes(S) + alignment slack + 4 vector slots
+  F = 384 × S   synthetic allowance for surviving private allocations
+  X = 128 × S   extra space during attachment
+  T = B + F + X
+
+  T - 1    refuse before attach        -> unchanged image and receipts
+  T        invalid table length        -> both recovery grants returned
+  T        attach with delayed refund  -> five-slot replacement refused
+  B + F    after acknowledgement       -> scratch reusable
+  B        lower the limit             -> debt F until the host drops
+  B        after drop                  -> no debt, original index intact
+```
+
+Populate every record including drain with a distinct backend.
+Reattach once with unresolved holders and once with confirmed exits.
+The private allowance remains funded even when no records survive.
+After host drop, fund the full five-slot replacement alongside the
+old vector and release every charge. For a negative control, reduce
+the scratch reservation by one byte. The first attach runs when it
+must have refused.
+
+The allowances exercise admission and cleanup at the three sampled
+sizes. Check requested peak against F + X and live bytes against F
+after the operation. This observer cannot stop an allocation in flight.
+Neither allowance is a proved upper bound. The outer ledger, test
+inputs, original owner setup and the resources represented by the
+inner grants sit outside this comparison. No serving limit or setting
+is derived from these constants. Still require a pre-allocation bound
+for tree growth and host recovery, including concurrent attempts and
+delayed releases, before proposing any change to admission.
+
+From the Reader workspace run
+
+```sh
+cargo test --locked --offline -p pgdatalake-core --lib --no-default-features \
+  reuse::ranges::experiment::index
+cargo test --locked --offline -p pgdatalake-core --lib -- \
+  allocation_probe_tests tree_churn index::funded combined_recovery --nocapture
+```
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
