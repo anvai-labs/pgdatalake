@@ -24,7 +24,7 @@ fn chunk(last_nanos: u64) -> (Arc<Bytes>, ParquetMetaData) {
     let mut field = group.next_column().unwrap().unwrap();
     let values = [(2_440_587, DAY - 1_001), (2_440_588, last_nanos)].map(|(day, nanos)| {
         let mut time = Int96::new();
-        time.set_data(nanos as u32, (nanos >> 32) as u32, day);
+        time.set_data((nanos & 0xffff_ffff) as u32, (nanos >> 32) as u32, day);
         time
     });
     field
