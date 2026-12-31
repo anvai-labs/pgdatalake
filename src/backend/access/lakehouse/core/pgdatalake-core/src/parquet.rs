@@ -766,9 +766,11 @@ impl RangedReader {
         {
             return None;
         }
+        // The guard above puts body.end inside the header's held bytes.
+        let consumed = usize::try_from(body.end - header.start).ok()?;
         Some(ReadWindow {
             start: body.end,
-            bytes: header.bytes.slice((body.end - header.start) as usize..),
+            bytes: header.bytes.slice(consumed..),
         })
     }
 
