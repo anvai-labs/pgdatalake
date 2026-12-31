@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [cursor budget](06o-grouped-controls.md#producer-selection-before-conversion)
+covers temporary witness selection. The ordinary live index vector has
+a separate lifetime.
+
 2026-12-31 · [Pinned PostgreSQL controls](06o-grouped-controls.md#pinned-postgresql-controls)
 compare the original query and an explicit grouped producer through
 both adapters. Managed auto remains observational in the fork.

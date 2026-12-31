@@ -18,9 +18,15 @@ four checks enables Arrow selection in the server.
 The [test cursor](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/membership_batch.rs)
 translates the two projected ordinals into physical Arrow columns. It
 asks for witnesses after the final predicate and both delete masks.
-The result reuses the funded live positions. A refused reduction passes
-all live rows through. Invalid ordinals, unsupported columns and
-cancellation stop the cursor. Hidden equality columns stay hidden.
+The reducer charges its temporary selection to the test budget. It
+copies the chosen positions into the cursor’s existing live index
+vector and releases the scratch credit before building the typed view.
+The cursor allocates that vector separately, just as it does for an
+ordinary batch. The test budget covers only the reducer’s scratch.
+
+A refused reduction passes all live rows through. Invalid ordinals,
+unsupported columns and cancellation stop the cursor. Hidden equality
+columns stay hidden.
 
 The [host test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/membership_shadow.rs)
 opens independent cursors on the same file. The producer exports eight
