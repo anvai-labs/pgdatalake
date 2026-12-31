@@ -28,6 +28,7 @@ mod catalog_batch;
 pub mod ffi;
 mod float_conv;
 pub mod join_estimate;
+pub mod late_coverage;
 mod lock;
 #[cfg(feature = "host-integration")]
 pub mod managed_delete;

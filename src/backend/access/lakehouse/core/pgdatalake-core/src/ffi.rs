@@ -50,6 +50,7 @@ pub use publication_material::{
     PgDatalakeCredentialBytes, PgDatalakePublicationCredentialMaterial,
 };
 
+use crate::late_coverage::{CutoffChange, LateCoverage};
 use crate::parquet::{DecodeBatchRows, ReadWindowGrowth, GROUP_PREFETCH_OFF};
 pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions};
@@ -62,6 +63,7 @@ use crate::read_tile::{tile_from, ReadTileLimits};
 use crate::session::{CatalogClient, S3ClientOptions};
 pub use crate::stats_head::PgDatalakeStatsHead;
 use crate::table_reader::{names_snapshot, TableReader};
+use anvai_io_plan::top_n::KeyOrder;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -392,7 +394,7 @@ pub struct ScanSession {
     last_tiled_task: Option<u64>,
     // The session publishes immutable hints. A helper opening a file may
     // still own the previous snapshot after narrowing or rewind.
-    join_hint: Option<Arc<crate::scan::ScanPredicate>>,
+    late: LateCoverage,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
@@ -438,7 +440,8 @@ impl ScanSession {
     }
 
     fn join_keeps_task(&self, index: usize) -> bool {
-        self.read.join_keeps_task(index, self.join_hint.as_deref())
+        self.read
+            .join_keeps_task(index, self.late.hint().map(Arc::as_ref))
     }
 
     fn from_read_plan(read: PreparedReadPlan) -> Self {
@@ -477,7 +480,7 @@ impl ScanSession {
             paired_open_end: usize::MAX,
             paired_out: None,
             last_tiled_task: None,
-            join_hint: None,
+            late: LateCoverage::default(),
             preferences,
             file_paths: plan
                 .tasks
@@ -1179,7 +1182,7 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
         };
         s.paired_open_end = usize::MAX;
         s.paired_out = None;
-        if s.join_hint.is_none()
+        if s.late.hint().is_none()
             || left_name.is_null()
             || right_name.is_null()
             || left.is_null()
@@ -1264,28 +1267,44 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
         if !s.read.permits_join_coverage(name) {
             return false;
         }
-        let range = crate::published_reader::IntegerBuildDomain::range(lo, hi);
-        crate::scan::narrow_join_hint(s.read.schema(), &mut s.join_hint, name, &range, is_date)
+        s.late.add_range(s.read.schema(), name, (lo, hi), is_date)
     })
 }
 
-/// Replace the installed ranges with the cutoff of a sort that puts NULL
-/// first: only rows whose `field` is NULL or lies in `lo..=hi` still matter.
-/// `lo > hi` leaves NULL alone. The rules for `field` are those of
-/// `pg_datalake_join_add_range`, and so is what removes the cutoff.
-/// Returns false, leaving the session unchanged, when it declines the field.
+/// The largest bound whose best keys are kept, at 8 bytes each.
+pub const PG_DATALAKE_TOP_KEYS_MAX: usize = 10_000;
+const _: () = assert!(PG_DATALAKE_TOP_KEYS_MAX == anvai_io_plan::top_n::TOP_KEYS_MAX);
+
+/// What `pg_datalake_top_install` did with the newest cutoff.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PgDatalakeTopCutoff {
+    TopCutoffUnchanged = 0,
+    TopCutoffInstalled = 1,
+    /// The scan has no pass of this kind, or its column takes no cutoff.
+    TopCutoffDeclined = 2,
+}
+
+/// Start a pass of `ORDER BY field LIMIT bound`, in place of every late range,
+/// key and cutoff of the scan. Close the files of an earlier pass first, and
+/// clear key pairs with `pg_datalake_join_clear`. The field rules are those of
+/// `pg_datalake_join_add_range`. Returns false when the pass can have no
+/// cutoff: the field is declined, `bound` is 0 or above
+/// `PG_DATALAKE_TOP_KEYS_MAX`, or there is no memory for the keys.
 ///
 /// # Safety
-/// The session is exclusive and the name is a valid NUL-terminated string.
+/// The session is exclusive or NULL and the name is a valid NUL-terminated
+/// string.
 #[no_mangle]
-pub unsafe extern "C" fn pg_datalake_top_set_nulls_first(
+pub unsafe extern "C" fn pg_datalake_top_start(
     session: *mut ScanSession,
     field: *const c_char,
-    lo: i64,
-    hi: i64,
     is_date: bool,
+    bound: u32,
+    descending: bool,
+    nulls_first: bool,
 ) -> bool {
-    contained("top set nulls first", false, || {
+    contained("top start", false, || {
         let Some(s) = (unsafe { session.as_mut() }) else {
             return false;
         };
@@ -1298,12 +1317,61 @@ pub unsafe extern "C" fn pg_datalake_top_set_nulls_first(
         if !s.read.permits_join_coverage(name) {
             return false;
         }
-        let Some(hint) = crate::scan::null_or_range_hint(s.read.schema(), name, lo, hi, is_date)
-        else {
+        let order = KeyOrder {
+            descending,
+            nulls_first,
+        };
+        let bound = bound as usize;
+        (s.late).start_top(s.read.schema(), name, is_date, bound, order)
+    })
+}
+
+/// Count rows of the pass: the keys of `count` rows, and `nulls` rows whose key
+/// is NULL. Offer a row only once it has passed every condition of the query:
+/// one that is dropped later makes the cutoff leave out rows of the result. So
+/// does a row offered twice. Returns false when the scan has no pass started.
+///
+/// # Safety
+/// The session is exclusive or NULL, and `keys` holds `count` values.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_top_offer(
+    session: *mut ScanSession,
+    keys: *const i64,
+    count: usize,
+    nulls: usize,
+) -> bool {
+    contained("top offer", false, || {
+        let Some(s) = (unsafe { session.as_mut() }) else {
             return false;
         };
-        s.join_hint = Some(Arc::new(hint));
-        true
+        let keys = if count == 0 {
+            &[]
+        } else if keys.is_null() {
+            return false;
+        } else {
+            unsafe { std::slice::from_raw_parts(keys, count) }
+        };
+        s.late.offer_top(keys, nulls)
+    })
+}
+
+/// Make the cutoff of the rows counted so far the one that later opens and
+/// task checks use.
+///
+/// # Safety
+/// The session is exclusive or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_top_install(session: *mut ScanSession) -> PgDatalakeTopCutoff {
+    use PgDatalakeTopCutoff::{TopCutoffDeclined, TopCutoffInstalled, TopCutoffUnchanged};
+    contained("top install", TopCutoffDeclined, || {
+        let Some(s) = (unsafe { session.as_mut() }) else {
+            return TopCutoffDeclined;
+        };
+        match s.late.install_cutoff(s.read.schema()) {
+            CutoffChange::Unchanged => TopCutoffUnchanged,
+            CutoffChange::Installed => TopCutoffInstalled,
+            CutoffChange::Declined => TopCutoffDeclined,
+        }
     })
 }
 
@@ -1340,11 +1408,8 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
         if !s.read.permits_join_coverage(name) {
             return false;
         }
-        let mut domain = crate::published_reader::IntegerBuildDomain::default();
-        for &key in unsafe { std::slice::from_raw_parts(keys, count) } {
-            domain.include(key);
-        }
-        crate::scan::narrow_join_hint(s.read.schema(), &mut s.join_hint, name, &domain, false)
+        let keys = unsafe { std::slice::from_raw_parts(keys, count) };
+        s.late.add_keys(s.read.schema(), name, keys)
     })
 }
 
@@ -1356,7 +1421,7 @@ pub unsafe extern "C" fn pg_datalake_join_add_keys(
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_join_clear(session: *mut ScanSession) {
     if let Some(s) = unsafe { session.as_mut() } {
-        s.join_hint = None;
+        s.late.clear();
         s.paired_open_end = usize::MAX;
         s.paired_out = None;
     }
@@ -1448,7 +1513,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
 pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSession) {
     contained("scan file open rewind", (), || {
         if let Some(session) = unsafe { session.as_mut() } {
-            session.join_hint = None;
+            session.late.clear();
             session.tile_end = 0;
             session.paired_open_end = usize::MAX;
             session.paired_out = None;
@@ -2620,7 +2685,7 @@ unsafe fn rows_open_impl(
                 .collect();
             let options = ReadTaskOptions {
                 paired_out: s.paired_out.is_some_and(|out| out as u64 == task_idx),
-                ..s.read_options(read_interrupt, s.join_hint.as_ref())
+                ..s.read_options(read_interrupt, s.late.hint())
             };
             let rows = if let Some(end) = lookahead_end
                 .filter(|_| s.continues_tiled_scan(task_idx))
@@ -10270,7 +10335,7 @@ mod scan_advance_tests {
                 keys.len()
             ));
         }
-        assert!(session.join_hint.is_none());
+        assert!(session.late.hint().is_none());
         assert_eq!(requests(), [] as [&str; 0]);
     }
 
@@ -10282,7 +10347,7 @@ mod scan_advance_tests {
         let mut session = ScanSession::from_read_plan(read);
         let keys = [10, 12, 20];
         let key_storage = |s: &ScanSession| {
-            let mut first = s.join_hint.as_deref().unwrap();
+            let mut first = s.late.hint().unwrap().as_ref();
             if let And(parts) = first {
                 first = &parts[0];
             }
@@ -10308,13 +10373,13 @@ mod scan_advance_tests {
             assert!(add(&mut session, c"prefix"));
             assert_eq!(key_storage(&session), storage, "keys copied previous keys");
 
-            let opening = session.join_hint.clone().unwrap();
+            let opening = session.late.hint().cloned().unwrap();
             assert!(!range(&mut session, 20, 10));
             assert!(!add(&mut session, c"missing"));
             crate::test_fault::arm("join add keys");
             assert!(!add(&mut session, c"prefix"));
             assert!(crate::test_fault::fired());
-            assert!(Arc::ptr_eq(&opening, session.join_hint.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&opening, session.late.hint().unwrap()));
             assert!(range(&mut session, 10, 12));
             assert!(matches!(&*opening, And(parts) if parts.len() == 3));
             assert!(session.read.join_keeps_task(0, Some(&opening)));

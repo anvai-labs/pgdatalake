@@ -312,7 +312,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
         let plan = HelperPlan::new(
             &session.read,
             names,
-            session.read_options(None, session.join_hint.as_ref()),
+            session.read_options(None, session.late.hint()),
             ReadCancellation::for_helpers(
                 session.preferences.resolve(true).range_prefetch_concurrency,
             )
@@ -403,7 +403,7 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_narrow(id: u64, session: *cons
     let _ = catch_unwind(AssertUnwindSafe(|| {
         registry(|scans| {
             if let Some(scan) = scans.get(&id) {
-                scan.pool.narrow(session.join_hint.as_ref());
+                scan.pool.narrow(session.late.hint());
             }
             Ok(())
         })
