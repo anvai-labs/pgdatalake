@@ -22,6 +22,7 @@ enum CopyCredit {
 }
 
 pub(super) struct CopyPin {
+    pub(super) cancellation: cancel::Cancellation,
     binding: Binding,
     scope: u8,
     grant: u64,
@@ -95,8 +96,9 @@ impl Owner {
         end: u64,
         fail: Option<Allocation>,
     ) -> Option<CopyPin> {
+        self.authorize_scope(scope).ok()?;
         let file = self.files.get(&scope)?;
-        self.authorized(scope, &file.binding).ok()?;
+        self.check_fence(scope, &file.binding).ok()?;
         if start >= end || end > file.binding.len {
             return None;
         }
@@ -120,6 +122,7 @@ impl Owner {
         })?;
         let output = allocate(len, fail == Some(Allocation::Output))?;
         Some(CopyPin {
+            cancellation: cancel::Cancellation::default(),
             binding: file.binding,
             scope,
             grant: self.grants.generation(scope),
@@ -132,6 +135,9 @@ impl Owner {
     }
 
     fn check_copy(&self, pin: &CopyPin) -> Option<()> {
+        if pin.cancellation.cancelled() {
+            return None;
+        }
         self.authorized(pin.scope, &pin.binding).ok()?;
         (Arc::ptr_eq(&self.epoch, &pin.epoch) && self.grants.generation(pin.scope) == pin.grant)
             .then_some(())

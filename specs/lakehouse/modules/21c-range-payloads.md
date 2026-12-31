@@ -829,6 +829,57 @@ No linked payload crosses the socket. Live shared-memory interruption,
 catalog authorization, PostgreSQL cursors and adapter adoption remain
 separate gates.
 
+### Admission and cancellation in flight
+
+**2026-12-30 · C2g, test only.** The host selects the permission
+[once per file](#one-dispatch-point-per-file). A resolved scope in
+the [explicit grant tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/privacy.rs)
+stands for that decision. A version check alone cannot grant access.
+In this mode a missing registration denies new work even after restart.
+Earlier controls that begin with pre-admitted scopes keep that premise.
+
+```text
+  1. resolved scope -> current grant? -- no --> stop before directory
+                             |
+                            yes
+                             v
+  2. scoped file and version fence
+       |                                     |
+  3. funded fill                         funded copy
+       |                                     |
+     compare, record contradiction       check -> assemble
+       |                                     |
+  4. recheck before publication          recheck before delivery
+       |                                     |
+  5. install or discard                  hand off or discard
+       +---------- settle outstanding charges ---------+
+```
+
+A reissue invalidates older work. A restart also drops registrations
+and file coverage. Re-register and fund a cold fill before any new
+hit. Keep revocation and contradiction fences sticky. The host must
+still authenticate each new request. The model cannot tell whether
+a caller is entitled to present a given scope.
+
+[Cancellation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/cancel.rs)
+belongs to one operation. Sample it before publication, assembly
+and handoff. A stopped operation cannot undo a completed installation,
+clear a contradiction or cancel its sibling. Keep delayed releases
+charged through acknowledgement. These are deterministic checkpoints.
+A serving implementation still needs to order cancellation against
+the transition itself.
+
+For the pressure comparison keep the peer's load constant and change
+only whether its file matches. Saving four physical bytes must leave
+the logical copy threshold, fill refusal and eviction victim unchanged.
+Compute one threshold for all arms from the two retained entries,
+one slice descriptor and four output bytes. Verify both books while
+the copy is pinned.
+Compare denied work with an absent, resident or evicted but pinned
+peer. Require unchanged receipts, directory revision and recency.
+These checks say nothing about timing, provider requests, status
+visibility or spill. Keep those privacy gates open.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition

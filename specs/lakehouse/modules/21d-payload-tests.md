@@ -292,6 +292,44 @@ timestamps. They cover neither torn shared-memory stores nor a
 PostgreSQL process crash inside a request. Keep interrupted marker
 tests and synthetic PID reuse as separate controls.
 
+### In-flight owner loss and upload interruption
+
+**2026-12-30 · C2g.** Use the [same Linux command](#linux-owner-and-peer-exit)
+for these R5 and R6 controls. They use the existing partitioned socket.
+Run [both Reader profiles](#c2a-partitioned-owner-cases) for the separate
+[A2, A6 and A9 controls](21c-range-payloads.md#admission-and-cancellation-in-flight)
+in the test owner. Neither suite transfers authority between scopes.
+
+[Interrupt a ledger request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/commit.rs)
+after preparing the pending record. The child stops immediately before
+or after the [commit marker](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
+and copies the table while the client waits. Kill and reap the child.
+Require a lost reply. Attach that image at epoch two with seven bytes
+available and an unrelated three-byte grant still held.
+
+| Interrupted operation | Stop before marker | Stop after marker |
+|---|---|---|
+| Reserve five bytes | Three booked. Require an explicit `REFUSED` at epoch two | Eight booked, one in debt. Changed size must report mismatch. Replay original key and size once |
+| Release five bytes | Eight booked, one in debt. Retry releases five | Three booked. Retry reports already released |
+
+Preserve the unrelated ID. Settle, book four new bytes, reattach at
+epoch three and drain exactly seven. In a separate batch release one,
+two and four bytes in that order. Stop at the second marker. Expect
+six or four bytes left respectively. Replaying the whole batch must
+report the first released previously, the middle according to its
+marker and the last released now. Repeat to check all three receipts.
+The table crosses processes as a frozen copy. Torn stores and the
+production shared mapping remain untested.
+
+[Disconnect during upload](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/disconnect.rs)
+after admission for a declared four-byte extent. Send zero through
+three bytes and require no new coverage or transit charge after each
+disconnect. Retain the prior extent and peer credit. With all four
+bytes sent, check rejection one byte below the retention peak and
+successful publication at exact fit despite losing the reply. Retry
+without growing retention. Distinguish invalid bounds closed before
+admission from a valid maximum body refused by the budget.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

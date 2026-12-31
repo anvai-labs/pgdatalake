@@ -1,4 +1,5 @@
 //! Isolated owner experiments. No production entry point, lease or provider.
+mod cancel;
 mod capacity;
 mod copies;
 mod cutover;
@@ -11,6 +12,7 @@ mod identity;
 mod links;
 mod oracle;
 mod peers;
+mod privacy;
 mod recovery;
 mod traces;
 
@@ -30,6 +32,7 @@ enum Error {
     Stale,
     Denied,
     Conflict,
+    Cancelled,
 }
 
 // Both books use the real admission ledger. The logical control never
@@ -121,6 +124,7 @@ impl Fences {
 }
 
 struct Pending {
+    cancellation: cancel::Cancellation,
     conflict: Arc<Mutex<Fences>>,
     candidate: Option<Candidate>,
     _comparison: Option<Receipt>,
@@ -214,6 +218,12 @@ impl Owner {
         )
     }
 
+    fn explicit_hosted(total: u64, slots: usize, reserve_percent: u8) -> Option<Self> {
+        let mut owner = Self::hosted(total, slots, reserve_percent)?;
+        owner.grants = grants::Grants::explicit();
+        Some(owner)
+    }
+
     fn try_hosted(total: u64, slots: usize, reserve_percent: u8, control: usize) -> Option<Self> {
         if reserve_percent > 100 || Self::hosted_control_bytes(slots)? > control {
             return None;
@@ -275,9 +285,18 @@ impl Owner {
     }
 
     fn authorized(&self, scope: u8, binding: &Binding) -> Result<(), Error> {
+        self.authorize_scope(scope)?;
+        self.check_fence(scope, binding)
+    }
+
+    fn authorize_scope(&self, scope: u8) -> Result<(), Error> {
         if self.revoked[usize::from(scope)] || !self.grants.permits(scope) {
             return Err(Error::Denied);
         }
+        Ok(())
+    }
+
+    fn check_fence(&self, scope: u8, binding: &Binding) -> Result<(), Error> {
         if self.conflict.lock().unwrap().blocks(scope, binding) {
             return Err(Error::Conflict);
         }
@@ -290,6 +309,7 @@ impl Owner {
     }
 
     fn restart(&mut self) {
+        self.grants.restart();
         self.logical.reattach();
         self.physical.reattach();
         self.epoch = Arc::new(());
@@ -448,6 +468,7 @@ impl Owner {
             .transpose()?;
         let candidate = eligible.and_then(|(limit, key)| self.candidate(key, start, limit));
         Ok(Pending {
+            cancellation: cancel::Cancellation::default(),
             conflict: self.conflict.clone(),
             candidate,
             _comparison: comparison,
@@ -463,6 +484,9 @@ impl Owner {
         self.authorized(plan.scope, &plan.binding)?;
         if !Arc::ptr_eq(&plan.revision, &self.revision) {
             return Err(Error::Stale);
+        }
+        if plan.cancellation.cancelled() {
+            return Err(Error::Cancelled);
         }
         self.touch(plan.scope);
         let file = self.files.entry(plan.scope).or_insert_with(|| File {

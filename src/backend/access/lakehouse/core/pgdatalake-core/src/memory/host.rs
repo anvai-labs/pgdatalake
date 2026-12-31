@@ -308,6 +308,31 @@ pub struct Host<'a> {
     refused: u64,
 }
 
+// Only the Linux test child arms this probe. A snapshot must observe the
+// pending record before any simulated interruption rolls it back.
+#[cfg(all(test, feature = "host-integration", target_os = "linux"))]
+pub(crate) mod commit_probe {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Edge {
+        Prepared,
+        Published,
+    }
+
+    type Observer = fn(Edge, &[u8]);
+
+    thread_local! {
+        pub(crate) static OBSERVER: Cell<Option<Observer>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn observe(edge: Edge, table: &[u8]) {
+        if let Some(observer) = OBSERVER.get() {
+            observer(edge, table);
+        }
+    }
+}
+
 impl Host<'_> {
     /// The records the table holds.
     #[must_use]
@@ -951,12 +976,16 @@ impl<'a> Host<'a> {
 
     /// Publish every prepared image.
     fn publish(&mut self) {
+        #[cfg(all(test, feature = "host-integration", target_os = "linux"))]
+        commit_probe::observe(commit_probe::Edge::Prepared, self.bytes);
         store_marker(
             self.store,
             self.bytes,
             O_COMMIT,
             u64_at(self.bytes, O_COMMIT) + 1,
         );
+        #[cfg(all(test, feature = "host-integration", target_os = "linux"))]
+        commit_probe::observe(commit_probe::Edge::Published, self.bytes);
     }
 
     fn ids_of(&self, holder: Holder) -> Vec<ReservationId> {
