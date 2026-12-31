@@ -2,6 +2,8 @@
 //! process. The exit tests also exercise a distinct Linux peer or owner.
 #[path = "instance_tests/child.rs"]
 mod child;
+#[path = "instance_tests/disconnect.rs"]
+mod disconnect;
 #[path = "instance_tests/owner_loss.rs"]
 mod owner_loss;
 #[path = "instance_tests/peer_exit.rs"]

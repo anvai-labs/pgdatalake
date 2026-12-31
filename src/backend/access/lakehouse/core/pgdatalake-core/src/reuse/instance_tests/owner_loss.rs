@@ -1,5 +1,7 @@
-//! Freeze an actual owner between requests. Carry only the ledger image
-//! across its exit, with no shared mapping or crash inside a marker store.
+//! Freeze a Linux owner between requests or on either side of a ledger
+//! commit. Carry only the frozen image, with no shared mapping or torn store.
+#[path = "commit.rs"]
+mod commit;
 use super::super::local;
 use super::child::Child;
 use super::{
@@ -43,9 +45,27 @@ fn serve(dir: &Path) {
         }
     }
     // From here until process exit the owner cannot mutate the image.
-    fs::write(dir.join("image"), local::checkpoint()).unwrap();
+    freeze(dir, &local::checkpoint());
+}
+
+fn freeze(dir: &Path, image: &[u8]) {
+    fs::write(dir.join("image"), image).unwrap();
     fs::write(dir.join("parked"), []).unwrap();
     Child::park();
+}
+
+fn start(test: &str) -> (tempfile::TempDir, Child, Client) {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = temp.path();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Child::spawn(test, &[(DIRECTORY, dir)]);
+    child.until(|| dir.join("ready").exists());
+    let client = Client {
+        path: Some(dir.join("socket").to_str().unwrap().into()),
+        partition: [0; 32],
+        permitted: Arc::new(AtomicBool::new(true)),
+    };
+    (temp, child, client)
 }
 
 #[test]
@@ -53,19 +73,10 @@ fn successor_retains_peer_credit_but_no_owner_bytes_or_positive_checks() {
     if let Some(dir) = std::env::var_os(DIRECTORY) {
         return serve(Path::new(&dir));
     }
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let dir = temp.path();
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut child = Child::spawn(
+    let (temp, mut child, client) = start(
         "reuse::ranges::instance::instance_tests::owner_loss::successor_retains_peer_credit_but_no_owner_bytes_or_positive_checks",
-        &[(DIRECTORY, dir)],
     );
-    child.until(|| dir.join("ready").exists());
-    let client = Client {
-        path: Some(dir.join("socket").to_str().unwrap().into()),
-        partition: [0; 32],
-        permitted: Arc::new(AtomicBool::new(true)),
-    };
+    let dir = temp.path();
     assert_eq!(client.register(), Some(Budget::On));
     let peer = client
         .reserve_with_key(GrantClass::Execution, REPLY, 77)

@@ -551,6 +551,23 @@ isolated overlap check. Price framing and spare capacity for each
 transport during sizing. An existing read window can already cover
 that cost, so check available credit before adding another charge.
 
+**C2g · interrupted upload.** The [partitioned socket test](21d-payload-tests.md#in-flight-owner-loss-and-upload-interruption)
+funds a second extent in the same file. One file header suffices.
+The four transit bytes overlap the new retention charge until the
+owner settles the request. A lost reply alone frees no retained bytes.
+
+```text
+  prior entry   next extent   peer credit   upload   peak bytes
+     2,052    +    1,028    +      5      +    4   =   3,089
+```
+
+Holding one extra byte denies retention at that limit. Sending a
+partial body instead leaves 2,057 bytes after settlement without
+the extra byte held. Compare the peak with simultaneous allocations,
+even if the final steady state fits. The synthetic cancellation signal
+and process checkpoint belong to the test driver. Neither estimate
+includes those allocations or sets a production default.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
