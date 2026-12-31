@@ -64,6 +64,9 @@ fn pruning_keeps_every_task_after_a_panic() {
         refuses("join add range", &false, || {
             pg_datalake_join_add_range(null_mut(), field.as_ptr(), 0, 1, false)
         });
+        refuses("top set nulls first", &false, || {
+            pg_datalake_top_set_nulls_first(null_mut(), field.as_ptr(), 0, 1, false)
+        });
         refuses("join keeps task", &true, || {
             pg_datalake_join_keeps_task(null(), 0)
         });

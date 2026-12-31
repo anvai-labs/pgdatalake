@@ -74,9 +74,10 @@ The [stock README](stock/README.md) describes the packages.
 
 - **`ORDER BY key LIMIT n` can skip files that cannot reach the result, if
   you ask.** Set `lakehouse.top_n_pruning = on`. It works for a first sort
-  column of an integer or date type with `NULLS LAST`. Write that out for
-  `DESC`, whose default is `NULLS FIRST`. It helps where files hold separate
-  ranges of the key. It is off by default.
+  column of an integer or date type, up or down. With `NULLS FIRST`, the
+  default of `DESC`, a file is skipped only if its metadata says that it holds
+  no NULL in that column. It helps where files hold separate ranges of the key.
+  It is off by default.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff).
 
 - **A commit merges the manifests it wrote again.** When an `UPDATE` or a

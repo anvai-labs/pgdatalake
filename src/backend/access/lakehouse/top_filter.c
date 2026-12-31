@@ -16,10 +16,12 @@
  *
  * lakehouse.top_n_pruning (PGC_USERSET, default off) enables it, for a first
  * sort key that is a plain column of type int2, int4, int8 or date in the
- * type's own btree order with NULLS LAST.  A NULL is then worse than every
- * key, so it never counts and never keeps a file.  A file without bounds is
- * read, one of NULLs alone among them.  NULLS FIRST takes no cutoff.  The scan
- * must pass the rules of a join's probe.
+ * type's own btree order.  With NULLS LAST a NULL is worse than every key, so
+ * it never counts and never keeps a file.  A file without bounds is read, one
+ * of NULLs alone among them.  With NULLS FIRST a NULL is better than every
+ * key: it takes one of the n places, and a file is left out only if it holds
+ * no NULL either.  Once NULLs fill all n, no other key can be in the result.
+ * The scan must pass the rules of a join's probe.
  *
  * Each participant of a parallel plan sorts its own rows with the same bound,
  * so each uses the cutoff of its own rows and shares none.  A worker takes one
@@ -56,12 +58,14 @@ struct LakehouseTopFilter
 	AttrNumber	att;			/* the key in the scan's output */
 	Oid			type;
 	bool		descending;
+	bool		nulls_first;
 	bool		retired;		/* never again */
 	bool		started;		/* this pass read its bound */
 	bool		watching;		/* this pass has a bound to use */
 	bool		tightened;		/* the session has an older cutoff, or none */
 	int			bound;			/* n, OFFSET included */
 	int			count;			/* keys held */
+	int			nulls;			/* NULLs held, with NULLS FIRST alone */
 	int			room;			/* keys allocated */
 	int64	   *keys;			/* a heap with the worst key on top */
 };
@@ -100,11 +104,12 @@ sift_down(int64 *heap, int count, int64 value)
 static void
 keep_key(LakehouseTopFilter * top, int64 rank)
 {
+	int			places = top->bound - top->nulls;
 	int			at;
 
-	if (top->count == top->bound)
+	if (top->count == places)
 	{
-		if (rank >= top->keys[0])
+		if (places == 0 || rank >= top->keys[0])
 			return;
 		sift_down(top->keys, top->count, rank);
 		top->tightened = true;
@@ -118,7 +123,24 @@ keep_key(LakehouseTopFilter * top, int64 rank)
 		at = (at - 1) / 2;
 	}
 	top->keys[at] = rank;
-	if (top->count == top->bound)
+	if (top->count == places)
+		top->tightened = true;
+}
+
+/* A NULL that sorts first takes a place, from the worst key if none is free. */
+static void
+keep_null(LakehouseTopFilter * top)
+{
+	if (top->nulls == top->bound)
+		return;
+	top->nulls++;
+	if (top->count + top->nulls > top->bound)
+	{
+		top->count--;
+		if (top->count > 0)
+			sift_down(top->keys, top->count, top->keys[top->count]);
+	}
+	if (top->count + top->nulls == top->bound)
 		top->tightened = true;
 }
 
@@ -162,7 +184,12 @@ observe_top(PlanState *node)
 
 	/* A key left out only leaves the cutoff looser. */
 	value = slot_getattr(slot, top->att, &isnull);
-	if (!isnull && lakehouse_join_filter_key(value, top->type, &key))
+	if (isnull)
+	{
+		if (top->nulls_first)
+			keep_null(top);
+	}
+	else if (lakehouse_join_filter_key(value, top->type, &key))
 		keep_key(top, key_rank(top, key));
 	return slot;
 }
@@ -182,17 +209,28 @@ lakehouse_top_filter_publish(LakehouseJoinFilter *filter)
 	top->tightened = false;
 	session = filter->face->session_of(filter->node);
 	is_date = top->type == DATEOID;
-	cutoff = key_rank(top, top->keys[0]);
-	lo = is_date ? PG_INT32_MIN : PG_INT64_MIN;
-	hi = is_date ? PG_INT32_MAX : PG_INT64_MAX;
-	if (top->descending)
-		lo = cutoff;
+	if (top->count == 0)
+	{
+		/* NULLs hold every place: an empty range. */
+		Assert(top->nulls_first && top->nulls == top->bound);
+		lo = 1;
+		hi = 0;
+	}
 	else
-		hi = cutoff;
+	{
+		cutoff = key_rank(top, top->keys[0]);
+		lo = is_date ? PG_INT32_MIN : PG_INT64_MIN;
+		hi = is_date ? PG_INT32_MAX : PG_INT64_MAX;
+		if (top->descending)
+			lo = cutoff;
+		else
+			hi = cutoff;
+	}
 
 	/* The new range takes the place of the last: ranges add up otherwise. */
 	pg_datalake_join_clear(session);
-	filter->join_bound_active =
+	filter->join_bound_active = top->nulls_first ?
+		pg_datalake_top_set_nulls_first(session, top->column, lo, hi, is_date) :
 		pg_datalake_join_add_range(session, top->column, lo, hi, is_date);
 	if (!filter->join_bound_active)
 		lakehouse_top_filter_retire(filter);
@@ -222,6 +260,7 @@ lakehouse_top_filter_rescan(LakehouseJoinFilter *filter)
 	top->watching = false;
 	top->tightened = false;
 	top->count = 0;
+	top->nulls = 0;
 }
 
 bool
@@ -276,8 +315,6 @@ attach_sort(SortState *sort)
 	AttrNumber	column;
 	bool		descending;
 
-	if (plan->nullsFirst[0])
-		return;
 	scan = outerPlanState(sort);
 	filter = lakehouse_join_filter_direct_scan(scan, plan->sortColIdx[0], &column);
 	if (filter == NULL || filter->join_deps != NIL || filter->top != NULL)
@@ -300,6 +337,7 @@ attach_sort(SortState *sort)
 	top->att = plan->sortColIdx[0];
 	top->type = attr->atttypid;
 	top->descending = descending;
+	top->nulls_first = plan->nullsFirst[0];
 	filter->top = top;
 	ExecSetExecProcNode(scan, observe_top);
 }
@@ -326,7 +364,7 @@ lakehouse_top_filter_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.top_n_pruning",
 							 "Skip files and row groups that cannot reach the result of ORDER BY key LIMIT n over one table.",
-							 "The key is an integer or date column sorted with NULLS LAST.",
+							 "The key is an integer or date column in its own order, up or down.",
 							 &lakehouse_top_n_pruning, false,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 }
