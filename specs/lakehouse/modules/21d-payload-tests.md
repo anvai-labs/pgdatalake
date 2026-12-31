@@ -616,6 +616,28 @@ headroom, reuse the slot and verify another freeze on a full table.
 The measurements cover ledger decisions on already funded storage.
 They do not cover generating or authenticating confirmations.
 
+### Publication interruptions and the next identifier
+
+The [in-process writer test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/admission/restart.rs)
+uses the Linux thread-local publication probe. Unwind out of the
+writer at the selected edge, discard it and reopen its table. Check
+the pending sequence, header commit and next ID before reattachment.
+A separate execution grant for three bytes survives every case.
+
+| Interrupted operation | Prepared, before marker | Published, after marker |
+|---|---:|---:|
+| Reserve nine retention bytes | 0 | 9 |
+| Release those bytes | 9 | 0 |
+
+In every case the reservation ID has already been consumed. Compare
+the next fresh grant and a late acknowledgement with the real host.
+Reattach once more to ensure the new grant survives. This covers
+in-memory publication ordering. Process death, IPC and durable
+storage require their own controls.
+
+Run both C2n groups from the Reader workspace on Linux with
+`cargo test --locked --offline -p pgdatalake-core --lib bounded::lookup::admission`.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

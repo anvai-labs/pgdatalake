@@ -314,7 +314,7 @@ pub struct Host<'a> {
     refused: u64,
 }
 
-// Only the Linux test child arms this probe. Stop on either side of
+// Linux host tests arm this thread-local probe to stop on either side of
 // the marker without copying the table or rolling back pending data.
 #[cfg(all(test, feature = "host-integration", target_os = "linux"))]
 pub(crate) mod commit_probe {

@@ -223,3 +223,6 @@ fn a_frozen_book_reopens_without_a_second_membership_set() {
 mod freeze;
 #[path = "admission/pressure.rs"]
 mod pressure;
+
+#[path = "admission/restart.rs"]
+mod restart;
