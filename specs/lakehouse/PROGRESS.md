@@ -147,6 +147,14 @@ would reveal a match. Preserve logical limits and keep ambiguous
 refunds charged. [Timing remains open](modules/06o-portable-advice.md#c2-exit-checks).
 No serving, protocol, adapter or setting changes.
 
+**C2u · 2026-12-31.** The [paired dry run](modules/21d-payload-tests.md#paired-visibility-dry-run)
+checks denied, cold and warm requests with matching, unrelated, absent
+and evicted peers. [Diagnostic bounds](modules/21d-payload-tests.md#diagnostic-bounds)
+keep incomplete or invalid samples inconclusive. Only the ignored
+[manual pilot](modules/21d-payload-tests.md#manual-pilot) uses elapsed time.
+[Timing privacy and host qualification](modules/06o-portable-advice.md#c2-exit-checks)
+remain open. No serving or operator changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
