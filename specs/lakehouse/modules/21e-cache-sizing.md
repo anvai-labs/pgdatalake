@@ -940,6 +940,42 @@ ledger still owns admission, identifiers, epochs and recovery freezes.
 Its maps, real process probes, store ordering and durable restart are
 outside this bound. Keep the current host and operator settings.
 
+### Confirmation flags in spare slots
+
+**2026-12-31 · C2n, Linux test only.** The
+[admission shadow](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/admission.rs)
+compares fresh ledger decisions after the host has resolved a replay
+key. Epoch, freeze, limits, current owner and next identifier are
+inline state. Open on a validated image and use the stored next ID.
+Never derive it from surviving records. The host can consume an ID
+before it publishes a grant.
+
+For S slots, F free and B booked, the C2l queue has B unused entries.
+The C2m exit sweep and the confirmation pass take exclusive turns.
+They can reuse the same storage.
+
+```text
+  start    | F queued slots | B unused entries    |
+  freeze   | F queued slots | B flags, all zero   |
+                            | one per ID position |
+  receipt  -> find ID -> match backend generation -> mark 1
+  check    -> every backend marked? owner rows need no receipt
+  restore  | F queued slots | B unused entries    |
+              incomplete -> stay frozen, discard all flags
+              complete   -> admit again under the current limits
+```
+
+Duplicates and irrelevant confirmations need no extra workspace.
+For C supplied confirmations, lookup and verification take
+O(C log(B + 1) + B) work for a nonempty book. The caller owns the
+confirmation slice and must bound its input independently. The
+[freeze cases](21d-payload-tests.md#admission-and-recovery-freezes)
+exercise more confirmations than slots. No new heap request occurs
+during the measured shadow decisions. The production confirmation
+path currently builds a separate ordered set. These results exclude
+that implementation, the outer funding ledger, image, caller storage
+and host-specific policy. Keep the serving ledger unchanged.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
