@@ -97,6 +97,15 @@ compare fresh decisions with the admission ledger. An
 preserves consumed IDs across interrupted grants and releases. Host
 retry, IPC and takeover qualification remain open. No serving change.
 
+**C2o · 2026-12-31.** The Linux Reader tests compare
+[retry and drain decisions](modules/21e-cache-sizing.md#host-retry-and-drain-capacity)
+with the host. The [transfer trace](modules/21d-payload-tests.md#interrupted-transfer-with-a-paused-receiver)
+keeps a paused receiver funded across owner replacement. The new
+lease [retains the scan pin](modules/21c-range-payloads.md#resuming-a-pinned-scan-after-owner-loss)
+and requires independent authorization. Check reserved-key separation
+and live IPC before adoption. Serving and operator settings stay
+unchanged.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
