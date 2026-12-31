@@ -94,6 +94,13 @@ other field had keeps its conditions. They can leave out files from before the
 rename, which a read by name refuses to open. For the range of a join or a top N,
 a renamed column counts as undecided. Exact aggregates refuse it.
 
+Struct fields, list elements and map keys and values share the field ID
+space. A nested name is local to its parent. A nested ID matching a current
+root, however, leaves that root's metrics undecided. An ordinary scan falls
+back to the file. [Bound admission](06b-scoped-read-handoff.md) rejects a
+selected root ID also used below a root in any retained schema before
+opening the manifest list, with or without pruning.
+
 The comparison needs the whole history. Iceberg numbers schemas from 0, and
 expiry can remove unused ones while their files live on. With a number missing,
 no condition rules out a file by its manifest. A missing schema after the last
@@ -103,7 +110,7 @@ one kept leaves no gap, so this check cannot see it.
 | --- | --- |
 | Unbound | The whole history, because it can read a file by name |
 | Bound, one schema in v2 | The same: that schema must be number 0 |
-| Bound, several schemas or v3 | None. It resolves physical IDs |
+| Bound, several schemas or v3 | Physical IDs after bound admission |
 
 Manifests do not say whether a file has field IDs. Planning keeps the files it
 cannot decide. Each open then decides from the footer:
@@ -112,7 +119,7 @@ cannot decide. Each open then decides from the footer:
  planning             opening the file           reading it
  --------             ----------------           ----------
  names proved  -----> manifest rules files out
- not proved  -------> every root field has an ID?
+ not proved  -------> flat file with distinct positive IDs?
                         yes, and the manifest rules it out -> no rows
                         otherwise ------------------------> read it, PostgreSQL
                                                             checks every row
@@ -120,10 +127,14 @@ cannot decide. Each open then decides from the footer:
 
 The open decides before it resolves a column or checks a type, so it skips a
 file that the read would refuse. This holds for bound reads too. Such a file
-costs its footer. A filter that arrives after planning, as in managed and
-published reads, follows the same steps, and so does the range of a join or a
-top N. The task checks ignore its undecided parts. A schema that uses a name or an ID
-twice proves nothing at the open either.
+costs its footer. A filter admitted for file exclusion after planning, as in
+base-only managed and published reads, follows the same steps, and so does
+the range of a join or a top N. A mixed managed v2 predicate remains
+task-only on the leader and its workers. Every file must pass the full
+schema check before that predicate can filter rows. The task checks ignore its undecided parts. A schema that uses a name or an ID
+twice proves nothing at the open either. A nested file or repeated physical
+ID cannot establish identity here. Neither prevents the reader from using
+the file's own row group and page statistics after binding.
 
 A file without field IDs is opened. The read refuses it, also where its values
 could not match, if it lacks a selected column, has it under an older name or

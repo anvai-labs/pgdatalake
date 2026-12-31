@@ -364,6 +364,21 @@ fn snapshot_schema<'a>(
         historical: Vec::new(),
     };
     let expected = fields_by_id(selected)?;
+    // A root absent in an older file reads as NULL. A nested field's
+    // metrics under that ID could instead prove there are no NULLs.
+    // Refuse the ambiguous binding before planning or sharing any tasks.
+    for field in schemas.values().flat_map(|schema| &schema.fields) {
+        let mut collision = false;
+        crate::stat_bounds::visit_nested_ids(&field.r#type, &mut |id| {
+            collision |= expected.contains_key(&id);
+        });
+        if collision {
+            return Err(ReadError(
+                PgDatalakeReadStatus::ReadUnavailable,
+                "enrolled top-level field ID also belongs to a nested field".into(),
+            ));
+        }
+    }
     if schemas.len() > 1 {
         if expected.is_empty()
             || expected.iter().any(|(id, (ty, _))| {
@@ -1453,6 +1468,34 @@ mod tests {
     }
     fn id() -> serde_json::Value {
         serde_json::json!({"id": 1, "name": "id", "required": true, "type": "long"})
+    }
+
+    #[test]
+    fn bound_admission_checks_nested_ids_against_the_selected_roots() {
+        use serde_json::json;
+        let nested = |child| {
+            json!({
+                "id":3, "name":"items", "required":false,
+                "type":{"type":"list", "element-id":child, "element":"int"}
+            })
+        };
+        for child in [2, 4] {
+            let optional = added_fields::label(false);
+            let single = schema(1, json!([id(), optional, nested(child)]));
+            let old = schema(0, json!([id(), nested(child)]));
+            let now = schema(1, json!([id(), optional]));
+            for history in [json!([single]), json!([old, now])] {
+                let md = pin_metadata(history, 1);
+                let result = snapshot_schema(&md, &md.snapshots[0]);
+                if child == 2 {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.0, PgDatalakeReadStatus::ReadUnavailable);
+                    assert!(error.1.contains("also belongs to a nested field"));
+                } else {
+                    result.expect("a distinct list element ID is safe");
+                }
+            }
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@
 use std::cmp::Ordering;
 
 use crate::catalog::metadata::IcebergType;
-use crate::catalog::metadata::{Field, Schema};
+use crate::catalog::metadata::Schema;
 use crate::manifest::DataFile;
 
 const MICROS_PER_DAY: i128 = 86_400 * 1_000_000;
@@ -249,6 +249,30 @@ pub(crate) struct ExactColumn {
     pub range: ExactRange,
 }
 
+/// Iceberg metrics use one ID namespace at every depth. A nested name
+/// belongs to its parent, so it never aliases a top-level name by itself.
+pub(crate) fn visit_nested_ids(ty: &IcebergType, visit: &mut impl FnMut(i64)) {
+    match ty {
+        IcebergType::Struct(fields) => {
+            for field in fields {
+                visit(field.id);
+                visit_nested_ids(&field.r#type, visit);
+            }
+        }
+        IcebergType::List(list) => {
+            visit(list.element_id);
+            visit_nested_ids(&list.element, visit);
+        }
+        IcebergType::Map(map) => {
+            visit(map.key_id);
+            visit_nested_ids(&map.key, visit);
+            visit(map.value_id);
+            visit_nested_ids(&map.value, visit);
+        }
+        _ => {}
+    }
+}
+
 /// Current field IDs, in order, that a schema history leaves in doubt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FieldConflicts {
@@ -278,29 +302,33 @@ pub(crate) fn field_conflicts(current: &Schema, retained: &[Schema]) -> Option<F
     let fields = &current.fields;
     let mut by_name = HashMap::with_capacity(fields.len());
     let mut by_id = HashMap::with_capacity(fields.len());
-    for field in fields {
-        by_name.insert(&field.name, field.id);
-        by_id.insert(field.id, &field.name);
-    }
     let mut renamed = BTreeSet::new();
     let mut reused = BTreeSet::new();
-    if by_name.len() < fields.len() || by_id.len() < fields.len() {
-        // The maps keep one of the fields that share a name or an ID.
-        reused.extend(fields.iter().map(|field| field.id).filter(|&id| {
-            let name = by_id[&id];
-            let shares = |other: &&Field| other.id == id || &other.name == name;
-            fields.iter().filter(shares).count() > 1
-        }));
+    for field in fields {
+        if let Some(previous) = by_name.insert(&field.name, field.id) {
+            reused.extend([previous, field.id]);
+        }
+        if by_id.insert(field.id, &field.name).is_some() {
+            reused.insert(field.id);
+        }
     }
+    let mut seen = std::collections::HashSet::new();
     for schema in retained {
+        seen.clear();
         for other in &schema.fields {
-            if by_id.get(&other.id).is_some_and(|&n| n != &other.name) {
-                renamed.insert(other.id);
-                // An ID that one schema gives twice is no rename.
-                if schema.fields.iter().filter(|f| f.id == other.id).count() > 1 {
+            if let Some(&name) = by_id.get(&other.id) {
+                if name != &other.name {
+                    renamed.insert(other.id);
+                }
+                if !seen.insert(other.id) {
                     reused.insert(other.id);
                 }
             }
+            visit_nested_ids(&other.r#type, &mut |id| {
+                if by_id.contains_key(&id) {
+                    reused.insert(id);
+                }
+            });
             if let Some(&id) = by_name.get(&other.name).filter(|&&id| id != other.id) {
                 reused.insert(id);
             }
@@ -547,6 +575,41 @@ mod tests {
             conflicts(schema(0, &[(1, "b"), (2, "a")])),
             (vec![1, 2], vec![1, 2])
         );
+    }
+
+    #[test]
+    fn nested_ids_share_the_manifest_namespace_but_names_are_scoped() {
+        let nested: Schema = serde_json::from_value(serde_json::json!({
+            "type":"struct", "schema-id":0, "fields":[
+                {"id":1, "name":"nest", "required":false, "type":{
+                    "type":"map", "key-id":2, "key":"string", "value-id":3,
+                    "value":{"type":"list", "element-id":4, "element":{
+                        "type":"struct", "fields":[
+                            {"id":5, "name":"i", "type":"int", "required":false}
+                        ]
+                    }}
+                }}
+            ]
+        }))
+        .unwrap();
+        for id in 2..=6 {
+            let current: Schema = serde_json::from_value(serde_json::json!({
+                "type":"struct", "schema-id":1, "fields":[
+                    {"id":id, "name":"i", "type":"int", "required":false},
+                    {"id":7, "name":"safe", "type":"int", "required":false}
+                ]
+            }))
+            .unwrap();
+            let mut single = current.clone();
+            single.schema_id = 0;
+            single.fields.extend(nested.fields.clone());
+            let proof = field_conflicts(&single, std::slice::from_ref(&single));
+            assert_eq!(proof.unwrap().all.contains(&id), id != 6, "current ID {id}");
+            let retained = [nested.clone(), current.clone()];
+            let conflicts = field_conflicts(&current, &retained).unwrap();
+            let expected = if id == 6 { vec![] } else { vec![id] };
+            assert_eq!(&*conflicts.reused, expected, "historical ID {id}");
+        }
     }
 
     #[test]

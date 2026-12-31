@@ -395,7 +395,7 @@ impl ScanPlan {
 
 /// `pred` with every condition on the named fields taken as undecided. `None`
 /// when nothing is left to decide.
-fn without_fields(pred: &ScanPredicate, names: &[&str]) -> Option<ScanPredicate> {
+fn without_fields(pred: &ScanPredicate, names: &BTreeSet<&str>) -> Option<ScanPredicate> {
     use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, IsNull, Le, Lt, NotNull, Or, PruningOnly};
     match pred {
         PruningOnly(inner) => {
@@ -1217,7 +1217,7 @@ fn clear_predicate<'p>(
     if reused.is_empty() {
         return Some(Cow::Borrowed(predicate));
     }
-    let names: Vec<&str> = schema
+    let names: BTreeSet<&str> = schema
         .fields
         .iter()
         .filter(|field| reused.binary_search(&field.id).is_ok())

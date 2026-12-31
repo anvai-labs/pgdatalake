@@ -198,7 +198,7 @@ retain an enabled and disabled control.
 | ID | Depends on | Acceptance evidence | State |
 | --- | --- | --- | --- |
 | SP1 | 06l, 03 | Preserve visibility, read preferences and authority boundary in one design | Design recorded, review open |
-| SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests. [Column identity in manifests](06r-scan-predicates.md#column-identity-in-manifests) for every read | Local, ordinary and pinned contracts |
+| SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests. [Column identity in manifests](06r-scan-predicates.md#column-identity-in-manifests) for every read, including nested IDs and duplicate Parquet roots | Local, ordinary and pinned contracts |
 | SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
 | SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, including impossible page counts and reversed bounds. Protected masks disabled |

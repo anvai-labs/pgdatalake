@@ -21,15 +21,22 @@ The [stock README](stock/README.md) describes the packages.
   This needs data files without Iceberg field IDs, such as imported files, and
   a table where a column was dropped and another was renamed to its name. File
   statistics and partition values then described the other column, and files
-  with matching rows were left out. On an earlier build, set
+  with matching rows were left out. A removed schema after the last retained
+  one leaves no visible gap. If it hides the reuse, matching rows can still
+  be missed. In that case, or on earlier builds with affected tables, set
   `lakehouse.rowgroup_pruning = off` and `lakehouse.join_key_pruning = off`.
+  Keep `lakehouse.top_n_pruning` and `lakehouse.metadata_aggregates` off.
+- **Bound reads reject conflicting IDs.** A bound read returns `08000`
+  before opening the manifest list if a selected top-level ID belongs to
+  a nested field in any retained schema.
 - **Some tables read more as a result, and some queries now fail.** This applies
   to a column whose name another column had. It applies to every column where old
   schemas were removed from the table's metadata, or where their numbers never
   started at 0. A server that names a `storage_root` is affected only while the
   metadata of a version 2 table holds a single schema.
   - A filter, join or top N on it opens each file and reads its footer first.
-    Files with field IDs can then still be skipped. A file without them is read.
+    Flat files with distinct positive IDs can then still be skipped.
+    Other files proceed to the normal read checks.
   - The query fails if such a file lacks a selected column, has it under an
     older name or stores another type. Skipping the file used to hide that. A
     managed table checks every column. Rewrite the file with field IDs to read it.

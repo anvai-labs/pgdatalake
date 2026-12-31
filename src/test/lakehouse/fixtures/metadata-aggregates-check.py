@@ -133,7 +133,7 @@ def build(root, db, objects):
     with patch.object(pruning.pq, "write_table", without_w):
         for name in ("late_column", "late_expired"):
             table(name, lambda b: [kept.pop(w, None) for kept in b], files=LATE)
-    def reschema(name, change, only=None):
+    def reschema(name, change, only=None, pin_current=False):
         """Add a current schema 1, or keep only the new one, with this ID. The reader takes the stored metadata file."""
         key = f"/warehouse/{db}/{name}/metadata.json"
         metadata = json.loads(objects[key])
@@ -141,7 +141,7 @@ def build(root, db, objects):
         current = 1 if only is None else only
         metadata["schemas"][1 if only is None else 0:] = [{"type": "struct", "schema-id": current, "fields": fields}]
         metadata["current-schema-id"] = current
-        if only is not None:
+        if only is not None or pin_current:
             metadata["snapshots"][0]["schema-id"] = current
         objects[key] = json.dumps(metadata).encode()
         objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = json.dumps({
@@ -167,6 +167,22 @@ def build(root, db, objects):
         return respell("w", "i")([f for f in fields if f["name"] != "i"])
 
     reschema("reused", reuse)
+    # ID 3 describes nest.w = 1. In one schema it also names i = 77 in an
+    # untagged file. In the other table i takes that ID only after the
+    # tagged file was written, so the file lacks i and the scan reads NULL.
+    nest = {"id": 4, "name": "nest", "required": False, "type": {"type": "struct", "fields": [ICE[2]]}}
+    new_i = dict(ICE[0], id=3)
+    bound = pruning.enc_i32(1)
+    metrics = ({3: bound}, {3: bound}, {3: 1}, {3: 0})
+    for name, tagged in (("nested_same", False), ("nested_past", True)):
+        fields = ([FIELDS[1], pruning.fid("nest", pa.struct([FIELDS[2]]), 4)] if tagged else
+                  [pa.field("i", pa.int32()), pa.field("nest", pa.struct([pa.field("w", pa.int32())]))])
+        arrays = [pa.array([77], fields[0].type), pa.array([{"w": 1}], fields[1].type)]
+        write(root, db, objects, name, fields, [ICE[1] if tagged else new_i, nest],
+              [("part-0.parquet", arrays, metrics)])
+    # Select the schema that reused the ID at the bound snapshot.
+    reschema("nested_past", lambda fields: [fields[0], new_i], pin_current=True)
+
     # The same, and the schema that would show it was removed.
     reschema("expired", reuse, only=1)
     # Files with field IDs, the last one from after the change.
@@ -189,6 +205,11 @@ def build(root, db, objects):
     with patch.object(pruning.pq, "write_table", lambda t, path, **o: pq_write(t.cast(pa.schema(
             [f if f.name != "i" else f.with_metadata({"PARQUET:field_id": "3"}) for f in t.schema])), path, **o)):
         table("ids_marked")
+        table("past_duplicate")
+    # The current schema is unique, but the old file still has two roots
+    # with ID 3. Neither root proves which column owns that metric.
+    reschema("past_duplicate", lambda fields: [f if f["name"] != "i" else dict(f, id=3) for f in fields], only=0)
+    reschema("past_duplicate", lambda fields: [f for f in fields if f["name"] != "w"])
     reschema("ids_marked", lambda fields: [f if f["name"] != "i" else dict(f, id=3) for f in fields], only=1)
     # The second file is from before `l` was renamed and `w` widened to long.
     def evolved(table, path, **options):
@@ -286,9 +307,10 @@ def offered(db, query, settings=""):
     return any(SAYS in node for node in pruning.iter_plans(plan_of(db, query, settings)))
 
 
-def refused(db, statements, state):
+def refused(db, statements, state, message=""):
     sql(db, f"DO $do$ BEGIN EXECUTE $q${statements}$q$; RAISE EXCEPTION 'accepted'; "
-            f"EXCEPTION WHEN SQLSTATE '{state}' THEN NULL; END $do$")
+            f"EXCEPTION WHEN SQLSTATE '{state}' THEN "
+            f"IF strpos(SQLERRM, '{message}') = 0 THEN RAISE; END IF; END $do$")
 
 
 def main(db, root):
@@ -326,14 +348,16 @@ def main(db, root):
             CREATE FOREIGN TABLE pinned ({declared}) SERVER catalog OPTIONS (table '{db}.moved', snapshot_id '7');
             CREATE FOREIGN TABLE renamed (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed');
             CREATE FOREIGN TABLE renamed_pin (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed', snapshot_id '1');
-            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked"))}
+            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked", "past_duplicate"))}
+            CREATE FOREIGN TABLE nested_same (i integer) SERVER catalog OPTIONS (table '{db}.nested_same');
+            CREATE FOREIGN TABLE nested_past (l bigint, i integer) SERVER catalog OPTIONS (table '{db}.nested_past');
             CREATE FOREIGN TABLE evolved ({EVOLVED}) SERVER catalog OPTIONS (table '{db}.evolved');
             CREATE FOREIGN TABLE pairs (i integer, l2 bigint, w bigint) SERVER catalog OPTIONS (table '{db}.pairs');
             CREATE FOREIGN TABLE pair_keys (i integer, w bigint) SERVER catalog OPTIONS (table '{db}.pair_keys');
             {"".join(f"CREATE FOREIGN TABLE {t} (d date) SERVER catalog OPTIONS (table '{db}.{t}');" for t in ("stamped", "stamped_expired", "stamped_keys"))}
             CREATE FOREIGN TABLE renamed_expired (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed_expired');
             {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint, w bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in LATER)}
-            {"".join(bound_table(t) for t in ("expired", "changed_expired", "evolved", *LATER))}
+            {"".join(bound_table(t) for t in ("expired", "changed_expired", "evolved", "nested_past", *LATER))}
             CREATE VIEW seen AS SELECT l AS top, i FROM proved;""")
 
         # Off unless asked for; the rest of this fixture asks.
@@ -421,6 +445,27 @@ def main(db, root):
                 assert not any(".parquet" in path for _, path in calls), (table, calls)
 
         # Pin 7.
+        for settings in MODES.values():
+            for query, want in ((f"SELECT i FROM past_duplicate WHERE i = {SMALL}", str(SMALL)),
+                                ("SELECT i FROM nested_same WHERE i = 77", "77"),
+                                ("SELECT max(i) FROM nested_same", "77"),
+                                ("SELECT l FROM nested_past WHERE i IS NULL", "77"),
+                                ("SELECT count(i) FROM nested_past", "0")):
+                for switch in ("off", "on"):
+                    calls.clear()
+                    got = sql(db, settings + f"SET lakehouse.rowgroup_pruning = {switch}; "
+                              f"SET lakehouse.metadata_aggregates = {switch}; " + query)
+                    assert got == want, (settings, query, switch, got, want)
+                    assert any(".parquet" in path for _, path in calls), (query, calls)
+
+        # The physical root lacks i but the nested field contributes a zero
+        # null count under its ID. Admission must fail even without pruning.
+        for switch in ("off", "on"):
+            calls.clear()
+            refused(db, COLD + OFF + f"SET lakehouse.rowgroup_pruning = {switch}; "
+                    "SELECT l FROM nested_past_bound WHERE i IS NULL", "08000",
+                    "enrolled top-level field ID also belongs to a nested field")
+            assert not any(path.endswith((".avro", ".parquet")) for _, path in calls), calls
         for settings in MODES.values():
             for table in ("renamed", "renamed_pin"):
                 for asked in ("max(l2)", "min(l2)", "count(l2)", "count(l2), max(i)"):

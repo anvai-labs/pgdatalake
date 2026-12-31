@@ -2936,13 +2936,27 @@ impl<'a> FilePredicates<'a> {
         }
     }
 
-    /// A file whose every root field has an ID reads by the IDs that the
-    /// manifest's evidence belongs to.
+    /// Only a flat file with one distinct positive ID per field can
+    /// settle an ambiguous manifest decision here. A nested field can
+    /// own the very metric that a missing root appears to match.
     fn rules_out(
         self,
         parquet: &parquet::schema::types::SchemaDescriptor,
     ) -> Result<bool, StorageError> {
-        Ok(self.ruled_out && root_field_ids(parquet)?.ids.iter().all(Option::is_some))
+        if !self.ruled_out
+            || parquet
+                .root_schema()
+                .get_fields()
+                .iter()
+                .any(|f| f.is_group())
+        {
+            return Ok(false);
+        }
+        // Sort the already funded scratch vector in place.
+        let mut roots = root_field_ids(parquet)?;
+        roots.ids.sort_unstable();
+        Ok(roots.ids.first().is_some_and(Option::is_some)
+            && roots.ids.windows(2).all(|pair| pair[0] != pair[1]))
     }
 
     fn iter(self) -> impl Iterator<Item = &'a ScanPredicate> {

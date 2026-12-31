@@ -56,6 +56,8 @@ struct ReadInventory {
     maps: FieldMaps,
     deletes: LoadedDeletes,
     predicate: Option<ScanPredicate>,
+    // A mixed cut must validate every file, even if its footer has IDs.
+    task_only: bool,
     guarded_row_groups: Option<ScanPredicate>,
     // Never enter manifest, row group or page planning. Decode all decimals first.
     decimal_batch_mask: Option<Box<ScanPredicate>>,
@@ -126,6 +128,8 @@ pub(crate) struct PlanExport {
     ambiguous_field_ids: Option<Box<[i64]>>,
     s3: S3Options,
     predicate: Option<ScanPredicate>,
+    #[serde(default)]
+    task_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guarded_row_groups: Option<ScanPredicate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -401,6 +405,7 @@ impl PreparedReadPlan {
             ambiguous_field_ids: self.inventory.ambiguous_field_ids.clone(),
             s3: self.s3.clone(),
             predicate: self.inventory.predicate.clone(),
+            task_only: self.inventory.task_only,
             guarded_row_groups: self.inventory.guarded_row_groups.clone(),
             decimal_batch_mask: self.inventory.decimal_batch_mask.clone(),
             field_mode: self.scope.as_ref().map(|s| s.field_mode),
@@ -510,6 +515,7 @@ impl PreparedReadPlan {
                 maps: maps.unwrap_or_default(),
                 deletes: e.deletes,
                 predicate: e.predicate,
+                task_only: e.task_only,
                 guarded_row_groups: e.guarded_row_groups,
                 decimal_batch_mask: e.decimal_batch_mask,
             }),
@@ -559,6 +565,7 @@ impl PreparedReadPlan {
             maps,
             deletes,
             predicate,
+            task_only: false,
             guarded_row_groups: None,
             decimal_batch_mask: None,
         };
@@ -654,7 +661,8 @@ impl PreparedReadPlan {
         };
         let join = options.join_predicate.map(Arc::as_ref);
         let mut hints = self.inventory.predicate.iter().chain(join);
-        self.names_unproved()
+        !self.inventory.task_only
+            && self.names_unproved()
             && (options.paired_out
                 || hints.any(|hint| !self.plan().may_match(index, self.schema(), hint)))
             && unique(fields)
@@ -707,7 +715,9 @@ impl PreparedReadPlan {
     /// its original file index, including files with disjoint manifest bounds.
     #[cfg(feature = "host-integration")]
     pub(crate) fn add_task_predicate(&mut self, hint: ScanPredicate) -> Result<(), StorageError> {
-        Self::exclusive_inventory(&mut self.inventory)?.add_task_predicate(hint);
+        let inventory = Self::exclusive_inventory(&mut self.inventory)?;
+        inventory.task_only = true;
+        inventory.add_task_predicate(hint);
         Ok(())
     }
 
@@ -757,7 +767,9 @@ impl PreparedReadPlan {
             return false;
         };
         let same = |f: &&crate::catalog::metadata::Field| f.name == name || f.id == field.id;
-        self.inventory.decimal_batch_mask.is_none() && fields.iter().filter(same).count() == 1
+        !self.inventory.task_only
+            && self.inventory.decimal_batch_mask.is_none()
+            && fields.iter().filter(same).count() == 1
     }
 
     /// Evaluate a late join hint without changing physical task indexes. A
@@ -1361,6 +1373,7 @@ mod v3_position_tests {
                 maps: FieldMaps::default(),
                 deletes,
                 predicate: None,
+                task_only: false,
                 guarded_row_groups: None,
                 decimal_batch_mask: None,
             }),
@@ -1672,6 +1685,22 @@ mod v3_position_tests {
             let inventory = Arc::get_mut(&mut bound.inventory).unwrap();
             inventory.schema.schema_id = schema_id;
             assert_eq!(range_skips_first_file(&bound), skips, "{schema_id}");
+        }
+        // A mixed v2 predicate can restrict rows only after the file has
+        // passed the full projection check. A worker inherits that limit.
+        let mut mixed = bounded(scoped_plan(AbsentFields::new()));
+        mixed.scope.as_mut().unwrap().field_mode = ScopedFieldMode::StableFullSchema;
+        Arc::get_mut(&mut mixed.inventory).unwrap().schema.schema_id = 1;
+        let filter = ScanPredicate::Ge {
+            field: "id".into(),
+            value: 10.into(),
+        };
+        mixed.add_task_predicate(filter).unwrap();
+        let worker = import(serde_json::to_value(mixed.to_export()).unwrap());
+        for read in [&mixed, &worker] {
+            assert!(read.names_unproved());
+            assert!(!read.permits_join_coverage("id"));
+            assert!(!read.rules_out(0, &ReadTaskOptions::default()));
         }
         for (id, name) in [(1, "other"), (2, "id")] {
             let mut duplicate = stable.to_export();
