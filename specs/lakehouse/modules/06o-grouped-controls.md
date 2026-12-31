@@ -286,6 +286,147 @@ GET, HEAD or LIST requests, object storage or network transfer.
 Compilation and provisioning outside the process are unpriced.
 No provider cost or per-arm savings claim follows.
 
+## SIMD for ordered membership
+
+The [ordered path](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/adaptive.rs)
+compares eight adjacent pairs in parallel. Two overlapping vectors hold
+rows 0–7 and 1–8. Each block advances eight rows so it carries the last
+row into the next block. Compare both signed columns at their own physical
+widths. For each column one bit marks each unequal pair. Use only the
+remaining pairs for a short final block. No load can cross the slice end.
+
+Select the CPU implementation once per admitted run batch with the safe
+API of `fearless_simd`, already in the lockfile and now also a direct
+test dependency. Inline the ordered walk into the selected target so the
+vector operations can use its instructions. Targets without supported
+vectors can use the library fallback. No target-specific flags, new ABI
+or changes to the production dependencies are required.
+
+The control keeps the byte flags of #907. Both encodings share the
+same walk, checking every key transition for monotonicity before
+accepting any selection. A key transition starts a new run even when
+the value also changes. Otherwise only the first unequal value matters.
+The small-range table and pass-through decisions stay unchanged.
+
+Compare all 256 eight-bit patterns at baseline and detected CPU levels.
+The [position tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/simd_cases.rs)
+exercise slices, both directions, all width pairs, differences above bit
+31, late reversals, insufficient credit and cancellation during a scan.
+
+### SIMD visibility checks
+
+The [file check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/direct.rs)
+compares exact ordered positions in a direct Parquet batch and its
+compacted Iceberg view after a position delete and an equality delete
+on a hidden field. Keys span 30,001 possible integers. Only the output
+positions fit the budget. The [batch handle check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/membership_shadow.rs)
+compares the control and SIMD selection on ordered and interleaved
+inputs. It verifies the qualifying keys and every outer identity
+through the Rust owners of the PostgreSQL batch buffers.
+
+### Manual SIMD comparison
+
+The [ignored test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/manual.rs)
+uses the eight synthetic inputs above. For each case, slice the same
+input into 768 batches of 1,024 rows and then 96 batches of 8,192 rows.
+The original late outliers keep their positions. Slice before timing.
+Use a [reserved window](../RULES.md#102-reserving-shared-machines-owner-2026-12-27)
+and run from the core workspace.
+
+```sh
+cargo test --locked --offline --release -p pgdatalake-core --no-default-features \
+  --lib shadow::membership::manual::compare_simd -- \
+  --ignored --exact --nocapture --test-threads=1
+```
+
+Give full grouping, the #907 algorithm and the SIMD candidate one
+warm-up each. Use three cyclic orders per case and batch size.
+Each sample includes any reduction and the same final Rust grouping.
+Outside the clock check exact qualifying keys against the independent
+map. Require both reducers to submit the same row and reduced batch
+counts. Report the detected CPU level, shape, batch size, round, arm,
+input and submitted rows, batches reduced, qualifying keys and elapsed
+nanoseconds. The original three-arm hash comparison remains available.
+
+### Checking the compiled loop
+
+For each target, inspect the full nine-row window branch of the release
+artifact. Look for both key and value vector comparisons and their
+masks. Instructions confined to a tail or a test do not prove the hot
+path. The first x86-64 AVX2 build called a separate mask helper twice
+per full block. Force that helper into the selected implementation as
+well as the ordered walk. Check the 256 patterns at supported SSE4.2
+and AVX2 levels on x86 even when the chosen level is higher.
+
+### SIMD synthetic result
+
+**2026-12-31 · Offline, non-quiet.** The process selected AVX-512.
+All 144 timed sets of qualifying keys matched the oracle. The two
+reducers submitted the same counts to the final Rust grouping.
+Only clustered and descending inputs took the ordered path. Their
+median times fell by 4.84–17.43% versus the adaptive control. Only
+the clustered 8,192-row case had disjoint ranges among those four.
+
+Each case uses 786,432 Int64 pairs. Times in milliseconds are median
+(minimum–maximum) for three rotated samples per arm after one warm-up.
+Submitted counts are for either reducer. The last column compares
+SIMD candidate elapsed time with the #907 algorithm in this run.
+
+| Case | Batch rows | Submitted | Full | Adaptive | SIMD candidate | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Dense | 1,024 | 43,008 | 10.429 (7.843–13.087) | 3.609 (3.458–3.813) | 3.561 (3.350–3.593) | -1.34% |
+| Dense | 8,192 | 5,376 | 7.829 (7.537–7.925) | 2.675 (2.532–2.769) | 2.572 (2.483–3.076) | -3.84% |
+| Unique | 1,024 | 786,432 | 26.325 (26.318–27.205) | 26.875 (25.751–27.950) | 27.479 (26.309–28.171) | +2.25% |
+| Unique | 8,192 | 786,432 | 27.086 (26.340–28.392) | 26.826 (26.765–27.449) | 27.077 (26.909–27.473) | +0.93% |
+| Clustered | 1,024 | 115,712 | 17.563 (16.857–18.088) | 3.281 (3.192–3.555) | 3.122 (2.800–3.228) | -4.84% |
+| Clustered | 8,192 | 114,816 | 16.418 (16.282–16.439) | 3.058 (2.903–3.085) | 2.525 (2.481–2.697) | -17.43% |
+| Shuffled | 1,024 | 786,432 | 19.334 (18.987–20.590) | 19.143 (18.994–20.683) | 19.336 (19.213–19.719) | +1.00% |
+| Shuffled | 8,192 | 786,432 | 19.394 (19.183–19.786) | 19.477 (18.937–19.643) | 19.310 (19.262–19.791) | -0.86% |
+| Skewed | 1,024 | 786,432 | 8.025 (7.963–8.711) | 7.524 (7.277–8.304) | 7.710 (7.593–8.098) | +2.48% |
+| Skewed | 8,192 | 786,432 | 7.645 (7.452–7.811) | 7.662 (7.521–8.161) | 7.529 (7.522–7.730) | -1.73% |
+| Narrow | 1,024 | 30,720 | 7.532 (7.364–7.997) | 3.355 (3.222–3.377) | 3.230 (3.152–3.315) | -3.70% |
+| Narrow | 8,192 | 3,840 | 7.869 (7.662–8.268) | 2.726 (2.724–2.768) | 2.597 (2.596–2.654) | -4.73% |
+| Descending | 1,024 | 112,728 | 18.973 (18.923–19.074) | 3.619 (3.471–3.698) | 3.425 (3.275–3.566) | -5.36% |
+| Descending | 8,192 | 111,731 | 18.832 (18.719–19.177) | 3.454 (3.402–4.352) | 3.125 (3.018–4.134) | -9.53% |
+| LateWide | 1,024 | 786,432 | 23.344 (23.292–23.738) | 23.360 (22.973–23.800) | 23.446 (23.201–24.464) | +0.37% |
+| LateWide | 8,192 | 786,432 | 23.162 (22.899–27.429) | 22.591 (22.496–22.958) | 22.800 (22.691–24.691) | +0.93% |
+
+Dense and narrow keys used the indexed table. Unique, shuffled,
+skewed and late-wide inputs passed through. Differences on these
+controls cannot be attributed to vector comparisons. Even the narrow
+8,192-row control showed separated ranges. Concurrent load and three
+samples limit the conclusions. This compares the entire candidate,
+including the new mask encoding. It cannot separate the effects of
+individual instructions, predict a PostgreSQL speedup or establish
+a benefit on another CPU. Keep serving disabled.
+
+The Int64 full block of the compiled AVX-512 loop uses two
+`vpcmpneqq` instructions and extracts the masks with `kmovb`.
+The AVX2 version uses four `vpcmpeqq` comparisons and two
+`vmovmskps` extractions. Both sequences fall inside the nine-row
+branch and have no per-block comparison calls. The control uses
+scalar comparisons on full blocks. We inspected the AVX2 code
+and tested its masks without timing an AVX2 workload.
+
+**Local receipt.** Revision `983c265412b0a40ae4f5935b2a3702b8be9feb8d`, Rust 1.100.0 on Linux x86-64,
+locked offline release, PIC, no default features, one test thread
+and 160 KiB of Reader credit per evaluation. Executable SHA-256
+`c0d4dee5b04e767f6c3f8d58eb977a6866711130313144e7dc99e2f0b152c7d1`. The development machine exposed 16 logical CPUs and
+about 126 GiB RAM. Reservation 21:00–21:40 UTC, run 21:00:07–21:00:10 UTC,
+released at 21:00:10 UTC. Other Reader tests, Cargo jobs and C++
+compilation overlapped. The single process including preparation,
+warm-ups and oracle used 2.922 s wall, 2.64 s user CPU,
+0.28 s system CPU and 87,420 KiB peak RSS.
+
+The [execution cost model](../../../scripts/perf/aws-cost.md) applies
+a single 60-second minimum for the process. The December 2026 us-east-1
+r8id.4xlarge reference uses 16 vCPUs, 128 GiB, a 32 GiB gp3 OS volume
+and instance NVMe. Partial modeled subtotals were $0.00779 Spot and
+$0.02224 On-Demand. This in-memory test used zero object GET, HEAD
+or LIST requests, object storage or network transfers. Compilation and
+provisioning outside this process are unpriced. No provider price or
+per-arm savings claim follows.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership

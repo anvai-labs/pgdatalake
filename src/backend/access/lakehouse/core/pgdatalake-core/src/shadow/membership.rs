@@ -211,3 +211,4 @@ mod cases;
 mod direct;
 mod manual;
 mod parity;
+mod simd_cases;

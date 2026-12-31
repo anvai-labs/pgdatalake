@@ -1624,6 +1624,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "ctrlstep-graph",
+ "fearless_simd",
  "flate2",
  "futures-util",
  "http-body",

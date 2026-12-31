@@ -1,5 +1,26 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [SIMD results](06o-grouped-controls.md#simd-synthetic-result)
+show lower medians for both ordered shapes at two batch sizes. Only
+clustered input at 8,192 rows separated the ordered timing ranges.
+No adoption or cost change follows.
+
+2026-12-31 · [Full blocks](06o-grouped-controls.md#simd-for-ordered-membership)
+must be checked in the selected vector loop. Exercise supported lower
+x86 levels as well as the baseline and detected level.
+
+2026-12-31 · The [SIMD comparison](06o-grouped-controls.md#manual-simd-comparison)
+keeps the adaptive control and changes batch boundaries on the same
+input. The ignored timing test requires its own reservation.
+
+2026-12-31 · [SIMD adapter checks](06o-grouped-controls.md#simd-visibility-checks)
+compare ordered witnesses before and after deletes and across the
+PostgreSQL batch view. No live SQL execution uses the reducer.
+
+2026-12-31 · [Vector comparisons](06o-grouped-controls.md#simd-for-ordered-membership)
+pack adjacent differences in the shared Reader test build. Host
+eligibility, selection order and funding stay unchanged.
+
 2026-12-31 · [Adaptive results](06o-grouped-controls.md#adaptive-synthetic-result)
 show lower medians than full grouping on four reduced inputs. Four
 others passed through with overlapping timing ranges. No serving gate

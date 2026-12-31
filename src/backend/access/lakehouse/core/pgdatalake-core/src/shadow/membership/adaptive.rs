@@ -6,6 +6,7 @@ use super::{
     StorageError, Witness, STRIDE,
 };
 use arrow::array::Array;
+use fearless_simd::{dispatch, i32x8, i64x8, Level, Simd, SimdBase, SimdMask};
 use std::sync::Arc;
 
 // Trial limits for the offline comparison, not a host cost model.
@@ -20,10 +21,21 @@ pub(crate) fn reduce(
     budget: &Arc<ReadBudget>,
     cancel: &ReadCancellation,
 ) -> Result<Option<Selection>, StorageError> {
-    reduce_checked(batch, key, value, live, budget, || cancel.check())
+    reduce_checked::<false>(batch, key, value, live, budget, || cancel.check())
 }
 
-pub(super) fn reduce_checked(
+pub(crate) fn reduce_simd(
+    batch: &RecordBatch,
+    key: usize,
+    value: usize,
+    live: Option<&[u32]>,
+    budget: &Arc<ReadBudget>,
+    cancel: &ReadCancellation,
+) -> Result<Option<Selection>, StorageError> {
+    reduce_checked::<true>(batch, key, value, live, budget, || cancel.check())
+}
+
+pub(super) fn reduce_checked<const SIMD: bool>(
     batch: &RecordBatch,
     key: usize,
     value: usize,
@@ -46,28 +58,28 @@ pub(super) fn reduce_checked(
     let range = base as usize..base as usize + n as usize;
     // Dispatch once on each physical width. No repeated Arrow downcasts.
     let result = match (columns.keys, columns.values) {
-        (Column::Small(k), Column::Small(v)) => typed(
+        (Column::Small(k), Column::Small(v)) => typed::<SIMD, _, _>(
             &k.values()[range.clone()],
             &v.values()[range],
             base,
             budget,
             &mut poll,
         ),
-        (Column::Small(k), Column::Large(v)) => typed(
+        (Column::Small(k), Column::Large(v)) => typed::<SIMD, _, _>(
             &k.values()[range.clone()],
             &v.values()[range],
             base,
             budget,
             &mut poll,
         ),
-        (Column::Large(k), Column::Small(v)) => typed(
+        (Column::Large(k), Column::Small(v)) => typed::<SIMD, _, _>(
             &k.values()[range.clone()],
             &v.values()[range],
             base,
             budget,
             &mut poll,
         ),
-        (Column::Large(k), Column::Large(v)) => typed(
+        (Column::Large(k), Column::Large(v)) => typed::<SIMD, _, _>(
             &k.values()[range.clone()],
             &v.values()[range],
             base,
@@ -79,7 +91,7 @@ pub(super) fn reduce_checked(
     Ok(result)
 }
 
-fn typed<K: Ord + Copy + Into<i64>, V: Eq>(
+fn typed<const SIMD: bool, K: Lane, V: Lane>(
     keys: &[K],
     values: &[V],
     base: u32,
@@ -97,7 +109,12 @@ fn typed<K: Ord + Copy + Into<i64>, V: Eq>(
         let Some(mut selected) = positions(budget, keys.len()) else {
             return Ok(None);
         };
-        let accepted = ordered(keys, values, base, &mut selected.indices, poll)?;
+        // Detect the CPU once per admitted batch, never per block.
+        let accepted = if SIMD {
+            dispatch!(Level::new(), simd => ordered(Packed(simd), keys, values, base, &mut selected.indices, poll))
+        } else {
+            ordered(ByteFlags, keys, values, base, &mut selected.indices, poll)
+        }?;
         return Ok((accepted && selected.indices.len() < keys.len()).then_some(selected));
     }
 
@@ -163,8 +180,7 @@ fn positions(budget: &Arc<ReadBudget>, n: usize) -> Option<Selection> {
     })
 }
 
-// One low bit per byte marks a change between adjacent lanes. Keep
-// comparisons independent so LLVM can lower them to packed comparisons.
+// Preserve the #907 control including its short-window implementation.
 fn transitions<T: Eq>(window: &[T]) -> u64 {
     let mut flags = [0u8; 8];
     if window.len() == 9 {
@@ -179,10 +195,79 @@ fn transitions<T: Eq>(window: &[T]) -> u64 {
     u64::from_le_bytes(flags)
 }
 
+// The control stores a flag in each byte. The vector path stores a bit
+// per comparison. Both feed exactly the same ordered witness walk.
+trait Changes: Copy {
+    const LANE_BITS: usize;
+    fn mask<T: Lane>(self, window: &[T]) -> u64;
+}
+
+#[derive(Clone, Copy)]
+struct ByteFlags;
+
+impl Changes for ByteFlags {
+    const LANE_BITS: usize = 8;
+    fn mask<T: Lane>(self, window: &[T]) -> u64 {
+        transitions(window)
+    }
+}
+
+trait Lane: Ord + Copy + Into<i64> {
+    fn packed<S: Simd>(simd: S, window: &[Self]) -> u64;
+}
+
+impl Lane for i32 {
+    #[inline]
+    fn packed<S: Simd>(simd: S, window: &[Self]) -> u64 {
+        let left = i32x8::from_slice(simd, &window[..8]);
+        left.simd_ne(i32x8::from_slice(simd, &window[1..]))
+            .to_bitmask()
+    }
+}
+
+impl Lane for i64 {
+    #[inline]
+    fn packed<S: Simd>(simd: S, window: &[Self]) -> u64 {
+        let left = i64x8::from_slice(simd, &window[..8]);
+        left.simd_ne(i64x8::from_slice(simd, &window[1..]))
+            .to_bitmask()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Packed<S>(S);
+
+impl<S: Simd> Changes for Packed<S> {
+    const LANE_BITS: usize = 1;
+
+    #[expect(
+        clippy::inline_always,
+        reason = "AVX2 otherwise calls an out-of-line baseline function for each mask"
+    )]
+    #[inline(always)]
+    fn mask<T: Lane>(self, window: &[T]) -> u64 {
+        if window.len() == 9 {
+            return T::packed(self.0, window);
+        }
+        // Never read past an Arrow slice to fill a short final vector.
+        let mut bits = 0;
+        for (i, pair) in window.windows(2).enumerate() {
+            bits |= u64::from(pair[0] != pair[1]) << i;
+        }
+        bits
+    }
+}
+
 // Emit the start and the first unequal value of each run. Verify the
 // direction at every key transition, including the final partial block.
 // A late reversal discards all pending positions, never just the suffix.
-fn ordered<K: Ord, V: Eq>(
+#[expect(
+    clippy::inline_always,
+    reason = "keep the whole loop in the target-feature function selected by dispatch!"
+)]
+#[inline(always)]
+fn ordered<M: Changes, K: Lane, V: Lane>(
+    masks: M,
     keys: &[K],
     values: &[V],
     base: u32,
@@ -197,8 +282,8 @@ fn ordered<K: Ord, V: Eq>(
             poll()?;
         }
         let end = (first + 9).min(keys.len());
-        let mut boundaries = transitions(&keys[first..end]);
-        let mut changes = transitions(&values[first..end]);
+        let mut boundaries = masks.mask(&keys[first..end]);
+        let mut changes = masks.mask(&values[first..end]);
         loop {
             let pending = if multiple {
                 boundaries
@@ -209,7 +294,7 @@ fn ordered<K: Ord, V: Eq>(
                 break;
             }
             let bit = pending.trailing_zeros();
-            let i = first + 1 + bit as usize / 8;
+            let i = first + 1 + bit as usize / M::LANE_BITS;
             if boundaries & (1u64 << bit) != 0 {
                 if keys[i - 1].cmp(&keys[i]) != direction {
                     return Ok(false);
@@ -225,4 +310,31 @@ fn ordered<K: Ord, V: Eq>(
         }
     }
     Ok(true)
+}
+
+#[test]
+fn packed_mask_uses_one_bit_per_full_width_transition() {
+    let detected = Level::new();
+    let levels = [
+        Some(Level::baseline()),
+        Some(detected),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        detected.as_avx2().map(Level::Avx2),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        detected.as_sse4_2().map(Level::Sse4_2),
+    ];
+    // The first row is the carry from the preceding block.
+    for mask in 0_u64..=255 {
+        let mut values = [0_i64; 9];
+        for i in 0..8 {
+            values[i + 1] = values[i] ^ (((mask >> i) & 1) << 40).cast_signed();
+        }
+        let small = values.map(|v| i32::from(v != 0));
+        for level in levels.into_iter().flatten() {
+            dispatch!(level, simd => {
+                assert_eq!(Packed(simd).mask(&values), mask);
+                assert_eq!(Packed(simd).mask(&small), mask);
+            });
+        }
+    }
 }

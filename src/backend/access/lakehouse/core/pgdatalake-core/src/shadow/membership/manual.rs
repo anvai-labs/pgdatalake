@@ -44,8 +44,11 @@ enum Arm {
     Full,
     Hash,
     Adaptive,
+    Simd,
 }
 const ARMS: [Arm; 3] = [Arm::Full, Arm::Hash, Arm::Adaptive];
+const SIMD_ARMS: [Arm; 3] = [Arm::Full, Arm::Adaptive, Arm::Simd];
+const SIZES: [usize; 2] = [1024, BATCH];
 
 fn key(shape: Shape, row: usize) -> i64 {
     let i = i64::try_from(row).unwrap();
@@ -131,6 +134,7 @@ fn evaluate(batches: &[RecordBatch], arm: Arm) -> (Vec<i64>, usize, usize) {
             Arm::Full => None,
             Arm::Hash => reduce(batch, 0, 1, None, &budget, &cancel).unwrap(),
             Arm::Adaptive => adaptive::reduce(batch, 0, 1, None, &budget, &cancel).unwrap(),
+            Arm::Simd => adaptive::reduce_simd(batch, 0, 1, None, &budget, &cancel).unwrap(),
         };
         let pair = |i| (keys.value(i), values.value(i));
         if let Some(rows) = selection {
@@ -172,20 +176,103 @@ fn compare_membership() {
         for arm in ARMS {
             assert_eq!(evaluate(&batches, arm).0, answer);
         }
-        for round in 0..3 {
-            // Every arm runs first, second and third once per shape.
-            let mut arms = ARMS;
-            arms.rotate_left((case + round) % ARMS.len());
-            for arm in arms {
-                let start = Instant::now();
-                let (members, submitted, changed) = evaluate(&batches, arm);
-                let ns = start.elapsed().as_nanos();
-                assert_eq!(members, answer);
-                println!(
-                    "MEMBERSHIP {shape:?} {round} {arm:?} {ROWS} {submitted} {changed} {} {ns}",
-                    members.len()
-                );
+        measure(
+            &format!("MEMBERSHIP {shape:?}"),
+            &batches,
+            &answer,
+            case,
+            ARMS,
+            None,
+        );
+    }
+}
+
+fn measure(
+    label: &str,
+    batches: &[RecordBatch],
+    answer: &[i64],
+    case: usize,
+    order: [Arm; 3],
+    reduced_counts: Option<(usize, usize)>,
+) {
+    for round in 0..order.len() {
+        // Each arm runs first, second and third once per case.
+        let mut arms = order;
+        arms.rotate_left((case + round) % order.len());
+        for arm in arms {
+            let start = Instant::now();
+            let (members, submitted, changed) = evaluate(batches, arm);
+            let ns = start.elapsed().as_nanos();
+            assert_eq!(members, answer);
+            if matches!(arm, Arm::Full) {
+                assert_eq!((submitted, changed), (ROWS, 0));
+            } else if let Some(expected) = reduced_counts {
+                assert_eq!((submitted, changed), expected);
             }
+            println!(
+                "{label} {round} {arm:?} {ROWS} {submitted} {changed} {} {ns}",
+                members.len()
+            );
+        }
+    }
+}
+
+// Preserve the original permutation, row sequence and batch-local outliers.
+// Only Arrow slice boundaries differ. Build all views outside the clock.
+fn split_batches(source: &[RecordBatch], size: usize) -> Vec<RecordBatch> {
+    assert!(BATCH.is_multiple_of(size));
+    source
+        .iter()
+        .flat_map(|batch| (0..BATCH).step_by(size).map(move |i| batch.slice(i, size)))
+        .collect()
+}
+
+// One evaluation per arm. Both reducers must submit identical counts to
+// the caller as well as agree with the independent membership oracle.
+fn check_simd(batches: &[RecordBatch], answer: &[i64], rows: usize) -> (usize, usize) {
+    let counts = SIMD_ARMS.map(|arm| {
+        let (members, submitted, changed) = evaluate(batches, arm);
+        assert_eq!(members, answer, "{arm:?}");
+        assert!(submitted <= rows && changed <= batches.len());
+        assert_eq!(changed > 0, submitted < rows);
+        (submitted, changed)
+    });
+    let [full, adaptive, simd] = counts;
+    assert_eq!(full, (rows, 0));
+    assert_eq!(simd, adaptive);
+    adaptive
+}
+
+#[test]
+fn check_simd_inputs_without_timing() {
+    for shape in CASES {
+        let (source, answer) = input(shape, 1);
+        for size in SIZES {
+            let batches = split_batches(&source, size);
+            assert_eq!(batches.len(), BATCH / size);
+            check_simd(&batches, &answer, BATCH);
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual Arrow timing, requires a reservation under RULES section 10.2"]
+fn compare_simd() {
+    println!("LEVEL {:?}", fearless_simd::Level::new());
+    for (case, shape) in CASES.into_iter().enumerate() {
+        let (source, answer) = input(shape, BATCHES);
+        for (index, size) in SIZES.into_iter().enumerate() {
+            let batches = split_batches(&source, size);
+            assert_eq!(batches.len(), ROWS / size);
+            let counts = check_simd(&batches, &answer, ROWS);
+            measure(
+                &format!("SIMD {shape:?} {size}"),
+                &batches,
+                &answer,
+                case * SIZES.len() + index,
+                SIMD_ARMS,
+                Some(counts),
+            );
         }
     }
 }
