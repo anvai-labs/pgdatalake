@@ -1884,6 +1884,23 @@ different thread and spend the full credit again while the original
 field name and field ID remain readable. The payload grant cannot
 bound this separate field lifetime. Real budgeted helpers stay off.
 
+**2026-12-31 · INT96 timestamp buffers.** Keep one scalar
+decoder for both the ordinary Arrow builder and the funded
+helper. On a funded helper, take execution credit before advancing
+the INT96 column. Cover eight bytes per output value plus one
+validity bit per row rounded up to bytes. Keep this conservative
+charge even when the batch has no nulls. Attach the same permit
+to the values and any validity buffer so either can outlive the
+decoder. The decoder's input scratch has a separate debit.
+
+The in-memory Rust test decodes nine timestamps with nulls
+across a bitmap byte boundary. Refuse 73 bytes without advancing,
+accept 74, then release the last slice of either buffer on another
+thread. Reject an invalid time of day and recover the credit.
+Check overflow and a retry across all-valid and all-null batches.
+Other decoder internals, filter evaluation scratch and escaping
+schema metadata still need bounds. Keep real budgeted helpers off.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include

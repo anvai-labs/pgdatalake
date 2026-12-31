@@ -931,6 +931,10 @@ No change to 06l evidence, preferences or 08d gates.
 can leave field metadata alive after the payload grant ends.
 Keep the same 06l evidence, preferences and 08d gates.
 
+**2026-12-31 · INT96 output.** The [helper decoder](06m-scan-helpers.md#transfer-the-projected-batch)
+funds timestamp values and validity before advancing its column.
+No change to host admission, 06l evidence, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

@@ -339,6 +339,10 @@ the worker holds the remaining credit.
 last-slice orders. An Arrow field outlives the returned payload
 credit. Funding that metadata remains open.
 
+2026-12-31 UTC · The [INT96 helper test][batch06p] checks exact
+timestamp output credit. Either the last value or validity
+slice keeps both buffers charged.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
