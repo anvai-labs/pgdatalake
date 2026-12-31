@@ -563,6 +563,17 @@ no completed observation. Reopen and check batches of two and
 three rows, completion only at end of stream and no remaining
 charges. This does not exercise C Stream or cross-major delivery.
 
+**2026-12-31 · Empty inventory and zero-column rows.** Give
+two recorded Rust streams the same admission owner with one stream
+slot, zero batch slots and zero bytes. Project no fields in either
+case. The empty manifest list needs only the metadata and list
+requests. Require completion with no row group or file open work.
+The nonempty inventory must refuse delivery for lack of a batch
+slot even though it requests zero bytes. It has no completed
+observation. In both cases check released charges before dropping
+the stream. Repeat the terminal pull with no new grant check or
+request. Reopen the empty inventory after the refusal.
+
 **2026-12-31 · Metadata ownership.** A clone of Arrow
 `Metadata` can keep the original map alive after the last
 field or schema expires. Test the field ID map after the

@@ -1245,6 +1245,10 @@ and expected outcomes identical in both suites.
 **2026-12-31 · Fixture location.** Check the [portable inputs][tiles06o]
 for duplicate crate copies in the workspace and stock archives.
 
+**2026-12-31 · Empty inventory.** The [zero-slot test](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+compares a completed empty stream with a refused count-only batch.
+Neither terminal pull repeats requests or grant callbacks.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

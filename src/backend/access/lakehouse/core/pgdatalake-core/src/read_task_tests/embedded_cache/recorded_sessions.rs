@@ -570,6 +570,81 @@ fn funded_stream_refusal_and_cancellation_never_publish() {
 }
 
 #[test]
+fn empty_inventory_finishes_without_a_batch_slot_but_count_only_rows_cannot() {
+    use crate::published_reader::{
+        FileOpenStats, ReaderAdmission, RetainedBatchError, RowGroupStats,
+    };
+
+    let owner = ReaderAdmission::new(1, 0, 0);
+    let mut empty = Fixture::new(1 << 20);
+    let list = build_manifest_list_bytes(&[]).unwrap();
+    empty.witness = hex_digest(sha256(&list));
+    empty.origin.replace(LIST, list);
+    let mut rows = Fixture::new(1 << 20);
+    for f in [&mut empty, &mut rows] {
+        f.fields.clear();
+        f.admission = Some(owner.clone());
+    }
+
+    // Retry the empty assignment on the same owner after the refused delivery.
+    for (f, no_files) in [(&empty, true), (&rows, false), (&empty, true)] {
+        let start = f.origin.mark();
+        let terminal = std::cell::Cell::new(false);
+        f.with_stream(
+            f.key,
+            &f.token,
+            &S3RequestMeter::default(),
+            || {
+                assert!(!terminal.get(), "terminal pull rechecked the grant");
+                grant(true)
+            },
+            |stream| {
+                assert_eq!(owner.active_streams(), 1);
+                assert_eq!(stream.completed_observation(), None);
+                let mut pull = || {
+                    let result = stream.next_batch();
+                    if no_files {
+                        assert!(result.unwrap().is_none());
+                        let observed = stream.completed_observation().unwrap();
+                        assert_eq!(observed.scan.groups, RowGroupStats::default());
+                        assert_eq!(observed.scan.file_open_queue, FileOpenStats::default());
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(VisibleReadError::Resource(
+                                RetainedBatchError::LimitExceeded {
+                                    max_batches: 0,
+                                    requested_bytes: 0,
+                                    ..
+                                }
+                            ))
+                        ));
+                        assert_eq!(stream.completed_observation(), None);
+                    }
+                    assert_eq!(owner.active_streams(), 0);
+                    assert_eq!((owner.retained_batches(), owner.retained_bytes()), (0, 0));
+                    stream.completed_observation()
+                };
+                let observed = pull();
+                terminal.set(true);
+                let before = f.origin.mark();
+                assert_eq!(pull(), observed);
+                assert_eq!(f.origin.mark(), before);
+                Ok(())
+            },
+        )
+        .unwrap();
+        if no_files {
+            let calls = f.origin.since(start);
+            assert_eq!(
+                calls.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+                [METADATA, LIST]
+            );
+        }
+    }
+}
+
+#[test]
 fn count_only_stream_and_batch_release_independently() {
     use crate::published_reader::ReaderAdmission;
 

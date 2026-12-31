@@ -631,6 +631,10 @@ replays the same cases with boundaries from the planner.
 one crate fixture for each portable input. The check rejects
 stale copies even when their bytes still agree.
 
+2026-12-31 UTC · The [recorded stream](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+finishes an empty inventory without a batch slot. A zero-column
+batch containing rows still needs one.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
