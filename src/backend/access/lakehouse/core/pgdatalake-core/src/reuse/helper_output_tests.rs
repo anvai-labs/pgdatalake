@@ -50,7 +50,7 @@ fn scan_helpers_fund_the_last_independent_buffer_after_join() {
     let server = owner(MIB);
     let mut pool = pool(one(), 28);
     let out = pool.next().unwrap().unwrap();
-    let tail = out.data.column(0).to_data().buffers()[0].slice(8);
+    let tail = out.columns[0].to_data().buffers()[0].slice(8);
     drop(out);
     assert!(pool.next().unwrap().is_none());
     drop(pool);
@@ -74,9 +74,9 @@ fn scan_helpers_keep_indices_alive_without_projected_columns() {
     let server = owner(4);
     let mut pool = pool(one().project(&[]).unwrap(), 4);
     let out = pool.next().unwrap().unwrap();
-    assert_eq!(out.data.num_rows(), 3);
+    assert_eq!(out.rows, 3);
     let indices = out.live_idx;
-    drop(out.data);
+    drop(out.columns);
     pool.stop();
     flush_all();
     assert_eq!(indices, [0]);
@@ -119,9 +119,10 @@ fn scan_helpers_fund_projected_slices_and_their_independent_validity() {
     let expected = 4 + 2 * 8 + src.buffer().len();
     let mut pool = pool(source.clone(), expected as u64);
     let out = pool.next().unwrap().unwrap();
-    assert_eq!(out.data, source);
-    assert!(Arc::ptr_eq(out.data.column(0), out.data.column(1)));
-    let validity = out.data.column(0).nulls().unwrap().clone();
+    assert_eq!(out.rows, source.num_rows());
+    assert_eq!(out.columns, source.columns());
+    assert!(Arc::ptr_eq(&out.columns[0], &out.columns[1]));
+    let validity = out.columns[0].nulls().unwrap().clone();
     assert_ne!(src.buffer().data_ptr(), validity.buffer().data_ptr());
     assert_eq!(validity.offset(), src.offset());
     drop(out);
@@ -157,10 +158,7 @@ fn scan_helpers_do_not_pin_foreign_allocations_with_an_output_slice() {
         owner.upgrade().is_none(),
         "output retained an external allocation"
     );
-    assert_eq!(
-        out.data.column(0).to_data().buffers()[0].as_slice(),
-        &[42; 3]
-    );
+    assert_eq!(out.columns[0].to_data().buffers()[0].as_slice(), &[42; 3]);
     assert_eq!(server.memory()["execution_bytes"], 7);
     drop(out);
     flush_all();
@@ -375,8 +373,9 @@ fn scan_helpers_copy_sliced_boolean_and_variable_width_buffers() {
     .unwrap();
     let mut pool = pool(columns.clone(), MIB);
     let out = pool.next().unwrap().unwrap();
-    assert_eq!(out.data, columns);
-    let offsets = out.data.column(1).to_data().buffers()[0].clone();
+    assert_eq!(out.rows, columns.num_rows());
+    assert_eq!(out.columns, columns.columns());
+    let offsets = out.columns[1].to_data().buffers()[0].clone();
     drop(out);
     pool.stop();
     flush_all();

@@ -400,6 +400,11 @@ checks the first refusal and how many tile ends it reads.
 capacities, key order, output peak and separate host charges. The
 Rust replay compares buffer addresses before and after retention.
 
+2026-12-31 UTC · The [private helper queue](modules/06m-scan-helpers.md#transfer-the-projected-batch)
+drops its top-level Arrow schema reference when taking the columns.
+The host still uses plan names and a separate live index. Real
+budgeted helpers remain disabled.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

@@ -3,16 +3,16 @@
 //! and the live index already belong to the retained batch.
 use super::PgDatalakeBatchColumn;
 use crate::parquet::column_budget;
-use arrow::record_batch::RecordBatch;
+use arrow::array::ArrayRef;
 use std::alloc::Layout;
 
-fn required(batch: &RecordBatch) -> Option<usize> {
-    let descriptors = Layout::array::<PgDatalakeBatchColumn>(batch.num_columns()).ok()?;
-    column_budget::required(batch, 0..batch.num_columns())?.checked_add(descriptors.size())
+fn required(columns: &[ArrayRef]) -> Option<usize> {
+    let descriptors = Layout::array::<PgDatalakeBatchColumn>(columns.len()).ok()?;
+    column_budget::required(columns, 0..columns.len())?.checked_add(descriptors.size())
 }
 
-pub(super) fn admit(batch: &RecordBatch, limit: usize) -> Result<(), String> {
-    let bytes = required(batch).ok_or("view size unknown or too large")?;
+pub(super) fn admit(columns: &[ArrayRef], limit: usize) -> Result<(), String> {
+    let bytes = required(columns).ok_or("view size unknown or too large")?;
     if bytes > limit {
         return Err(format!("view needs {bytes} bytes, limit {limit}"));
     }
@@ -30,6 +30,7 @@ mod tests {
     };
     use arrow::array::{Decimal128Array, LargeStringArray, StringArray};
     use arrow::datatypes::DataType;
+    use arrow::record_batch::RecordBatch;
     use std::sync::Arc;
 
     #[test]
@@ -79,9 +80,14 @@ mod tests {
             if !borrowed {
                 measured += v.i64s.inner().capacity() + v.f64s.inner().capacity();
             }
-            assert_eq!(required(&batch), Some(measured), "{:?}", column.data_type());
-            assert!(admit(&batch, measured).is_ok());
-            assert!(admit(&batch, measured - 1).is_err());
+            assert_eq!(
+                required(batch.columns()),
+                Some(measured),
+                "{:?}",
+                column.data_type()
+            );
+            assert!(admit(batch.columns(), measured).is_ok());
+            assert!(admit(batch.columns(), measured - 1).is_err());
         }
     }
 
@@ -90,7 +96,7 @@ mod tests {
         let batch =
             RecordBatch::try_from_iter([("c", Arc::new(UInt32Array::from(vec![1])) as ArrayRef)])
                 .unwrap();
-        assert!(admit(&batch, usize::MAX).is_err());
+        assert!(admit(batch.columns(), usize::MAX).is_err());
     }
 
     /// Few live rows take another pass than many. Both must give every live

@@ -297,7 +297,7 @@ fn helper_int96_second_output_refusal_stops_cursor() {
         let scratch = (ROWS * (size_of::<Int96>() + size_of::<i16>())) as u64;
         let outputs = 2 * 74;
         let indices = (ROWS * size_of::<u32>()) as u64;
-        let views = column_budget::required(&expected[0], 0..3).unwrap() as u64;
+        let views = column_budget::required(expected[0].columns(), 0..3).unwrap() as u64;
         let total = projection + scratch + outputs + indices + views;
         let credit = ReadBudget::for_test(total);
         front::install_helper(Some(credit.clone()));

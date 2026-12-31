@@ -482,7 +482,7 @@ fn pool_delivers_every_signed_file_once_and_can_stop_after_one_batch() {
     let mut files = Vec::new();
     while let Some(b) = pool.next().unwrap() {
         assert_eq!(b.start_abs, 0);
-        assert_eq!(b.data.column(0), b.data.column(1));
+        assert_eq!(&b.columns[0], &b.columns[1]);
         if b.file == 0 {
             assert_eq!(b.live_idx, [1, 2]);
         } else {
@@ -507,9 +507,7 @@ fn pool_delivers_every_signed_file_once_and_can_stop_after_one_batch() {
     assert!(token.is_cancelled());
     assert!(pool.next().unwrap().is_none());
     assert_eq!(
-        first
-            .data
-            .column(0)
+        first.columns[0]
             .as_any()
             .downcast_ref::<arrow::array::BinaryArray>()
             .unwrap()
@@ -802,9 +800,7 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
     assert_eq!((after.active_requests, after.active_bytes), (0, 0));
     drop(pool);
     assert_eq!(first.live_idx, [1, 2]);
-    let scores = first
-        .data
-        .column(0)
+    let scores = first.columns[0]
         .as_any()
         .downcast_ref::<Int64Array>()
         .unwrap();
@@ -916,7 +912,7 @@ fn helper_projection_keeps_the_original_name_storage_through_join() {
     for file in 0..2 {
         let batch = pool.next().unwrap().unwrap();
         assert_eq!(batch.file, file);
-        assert_eq!(batch.data.num_columns(), 3);
+        assert_eq!(batch.columns.len(), 3);
     }
     assert!(pool.next().unwrap().is_none());
     assert_eq!(pool.projection().as_ptr(), vector);

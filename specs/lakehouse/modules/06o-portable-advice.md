@@ -1021,6 +1021,10 @@ ends add no planning evidence or host execution support.
 distinguish shared input storage from a separately funded host copy.
 Host limits and planning policy stay local.
 
+**2026-12-31 · Private transport.** The PostgreSQL helper takes
+typed columns and physical row count after projection. Live indices
+still control access. No new public output, 06l fact or 08d gate.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
