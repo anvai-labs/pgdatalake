@@ -1023,13 +1023,51 @@ impl CatalogClient {
 mod tests {
     use super::*;
 
-    /// TDD anchor (M1 slice 9): one client call walks the whole pipeline
-    /// against an in-process mock catalog serving config + loadTable, with
-    /// the metadata on a local store — no network beyond the loopback mock
-    /// (doc 10 §1).
-    #[test]
-    fn prepares_real_manifests_without_publishing_or_rebasing() {
+    /// A table with one committed file, a second file written and not yet
+    /// committed, and the pin of a writer on it.
+    struct StagedTable {
+        dir: tempfile::TempDir,
+        location: String,
+        io: crate::storage::StorageIo,
+        files: Vec<crate::snapshot_write::NewDataFile>,
+        base: crate::catalog::metadata::Snapshot,
+        metadata: crate::catalog::metadata::TableMetadata,
+        st: TableWriteState,
+        identity: crate::catalog::publication::PublicationIdentity,
+    }
+
+    /// The metadata of a v2 unpartitioned table whose `main` is at `base`.
+    fn staged_metadata(
+        location: &str,
+        base: &crate::catalog::metadata::Snapshot,
+    ) -> crate::catalog::metadata::TableMetadata {
         use crate::catalog::metadata::{PartitionSpec, SnapshotRef, TableMetadata};
+
+        let mut metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2, "table-uuid": uuid::Uuid::from_u128(1), "location": location,
+            "current-schema-id": 0, "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "current-snapshot-id": 100, "last-sequence-number": 1,
+        }))
+        .unwrap();
+        metadata.partition_specs.push(PartitionSpec {
+            spec_id: 0,
+            fields: vec![],
+        });
+        metadata.default_partition_spec_id = Some(0);
+        metadata.refs.insert(
+            "main".into(),
+            SnapshotRef {
+                snapshot_id: 100,
+                kind: "branch".into(),
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+            },
+        );
+        metadata.snapshots.push(base.clone());
+        metadata
+    }
+
+    fn staged_table() -> StagedTable {
         use crate::catalog::publication::PublicationIdentity;
         use crate::snapshot_write::{write_snapshot, NewDataFile, SnapshotParams};
 
@@ -1072,28 +1110,8 @@ mod tests {
         )
         .unwrap()
         .snapshot;
-        let mut metadata: TableMetadata = serde_json::from_value(serde_json::json!({
-            "format-version": 2, "table-uuid": uuid::Uuid::from_u128(1), "location": location,
-            "current-schema-id": 0, "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
-            "current-snapshot-id": 100, "last-sequence-number": 1,
-        }))
-        .unwrap();
-        metadata.partition_specs.push(PartitionSpec {
-            spec_id: 0,
-            fields: vec![],
-        });
-        metadata.default_partition_spec_id = Some(0);
-        metadata.refs.insert(
-            "main".into(),
-            SnapshotRef {
-                snapshot_id: 100,
-                kind: "branch".into(),
-                min_snapshots_to_keep: None,
-                max_snapshot_age_ms: None,
-            },
-        );
-        metadata.snapshots.push(base.clone());
-        let mut st = TableWriteState {
+        let metadata = staged_metadata(&location, &base);
+        let st = TableWriteState {
             properties: std::collections::BTreeMap::new(),
             table_uuid: metadata.table_uuid,
             base_snapshot_id: Some(100),
@@ -1111,12 +1129,29 @@ mod tests {
             table_uuid: metadata.table_uuid,
             input_digest: [7; 32],
         };
+        StagedTable {
+            dir,
+            location,
+            io,
+            files,
+            base,
+            metadata,
+            st,
+            identity,
+        }
+    }
+
+    /// A catalog that answers `loads` table loads with `metadata` in band.
+    fn serve_loads(
+        metadata: crate::catalog::metadata::TableMetadata,
+        loads: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", server.server_addr());
         let worker = std::thread::spawn(move || {
             let body =
                 serde_json::json!({"metadata-location": "", "metadata": metadata}).to_string();
-            for _ in 0..3 {
+            for _ in 0..loads {
                 let req = server
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap()
@@ -1126,6 +1161,26 @@ mod tests {
                     .unwrap();
             }
         });
+        (endpoint, worker)
+    }
+
+    /// TDD anchor (M1 slice 9): one client call walks the whole pipeline
+    /// against an in-process mock catalog serving config + loadTable, with
+    /// the metadata on a local store — no network beyond the loopback mock
+    /// (doc 10 §1).
+    #[test]
+    fn prepares_real_manifests_without_publishing_or_rebasing() {
+        let StagedTable {
+            dir,
+            location,
+            io,
+            files,
+            base,
+            metadata,
+            mut st,
+            identity,
+        } = staged_table();
+        let (endpoint, worker) = serve_loads(metadata, 3);
         let client = CatalogClient::new(&endpoint, "", "", &S3ClientOptions::default()).unwrap();
         let budget = (1 << 20, std::time::Duration::from_secs(3));
         let prepared = client
@@ -1169,6 +1224,142 @@ mod tests {
         ));
         assert_eq!(std::fs::read_dir(metadata_dir).unwrap().count(), before);
         worker.join().unwrap();
+    }
+
+    /// The inputs are judged before the catalog is asked: the client here has
+    /// no catalog to ask, so each refusal can only be the one named.
+    #[test]
+    fn a_staged_append_refuses_its_inputs_before_it_asks_the_catalog() {
+        use crate::snapshot_write::NewDataFile;
+        use crate::storage::StorageError;
+        use std::time::Duration;
+
+        let StagedTable {
+            dir: _dir,
+            location,
+            files,
+            st,
+            identity,
+            ..
+        } = staged_table();
+        let client =
+            CatalogClient::new("http://127.0.0.1:1", "", "", &S3ClientOptions::default()).unwrap();
+        let second = Duration::from_secs(1);
+        let refusal = |files: &[NewDataFile], budget| match client.prepare_staged_append(
+            &st,
+            &["ns"],
+            "t",
+            files,
+            identity,
+            budget,
+        ) {
+            Err(StorageError::Config(message)) => message,
+            Err(other) => panic!("expected a refused input, got {other:?}"),
+            Ok(_) => panic!("a refused input was prepared"),
+        };
+        let unfunded = "staged append requires files and a manifest budget";
+        assert_eq!(refusal(&[], (1 << 20, second)), unfunded);
+        assert_eq!(refusal(&files[1..], (0, second)), unfunded);
+        assert_eq!(refusal(&files[1..], (u64::MAX, second)), unfunded);
+        assert_eq!(refusal(&files[1..], (1 << 20, Duration::ZERO)), unfunded);
+
+        let good = files[1].clone();
+        let invalid = "invalid staged append data file";
+        let elsewhere = NewDataFile {
+            file_path: format!("{location}/metadata/a.parquet"),
+            ..good.clone()
+        };
+        let no_rows = NewDataFile {
+            record_count: 0,
+            ..good.clone()
+        };
+        let no_bytes = NewDataFile {
+            file_size_in_bytes: 0,
+            ..good.clone()
+        };
+        assert_eq!(refusal(&[elsewhere], (1 << 20, second)), invalid);
+        assert_eq!(
+            refusal(&[good.clone(), good.clone()], (1 << 20, second)),
+            invalid
+        );
+        assert_eq!(refusal(&[no_rows], (1 << 20, second)), invalid);
+        assert_eq!(refusal(&[no_bytes], (1 << 20, second)), invalid);
+        // A bad file is refused even behind a good one.
+        assert_eq!(
+            refusal(
+                &[
+                    good.clone(),
+                    NewDataFile {
+                        record_count: -1,
+                        ..good
+                    }
+                ],
+                (1 << 20, second)
+            ),
+            invalid
+        );
+    }
+
+    /// A base whose manifest list, or one manifest that list carries, lies
+    /// outside the table is refused, and nothing is written for it.
+    #[test]
+    fn a_staged_append_refuses_manifests_outside_its_table() {
+        use crate::storage::StorageError;
+
+        let StagedTable {
+            dir,
+            location,
+            io,
+            files,
+            base,
+            metadata,
+            mut st,
+            identity,
+        } = staged_table();
+        let budget = (1 << 20, std::time::Duration::from_secs(3));
+        let metadata_dir = dir.path().join("metadata");
+
+        // The list names a manifest of another table.
+        let key = base
+            .manifest_list
+            .strip_prefix(&format!("{location}/"))
+            .unwrap();
+        let mut entries =
+            crate::manifest::parse_manifest_list(&io.get_bytes(key).unwrap()).unwrap();
+        entries[0].manifest_path = "file:///another/metadata/m0.avro".into();
+        let foreign = crate::manifest::encode::build_manifest_list_bytes(&entries).unwrap();
+        std::fs::write(metadata_dir.join("snap-foreign.avro"), foreign).unwrap();
+        let mut carrying = metadata.clone();
+        carrying.snapshots[0].manifest_list = format!("{location}/metadata/snap-foreign.avro");
+        st.base_manifest_list = Some(carrying.snapshots[0].manifest_list.clone());
+        let before = std::fs::read_dir(&metadata_dir).unwrap().count();
+        let (endpoint, worker) = serve_loads(carrying, 1);
+        let client = CatalogClient::new(&endpoint, "", "", &S3ClientOptions::default()).unwrap();
+        match client.prepare_staged_append(&st, &["ns"], "t", &files[1..], identity, budget) {
+            Err(StorageError::Decode(message)) => {
+                assert_eq!(message, "carried manifest is outside the bound table");
+            }
+            Err(other) => panic!("expected a refused manifest, got {other:?}"),
+            Ok(_) => panic!("a foreign manifest was carried"),
+        }
+        worker.join().unwrap();
+        assert_eq!(std::fs::read_dir(&metadata_dir).unwrap().count(), before);
+
+        // The list itself is another table's.
+        let mut outside = metadata;
+        outside.snapshots[0].manifest_list = "file:///another/metadata/snap-1.avro".into();
+        st.base_manifest_list = Some(outside.snapshots[0].manifest_list.clone());
+        let (endpoint, worker) = serve_loads(outside, 1);
+        let client = CatalogClient::new(&endpoint, "", "", &S3ClientOptions::default()).unwrap();
+        match client.prepare_staged_append(&st, &["ns"], "t", &files[1..], identity, budget) {
+            Err(StorageError::Decode(message)) => {
+                assert_eq!(message, "base manifest list is outside the bound table");
+            }
+            Err(other) => panic!("expected a refused manifest list, got {other:?}"),
+            Ok(_) => panic!("a foreign manifest list was carried"),
+        }
+        worker.join().unwrap();
+        assert_eq!(std::fs::read_dir(&metadata_dir).unwrap().count(), before);
     }
 
     #[test]
