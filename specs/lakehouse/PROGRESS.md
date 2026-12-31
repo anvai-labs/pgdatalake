@@ -359,6 +359,10 @@ as the workspace and stock builds.
 integer key storage after sorting. In the test 1,024 alternatives
 retain nine distinct keys.
 
+2026-12-31 UTC · A [two-column INT96 test][batch06p] checks full
+refund and terminal cursor failure when only the first column
+can be funded.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

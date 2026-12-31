@@ -1910,6 +1910,21 @@ Check overflow and a retry across all-valid and all-null batches.
 Other decoder internals, filter evaluation scratch and escaping
 schema metadata still need bounds. Keep real budgeted helpers off.
 
+**2026-12-31 · Two INT96 columns.** A refusal on the second
+column ends the cursor even if the first column has advanced.
+In a Rust fixture with two groups of five and seven rows, pull
+nine rows and then three. Allow 147 bytes for the first pair
+of timestamp outputs. Require the first column's credit back
+before cursor teardown. Require no read of the second column,
+index reservation or partial batch. Both pull paths must repeat
+the error without further reads after credit returns.
+
+At 148 bytes, compare the resulting batches with the ordinary
+builder. Check each column's debit through a retained slice and
+the smaller debit for the three-row tail. Supply projection,
+scratch, index and conversion credit separately. This test uses
+a local cursor. Budgeted helper startup remains disabled.
+
 ### Decision evidence
 
 Independently verify row bags or ordered results and SQL types. Include
