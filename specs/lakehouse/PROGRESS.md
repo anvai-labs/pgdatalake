@@ -292,6 +292,22 @@ The host still chooses when to evict.
 before or after wakeup and verify successor progress, exact peaks
 and full return of capacity in both Rust profiles.
 
+2026-12-30 UTC · The [ScanUnit codec][sequence06p] accepts temporary
+parser text for decimal and digest fields. The v1 fixture and
+tag input stay unchanged.
+
+2026-12-30 UTC · [Rust worker admission](modules/06h-lake-io-frame.md#host-contract)
+reserves index space only after checking the full width.
+The host still supplies the workers.
+
+2026-12-30 UTC · [Finite Rust stages](modules/06h-lake-io-frame.md#f6-finite-work-in-a-rust-host-2026-12-21)
+gather chunks in the first nonempty worker buffer. Ordering and
+coverage checks still precede delivery.
+
+2026-12-30 UTC · [Parquet filters][pred06p] grow the conjunction only
+for emitted rules. The sparse range test retains two slots for
+two comparisons in both profiles.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

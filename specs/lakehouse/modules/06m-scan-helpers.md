@@ -1814,6 +1814,16 @@ two rule slots. Preserve NULL rows. A final alternative outside
 the projection leaves the whole OR to the host. Keys, text lookups
 and compiled rules still need independent bounds.
 
+Compile the roots and nested AND terms into one vector. Grow it
+only for emitted rules and request a trim after the conjunction.
+Check the projection before copying a text literal. Keep an AND
+inside an OR together as one alternative. In both profiles, a
+range with 128 pruning-only terms and one comparison outside
+the projection retains two slots. A separate join restriction
+makes three. Check both edges, a second alternative and a NULL.
+The host still applies residuals. Compiled storage still needs
+bounds before budgeted helpers can run.
+
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 
 ### Transfer the projected batch

@@ -99,6 +99,35 @@ fn a_result_follows_the_release_of_what_the_job_owned() {
 }
 
 #[test]
+fn reservation_storage_tracks_only_the_admitted_width() {
+    let host = Host::new(4);
+    let workers = &host.workers;
+    let first = workers.try_reserve(1).unwrap();
+    let middle = workers.try_reserve(1).unwrap();
+    drop(first);
+    for width in [4, usize::MAX] {
+        assert!(matches!(workers.try_reserve(width), Err(WorkerError::Busy)));
+        assert_eq!(workers.available(), 3);
+    }
+    let remaining = workers.try_reserve(3).unwrap();
+    assert_eq!(remaining.slots, [0, 2, 3]);
+    assert_eq!(remaining.slots.capacity(), 3);
+    assert_eq!(middle.slots.capacity(), 1);
+    assert_eq!(workers.available(), 0);
+    drop((middle, remaining));
+    assert_eq!(workers.available(), 4);
+    workers.close();
+    assert!(matches!(
+        workers.try_reserve(0),
+        Err(WorkerError::InvalidWidth)
+    ));
+    assert!(matches!(
+        workers.try_reserve(usize::MAX),
+        Err(WorkerError::Closed)
+    ));
+}
+
+#[test]
 fn paused_inputs_cannot_queue_a_dependent_sibling() {
     let host = Host::new(2);
     let workers = &host.workers;

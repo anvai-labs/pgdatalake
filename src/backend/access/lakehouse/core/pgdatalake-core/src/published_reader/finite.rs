@@ -97,7 +97,7 @@ where
     while let Some(outcome) = jobs.next().await {
         let error = match outcome {
             Ok(Ok(Some(part))) => {
-                chunks.extend(part);
+                append_chunks(&mut chunks, part);
                 continue;
             }
             // Another job stopped this one, and its own outcome says why.
@@ -138,6 +138,15 @@ fn take_ranges<T, E>(
         if claim.finish().is_err() {
             return Ok(None);
         }
+    }
+}
+
+/// Keep the first nonempty worker's buffer and use its spare slots for later results.
+fn append_chunks<T>(chunks: &mut Vec<Chunk<T>>, part: Vec<Chunk<T>>) {
+    if chunks.is_empty() {
+        *chunks = part;
+    } else {
+        chunks.extend(part);
     }
 }
 

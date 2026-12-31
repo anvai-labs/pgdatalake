@@ -1110,6 +1110,16 @@ Test the backing addresses through signing and two opens of minted
 and received records. Preserve the independent byte vectors and the
 host's authority over every attempt.
 
+**2026-12-30 · F2 scalar text.** Read the eight decimal strings
+and the inventory and optional predicate digests from the JSON
+parser's borrowed or temporary text. Reject decimals longer than
+20 bytes before parsing. Check the same canonical spelling after
+unescaping, including leading zeroes and lowercase hex. Write
+each digest from a fixed 64-byte array. Test a parser that lends
+temporary text and JSON with escaped digits. The parser can still
+allocate scratch for escapes. The tag still covers the original
+bytes and the v1 limits and refusal codes stay in force.
+
 **2026-12-30 · F5 repeated fields.** During visible plan preparation,
 the Rust Reader resolves each projected ID against the selected schema.
 The first occurrence builds an Arrow field. Later occurrences in the
@@ -1569,6 +1579,14 @@ host plan -> try_reserve(live width) -> all reserved or none
 close -> refuse new work, signal accepted jobs -> host joins
 ```
 
+**2026-12-30 · Worker reservations.** Check that enough workers
+are idle before allocating the list of slot indices. On success
+scan the same prefix twice under the owner lock and request one
+index per reserved worker. Test a gap in four slots, refusal at
+four and at the largest possible width with three idle, and
+recovery of all four slots after release. A width of zero still
+fails before the closed check.
+
 * The Rust host supplies dedicated threads to `ReaderWorkers::serve`.
   The Reader creates no threads. Registration is the capacity signal.
   Reject an entered Tokio context and PostgreSQL scan helpers. Never
@@ -1706,6 +1724,14 @@ PostgreSQL does not use the adapter. Its parallel workers are separate
 processes and share work through the cursor in shared memory. A scan
 helper takes only files that the main backend thread has authorized
 ([06m](06m-scan-helpers.md)).
+
+**2026-12-30 · Gathering chunks.** Take the first nonempty
+worker's chunk vector and append later results into its spare
+capacity before growing it. Check the buffer address across empty
+completions and out-of-order ranges. This saves the first copy.
+The vector can retain spare slots and final output conversion can
+still allocate. Keep host byte bounds, failure handling and exact
+coverage checks.
 
 [Stage tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/finite/tests.rs)
 cover skew, empty input, errors, panics, cancellation, close, an abandoned

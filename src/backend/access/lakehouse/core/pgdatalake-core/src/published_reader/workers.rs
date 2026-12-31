@@ -139,16 +139,19 @@ impl ReaderWorkers {
         if state.closed {
             return Err(WorkerError::Closed);
         }
-        let slots: Vec<_> = state
+        let idle = state
             .workers
             .iter()
             .enumerate()
             .filter_map(|(i, w)| matches!(w.phase, Phase::Idle).then_some(i))
-            .take(count)
-            .collect();
-        if slots.len() != count {
+            .take(count);
+        // Prove the width before allocating any slots. The lock keeps
+        // both passes on the same workers, even across concurrent closes.
+        if count > state.workers.len() || idle.clone().count() != count {
             return Err(WorkerError::Busy);
         }
+        let mut slots = Vec::with_capacity(count);
+        slots.extend(idle);
         for &i in &slots {
             state.workers[i].phase = Phase::Reserved;
         }
