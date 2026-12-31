@@ -65,6 +65,10 @@ impl RangeAdmission {
                 "range exceeds the parent byte limit".into(),
             ));
         }
+        // `new` keeps the limit, and so `len`, within `u32`.
+        let weight = u32::try_from(len)
+            .map_err(|_| StorageError::Config("range exceeds the parent byte limit".into()))?;
+        let held = crate::num::addressable(len, "range length")?;
         // Always acquire in this order. Neither semaphore is held while
         // waiting for a child operation. Partial acquisitions drop on cancel.
         let slots = self
@@ -76,7 +80,7 @@ impl RangeAdmission {
         let bytes = self
             .0
             .bytes
-            .acquire_many(len as u32)
+            .acquire_many(weight)
             .await
             .map_err(|_| StorageError::ReadInterrupted)?;
         let mut stats = self
@@ -86,14 +90,14 @@ impl RangeAdmission {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         stats.admitted = stats.admitted.saturating_add(1);
         stats.active_requests += 1;
-        stats.active_bytes += len as usize;
+        stats.active_bytes += held;
         stats.peak_requests = stats.peak_requests.max(stats.active_requests);
         stats.peak_bytes = stats.peak_bytes.max(stats.active_bytes);
         Ok(RangePermit {
             _slots: slots,
             _bytes: bytes,
             stats: &self.0.stats,
-            len: len as usize,
+            len: held,
         })
     }
 }

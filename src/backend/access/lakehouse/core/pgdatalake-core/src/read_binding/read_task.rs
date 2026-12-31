@@ -210,9 +210,9 @@ impl PreparedReadPlan {
     /// A task's file size in the manifest, 0 when it has none.
     #[cfg(feature = "host-integration")]
     pub(crate) fn task_bytes(&self, task: u64) -> u64 {
-        self.plan()
-            .tasks
-            .get(task as usize)
+        usize::try_from(task)
+            .ok()
+            .and_then(|task| self.plan().tasks.get(task))
             .and_then(|task| u64::try_from(task.entry.data_file.file_size_in_bytes).ok())
             .unwrap_or(0)
     }
@@ -1065,7 +1065,7 @@ fn materialize_default(
             .map(CellValue::Int64),
         IT::Long => integer().map(CellValue::Int64),
         IT::Float => number()
-            .filter(|f| f.is_finite() && (*f as f32).is_finite())
+            .filter(|f| f.is_finite() && crate::num::f32_from_f64(*f).is_finite())
             .map(CellValue::Float64),
         IT::Double => number().filter(|f| f.is_finite()).map(CellValue::Float64),
         IT::String => json.as_str().map(|s| CellValue::Str(s.to_owned())),

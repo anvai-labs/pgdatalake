@@ -1665,7 +1665,7 @@ async fn collect_body(
             let object_store::GetResultPayload::File(mut file, _) = result.payload else {
                 unreachable!("payload matched File");
             };
-            bytes.resize(length as usize, 0);
+            bytes.resize(crate::num::addressable(length, "object range")?, 0);
             file.seek(SeekFrom::Start(result.range.start))
                 .and_then(|_| file.read_exact(&mut bytes))
                 .map_err(|error| StorageError::Http(error.to_string()))?;
