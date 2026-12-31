@@ -134,7 +134,7 @@ pub unsafe extern "C" fn pg_datalake_shadow_filtered_join(
         )
     } {
         // 32,768 rows per side bound the product to 2^30.
-        f64::from(stats.pairs as u32)
+        u32::try_from(stats.pairs).map_or(-1.0, f64::from)
     } else {
         -1.0
     }
@@ -351,6 +351,11 @@ pub extern "C" fn pg_datalake_core_read_window_growth_set_mode(code: i32) {
     READ_WINDOW_GROWTH.store(code, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The item at an index the host counts in 64 bits.
+fn at<T>(items: &[T], idx: u64) -> Option<&T> {
+    items.get(usize::try_from(idx).ok()?)
+}
+
 // PostgreSQL has already applied server, session and transaction scope.
 // Capture once on the backend thread, including for helper tasks.
 fn scan_preferences() -> ReadPreferences {
@@ -358,7 +363,9 @@ fn scan_preferences() -> ReadPreferences {
         window_growth: Some(read_window_growth_mode(
             READ_WINDOW_GROWTH.load(Ordering::Relaxed),
         )),
-        decode_batch_rows: DecodeBatchRows::new(DECODE_BATCH_ROWS.load(Ordering::Relaxed) as usize),
+        decode_batch_rows: usize::try_from(DECODE_BATCH_ROWS.load(Ordering::Relaxed))
+            .ok()
+            .and_then(DecodeBatchRows::new),
         coalescing: Some(READ_COALESCING.load(Ordering::Relaxed)),
         parallel_small_ranges: Some(PARALLEL_SMALL_RANGES.load(Ordering::Relaxed)),
         range_prefetch_concurrency: Some(RANGE_PREFETCH_CONCURRENCY.load(Ordering::Relaxed)),
@@ -1288,10 +1295,13 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
         if !s.continues_tiled_scan(task) || index >= s.tile_end || !s.join_keeps_task(index) {
             1
         } else {
-            s.file_open
+            let files = s
+                .file_open
                 .requested(index, s.tile_end.min(s.paired_open_end), |next| {
                     s.join_keeps_task(next) && s.read.same_file_format(index, next)
-                }) as u32
+                });
+            // At most the open width, PG_DATALAKE_FILE_OPEN_MAX.
+            u32::try_from(files).unwrap_or(1)
         }
     })
 }
@@ -1368,7 +1378,7 @@ pub unsafe extern "C" fn pg_datalake_scan_task_file(
     let Some(s) = (unsafe { session.as_ref() }) else {
         return std::ptr::null();
     };
-    match s.file_paths.get(idx as usize) {
+    match at(&s.file_paths, idx) {
         Some(c) => c.as_ptr(),
         None => std::ptr::null(),
     }
@@ -1448,7 +1458,7 @@ pub unsafe extern "C" fn pg_datalake_scan_field_count(session: *mut ScanSession)
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_field_id(session: *mut ScanSession, idx: u64) -> i64 {
     match unsafe { session.as_ref() } {
-        Some(s) => s.field_ids.get(idx as usize).copied().unwrap_or(0),
+        Some(s) => at(&s.field_ids, idx).copied().unwrap_or(0),
         None => 0,
     }
 }
@@ -1467,7 +1477,7 @@ pub unsafe extern "C" fn pg_datalake_scan_field_name(
     let Some(s) = (unsafe { session.as_ref() }) else {
         return std::ptr::null();
     };
-    match s.field_names.get(idx as usize) {
+    match at(&s.field_names, idx) {
         Some(c) => c.as_ptr(),
         None => std::ptr::null(),
     }
@@ -1495,7 +1505,7 @@ pub unsafe extern "C" fn pg_datalake_scan_column_stats(
     let Some(s) = (unsafe { session.as_ref() }) else {
         return false;
     };
-    let Some(id) = s.field_ids.get(idx as usize) else {
+    let Some(id) = at(&s.field_ids, idx) else {
         return false;
     };
     let stat = s.column_stats.get(id).copied().unwrap_or_default();
@@ -1534,10 +1544,10 @@ impl From<Option<crate::stat_bounds::StatVal>> for PgDatalakeStatVal {
         match value {
             None => Self::default(),
             Some(StatVal::Int(v)) => {
-                let bits = v as u128;
+                let bits = v.cast_unsigned();
                 Self {
                     kind: 1,
-                    lo: (bits & u128::from(u64::MAX)) as u64,
+                    lo: (bits & 0xffff_ffff_ffff_ffff) as u64,
                     hi: (bits >> 64) as u64,
                 }
             }
@@ -2033,12 +2043,7 @@ pub extern "C" fn pg_datalake_stats_memo_capacity(capacity: u32) {
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_scan_task_rows(session: *mut ScanSession, idx: u64) -> i64 {
     match unsafe { session.as_ref() } {
-        Some(s) => s
-            .read
-            .plan()
-            .tasks
-            .get(idx as usize)
-            .map_or(0, |t| t.entry.data_file.record_count),
+        Some(s) => at(&s.read.plan().tasks, idx).map_or(0, |t| t.entry.data_file.record_count),
         None => 0,
     }
 }
@@ -2678,20 +2683,25 @@ unsafe fn render_batch_cell(cview: &crate::parquet::BatchColumnView, r: usize) -
         }
         BatchKind::Int64 => cview.i64s[r].to_string(),
         BatchKind::TimestampUs => crate::parquet::format_timestamp_micros(cview.i64s[r]),
-        BatchKind::Date32 => crate::parquet::format_date32(cview.i64s[r] as i32),
+        // A day count held in an i64 column, and a scale of at most 18: the
+        // low bits of each, as the casts took them.
+        BatchKind::Date32 => crate::parquet::format_date32(crate::num::low_32(cview.i64s[r])),
         BatchKind::Decimal64 => {
-            crate::parquet::format_decimal128(i128::from(cview.i64s[r]), cview.decimal_scale as i8)
+            let [scale, ..] = cview.decimal_scale.to_le_bytes();
+            crate::parquet::format_decimal128(i128::from(cview.i64s[r]), scale.cast_signed())
         }
         BatchKind::Float64 => crate::parquet::format_f64(cview.f64s[r]),
         BatchKind::Text | BatchKind::Rendered => {
             let sp = &cview.spans[r];
-            std::str::from_utf8(unsafe { std::slice::from_raw_parts(sp.ptr, sp.len as usize) })
+            let len = usize::try_from(sp.len).unwrap_or(0);
+            std::str::from_utf8(unsafe { std::slice::from_raw_parts(sp.ptr, len) })
                 .unwrap_or("")
                 .to_string()
         }
         BatchKind::Bytes => {
             let sp = &cview.spans[r];
-            let b = unsafe { std::slice::from_raw_parts(sp.ptr, sp.len as usize) };
+            let len = usize::try_from(sp.len).unwrap_or(0);
+            let b = unsafe { std::slice::from_raw_parts(sp.ptr, len) };
             crate::parquet::hex_escape_bytes(b)
         }
     };
@@ -2730,15 +2740,17 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
                     unsafe { set_err(err_buf, err_len, "no current batch") };
                     return std::ptr::null();
                 };
-                let Some(cview) = view.cols.get(col as usize) else {
+                let Some(cview) = at(&view.cols, col) else {
                     unsafe { set_err(err_buf, err_len, "column out of range") };
                     return std::ptr::null();
                 };
-                if batch_row as usize >= view.rows {
+                let Some(r) = usize::try_from(batch_row)
+                    .ok()
+                    .filter(|row| *row < view.rows)
+                else {
                     unsafe { set_err(err_buf, err_len, "batch row out of range") };
                     return std::ptr::null();
-                }
-                let r = batch_row as usize;
+                };
                 // SAFETY: the rows handle still owns this batch and its spans.
                 unsafe { render_batch_cell(cview, r) }
             };
@@ -2754,7 +2766,7 @@ pub unsafe extern "C" fn pg_datalake_rows_batch_cell_text(
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_rows_col_null(rows: *mut RowsHandle, idx: u64) -> bool {
     match rows.as_ref() {
-        Some(h) => h.current_null.get(idx as usize).copied().unwrap_or(true),
+        Some(h) => at(&h.current_null, idx).copied().unwrap_or(true),
         None => true,
     }
 }
@@ -2768,7 +2780,7 @@ pub unsafe extern "C" fn pg_datalake_rows_col_text(
     rows: *mut RowsHandle,
     idx: u64,
 ) -> *const c_char {
-    match rows.as_ref().and_then(|h| h.current_row.get(idx as usize)) {
+    match rows.as_ref().and_then(|h| at(&h.current_row, idx)) {
         Some(c) => c.as_ptr(),
         None => std::ptr::null(),
     }
@@ -3384,7 +3396,8 @@ pub unsafe extern "C" fn pg_datalake_write_discard_from(
         if !dropped {
             return -1;
         }
-        discarded += rows as i64;
+        // Rows held in the writer's buffer, far below 2^63.
+        discarded += i64::try_from(rows).unwrap_or(i64::MAX);
         ws.failed_flush_rows = None;
         ws.buffer_subid = 0;
     }
@@ -3403,8 +3416,10 @@ pub unsafe extern "C" fn pg_datalake_write_pending_rows(ws: *const WriteSession)
     match unsafe { ws.as_ref() } {
         None => 0,
         Some(ws) => {
+            let buffered = ws.failed_flush_rows.unwrap_or_else(|| ws.writer.num_rows());
+            // Rows held in the writer's buffer, far below 2^63.
             ws.flushed.iter().map(|f| f.record_count).sum::<i64>()
-                + ws.failed_flush_rows.unwrap_or_else(|| ws.writer.num_rows()) as i64
+                + i64::try_from(buffered).unwrap_or(i64::MAX)
         }
     }
 }
@@ -4015,7 +4030,7 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
             match budget.map(|(table, len)| unsafe { std::slice::from_raw_parts_mut(table, len) }) {
                 Some(table) => crate::reuse::ranges::instance::local::start_with_table(
                     &name,
-                    memory_kb as u64 * 1024,
+                    u64::from(memory_kb.cast_unsigned()) * 1024,
                     &config,
                     Some((table, store_memory_marker)),
                     epoch,
@@ -4024,7 +4039,7 @@ pub unsafe extern "C" fn pg_datalake_instance_start(
                 .is_ok(),
                 _ => crate::reuse::ranges::instance::local::start(
                     &name,
-                    memory_kb as u64 * 1024,
+                    u64::from(memory_kb.cast_unsigned()) * 1024,
                     &config,
                 )
                 .is_ok(),
@@ -4364,7 +4379,7 @@ pub extern "C" fn pg_datalake_core_data_cache_set_kb(kb: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_core_cache_init(max_bytes: i64) {
     contained("cache init", (), || {
-        crate::cache::global_init(max_bytes.max(0) as u64);
+        crate::cache::global_init(u64::try_from(max_bytes).unwrap_or(0));
     });
 }
 
@@ -5322,6 +5337,10 @@ fn store_encoded(
         ws.file_seq
     );
     ws.file_seq += 1;
+    let record_count =
+        crate::num::recorded(encoded.rows, "data file row count").map_err(|e| e.to_string())?;
+    let file_size_in_bytes =
+        crate::num::recorded(encoded.bytes, "data file size").map_err(|e| e.to_string())?;
     ws.io
         .put_file_new(&key, encoded.spool)
         .map_err(|e| e.to_string())?;
@@ -5333,8 +5352,8 @@ fn store_encoded(
     };
     ws.flushed.push(crate::snapshot_write::NewDataFile {
         file_path: format!("{}/{relative}", ws.state.location.trim_end_matches('/')),
-        record_count: encoded.rows as i64,
-        file_size_in_bytes: encoded.bytes as i64,
+        record_count,
+        file_size_in_bytes,
         column_sizes: wf.column_sizes,
         value_counts: wf.value_counts,
         null_value_counts: wf.null_value_counts,
@@ -5669,11 +5688,7 @@ pub unsafe extern "C" fn pg_datalake_scan_task_size(session: *mut ScanSession, i
     let Some(s) = (unsafe { session.as_ref() }) else {
         return 0;
     };
-    s.read
-        .plan()
-        .tasks
-        .get(idx as usize)
-        .map_or(0, |t| t.entry.data_file.file_size_in_bytes)
+    at(&s.read.plan().tasks, idx).map_or(0, |t| t.entry.data_file.file_size_in_bytes)
 }
 
 /// Create the remote Iceberg table from a column list (managed CREATE,
