@@ -49,6 +49,15 @@ tree after [comparing ordered operations](modules/21e-cache-sizing.md#choosing-a
 with a fixed vector. Occupied layouts are a lower bound. No change
 to serving, operator settings, SQL or adapter qualification.
 
+**C2i · 2026-12-31.** [Per-lease traces](modules/21c-range-payloads.md#requests-per-issued-handle)
+preserve each reader's cold requests even when identical payloads
+share storage. [Repeated recovery](modules/21d-payload-tests.md#interruption-during-takeover)
+resumes only the outstanding cleanup after a second owner exits.
+[Requested heap bytes](modules/21e-cache-sizing.md#requested-heap-bytes)
+depend on index shape and ledger history. A zero balance can still
+leave capacity allocated. C2 stays open for bounded admission,
+live authorization and privacy controls. No serving or setting change.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)

@@ -947,3 +947,7 @@ fn a_later_owner_exit_does_not_reap_an_unconfirmed_earlier_owner() {
     owner.reconcile_previous_owners(|_| Liveness::Gone);
     assert_eq!(owner.usage().retention, 0);
 }
+
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+#[path = "recovery_cost.rs"]
+mod recovery_cost;

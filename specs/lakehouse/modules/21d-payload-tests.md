@@ -362,6 +362,35 @@ for the separate refusal while the previous owner is alive.
 No PostgreSQL DSM lifecycle, live permissions, power loss or torn
 atomic write is simulated.
 
+### Interruption during takeover
+
+**2026-12-31 · C2i.** Extend the [mapped owner test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/commit.rs)
+to lose the successor during its first retention cleanup. Run the
+[Linux fixture](#linux-owner-and-peer-exit) at both commit edges.
+The same sealed table survives all processes. Kill and reap before
+every handoff. Count published cleanup commits at attach, before a
+status query or client retry could advance reconciliation.
+
+```text
+  1  epoch 1   retain two ranges + peer's 8 bytes -> owner killed
+  2  epoch 2   begin recovery with a 7-byte budget
+                   |                              |
+              kill before publish            kill after publish
+                   |                              |
+  3  retry 2 or 3  two commits left               one commit left
+                   +--------------+---------------+
+                                  |
+  4  replay original peer ID with 1 byte debt -> refuse new work
+  5  release -> reserve 7 -> kill -> next epoch -> replay -> drain
+```
+
+Both retry epochs must clear all dead retention without freeing the
+peer. The last attach owes zero cleanup commits. A duplicate release
+cannot touch the replacement. For a negative control, arm the second
+edge in the first case. The remaining count falls from two to one.
+This exercises repeated process loss on Linux, without concurrent
+owners, live PostgreSQL takeover or persistent crash durability.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

@@ -4,6 +4,9 @@ use super::{Arc, Binding, CopyPin, Error, Owner, Pending};
 
 use dispatch::{Host, Opened};
 
+#[path = "requests.rs"]
+mod requests;
+
 const DEADLINE: u64 = 10;
 
 // Keep issuance private. Neither an arbitrary scope number nor a successful
@@ -13,6 +16,7 @@ mod dispatch {
 
     pub(super) struct Host {
         pub(super) owner: Owner,
+        pub(super) grant_calls: usize,
         // The host lists only contexts with whole-file rights to this pin.
         readers: [Arc<()>; 2],
         file: Binding,
@@ -33,6 +37,7 @@ mod dispatch {
             (
                 Self {
                     owner,
+                    grant_calls: 0,
                     readers: readers.clone(),
                     file: Binding::approved(),
                 },
@@ -46,6 +51,7 @@ mod dispatch {
             context: &Arc<()>,
             requested: &Binding,
         ) -> Result<Opened, Error> {
+            self.grant_calls += 1;
             let index = self
                 .readers
                 .iter()
@@ -79,6 +85,25 @@ mod dispatch {
             Ok(())
         }
 
+        // Check only this registration, without touching recency or pinning.
+        pub(super) fn candidate(&self, owner: &Owner) -> Result<bool, Error> {
+            self.current(owner)?;
+            owner.authorized(self.scope, &self.file)?;
+            match owner.files.get(&self.scope) {
+                Some(file) if file.binding != self.file => Err(Error::Denied),
+                Some(_) => Ok(true),
+                None => Ok(false),
+            }
+        }
+
+        pub(super) fn confirm(&self, observed: &Binding) -> Result<(), Error> {
+            // The provider must independently attest the exact file pinned at issue.
+            if observed != &self.file {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        }
+
         pub(super) fn lookup(
             &self,
             owner: &mut Owner,
@@ -97,10 +122,7 @@ mod dispatch {
             bytes: &[u8],
         ) -> Result<Pending, Error> {
             self.current(owner)?;
-            // The response must independently attest the exact file pinned at issue.
-            if observed != &self.file {
-                return Err(Error::Denied);
-            }
+            self.confirm(observed)?;
             // A mismatched resident binding is a refusal here, as is a
             // response with invalid bounds. Neither permits a foreign fill.
             owner

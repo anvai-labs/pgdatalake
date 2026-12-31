@@ -13,9 +13,13 @@ mod index;
 mod index_cost;
 mod issued;
 mod links;
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+mod node_cost;
 mod oracle;
 mod peers;
 mod privacy;
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+mod private_index_cost;
 mod recovery;
 mod traces;
 

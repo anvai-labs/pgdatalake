@@ -601,7 +601,7 @@ past capacity. Dropping a refused extent returns its charges.
 
 | Choice | Known cost | Evidence still needed |
 |---|---|---|
-| Standard tree | Occupied key and value layouts, logarithmic search | Allocated nodes, free cells, split peaks and allocator overhead |
+| Standard tree | Occupied key and value layouts, logarithmic search | Bound node growth and split peaks under pressure, including allocator overhead |
 | Fixed sorted vector | Reserved capacity times pair size, binary search, linear shifts | Sparse waste, mutation cost and safe growth under a shared limit |
 | Custom paged tree | An arena could charge whole pages before use | Funded splits, merges, failure rollback, reclamation, fragmentation and sustained benefit over both controls |
 
@@ -640,6 +640,92 @@ It scales with slots independently of variable retained bytes.
 It excludes allocation headers, spare node capacity, transient
 recovery indexes and the host's real pin ledger. It cannot establish
 a process memory ceiling.
+
+### Requested heap bytes
+
+**2026-12-31 · C2i, test only.** One flat charge per file and per
+extent can miss a singleton and overprice dense coverage. Keep the
+current settings and standard tree while testing funding. A booked
+balance alone cannot bound allocated memory.
+
+The Linux host unit-test [probe](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs)
+forwards to Rust's system allocator and counts successful layout
+requests on the measuring thread. Peak counts simultaneous requested
+bytes. Live counts those still outstanding at return. A successful
+resize replaces the old layout in one step. Each window must own
+every allocation it frees. Do not transfer allocations across threads.
+Exclude stack, pre-existing storage, allocator headers, rounding,
+fragmentation, transient copies inside realloc and process RSS.
+Compiler optimizations can change requests. These samples used
+x86-64 Linux, Rust 1.100.0 and the unoptimized test profile. From
+the core workspace run
+
+```sh
+cargo test --offline --locked -p pgdatalake-core --lib -- \
+  allocation_probe_tests node_cost private_index_cost recovery_cost --nocapture
+```
+
+**Index shape.** Insert one-byte extents in increasing order.
+The [private index](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/private_index_cost.rs)
+measures actual insert and trim, including body copies, two-byte
+version tags, recency, gap planning and synthetic reservation IDs.
+Begin after pool creation. The [experimental directory](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/node_cost.rs)
+isolates just the two trees. It moves already funded values into
+fresh maps. Exclude payloads, receipt books and staging vectors
+from that window. Compare each column only to its own debit.
+
+| Files × extents each | Private debit incl. bodies | Private live / peak | Experimental metadata debit | Experimental nodes live / peak |
+|---|---:|---:|---:|---:|
+| 1 × 1 | 2,049 | 2,129 / 2,161 | 2,048 | 3,648 / 3,648 |
+| 1 × 16 | 17,424 | 2,896 / 2,960 | 17,408 | 5,008 / 5,008 |
+| 16 × 1 | 32,784 | 10,960 / 10,992 | 32,768 | 19,256 / 19,256 |
+| 16 × 1 then remove all | 0 | 1,920 / 10,992 | 0 after settlement | 3,016 / 19,256 |
+
+Private shrink leaves empty indexes and a list of IDs awaiting
+return. The experimental trace holds the removed values outside the
+trees until settlement. Its empty outer root survives that release.
+For one experimental entry, occupied keys and values account for
+only 329 of 3,648 requested bytes. Adding that lower bound to node
+bytes would count the inline values twice.
+
+**Reattachment.** The [host test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost.rs)
+starts with the mapped-table layout already allocated in a vector.
+Rebuild normalized records, free slots and indexes via `Host::attach_with`.
+For filled tables use one byte per distinct backend, including a
+drain record, then shrink the budget to one byte. Unknown holders
+retain their credit. Confirmed exits release all of it. The full
+table still has to be read and checked in either case.
+
+Observed live / peak heap bytes over 16 separate test processes.
+Ranges show observed minima and maxima. Randomized map traversal
+can change tree shape. Table bytes are separate.
+
+| Slots | Table | Empty | Full, unresolved | Full, confirmed gone |
+|---:|---:|---:|---:|---:|
+| 8 | 640 | 64 / 1,110 | 2,440 / 3,486 | 2,504 / 3,550 |
+| 64 | 4,224 | 512 / 5,142 | 19,392–20,304 / 24,512–25,424 | 16,616 / 24,216–25,064 |
+| 1,024 | 65,664 | 8,192 / 74,262 | 311,616–316,920 / 409,920–415,224 | 258,536 / 409,464–414,216 |
+
+**Sizing consequence.** Reserve table bytes once per table from
+its slot count. Account for surviving index capacity per owner
+even after shrinking retention. Reserve recovery headroom for the
+increment above surviving capacity during attach. Never sum live
+and peak for the same allocation window. Before dividing discretionary
+RAM by policy weights, test a bound for overlapping lifetimes.
+
+```text
+  total RAM budget
+    |-- fixed tables and per-owner floors
+    |-- peak concurrent recovery and mandatory work above those floors
+    +-- available RAM -> elastic retention targets -> actual funded growth
+                                                       |
+                       confirmed capacity release <----+-- shrink
+```
+
+Test empty roots, node splits, sparse churn and failed growth under
+one combined limit before adopting a formula. Keep the estimates
+out of operator defaults. Neither a larger flat debit nor a custom
+tree follows from these observations alone.
 
 ## Delivery gates
 
