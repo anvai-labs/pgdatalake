@@ -11,6 +11,8 @@ Pins:
      OFFSET, filters, a position delete, and a file without bounds. Serial, in
      parallel, with scan helpers and with files opened ahead.
   2. Files strictly beyond the cutoff are not read. A file that touches it is.
+     Files with the best keys are read first, also ahead of need. The rows keep
+     their addresses.
   3. WITH TIES, no LIMIT, a bound above the limit of kept keys, an expression
      key and an expression or filter that can fail read every file.
   4. A rescan begins again: with another bound, another OFFSET or another filter,
@@ -60,6 +62,9 @@ SERIAL = "SET max_parallel_workers_per_gather = 0; "
 MODES = {"serial": SERIAL + ALONE, "ahead": SERIAL + "SET lakehouse.file_open_concurrency = 4; ",
          "helpers": "SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; ", "parallel": PARALLEL}
 SAYS = "Iceberg files skipped by top N"
+FIRST = "Iceberg top N best files first"
+# Only a server that names its storage opens files ahead.
+ROOTED = ("up", "down", "scattered", "holes")
 BARE = {"up": "unbounded", "holes": "unbounded_holes"}
 
 
@@ -165,21 +170,32 @@ def ordered(rows, key, descending, nulls_first=False):
 
 def needed(table, limit, key, descending, nulls_first=False):
     """The files a serial scan has to read: each but those beyond the keys before it.
-    The metrics speak of every row in a file, the keys held only of those not deleted."""
+    The metrics speak of every row in a file, the keys held only of those not deleted.
+    Files whose best key is better are read first."""
     at, sign, held, read = NAMES.index(key), -1 if descending else 1, [], []
 
     def ranks(rows):
         known = [(1, sign * row[at]) for row in rows if row[at] is not None]
         return sorted(known + [(0, 0)] * (nulls_first * (len(rows) - len(known))))
 
-    for part, (rows, kept) in enumerate(zip(TABLES[table], left(table), strict=True)):
+    def visit(part):
+        rows = TABLES[table][part]
+        known = sorted(sign * row[at] for row in rows if row[at] is not None)
+        untold = (table, part) == ("blind", 5) or table in ("added", "renewed") and part in WITHOUT and key == "i"
+        # Without metrics a file may hold a NULL, and its keys are unknown.
+        best = (untold or not known, *([] if untold else known[:1] + known[-1:]))
+        return not (nulls_first and (untold or len(known) < len(rows))), best, part
+
+    files = list(zip(TABLES[table], left(table), strict=True))
+    for part in sorted(range(len(files)), key=visit):
+        rows, kept = files[part]
         stored = ranks(rows)
         # Without bounds, or of NULLs alone, there is nothing to compare.
         if stored and (table, part) != ("blind", 5) and len(held) == limit and stored[0] > held[-1]:
             continue
         read.append(part)
         held = sorted(held + ranks(kept))[:limit]
-    return read
+    return sorted(read)
 
 
 def text(rows, key):
@@ -236,6 +252,15 @@ def main(db, root):
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
             {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", *BARE.values()))}""")
+        for name in ROOTED:
+            metadata = json.loads((root / name / "metadata.json").read_bytes())
+            sql(db, f"""
+                CREATE SERVER rooted_{name} FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                    (endpoint '{endpoint}', warehouse 'smoke', catalog_prefix 'enrolled', s3_endpoint '{endpoint}', s3_region 'us-east-1',
+                     storage_root '{metadata["location"]}', expected_table_uuid '{metadata["table-uuid"]}');
+                CREATE USER MAPPING FOR CURRENT_USER SERVER rooted_{name} OPTIONS
+                    (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+                CREATE FOREIGN TABLE r_{name} ({declared}) SERVER rooted_{name} OPTIONS (table '{db}.{name}', snapshot_id '1')""")
 
         fork = sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
         # A build may lack scan helpers.
@@ -293,14 +318,19 @@ def main(db, root):
                 ("SELECT i, u FROM up WHERE u >= 38 ORDER BY i, u LIMIT 3", "up", [0, 1]),
                 # The planner computes this above the Sort, for the result alone.
                 ("SELECT i, random() >= 0 FROM up ORDER BY i, u LIMIT 5", "up", [0]),
-                # The first files read hold the worst keys: each one tightens the cutoff.
-                ("SELECT i, u FROM down ORDER BY i, u LIMIT 5", "down", list(range(PARTS)))):
+                # The plan has the worst keys first. The best file is read first all the same.
+                ("SELECT i, u FROM down ORDER BY i, u LIMIT 5", "down", [PARTS - 1]),
+                ("SELECT i, u FROM up ORDER BY i DESC, u LIMIT 39", "up", [PARTS - 1])):
             got, read = run(MODES["serial"] + ON, query, table)
             assert read == want, (query, read, want)
             assert got == run(MODES["serial"], query, table)[0], query
         for mode, settings in MODES.items():
-            _, read = run(settings + ON, "SELECT i, u FROM up ORDER BY i, u LIMIT 5", "up")
-            assert len(read) < PARTS, (mode, read)
+            # In the order of the plan, one of the two would read every file.
+            for way, best in (("ASC", 0), ("DESC", PARTS - 1)):
+                for table in ("up", "down"):
+                    _, read = run(settings + ON, f"SELECT i, u FROM {table} ORDER BY i {way} NULLS LAST, u LIMIT 5", table)
+                    at = best if table == "up" else PARTS - 1 - best
+                    assert at in read and len(read) < PARTS, (mode, way, table, read)
         plan = json.loads(sql(db, COLD + MODES["serial"] + ON + "EXPLAIN (ANALYZE, FORMAT JSON) "
                                   "SELECT i, u FROM up ORDER BY i, u LIMIT 5"))[0]["Plan"]
         assert [node[SAYS] for node in pruning.iter_plans(plan) if SAYS in node] == [PARTS - 1], plan
@@ -309,6 +339,46 @@ def main(db, root):
         nodes = list(pruning.iter_plans(plan))
         assert any(node["Node Type"] == "Gather Merge" and node["Workers Launched"] > 0 for node in nodes), plan
         assert [node[SAYS] > 0 for node in nodes if SAYS in node] == [True], plan
+
+        # Each file is read once, in any order and by any process. A limit above the
+        # rows keeps every key, so nothing is skipped and a file lost would show.
+        for table in ("down", "scattered", "nulls_down"):
+            total = len(live(table))
+            for mode, settings in MODES.items():
+                for way in ("ASC", "DESC"):
+                    got, read = run(settings + ON, f"SELECT i, u FROM {table} ORDER BY i {way}, u LIMIT {total + 1}", table)
+                    assert got == text(ordered(live(table), "i", way == "DESC", way == "DESC"), "i"), (table, mode, way)
+                    assert read == list(range(len(TABLES[table]))), (table, mode, way, read)
+        for mode, settings in MODES.items():
+            for way, first in (("ASC", True), ("DESC", False)):
+                plan = json.loads(sql(db, COLD + settings + ON + "EXPLAIN (ANALYZE, FORMAT JSON) "
+                                          f"SELECT i, u FROM down ORDER BY i {way} NULLS LAST, u LIMIT 5"))[0]["Plan"]
+                assert [node[FIRST] for node in pruning.iter_plans(plan) if FIRST in node] == [first], (mode, way, plan)
+
+        # No bound to use, no other order.
+        for settings in (MODES["serial"], PARALLEL):
+            for limit in ("", "LIMIT 10001"):
+                plan = json.loads(sql(db, COLD + settings + ON + "EXPLAIN (ANALYZE, FORMAT JSON) "
+                                          f"SELECT i, u FROM down ORDER BY i, u {limit}"))[0]["Plan"]
+                nodes = list(pruning.iter_plans(plan))
+                assert [node[FIRST] for node in nodes if FIRST in node] == [False], (limit, plan)
+                assert any(node["Node Type"] == "Gather Merge" for node in nodes) == (settings == PARALLEL), plan
+        # Files are opened ahead alike, whichever way they are visited.
+        ahead = []
+        for table, way in (("up", "ASC"), ("up", "DESC"), ("down", "ASC"), ("down", "DESC")):
+            plan = json.loads(sql(db, COLD + MODES["ahead"] + ON + "EXPLAIN (ANALYZE, FORMAT JSON) "
+                                      f"SELECT i, u FROM r_{table} ORDER BY i {way} NULLS LAST, u LIMIT 400"))[0]["Plan"]
+            scan, = (node for node in pruning.iter_plans(plan) if FIRST in node)
+            # How many are reused depends on how fast they come.
+            ahead.append(scan["Iceberg footer lookahead started"])
+        assert ahead[0] > 0 and len(set(ahead)) == 1, ahead
+        for table in ROOTED:
+            for way in ("ASC", "DESC"):
+                for nulls in ("LAST", "FIRST"):
+                    rows = text(ordered(live(table), "i", way == "DESC", nulls == "FIRST"), "i")
+                    for limit in (1, 5, 30, 90, 300):
+                        got, _ = run(MODES["ahead"] + ON, f"SELECT i, u FROM r_{table} ORDER BY i {way} NULLS {nulls}, u LIMIT {limit}", table)
+                        assert got == rows[:limit], (table, way, nulls, limit, got)
 
         for limit in (1, 2, 3, 7, 10, 24, 25, 26, 60, 110):
             for way in ("ASC", "DESC"):
@@ -396,7 +466,7 @@ def main(db, root):
                         assert read == needed("holes", limit, "i", way == "DESC", True), (query, read)
                     got, _ = run(settings + ON, query.format("unbounded_holes"), "unbounded_holes")
                     assert got == want, (query, mode, "row groups", got)
-        assert needed("holes", 5, "i", False, True) == [0, *holes], holes
+        assert needed("holes", 5, "i", False, True) == holes, holes
         # Rows that tie on NULL in a file read late come first by `u DESC`.
         for name, table in (("holes", "holes"), ("holes", "unbounded_holes"), ("added", "added"), ("renewed", "renewed")):
             rows = sorted(live(name), key=lambda row: (row[0] is not None, row[0] or 0, -row[3]))
@@ -447,6 +517,13 @@ def main(db, root):
         got, _ = run(MODES["serial"] + ON, "SELECT id, q.* FROM (VALUES (1, 3), (2, NULL), (3, 7)) v (id, n), LATERAL "
                      "(SELECT i, u FROM up ORDER BY i, u LIMIT n) q ORDER BY id, i, u", "up")
         assert got == [f"{n}|{row}" for n, limit in ((1, 3), (2, None), (3, 7)) for row in want[:limit]], len(got)
+        # The first pass with a bound gets the order, whatever came before it.
+        for settings in (MODES["serial"], PARALLEL) if fork else (MODES["serial"],):
+            for first in ("NULL::int", "10001"):
+                plan = json.loads(sql(db, COLD + settings + ON + "EXPLAIN (ANALYZE, FORMAT JSON) SELECT n, q.* FROM "
+                                      f"(VALUES ({first}), (5), (5)) v (n), LATERAL (SELECT i, u FROM down ORDER BY i, u LIMIT n) q"))[0]["Plan"]
+                scan, = (node for node in pruning.iter_plans(plan) if SAYS in node)
+                assert scan[FIRST] and (scan[SAYS] == 2 * (PARTS - 1) if settings != PARALLEL else scan[SAYS] > 0), plan
         # Every pass skips.
         plan = json.loads(sql(db, COLD + MODES["serial"] + ON + "EXPLAIN (ANALYZE, FORMAT JSON) SELECT n, q.* FROM "
                               "(VALUES (3), (4), (5)) v (n), LATERAL (SELECT i, u FROM up ORDER BY i, u LIMIT n) q"))[0]["Plan"]
@@ -509,6 +586,15 @@ def main(db, root):
                                  ("SELECT i, u FROM m_down ORDER BY i DESC, u LIMIT 5", "down")):
                 assert run(MODES["serial"] + ON, query, table)[1] == [0], query
                 assert run(MODES["serial"], query, table)[1] == list(range(PARTS)), query
+            # A row keeps its address, whichever file is read first.
+            for mode, settings in MODES.items():
+                place = "SELECT ctid, i, u FROM m_down"
+                every = set(sql(db, COLD + MODES["serial"] + place).splitlines())
+                for limit in (5, 90):
+                    got, _ = run(settings + ON, f"{place} ORDER BY i, u LIMIT {limit}", "down")
+                    assert len(got) == limit and set(got) <= every, (mode, got)
+                    found = sql(db, COLD + settings + f"SELECT i, u FROM m_down WHERE ctid = '{got[0].split('|')[0]}'")
+                    assert found == got[0].split("|", 1)[1], (mode, found, got[0])
             got, read = run(MODES["serial"] + ON, "BEGIN; INSERT INTO m_down VALUES (-7000, 0, '2000-01-01', 9001), (7000, 0, '2000-01-01', 9002); "
                             "SELECT i, u FROM m_down ORDER BY i DESC NULLS LAST, u LIMIT 2; ROLLBACK", "down")
             assert got == ["7000|9002", text(ordered(live("down"), "i", True), "i")[0]], got

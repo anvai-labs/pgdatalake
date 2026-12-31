@@ -578,8 +578,9 @@ impl ScanPool {
             && busy + self.pending.len() < width
         {
             let plan = self.plan.as_ref().expect("admitted plan");
-            if plan.keeps_task(self.next_file) {
-                self.pending.push_back(self.next_file);
+            let file = plan.file_at(self.next_file);
+            if plan.keeps_task(file) {
+                self.pending.push_back(file);
             } else {
                 skipped += 1;
             }

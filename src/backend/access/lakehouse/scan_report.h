@@ -95,6 +95,7 @@ struct LakehouseScanReport
 	/* The cutoff of a Sort above (top_filter.c), when one is attached. */
 	bool		top;
 	bool		top_cutoff;
+	bool		top_ordered;
 	uint64		top_files_skipped;
 
 	/* The runtime join filter (join_filter.c), when one is attached. */

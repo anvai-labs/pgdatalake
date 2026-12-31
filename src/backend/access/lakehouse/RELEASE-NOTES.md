@@ -72,6 +72,17 @@ The [stock README](stock/README.md) describes the packages.
 
   [The rule](../../../../specs/lakehouse/modules/06r-scan-predicates.md#column-identity-in-manifests).
 
+- **With `lakehouse.top_n_pruning`, the files with the best keys are read
+  first.** The setting is off by default. `ORDER BY key LIMIT n` then skips
+  files also where the table lists its worst keys first. The result has the
+  same keys. Rows that tie on every sort column can be others than before, as
+  SQL allows: add a unique column to the sort where that matters. With
+  `NULLS LAST`, files without statistics for the key are read after those
+  with them. With `NULLS FIRST`, the default of `DESC`, they are read before
+  files that are known to hold no NULL. If a file that is read later holds
+  the best keys, the query can read more files than before. A file that
+  cannot be read can therefore fail a query that had succeeded, as well as
+  the reverse.
 - **`ORDER BY key LIMIT n` can skip files that cannot reach the result, if
   you ask.** Set `lakehouse.top_n_pruning = on`. It works for a first sort
   column of an integer or date type, up or down. With `NULLS FIRST`, the

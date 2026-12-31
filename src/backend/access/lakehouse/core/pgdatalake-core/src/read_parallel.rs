@@ -13,6 +13,7 @@ use parquet::file::{metadata::FooterTail, FOOTER_SIZE};
 
 use crate::read_profile::{self, ParquetRangePath};
 use crate::storage::{ObjectMetadata, StorageError, StorageIo};
+use crate::visit_order::VisitOrder;
 
 pub const PG_DATALAKE_FILE_OPEN_MAX: usize = 32;
 const MAX_FOOTER_BYTES: usize = 256 * 1024;
@@ -173,6 +174,15 @@ pub struct FileOpenStats {
     pub lookahead_deferred: u64,
     pub lookahead_discarded: u64,
     pub lookahead_buffered: u64,
+}
+
+/// Where a read may take footers ahead of need. The queue knows positions of
+/// the visit order, not tasks.
+pub(crate) struct Lookahead<'a> {
+    pub(crate) queue: &'a mut FileOpenQueue,
+    pub(crate) position: usize,
+    pub(crate) end: usize,
+    pub(crate) order: Option<&'a VisitOrder>,
 }
 
 pub(crate) struct FileOpenQueue {

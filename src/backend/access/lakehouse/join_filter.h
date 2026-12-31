@@ -62,6 +62,17 @@ typedef struct LakehouseJoinFilterShared
 	uint64		dsm_epoch;
 	uint32		n_join_filters;
 	uint32		top_n;			/* leader permits a top N cutoff */
+
+	/*
+	 * The order the shared counter counts in, set by the leader before the
+	 * workers start. A participant that used another one would read a file
+	 * twice and miss one, so each compares the fingerprint. Zero is the order
+	 * of the plan.
+	 */
+	uint64		top_order;
+	AttrNumber	top_order_att;	/* the relation's own */
+	bool		top_order_descending;
+	bool		top_order_nulls_first;
 	pg_atomic_uint32 top_cutoff_installed;	/* any participant this pass */
 	pg_atomic_uint64 join_disagreed;
 	pg_atomic_uint64 join_files_skipped;
@@ -166,6 +177,7 @@ struct LakehouseJoinFilter
 	bool		probe_started;
 	bool		join_bound_active;
 	bool		top_cutoff_installed;	/* EXPLAIN only, across all passes */
+	bool		top_ordered;	/* EXPLAIN only: files by their best key */
 	bool		preserve_first_slot;
 	bool		join_retried_unpruned;	/* an empty probe that owed its first
 										 * row was read again without the
@@ -215,13 +227,13 @@ extern void lakehouse_join_filter_dsm_shutdown(LakehouseJoinFilter *filter);
 extern bool lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task);
 
 /*
- * A serial scan is at *task of task_count.  The filter moves it past the
+ * A serial scan is at *position of task_count.  The filter moves it past the
  * tasks of one window that the completed bounds drop, and returns false when
  * the window ended and tasks remain: the face asks again.
  */
 extern bool lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter,
 											 ScanSession *session,
-											 uint64 *task, uint64 task_count);
+											 uint64 *position, uint64 task_count);
 
 /*
  * A serial scan reached its end while it still owes its first row (a serial

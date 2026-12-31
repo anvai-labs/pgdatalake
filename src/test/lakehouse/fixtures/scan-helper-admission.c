@@ -360,7 +360,7 @@ pg_datalake_rows_open_interruptible(ScanSession *session, uint64_t task, const c
 
 RowsHandle *
 pg_datalake_rows_open_tiled(ScanSession *session, uint64_t task, const char *projection,
-							bool (*probe) (void), uint64_t end, char *err, uintptr_t len)
+							bool (*probe) (void), uint32_t files, char *err, uintptr_t len)
 {
 	elog(ERROR, "unexpected tiled open");
 }

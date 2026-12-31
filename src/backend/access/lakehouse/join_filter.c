@@ -766,6 +766,7 @@ lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 	shared->dsm_epoch = filter->dsm_epoch;
 	shared->n_join_filters = (uint32) filter->n_join_filters;
 	shared->top_n = lakehouse_top_filter_usable(filter);
+	lakehouse_top_filter_publish_order(filter, shared);
 	pg_atomic_init_u32(&shared->top_cutoff_installed, 0);
 	pg_atomic_init_u64(&shared->join_disagreed, 0);
 	pg_atomic_init_u64(&shared->join_files_skipped, 0);
@@ -1044,7 +1045,7 @@ complete_pair_keys(LakehouseJoinFilter *filter)
 
 bool
 lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *session,
-								 uint64 *task, uint64 task_count)
+								 uint64 *position, uint64 task_count)
 {
 	LakehouseJoinKey *keys;
 	uint64		end;
@@ -1059,18 +1060,18 @@ lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *sessi
 	/* The scoped lookahead checks only later tasks inside the same window. */
 	if (keys)
 		window = Min(window, LAKEHOUSE_JOIN_PAIR_VISITS / keys[0].keys);
-	end = *task + Min(task_count - *task, window);
+	end = *position + Min(task_count - *position, window);
 	if (keys)
-		next = pg_datalake_join_next_paired_task_before(session, *task, end,
+		next = pg_datalake_join_next_paired_task_before(session, *position, end,
 														keys[0].probe_column, keys[0].values,
 														keys[1].probe_column, keys[1].values, keys[0].keys);
 	else
-		next = pg_datalake_join_next_task_before(session, *task, end);
+		next = pg_datalake_join_next_task_before(session, *position, end);
 
 	CHECK_FOR_INTERRUPTS();
 
-	filter->join_files_skipped += next - *task;
-	*task = next;
+	filter->join_files_skipped += next - *position;
+	*position = next;
 	return !(next == end && end < task_count);
 }
 
