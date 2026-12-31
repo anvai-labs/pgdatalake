@@ -6689,72 +6689,87 @@ mod tests {
         assert!(v.to_string_lossy().starts_with("pgdatalake-core "), "{v:?}");
     }
 
-    /// End-to-end FFI test over an in-process mock catalog + local store:
-    /// `scan_new` -> task accessors -> free (RULES §4 panic-free boundary).
-    #[test]
-    fn ffi_scan_roundtrip_with_mock_catalog() {
+    /// A mock catalog that answers `requests` config and loadTable requests
+    /// with the metadata at `md_path`. Returns its address.
+    fn serve_config_and_load_table(md_path: std::path::PathBuf, requests: usize) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Some(req) = server.recv().ok() else {
+                    break;
+                };
+                let is_config = req.url().contains("/v1/config");
+                let body = if is_config {
+                    r#"{"defaults": {"prefix": "pfx"}, "overrides": {}}"#.to_string()
+                } else {
+                    format!(
+                        r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
+                        md_path.display()
+                    )
+                };
+                let resp = tiny_http::Response::from_string(body).with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .unwrap(),
+                );
+                let _ = req.respond(resp);
+            }
+        });
+        addr
+    }
+
+    /// The data file of the roundtrip fixture (ids 1, 2, 3) and a position
+    /// delete file that removes absolute position 1.
+    fn write_roundtrip_data_and_position_delete(dir: &tempfile::TempDir) {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
+
+        let schema = ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let f =
+            std::fs::File::create(dir.path().join("table").join("data").join("a.parquet")).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(f, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let del_schema = ArrowSchema::new(vec![
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("pos", DataType::Int64, false),
+        ]);
+        let del_batch = RecordBatch::try_new(
+            Arc::new(del_schema),
+            vec![
+                Arc::new(arrow::array::StringArray::from(vec![format!(
+                    "file://{}/table/data/a.parquet",
+                    dir.path().display()
+                )])),
+                Arc::new(Int64Array::from(vec![1i64])),
+            ],
+        )
+        .unwrap();
+        let df = std::fs::File::create(
+            dir.path()
+                .join("table")
+                .join("data")
+                .join("del-pos.parquet"),
+        )
+        .unwrap();
+        let mut dw = parquet::arrow::ArrowWriter::try_new(df, del_batch.schema(), None).unwrap();
+        dw.write(&del_batch).unwrap();
+        dw.close().unwrap();
+    }
+
+    /// The manifest of the roundtrip fixture's data file: one ADDED entry.
+    fn write_roundtrip_data_manifest(dir: &tempfile::TempDir) {
         use apache_avro::types::{Record, Value};
         use apache_avro::{Schema as AvroSchema, Writer};
-        // The mock's manifest declares a placeholder file size, which the HEAD
-        // used to correct. The manifest-length open, the default (spec 23 §5),
-        // refuses it, so the scans here send the HEAD.
-        let _head = crate::read_parallel::test_skip_file_head(false);
-
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
-
-        // slice 20: real data parquet (3 rows) + a position-delete parquet
-        // removing absolute position 1 (id=2)
-        {
-            use arrow::array::Int64Array;
-            use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-            use arrow::record_batch::RecordBatch;
-            use std::sync::Arc;
-            std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
-
-            let schema = ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]);
-            let batch = RecordBatch::try_new(
-                Arc::new(schema),
-                vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
-            )
-            .unwrap();
-            let f = std::fs::File::create(dir.path().join("table").join("data").join("a.parquet"))
-                .unwrap();
-            let mut w = parquet::arrow::ArrowWriter::try_new(f, batch.schema(), None).unwrap();
-            w.write(&batch).unwrap();
-            w.close().unwrap();
-
-            let del_schema = ArrowSchema::new(vec![
-                Field::new("file_path", DataType::Utf8, false),
-                Field::new("pos", DataType::Int64, false),
-            ]);
-            let del_batch = RecordBatch::try_new(
-                Arc::new(del_schema),
-                vec![
-                    Arc::new(arrow::array::StringArray::from(vec![format!(
-                        "file://{}/table/data/a.parquet",
-                        dir.path().display()
-                    )])),
-                    Arc::new(Int64Array::from(vec![1i64])),
-                ],
-            )
-            .unwrap();
-            let df = std::fs::File::create(
-                dir.path()
-                    .join("table")
-                    .join("data")
-                    .join("del-pos.parquet"),
-            )
-            .unwrap();
-            let mut dw =
-                parquet::arrow::ArrowWriter::try_new(df, del_batch.schema(), None).unwrap();
-            dw.write(&del_batch).unwrap();
-            dw.close().unwrap();
-        }
-
-        // manifest with one ADDED file
         let schema = AvroSchema::parse_str(crate::manifest::MANIFEST_ENTRY_SCHEMA_V2).unwrap();
         let mut writer = Writer::new(&schema, Vec::new());
         let mut entry = Record::new(&schema).unwrap();
@@ -6841,9 +6856,13 @@ mod tests {
             writer.into_inner().unwrap(),
         )
         .unwrap();
+    }
 
-        // slice 20: a second manifest holding the position-delete file
-        // (content = 1) — it must NOT become a scan task
+    /// The manifest of the roundtrip fixture's position-delete file.
+    fn write_roundtrip_delete_manifest(dir: &tempfile::TempDir) {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema as AvroSchema, Writer};
+        let schema = AvroSchema::parse_str(crate::manifest::MANIFEST_ENTRY_SCHEMA_V2).unwrap();
         let mut del_writer = Writer::new(&schema, Vec::new());
         let mut del_entry = Record::new(&schema).unwrap();
         del_entry.put("status", Value::Int(1));
@@ -6914,7 +6933,12 @@ mod tests {
             del_writer.into_inner().unwrap(),
         )
         .unwrap();
+    }
 
+    /// The manifest list of the roundtrip fixture: both manifests.
+    fn write_roundtrip_manifest_list(dir: &tempfile::TempDir) {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema as AvroSchema, Writer};
         // empty manifest list
         let lschema = AvroSchema::parse_str(crate::manifest::MANIFEST_LIST_SCHEMA_V2).unwrap();
         let lwriter = Writer::new(&lschema, Vec::new());
@@ -6976,7 +7000,10 @@ mod tests {
             lwriter.into_inner().unwrap(),
         )
         .unwrap();
+    }
 
+    /// The table metadata of the roundtrip fixture: snapshot 42 is current.
+    fn write_roundtrip_table_metadata(dir: &tempfile::TempDir) {
         let metadata_json = format!(
             r#"{{"format-version": 2,
                 "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
@@ -6996,99 +7023,39 @@ mod tests {
             metadata_json,
         )
         .unwrap();
+    }
 
-        // mock catalog serving config + loadTable
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_string();
-        let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
-        std::thread::spawn(move || {
-            // serve config + loadTable pairs; enough for the session
-            // variants in this test (plain + predicate + selector + failure
-            // paths)
-            for _ in 0..8 {
-                let Some(req) = server.recv().ok() else {
-                    break;
-                };
-                let is_config = req.url().contains("/v1/config");
-                let body = if is_config {
-                    r#"{"defaults": {"prefix": "pfx"}, "overrides": {}}"#.to_string()
-                } else {
-                    format!(
-                        r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
-                        md_path.display()
-                    )
-                };
-                let resp = tiny_http::Response::from_string(body).with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                        .unwrap(),
-                );
-                let _ = req.respond(resp);
-            }
-        });
-
-        let endpoint = CString::new(format!("http://{addr}")).unwrap();
-        let warehouse = CString::new("smoke").unwrap();
-        let token = CString::new("").unwrap();
-        let namespace = CString::new("analytics").unwrap();
-        let table = CString::new("events").unwrap();
+    /// Reading task 0 of the roundtrip fixture skips the row the position
+    /// delete names.
+    fn assert_position_delete_removes_id_2(session: *mut ScanSession) {
         let mut err = [0 as c_char; 1024];
-
-        let session = unsafe {
-            pg_datalake_scan_new(
-                endpoint.as_ptr(),
-                warehouse.as_ptr(),
-                token.as_ptr(),
-                namespace.as_ptr(),
-                table.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                err.as_mut_ptr(),
-                err.len(),
-            )
-        };
-        assert!(!session.is_null(), "error: {:?}", unsafe {
+        let proj = CString::new(r#"["id"]"#).unwrap();
+        let rows = open_as_scan(session, 0, &proj, &mut err);
+        assert!(!rows.is_null(), "rows_open: {:?}", unsafe {
             CStr::from_ptr(err.as_ptr()).to_string_lossy()
         });
-        assert_eq!(unsafe { pg_datalake_scan_task_count(session) }, 1);
-        let file = unsafe { pg_datalake_scan_task_file(session, 0) };
-        assert!(!file.is_null());
-        let f = unsafe { CStr::from_ptr(file) };
-        assert!(f.to_string_lossy().ends_with("a.parquet"));
-        assert_eq!(unsafe { pg_datalake_scan_task_rows(session, 0) }, 77);
-        // P0b4: delete files are routed OUT of tasks — has_deletes must
-        // reflect their presence so the count elision can decline.
-        assert!(
-            unsafe { pg_datalake_scan_has_deletes(session) },
-            "fixture carries 1 pos-delete + 1 eq-delete file"
-        );
-        assert_eq!(unsafe { pg_datalake_scan_task_rows(session, 99) }, 0);
-
-        // slice 20: rows_open applies the position deletes — the delete
-        // manifest entry is NOT a task (count stayed 1) and reading task 0
-        // skips absolute position 1 (id=2)
-        {
-            let proj = CString::new(r#"["id"]"#).unwrap();
-            let rows = open_as_scan(session, 0, &proj, &mut err);
-            assert!(!rows.is_null(), "rows_open: {:?}", unsafe {
-                CStr::from_ptr(err.as_ptr()).to_string_lossy()
-            });
-            let mut ids = Vec::new();
-            let mut next_err = [0i8; 1024];
-            while unsafe { pg_datalake_rows_next(rows, next_err.as_mut_ptr().cast(), 1024) } == 0 {
-                let v = unsafe { pg_datalake_rows_col_text(rows, 0) };
-                assert!(!v.is_null());
-                ids.push(unsafe { CStr::from_ptr(v) }.to_string_lossy().into_owned());
-            }
-            unsafe { pg_datalake_rows_close(rows) };
-            assert_eq!(ids, vec!["1", "3"], "position delete removed id=2");
+        let mut ids = Vec::new();
+        let mut next_err = [0i8; 1024];
+        while unsafe { pg_datalake_rows_next(rows, next_err.as_mut_ptr().cast(), 1024) } == 0 {
+            let v = unsafe { pg_datalake_rows_col_text(rows, 0) };
+            assert!(!v.is_null());
+            ids.push(unsafe { CStr::from_ptr(v) }.to_string_lossy().into_owned());
         }
-        unsafe {
-            pg_datalake_scan_free(session);
-        }
+        unsafe { pg_datalake_rows_close(rows) };
+        assert_eq!(ids, vec!["1", "3"], "position delete removed id=2");
+    }
 
+    /// The scan opens of the roundtrip fixture under a predicate, under a
+    /// snapshot selector that matches and one that does not, and against an
+    /// unreachable endpoint.
+    fn assert_roundtrip_scan_variants(
+        endpoint: &CStr,
+        warehouse: &CStr,
+        token: &CStr,
+        namespace: &CStr,
+        table: &CStr,
+    ) {
+        let mut err = [0 as c_char; 1024];
         // predicate JSON prunes at plan time: id > 100 drops the only file
         // (bounds 1..3) -> zero tasks, no error
         let pred = CString::new(r#"{"op":"gt","field":"id","value":100}"#).unwrap();
@@ -7186,6 +7153,93 @@ mod tests {
         assert!(session.is_null());
         let msg = unsafe { CStr::from_ptr(err.as_ptr()).to_string_lossy() };
         assert!(!msg.is_empty(), "error buffer populated");
+    }
+
+    /// End-to-end FFI test over an in-process mock catalog + local store:
+    /// `scan_new` -> task accessors -> free (RULES §4 panic-free boundary).
+    #[test]
+    fn ffi_scan_roundtrip_with_mock_catalog() {
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
+        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+
+        // slice 20: real data parquet (3 rows) + a position-delete parquet
+        // removing absolute position 1 (id=2)
+        write_roundtrip_data_and_position_delete(&dir);
+
+        // manifest with one ADDED file
+        write_roundtrip_data_manifest(&dir);
+
+        // slice 20: a second manifest holding the position-delete file
+        // (content = 1) — it must NOT become a scan task
+        write_roundtrip_delete_manifest(&dir);
+
+        write_roundtrip_manifest_list(&dir);
+
+        write_roundtrip_table_metadata(&dir);
+
+        // mock catalog serving config + loadTable
+        let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
+        // serve config + loadTable pairs; enough for the session
+        // variants in this test (plain + predicate + selector + failure
+        // paths)
+        let addr = serve_config_and_load_table(md_path, 8);
+
+        let endpoint = CString::new(format!("http://{addr}")).unwrap();
+        let warehouse = CString::new("smoke").unwrap();
+        let token = CString::new("").unwrap();
+        let namespace = CString::new("analytics").unwrap();
+        let table = CString::new("events").unwrap();
+        let mut err = [0 as c_char; 1024];
+
+        let session = unsafe {
+            pg_datalake_scan_new(
+                endpoint.as_ptr(),
+                warehouse.as_ptr(),
+                token.as_ptr(),
+                namespace.as_ptr(),
+                table.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(!session.is_null(), "error: {:?}", unsafe {
+            CStr::from_ptr(err.as_ptr()).to_string_lossy()
+        });
+        assert_eq!(unsafe { pg_datalake_scan_task_count(session) }, 1);
+        let file = unsafe { pg_datalake_scan_task_file(session, 0) };
+        assert!(!file.is_null());
+        let f = unsafe { CStr::from_ptr(file) };
+        assert!(f.to_string_lossy().ends_with("a.parquet"));
+        assert_eq!(unsafe { pg_datalake_scan_task_rows(session, 0) }, 77);
+        // P0b4: delete files are routed OUT of tasks — has_deletes must
+        // reflect their presence so the count elision can decline.
+        assert!(
+            unsafe { pg_datalake_scan_has_deletes(session) },
+            "fixture carries 1 pos-delete + 1 eq-delete file"
+        );
+        assert_eq!(unsafe { pg_datalake_scan_task_rows(session, 99) }, 0);
+
+        // slice 20: rows_open applies the position deletes — the delete
+        // manifest entry is NOT a task (count stayed 1) and reading task 0
+        // skips absolute position 1 (id=2)
+        assert_position_delete_removes_id_2(session);
+        unsafe {
+            pg_datalake_scan_free(session);
+        }
+
+        assert_roundtrip_scan_variants(&endpoint, &warehouse, &token, &namespace, &table);
     }
     /// TDD anchor (M2 slice 27b-i): the FFI WRITE path end-to-end against
     /// the mock catalog — `write_new` -> push rows -> `write_commit` (mock
@@ -7560,24 +7614,15 @@ mod tests {
         unsafe { &*ws }
     }
 
-    /// OWN written rows back. Write->commit->read, full circle, no
-    /// external engine.
-    #[test]
-    fn ffi_write_commit_read_back_with_mock_catalog() {
-        fn errmsg(err: &[c_char]) -> String {
-            unsafe { CStr::from_ptr(err.as_ptr()) }
-                .to_string_lossy()
-                .into_owned()
-        }
+    /// A fresh `events` table in a new directory: no snapshot, sequence
+    /// number 3, one optional long `id`. Returns the directory and the path
+    /// of the metadata file.
+    fn fresh_events_table() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         crate::storage::test_allow_local_stores();
-        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
-
-        // fresh table: no snapshots, no manifest list yet; the table
-        // location must exist for the local store root to canonicalize
         std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
         std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
+        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
         let metadata_json = format!(
             r#"{{"format-version": 2,
                 "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
@@ -7590,19 +7635,23 @@ mod tests {
         );
         let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
         std::fs::write(&md_path, &metadata_json).unwrap();
+        (dir, md_path)
+    }
 
-        // scripted mock: config, loadTable, POST commitTable (capture),
-        // config, loadTable (read-back pass)
+    /// A mock catalog that answers `requests` requests: config, loadTable
+    /// with the metadata at `md_path`, and a commitTable POST whose body it
+    /// keeps. Returns its address and the kept body.
+    fn serve_and_capture_commit(
+        md_path: &std::path::Path,
+        requests: usize,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_string();
         let md_capture = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let md_capture_t = std::sync::Arc::clone(&md_capture);
-        let md_path_srv = md_path.clone();
-        // detached, like the scan mock above: the request count here is
-        // config+loadTable (open) + loadTable (commit pre-load, slice-25
-        // retry protocol) + POST commitTable + config+loadTable (read-back)
+        let md_path_srv = md_path.to_path_buf();
         std::thread::spawn(move || {
-            for _ in 0..6 {
+            for _ in 0..requests {
                 let Some(mut req) = server.recv().ok() else {
                     break;
                 };
@@ -7629,57 +7678,13 @@ mod tests {
                 let _ = req.respond(resp);
             }
         });
+        (addr, md_capture)
+    }
 
-        let endpoint = CString::new(format!("http://{addr}")).unwrap();
-        let warehouse = CString::new("smoke").unwrap();
-        let namespace = CString::new("analytics").unwrap();
-        let table = CString::new("events").unwrap();
-        let schema_json = CString::new(r#"[{"name": "id", "type": "long"}]"#).unwrap();
-        let mut err = [0 as c_char; 1024];
-
-        let ws = unsafe {
-            pg_datalake_write_new(
-                endpoint.as_ptr(),
-                warehouse.as_ptr(),
-                std::ptr::null(), // token
-                namespace.as_ptr(),
-                table.as_ptr(),
-                std::ptr::null(), // s3 endpoint (file:// store)
-                std::ptr::null(),
-                std::ptr::null(),
-                schema_json.as_ptr(),
-                err.as_mut_ptr(),
-                err.len(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert!(!ws.is_null(), "write_new: {}", errmsg(&err));
-
-        // push rows: bare JSON numbers for a long column
-        for row in ["[1]", "[2]"] {
-            let rj = CString::new(row).unwrap();
-            assert!(
-                unsafe { pg_datalake_write_push(ws, rj.as_ptr(), err.as_mut_ptr(), err.len()) },
-                "push {row}: {}",
-                errmsg(&err)
-            );
-        }
-        // arity mismatch fails cleanly
-        let bad = CString::new("[1, 2]").unwrap();
-        assert!(!unsafe { pg_datalake_write_push(ws, bad.as_ptr(), err.as_mut_ptr(), err.len()) });
-
-        // commit
-        let loc = unsafe { pg_datalake_write_commit(ws, 0, err.as_mut_ptr(), err.len()) };
-        assert!(!loc.is_null(), "commit: {}", errmsg(&err));
-        let loc_s = unsafe { CStr::from_ptr(loc) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { pg_datalake_write_commit_result_free(loc) };
-        assert!(loc_s.ends_with("00005.metadata.json"), "{loc_s}");
-
-        // captured commitTable body: requirements + updates, pinned base
-        let body = md_capture.lock().unwrap().clone();
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    /// The commitTable body of the append over the fresh table, and what it
+    /// left on the store. Returns the snapshot id and the manifest list path.
+    fn assert_append_commit_body(body: &str, dir: &tempfile::TempDir) -> (i64, String) {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
         let reqs = v["requirements"].as_array().unwrap();
         // uuid + main-ref pin, then the base's current schema id and the
         // default spec id the files were written for (every commit, appends
@@ -7732,11 +7737,17 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].data_file.record_count, 2, "value_counts rows");
         assert_eq!(entries[0].data_file.value_counts.get(&1), Some(&2));
+        (snap_id, ml_path)
+    }
 
-        unsafe { pg_datalake_write_free(ws) };
-
-        // read-back: merge the committed snapshot into the on-disk metadata
-        // (what the catalog does remotely), then scan through the FFI
+    /// Merge a committed snapshot into the on-disk metadata, as the catalog
+    /// does remotely.
+    fn write_metadata_with_committed_snapshot(
+        dir: &tempfile::TempDir,
+        md_path: &std::path::Path,
+        snap_id: i64,
+        ml_path: &str,
+    ) {
         let merged_metadata = format!(
             r#"{{"format-version": 2,
                 "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
@@ -7754,7 +7765,85 @@ mod tests {
             ml_path,
             snap_id,
         );
-        std::fs::write(&md_path, merged_metadata).unwrap();
+        std::fs::write(md_path, merged_metadata).unwrap();
+    }
+
+    /// OWN written rows back. Write->commit->read, full circle, no
+    /// external engine.
+    #[test]
+    fn ffi_write_commit_read_back_with_mock_catalog() {
+        fn errmsg(err: &[c_char]) -> String {
+            unsafe { CStr::from_ptr(err.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        }
+        // fresh table: no snapshots, no manifest list yet; the table
+        // location must exist for the local store root to canonicalize
+        let (dir, md_path) = fresh_events_table();
+
+        // scripted mock: config, loadTable, POST commitTable (capture),
+        // config, loadTable (read-back pass)
+        // detached, like the scan mock above: the request count here is
+        // config+loadTable (open) + loadTable (commit pre-load, slice-25
+        // retry protocol) + POST commitTable + config+loadTable (read-back)
+        let (addr, md_capture) = serve_and_capture_commit(&md_path, 6);
+
+        let endpoint = CString::new(format!("http://{addr}")).unwrap();
+        let warehouse = CString::new("smoke").unwrap();
+        let namespace = CString::new("analytics").unwrap();
+        let table = CString::new("events").unwrap();
+        let schema_json = CString::new(r#"[{"name": "id", "type": "long"}]"#).unwrap();
+        let mut err = [0 as c_char; 1024];
+
+        let ws = unsafe {
+            pg_datalake_write_new(
+                endpoint.as_ptr(),
+                warehouse.as_ptr(),
+                std::ptr::null(), // token
+                namespace.as_ptr(),
+                table.as_ptr(),
+                std::ptr::null(), // s3 endpoint (file:// store)
+                std::ptr::null(),
+                std::ptr::null(),
+                schema_json.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!ws.is_null(), "write_new: {}", errmsg(&err));
+
+        // push rows: bare JSON numbers for a long column
+        for row in ["[1]", "[2]"] {
+            let rj = CString::new(row).unwrap();
+            assert!(
+                unsafe { pg_datalake_write_push(ws, rj.as_ptr(), err.as_mut_ptr(), err.len()) },
+                "push {row}: {}",
+                errmsg(&err)
+            );
+        }
+        // arity mismatch fails cleanly
+        let bad = CString::new("[1, 2]").unwrap();
+        assert!(!unsafe { pg_datalake_write_push(ws, bad.as_ptr(), err.as_mut_ptr(), err.len()) });
+
+        // commit
+        let loc = unsafe { pg_datalake_write_commit(ws, 0, err.as_mut_ptr(), err.len()) };
+        assert!(!loc.is_null(), "commit: {}", errmsg(&err));
+        let loc_s = unsafe { CStr::from_ptr(loc) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { pg_datalake_write_commit_result_free(loc) };
+        assert!(loc_s.ends_with("00005.metadata.json"), "{loc_s}");
+
+        // captured commitTable body: requirements + updates, pinned base
+        let body = md_capture.lock().unwrap().clone();
+        let (snap_id, ml_path) = assert_append_commit_body(&body, &dir);
+
+        unsafe { pg_datalake_write_free(ws) };
+
+        // read-back: merge the committed snapshot into the on-disk metadata
+        // (what the catalog does remotely), then scan through the FFI
+        write_metadata_with_committed_snapshot(&dir, &md_path, snap_id, &ml_path);
 
         let session = unsafe {
             pg_datalake_scan_new(
@@ -7961,24 +8050,13 @@ mod tests {
         unsafe { drop(Box::from_raw(h)) };
     }
 
-    /// COW rewrite plumbing (M2 slice 28): `rows_open_path` re-reads a BASE
-    /// snapshot file through the write session's credentials, scope-gated
-    /// to the table root; `commit_overwrite` emits the overwrite snapshot
-    /// with the deleted file's identity.
-    #[test]
-    fn ffi_rows_open_path_and_overwrite_commit() {
-        fn errmsg(err: &[c_char]) -> String {
-            unsafe { CStr::from_ptr(err.as_ptr()) }
-                .to_string_lossy()
-                .into_owned()
-        }
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        let location = format!("file://{}", dir.path().join("table").display());
-        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
-        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
-
+    /// The base table of the overwrite test: a data file with rows 1 and 2,
+    /// live in snapshot 42. Returns the file's path and size and the path of
+    /// the metadata file.
+    fn write_overwrite_base_table(
+        dir: &tempfile::TempDir,
+        location: &str,
+    ) -> (String, i64, std::path::PathBuf) {
         // base data file: rows 1 and 2 (the file an UPDATE/DELETE rewrites)
         let mut w = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
             name: "id".into(),
@@ -7991,7 +8069,7 @@ mod tests {
         let wf = w
             .write_file(
                 &crate::storage::StorageIo::open(
-                    &crate::storage::parse_location(&location).unwrap(),
+                    &crate::storage::parse_location(location).unwrap(),
                     None,
                 )
                 .unwrap(),
@@ -8061,40 +8139,88 @@ mod tests {
         );
         let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
         std::fs::write(&md_path, &metadata_json).unwrap();
+        (data_path, data_size, md_path)
+    }
 
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_string();
-        let md_capture = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let md_capture_t = std::sync::Arc::clone(&md_capture);
-        let md_path_srv = md_path.clone();
-        std::thread::spawn(move || {
-            for _ in 0..4 {
-                let Some(mut req) = server.recv().ok() else {
-                    break;
-                };
-                let url = req.url().to_string();
-                let body = if url.contains("/v1/config") {
-                    r#"{"defaults": {"prefix": "pfx"}, "overrides": {}}"#.to_string()
-                } else if url.contains("namespaces") && req.method().as_str() == "POST" {
-                    let mut body_s = String::new();
-                    {
-                        let _ = req.as_reader().read_to_string(&mut body_s);
-                    }
-                    *md_capture_t.lock().unwrap() = body_s;
-                    r#"{"metadata-location": "file:///committed/00005.metadata.json", "config": {}}"#.to_string()
-                } else {
-                    format!(
-                        r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
-                        md_path_srv.display()
-                    )
-                };
-                let resp = tiny_http::Response::from_string(body).with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                        .unwrap(),
-                );
-                let _ = req.respond(resp);
-            }
-        });
+    /// `rows_open_path` reads the base file back through the session's
+    /// storage, and refuses a path outside the table root.
+    fn assert_base_file_reads_back_within_root(ws: *mut WriteSession, data_path: &str) {
+        let mut err = [0 as c_char; 1024];
+        let path = CString::new(data_path).unwrap();
+        let proj = CString::new(r#"["id"]"#).unwrap();
+        let rows = unsafe {
+            pg_datalake_rows_open_path_interruptible(
+                ws,
+                path.as_ptr(),
+                proj.as_ptr(),
+                Some(keep_reading),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(
+            !rows.is_null(),
+            "rows_open_path: {}",
+            session_test_err(&err)
+        );
+        let mut got = |h: *mut RowsHandle| -> i64 {
+            let st = unsafe { pg_datalake_rows_next(h, err.as_mut_ptr().cast(), err.len()) };
+            assert_eq!(
+                st,
+                0,
+                "row expected, status {st}: {}",
+                session_test_err(&err)
+            );
+            unsafe { CStr::from_ptr(pg_datalake_rows_col_text(h, 0)) }
+                .to_string_lossy()
+                .parse::<i64>()
+                .unwrap()
+        };
+        assert_eq!(got(rows), 1);
+        assert_eq!(got(rows), 2);
+        let st = unsafe { pg_datalake_rows_next(rows, err.as_mut_ptr().cast(), err.len()) };
+        assert_eq!(st, 1, "EOF");
+        unsafe { pg_datalake_rows_close(rows) };
+
+        // transport policy: OUT-OF-ROOT paths are rejected
+        let evil = CString::new("file:///etc/passwd").unwrap();
+        let blocked = unsafe {
+            pg_datalake_rows_open_path_interruptible(
+                ws,
+                evil.as_ptr(),
+                proj.as_ptr(),
+                Some(keep_reading),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(blocked.is_null(), "out-of-root path must be rejected");
+        assert!(
+            session_test_err(&err).contains("outside") || session_test_err(&err).contains("root")
+        );
+    }
+
+    /// COW rewrite plumbing (M2 slice 28): `rows_open_path` re-reads a BASE
+    /// snapshot file through the write session's credentials, scope-gated
+    /// to the table root; `commit_overwrite` emits the overwrite snapshot
+    /// with the deleted file's identity.
+    #[test]
+    fn ffi_rows_open_path_and_overwrite_commit() {
+        fn errmsg(err: &[c_char]) -> String {
+            unsafe { CStr::from_ptr(err.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().join("table").display());
+        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
+        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
+        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+
+        let (data_path, data_size, md_path) = write_overwrite_base_table(&dir, &location);
+
+        let (addr, md_capture) = serve_and_capture_commit(&md_path, 4);
 
         let endpoint = CString::new(format!("http://{addr}")).unwrap();
         let warehouse = CString::new("smoke").unwrap();
@@ -8123,49 +8249,7 @@ mod tests {
 
         // rows_open_path: read the base file back (the C rewrite pass's
         // "survivors" source), through the session's storage credentials
-        {
-            let path = CString::new(data_path.as_str()).unwrap();
-            let proj = CString::new(r#"["id"]"#).unwrap();
-            let rows = unsafe {
-                pg_datalake_rows_open_path_interruptible(
-                    ws,
-                    path.as_ptr(),
-                    proj.as_ptr(),
-                    Some(keep_reading),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            assert!(!rows.is_null(), "rows_open_path: {}", errmsg(&err));
-            let mut got = |h: *mut RowsHandle| -> i64 {
-                let st = unsafe { pg_datalake_rows_next(h, err.as_mut_ptr().cast(), err.len()) };
-                assert_eq!(st, 0, "row expected, status {st}: {}", errmsg(&err));
-                unsafe { CStr::from_ptr(pg_datalake_rows_col_text(h, 0)) }
-                    .to_string_lossy()
-                    .parse::<i64>()
-                    .unwrap()
-            };
-            assert_eq!(got(rows), 1);
-            assert_eq!(got(rows), 2);
-            let st = unsafe { pg_datalake_rows_next(rows, err.as_mut_ptr().cast(), err.len()) };
-            assert_eq!(st, 1, "EOF");
-            unsafe { pg_datalake_rows_close(rows) };
-
-            // transport policy: OUT-OF-ROOT paths are rejected
-            let evil = CString::new("file:///etc/passwd").unwrap();
-            let blocked = unsafe {
-                pg_datalake_rows_open_path_interruptible(
-                    ws,
-                    evil.as_ptr(),
-                    proj.as_ptr(),
-                    Some(keep_reading),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            assert!(blocked.is_null(), "out-of-root path must be rejected");
-            assert!(errmsg(&err).contains("outside") || errmsg(&err).contains("root"));
-        }
+        assert_base_file_reads_back_within_root(ws, &data_path);
 
         // commit_overwrite: deleted identity travels to the snapshot
         let deleted_json = CString::new(format!(r#"[["{data_path}", 2, {data_size}]]"#)).unwrap();
@@ -8197,24 +8281,13 @@ mod tests {
     // so the C consumers build Datums directly — no per-row CString, no
     // InputFunctionCall on the hot path.
 
-    /// Build a local multi-type table + mock catalog; returns (session,
-    /// endpoint). Caller frees the session. Modelled on
-    /// `ffi_scan_roundtrip_with_mock_catalog` (slice 20 harness).
-    fn batch_fixture(
+    /// The data file of the batch fixture and, when positions are given, its
+    /// position-delete file. Returns the row count and the data file's path.
+    fn write_batch_fixture_data_files(
         dir: &tempfile::TempDir,
-        fields_json: &str,
         batches: &[arrow::record_batch::RecordBatch],
         delete_positions: &[i64],
-        predicate: Option<&CStr>,
-    ) -> (*mut ScanSession, CString) {
-        use apache_avro::types::{Record, Value};
-        use apache_avro::{Schema as AvroSchema, Writer};
-
-        crate::storage::test_allow_local_stores();
-        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
-        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
-
+    ) -> (i64, String) {
         let total_rows: i64 = batches
             .iter()
             .map(|b| i64::try_from(b.num_rows()).unwrap())
@@ -8261,8 +8334,17 @@ mod tests {
             dw.write(&del_batch).unwrap();
             dw.close().unwrap();
         }
+        (total_rows, data_path)
+    }
 
-        // manifest with one ADDED data entry (+ the delete entry when present)
+    /// The manifest of the batch fixture's data file: one ADDED entry.
+    fn write_batch_fixture_data_manifest(
+        dir: &tempfile::TempDir,
+        data_path: &str,
+        total_rows: i64,
+    ) {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema as AvroSchema, Writer};
         let schema = AvroSchema::parse_str(crate::manifest::MANIFEST_ENTRY_SCHEMA_V2).unwrap();
         let mut writer = Writer::new(&schema, Vec::new());
         let mut entry = Record::new(&schema).unwrap();
@@ -8275,7 +8357,7 @@ mod tests {
         );
         let data_file = Value::Record(vec![
             ("content".into(), Value::Int(0)),
-            ("file_path".into(), Value::String(data_path.clone())),
+            ("file_path".into(), Value::String(data_path.to_owned())),
             ("file_format".into(), Value::String("parquet".into())),
             ("partition".into(), Value::Union(0, Box::new(Value::Null))),
             ("record_count".into(), Value::Long(total_rows)),
@@ -8328,85 +8410,98 @@ mod tests {
             writer.into_inner().unwrap(),
         )
         .unwrap();
+    }
 
-        let mn2 = !delete_positions.is_empty();
-        if mn2 {
-            let mut del_writer = Writer::new(&schema, Vec::new());
-            let mut del_entry = Record::new(&schema).unwrap();
-            del_entry.put("status", Value::Int(1));
-            del_entry.put("snapshot_id", Value::Long(42));
-            del_entry.put("sequence_number", Value::Union(1, Box::new(Value::Long(2))));
-            del_entry.put(
-                "file_sequence_number",
-                Value::Union(1, Box::new(Value::Long(2))),
-            );
-            let del_data_file = Value::Record(vec![
-                ("content".into(), Value::Int(1)),
-                (
-                    "file_path".into(),
-                    Value::String(format!(
-                        "file://{}/table/data/del-pos.parquet",
-                        dir.path().display()
-                    )),
-                ),
-                ("file_format".into(), Value::String("parquet".into())),
-                ("partition".into(), Value::Union(0, Box::new(Value::Null))),
-                (
-                    "record_count".into(),
-                    Value::Long(i64::try_from(delete_positions.len()).unwrap()),
-                ),
-                ("file_size_in_bytes".into(), Value::Long(4096)),
-                (
-                    "column_sizes".into(),
-                    Value::Union(1, Box::new(Value::Array(vec![]))),
-                ),
-                (
-                    "value_counts".into(),
-                    Value::Union(1, Box::new(Value::Array(vec![]))),
-                ),
-                (
-                    "null_value_counts".into(),
-                    Value::Union(1, Box::new(Value::Array(vec![]))),
-                ),
-                (
-                    "nan_value_counts".into(),
-                    Value::Union(1, Box::new(Value::Array(vec![]))),
-                ),
-                (
-                    "lower_bounds".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "upper_bounds".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "key_metadata".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "split_offsets".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "equality_ids".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-                (
-                    "sort_order_id".into(),
-                    Value::Union(0, Box::new(Value::Null)),
-                ),
-            ]);
-            del_entry.put("data_file", del_data_file);
-            del_writer.append(del_entry).unwrap();
-            std::fs::write(
-                dir.path().join("table").join("metadata").join("mn2.avro"),
-                del_writer.into_inner().unwrap(),
-            )
-            .unwrap();
-        }
+    /// The manifest of the batch fixture's position-delete file.
+    fn write_batch_fixture_delete_manifest(dir: &tempfile::TempDir, delete_positions: &[i64]) {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema as AvroSchema, Writer};
+        let schema = AvroSchema::parse_str(crate::manifest::MANIFEST_ENTRY_SCHEMA_V2).unwrap();
+        let mut del_writer = Writer::new(&schema, Vec::new());
+        let mut del_entry = Record::new(&schema).unwrap();
+        del_entry.put("status", Value::Int(1));
+        del_entry.put("snapshot_id", Value::Long(42));
+        del_entry.put("sequence_number", Value::Union(1, Box::new(Value::Long(2))));
+        del_entry.put(
+            "file_sequence_number",
+            Value::Union(1, Box::new(Value::Long(2))),
+        );
+        let del_data_file = Value::Record(vec![
+            ("content".into(), Value::Int(1)),
+            (
+                "file_path".into(),
+                Value::String(format!(
+                    "file://{}/table/data/del-pos.parquet",
+                    dir.path().display()
+                )),
+            ),
+            ("file_format".into(), Value::String("parquet".into())),
+            ("partition".into(), Value::Union(0, Box::new(Value::Null))),
+            (
+                "record_count".into(),
+                Value::Long(i64::try_from(delete_positions.len()).unwrap()),
+            ),
+            ("file_size_in_bytes".into(), Value::Long(4096)),
+            (
+                "column_sizes".into(),
+                Value::Union(1, Box::new(Value::Array(vec![]))),
+            ),
+            (
+                "value_counts".into(),
+                Value::Union(1, Box::new(Value::Array(vec![]))),
+            ),
+            (
+                "null_value_counts".into(),
+                Value::Union(1, Box::new(Value::Array(vec![]))),
+            ),
+            (
+                "nan_value_counts".into(),
+                Value::Union(1, Box::new(Value::Array(vec![]))),
+            ),
+            (
+                "lower_bounds".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "upper_bounds".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "key_metadata".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "split_offsets".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "equality_ids".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+            (
+                "sort_order_id".into(),
+                Value::Union(0, Box::new(Value::Null)),
+            ),
+        ]);
+        del_entry.put("data_file", del_data_file);
+        del_writer.append(del_entry).unwrap();
+        std::fs::write(
+            dir.path().join("table").join("metadata").join("mn2.avro"),
+            del_writer.into_inner().unwrap(),
+        )
+        .unwrap();
+    }
 
-        // manifest list: mn1 (+ mn2)
+    /// The manifest list of the batch fixture: the data manifest, and the
+    /// delete manifest when `mn2` says there is one.
+    fn write_batch_fixture_manifest_list(
+        dir: &tempfile::TempDir,
+        total_rows: i64,
+        delete_positions: &[i64],
+        mn2: bool,
+    ) {
+        use apache_avro::types::{Record, Value};
+        use apache_avro::{Schema as AvroSchema, Writer};
         let lschema = AvroSchema::parse_str(crate::manifest::MANIFEST_LIST_SCHEMA_V2).unwrap();
         let mut lwriter = Writer::new(&lschema, Vec::new());
         let mut mrec = Record::new(&lschema).unwrap();
@@ -8460,7 +8555,10 @@ mod tests {
             lwriter.into_inner().unwrap(),
         )
         .unwrap();
+    }
 
+    /// The table metadata of the batch fixture: snapshot 42 is current.
+    fn write_batch_fixture_table_metadata(dir: &tempfile::TempDir, fields_json: &str) {
         let metadata_json = format!(
             r#"{{"format-version": 2,
                 "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
@@ -8480,32 +8578,42 @@ mod tests {
             metadata_json,
         )
         .unwrap();
+    }
+
+    /// Build a local multi-type table + mock catalog; returns (session,
+    /// endpoint). Caller frees the session. Modelled on
+    /// `ffi_scan_roundtrip_with_mock_catalog` (slice 20 harness).
+    fn batch_fixture(
+        dir: &tempfile::TempDir,
+        fields_json: &str,
+        batches: &[arrow::record_batch::RecordBatch],
+        delete_positions: &[i64],
+        predicate: Option<&CStr>,
+    ) -> (*mut ScanSession, CString) {
+        crate::storage::test_allow_local_stores();
+        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
+        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
+        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+
+        let (total_rows, data_path) =
+            write_batch_fixture_data_files(dir, batches, delete_positions);
+
+        // manifest with one ADDED data entry (+ the delete entry when present)
+        write_batch_fixture_data_manifest(dir, &data_path, total_rows);
+
+        let mn2 = !delete_positions.is_empty();
+        if mn2 {
+            write_batch_fixture_delete_manifest(dir, delete_positions);
+        }
+
+        // manifest list: mn1 (+ mn2)
+        write_batch_fixture_manifest_list(dir, total_rows, delete_positions, mn2);
+
+        write_batch_fixture_table_metadata(dir, fields_json);
 
         // mock catalog serving config + loadTable
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_string();
         let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
-        std::thread::spawn(move || {
-            for _ in 0..4 {
-                let Some(req) = server.recv().ok() else {
-                    break;
-                };
-                let is_config = req.url().contains("/v1/config");
-                let body = if is_config {
-                    r#"{"defaults": {"prefix": "pfx"}, "overrides": {}}"#.to_string()
-                } else {
-                    format!(
-                        r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
-                        md_path.display()
-                    )
-                };
-                let resp = tiny_http::Response::from_string(body).with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                        .unwrap(),
-                );
-                let _ = req.respond(resp);
-            }
-        });
+        let addr = serve_config_and_load_table(md_path, 4);
 
         let endpoint = CString::new(format!("http://{addr}")).unwrap();
         let warehouse = CString::new("smoke").unwrap();
@@ -8596,13 +8704,9 @@ mod tests {
         }
     }
 
-    /// The batch ABI acceptance anchor: one arrow batch, nine column types,
-    /// a null in text and bool columns, an empty (non-null) binary, a
-    /// position delete removing absolute position 1. Kinds, live indices,
-    /// null bytes, values and rendered spans must all match the per-row
-    /// path's semantics.
-    #[test]
-    fn batch_ffi_multitype_with_nulls_and_position_delete() {
+    /// The nine typed fields of the batch ABI anchor and one batch of three
+    /// rows for them.
+    fn multitype_fields_and_batch() -> (&'static str, arrow::record_batch::RecordBatch) {
         use arrow::array::{
             BinaryArray, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
             StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
@@ -8610,11 +8714,6 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
-        // The mock's manifest declares a placeholder file size, which the HEAD
-        // used to correct. The manifest-length open, the default (spec 23 §5),
-        // refuses it, so the scans here send the HEAD.
-        let _head = crate::read_parallel::test_skip_file_head(false);
-
         let fields = r#"
             {"id": 1, "name": "b", "required": false, "type": "boolean"},
             {"id": 2, "name": "i4", "required": false, "type": "int"},
@@ -8661,6 +8760,22 @@ mod tests {
             ],
         )
         .unwrap();
+        (fields, batch)
+    }
+
+    /// The batch ABI acceptance anchor: one arrow batch, nine column types,
+    /// a null in text and bool columns, an empty (non-null) binary, a
+    /// position delete removing absolute position 1. Kinds, live indices,
+    /// null bytes, values and rendered spans must all match the per-row
+    /// path's semantics.
+    #[test]
+    fn batch_ffi_multitype_with_nulls_and_position_delete() {
+        // The mock's manifest declares a placeholder file size, which the HEAD
+        // used to correct. The manifest-length open, the default (spec 23 §5),
+        // refuses it, so the scans here send the HEAD.
+        let _head = crate::read_parallel::test_skip_file_head(false);
+
+        let (fields, batch) = multitype_fields_and_batch();
 
         let dir = tempfile::tempdir().unwrap();
         let (session, _endpoint) = batch_fixture(&dir, fields, &[batch], &[1], None);
@@ -8898,6 +9013,60 @@ mod tests {
         unsafe { pg_datalake_scan_free(session) };
     }
 
+    /// The manifest entry of the committed file carries the bounds of ids
+    /// 1..5; then the committed snapshot is merged into the on-disk metadata
+    /// (what the catalog does remotely) so the scans re-plan from it.
+    fn assert_committed_bounds_and_merge_snapshot(
+        body: &str,
+        dir: &tempfile::TempDir,
+        md_path: &std::path::Path,
+    ) {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        let snap = &v["updates"][0]["snapshot"];
+        let snap_id = snap["snapshot-id"].as_i64().unwrap();
+        let ml_path = snap["manifest-list"].as_str().unwrap().to_string();
+        // wire-level proof: the manifest ENTRY carries the bounds
+        // (LE i64, keyed by field id) that the prune above decoded
+        let manifest_list = crate::manifest::parse_manifest_list(
+            &std::fs::read(ml_path.trim_start_matches("file://")).unwrap(),
+        )
+        .unwrap();
+        let entries = crate::manifest::parse_manifest(
+            &std::fs::read(manifest_list[0].manifest_path.trim_start_matches("file://")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].data_file.lower_bounds.get(&1),
+            Some(&1i64.to_le_bytes().to_vec()),
+            "lower bound"
+        );
+        assert_eq!(
+            entries[0].data_file.upper_bounds.get(&1),
+            Some(&5i64.to_le_bytes().to_vec()),
+            "upper bound"
+        );
+        assert_eq!(entries[0].data_file.value_counts.get(&1), Some(&5));
+        let updated = format!(
+            r#"{{"format-version": 2,
+                    "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
+                    "location": "file://{}/table",
+                    "last-sequence-number": 4,
+                    "schemas": [{{"type": "struct", "schema-id": 0, "fields": [
+                        {{"id": 1, "name": "id", "required": false, "type": "long"}}]}}],
+                    "current-schema-id": 0,
+                    "snapshots": [{{"snapshot-id": {}, "timestamp-ms": 1712345678000,
+                                    "manifest-list": "{}",
+                                    "summary": {{"operation": "append"}}}}],
+                    "current-snapshot-id": {}}}"#,
+            dir.path().display(),
+            snap_id,
+            ml_path,
+            snap_id,
+        );
+        std::fs::write(md_path, updated).unwrap();
+    }
+
     /// M3-R2 e2e anchor: OUR OWN committed table must carry prunable
     /// bounds. Write ids 1..5 via the FFI write path, commit against the
     /// mock, then plan two scans: `id > 1000` MUST prune to zero tasks
@@ -8911,57 +9080,9 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()
         }
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
-        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
-        let metadata_json = format!(
-            r#"{{"format-version": 2,
-                "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
-                "location": "file://{}/table",
-                "last-sequence-number": 3,
-                "schemas": [{{"type": "struct", "schema-id": 0, "fields": [
-                    {{"id": 1, "name": "id", "required": false, "type": "long"}}]}}],
-                "current-schema-id": 0}}"#,
-            dir.path().display(),
-        );
-        let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
-        std::fs::write(&md_path, &metadata_json).unwrap();
+        let (dir, md_path) = fresh_events_table();
 
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_string();
-        let md_path_srv = md_path.clone();
-        let md_capture = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let md_capture_t2 = std::sync::Arc::clone(&md_capture);
-        std::thread::spawn(move || {
-            for _ in 0..10 {
-                let Some(mut req) = server.recv().ok() else {
-                    break;
-                };
-                let url = req.url().to_string();
-                let body = if url.contains("/v1/config") {
-                    r#"{"defaults": {"prefix": "pfx"}, "overrides": {}}"#.to_string()
-                } else if url.contains("namespaces") && req.method().as_str() == "POST" {
-                    let mut body_s = String::new();
-                    {
-                        let _ = req.as_reader().read_to_string(&mut body_s);
-                    }
-                    *md_capture_t2.lock().unwrap() = body_s;
-                    r#"{"metadata-location": "file:///committed/00005.metadata.json", "config": {}}"#.to_string()
-                } else {
-                    format!(
-                        r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
-                        md_path_srv.display()
-                    )
-                };
-                let resp = tiny_http::Response::from_string(body).with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                        .unwrap(),
-                );
-                let _ = req.respond(resp);
-            }
-        });
+        let (addr, md_capture) = serve_and_capture_commit(&md_path, 10);
 
         let endpoint = CString::new(format!("http://{addr}")).unwrap();
         let warehouse = CString::new("smoke").unwrap();
@@ -9003,51 +9124,7 @@ mod tests {
         // (what the catalog does remotely) so the scans re-plan from it
         {
             let body = md_capture.lock().unwrap().clone();
-            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-            let snap = &v["updates"][0]["snapshot"];
-            let snap_id = snap["snapshot-id"].as_i64().unwrap();
-            let ml_path = snap["manifest-list"].as_str().unwrap().to_string();
-            // wire-level proof: the manifest ENTRY carries the bounds
-            // (LE i64, keyed by field id) that the prune above decoded
-            let manifest_list = crate::manifest::parse_manifest_list(
-                &std::fs::read(ml_path.trim_start_matches("file://")).unwrap(),
-            )
-            .unwrap();
-            let entries = crate::manifest::parse_manifest(
-                &std::fs::read(manifest_list[0].manifest_path.trim_start_matches("file://"))
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(entries.len(), 1);
-            assert_eq!(
-                entries[0].data_file.lower_bounds.get(&1),
-                Some(&1i64.to_le_bytes().to_vec()),
-                "lower bound"
-            );
-            assert_eq!(
-                entries[0].data_file.upper_bounds.get(&1),
-                Some(&5i64.to_le_bytes().to_vec()),
-                "upper bound"
-            );
-            assert_eq!(entries[0].data_file.value_counts.get(&1), Some(&5));
-            let updated = format!(
-                r#"{{"format-version": 2,
-                    "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
-                    "location": "file://{}/table",
-                    "last-sequence-number": 4,
-                    "schemas": [{{"type": "struct", "schema-id": 0, "fields": [
-                        {{"id": 1, "name": "id", "required": false, "type": "long"}}]}}],
-                    "current-schema-id": 0,
-                    "snapshots": [{{"snapshot-id": {}, "timestamp-ms": 1712345678000,
-                                    "manifest-list": "{}",
-                                    "summary": {{"operation": "append"}}}}],
-                    "current-snapshot-id": {}}}"#,
-                dir.path().display(),
-                snap_id,
-                ml_path,
-                snap_id,
-            );
-            std::fs::write(&md_path, updated).unwrap();
+            assert_committed_bounds_and_merge_snapshot(&body, &dir, &md_path);
         }
 
         let pred = CString::new(r#"{"op":"gt","field":"id","value":1000}"#).unwrap();
@@ -9111,57 +9188,9 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()
         }
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
-        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
-        let metadata_json = format!(
-            r#"{{"format-version": 2,
-                "table-uuid": "1ca92afa-70b9-4d02-9ba6-7ee1a3ac0f5e",
-                "location": "file://{}/table",
-                "last-sequence-number": 3,
-                "schemas": [{{"type": "struct", "schema-id": 0, "fields": [
-                    {{"id": 1, "name": "id", "required": false, "type": "long"}}]}}],
-                "current-schema-id": 0}}"#,
-            dir.path().display(),
-        );
-        let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
-        std::fs::write(&md_path, &metadata_json).unwrap();
+        let (_dir, md_path) = fresh_events_table();
 
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_string();
-        let md_capture = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let md_capture_t = std::sync::Arc::clone(&md_capture);
-        let md_path_srv = md_path.clone();
-        std::thread::spawn(move || {
-            for _ in 0..10 {
-                let Some(mut req) = server.recv().ok() else {
-                    break;
-                };
-                let url = req.url().to_string();
-                let body = if url.contains("/v1/config") {
-                    r#"{"defaults": {"prefix": "pfx"}, "overrides": {}}"#.to_string()
-                } else if url.contains("namespaces") && req.method().as_str() == "POST" {
-                    let mut body_s = String::new();
-                    {
-                        let _ = req.as_reader().read_to_string(&mut body_s);
-                    }
-                    *md_capture_t.lock().unwrap() = body_s;
-                    r#"{"metadata-location": "file:///committed/00005.metadata.json", "config": {}}"#.to_string()
-                } else {
-                    format!(
-                        r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
-                        md_path_srv.display()
-                    )
-                };
-                let resp = tiny_http::Response::from_string(body).with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                        .unwrap(),
-                );
-                let _ = req.respond(resp);
-            }
-        });
+        let (addr, md_capture) = serve_and_capture_commit(&md_path, 10);
 
         let endpoint = CString::new(format!("http://{addr}")).unwrap();
         let warehouse = CString::new("smoke").unwrap();
@@ -9232,19 +9261,9 @@ mod tests {
         unsafe { pg_datalake_write_free(ws) };
     }
 
-    /// P0 integration proof: the scan path's manifest-list/manifest/puffin
-    /// reads go through the immutable-path block cache — after one scan
-    /// has cached them, the FILES can be deleted from the store and a
-    /// second scan STILL plans correctly (no second GET exists).
-    /// metadata.json itself is deliberately uncached (the catalog's
-    /// pointer target — spec 15 §2a correction).
-    #[test]
-    fn scan_reads_served_from_block_cache_after_store_deletion() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
-        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+    /// The table of the block cache test: a data file of three rows, its
+    /// metadata, and a manifest and manifest list built by the write side.
+    fn write_block_cache_fixture_table(dir: &tempfile::TempDir) {
         // data parquet (3 rows)
         {
             use arrow::array::Int64Array;
@@ -9329,31 +9348,25 @@ mod tests {
             &list_bytes,
         )
         .unwrap();
+    }
 
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_string();
+    /// P0 integration proof: the scan path's manifest-list/manifest/puffin
+    /// reads go through the immutable-path block cache — after one scan
+    /// has cached them, the FILES can be deleted from the store and a
+    /// second scan STILL plans correctly (no second GET exists).
+    /// metadata.json itself is deliberately uncached (the catalog's
+    /// pointer target — spec 15 §2a correction).
+    #[test]
+    fn scan_reads_served_from_block_cache_after_store_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        std::fs::create_dir_all(dir.path().join("table").join("data")).unwrap();
+        std::fs::create_dir_all(dir.path().join("table").join("metadata")).unwrap();
+        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+        write_block_cache_fixture_table(&dir);
+
         let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
-        std::thread::spawn(move || {
-            for _ in 0..8 {
-                let Some(req) = server.recv().ok() else {
-                    break;
-                };
-                let is_config = req.url().contains("/v1/config");
-                let body = if is_config {
-                    r#"{"defaults": {"prefix": "pfx"}, "overrides": {}}"#.to_string()
-                } else {
-                    format!(
-                        r#"{{"metadata-location": "file://{}", "config": {{}}}}"#,
-                        md_path.display()
-                    )
-                };
-                let resp = tiny_http::Response::from_string(body).with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                        .unwrap(),
-                );
-                let _ = req.respond(resp);
-            }
-        });
+        let addr = serve_config_and_load_table(md_path, 8);
 
         let endpoint = CString::new(format!("http://{addr}")).unwrap();
         let warehouse = CString::new("smoke").unwrap();
@@ -9402,21 +9415,9 @@ mod tests {
         );
     }
 
-    /// Held by the tests that reset the process-global request ledger: a
-    /// reset between another test's request and its read hides the request.
-    static LEDGER_RESET: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Spec 23 §2: the request ledger reaches SQL. A scan opened through
-    /// the FFI export walks config and loadTable once each, and the export
-    /// reports it. The ledger is process-global and tests run in parallel,
-    /// so the exact count comes from this thread's capture and the export is
-    /// asserted monotonically.
-    #[test]
-    fn request_stats_export_reports_the_catalog_walk() {
-        let _reset = crate::lock::lock(&LEDGER_RESET);
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+    /// A table whose one snapshot has an empty manifest list, which keeps a
+    /// scan open to two catalog requests. Returns the metadata file's path.
+    fn write_table_with_empty_manifest_list(dir: &tempfile::TempDir) -> std::path::PathBuf {
         // An empty manifest list keeps the fixture to two catalog requests.
         let schema =
             apache_avro::Schema::parse_str(crate::manifest::MANIFEST_LIST_SCHEMA_V2).unwrap();
@@ -9442,6 +9443,25 @@ mod tests {
         );
         let md_path = dir.path().join("metadata").join("00000-x.metadata.json");
         std::fs::write(&md_path, metadata_json).unwrap();
+        md_path
+    }
+
+    /// Held by the tests that reset the process-global request ledger: a
+    /// reset between another test's request and its read hides the request.
+    static LEDGER_RESET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Spec 23 §2: the request ledger reaches SQL. A scan opened through
+    /// the FFI export walks config and loadTable once each, and the export
+    /// reports it. The ledger is process-global and tests run in parallel,
+    /// so the exact count comes from this thread's capture and the export is
+    /// asserted monotonically.
+    #[test]
+    fn request_stats_export_reports_the_catalog_walk() {
+        let _reset = crate::lock::lock(&LEDGER_RESET);
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
+        let md_path = write_table_with_empty_manifest_list(&dir);
 
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_string();
