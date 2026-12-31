@@ -63,6 +63,13 @@ impl Gate {
         Ok(())
     }
 
+    fn generation_of(&self, holder: Holder) -> BackendGeneration {
+        match holder {
+            Holder::Owner => self.own,
+            Holder::Backend(generation) => generation,
+        }
+    }
+
     fn reserve(
         &mut self,
         epoch: u64,
@@ -93,10 +100,6 @@ impl Gate {
             .next_id
             .checked_add(1)
             .ok_or(AdmissionError::IdentifierExhausted)?;
-        let generation = match holder {
-            Holder::Owner => self.own,
-            Holder::Backend(generation) => generation,
-        };
         let row = Record {
             slot,
             id: self.next_id,
@@ -104,7 +107,7 @@ impl Gate {
             class,
             state: STATE_FUNDED,
             holder,
-            generation: Some(generation),
+            generation: Some(self.generation_of(holder)),
             key,
         };
         self.index
@@ -226,3 +229,6 @@ mod pressure;
 
 #[path = "admission/restart.rs"]
 mod restart;
+
+#[path = "admission/routing.rs"]
+mod routing;

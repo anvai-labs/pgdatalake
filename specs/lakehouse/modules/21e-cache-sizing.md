@@ -976,6 +976,57 @@ path currently builds a separate ordered set. These results exclude
 that implementation, the outer funding ledger, image, caller storage
 and host-specific policy. Keep the serving ledger unchanged.
 
+### Host retry and drain capacity
+
+**2026-12-31 · C2o, Linux test only.** The
+[host decision model](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/admission/routing.rs)
+starts with a validated, attached, unfenced book. Keep the epoch
+check ahead of the key search. A matching retry can recover an ID
+even under shrink debt. It does not pay for another buffer.
+
+```text
+  1  current epoch? ---- no --> stale
+           |
+  2  find (holder, generation, key) in the sorted slot index
+           | hit ------------------> check shape, return ID or mismatch
+           | miss
+  3  count all booked records B against the request ceiling
+           | full -----------------> refuse
+           | room
+  4  apply C2n ledger limits and issue a fresh ID if admitted
+```
+
+For S positive slots, reserve one record for drain and leave
+E = min(S - 1, clamp(floor(S / 16), 1, 32)) for ordinary execution
+ahead of retention. Apply these ceilings to B across **all** classes.
+
+| Fresh request | Require | What still constrains it |
+|---|---|---|
+| Retention | B < S - 1 - E | Total bytes and execution reserve |
+| Ordinary execution | B < S - 1 | Total bytes and outstanding retention debt |
+| Drain | B < S | Same byte checks as execution |
+
+One slot admits only drain. With 32 slots the ceilings are 29, 31
+and 32 records. The last record guarantees no bytes. Adjusting a
+byte limit leaves S fixed. The extra decision needs no new index,
+queue or operator setting. A replay searches O(log(B + 1)) positions
+for a nonempty book. A fresh insert can still shift O(B) positions.
+
+The [differential cases](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/admission/routing/parity.rs)
+check 1, 2, 3, 31, 32 and 1,024 slots, PID reuse, replay after shrink
+and the next ID after release. They measure zero heap allocations
+inside the shadow decisions. Host counters, fencing, publication and
+the outer funding ledger are outside that measurement.
+
+Ordinary replay compares class and byte count. Drain checks size
+alone at the reserved key `u32::MAX`. A direct ordinary reservation
+using that key can make a same-size drain return a retention ID.
+[Owner key allocation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
+skips it and the [instance sequence](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
+stops before issuing it. Keep this collision as a negative control.
+Require distinct key domains at admission before adopting the model.
+Run `cargo test -p pgdatalake-core --lib admission::routing` on Linux.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
