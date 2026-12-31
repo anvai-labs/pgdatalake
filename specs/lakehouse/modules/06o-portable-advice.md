@@ -1084,6 +1084,10 @@ retains file grant and cancellation policy.
 socket activity and balances on the local test owner. No new
 telemetry, production counter or worker permission follows.
 
+**2026-12-31 · Host inputs.** The [Reader kit](reader-conformance.md)
+carries the Rust fixture controls for F2, F5 and F6. The host
+still owns policy, dispatch and scheduling. No 08d qualification.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

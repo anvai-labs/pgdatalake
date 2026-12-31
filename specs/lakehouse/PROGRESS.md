@@ -469,6 +469,10 @@ held response. It retries the four files with the first output live.
 records accepted connections. The tests can detect an extra
 owner request even when the ledger balances stay unchanged.
 
+2026-12-31 UTC · The [detached guide](modules/reader-conformance.md)
+adds five inputs and the host steps for replaying approved
+assignments, output isolation, helper funding and cancellation.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
