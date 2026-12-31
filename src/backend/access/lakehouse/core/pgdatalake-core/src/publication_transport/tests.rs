@@ -739,6 +739,63 @@ fn every_captured_row_reaches_a_file_the_snapshot_names() {
     assert_eq!(rows, (0..8000).collect::<Vec<_>>());
 }
 
+/// The base's manifest list and every manifest it carries must lie in the
+/// enrolled table; a base that names another table's is refused before any
+/// object is written.
+#[test]
+fn a_base_naming_manifests_outside_the_enrolled_table_stores_nothing() {
+    let refusal = |remote: &FakeProviders| {
+        let publisher = publisher(target(&remote.endpoint())).unwrap();
+        let refused = match publisher.prepare(&claim(), &[member()]) {
+            Err(StorageError::ReadDenied(message)) => message,
+            Err(other) => panic!("expected a denied read, got {other:?}"),
+            Ok(_) => panic!("a foreign manifest was carried"),
+        };
+        let state = remote.state.lock().unwrap();
+        assert!(state.object_writes.is_empty(), "{:?}", state.object_writes);
+        assert_eq!(state.posts, Vec::<Value>::new());
+        refused
+    };
+
+    let remote = FakeProviders::start();
+    remote.state.lock().unwrap().catalog["metadata"]["snapshots"][0]["manifest-list"] =
+        json!("s3://another/warehouse/events/metadata/parent.avro");
+    assert_eq!(
+        refusal(&remote),
+        "base manifest list is outside the enrolled table"
+    );
+    assert_eq!(
+        remote.state.lock().unwrap().object_reads,
+        Vec::<String>::new()
+    );
+
+    let remote = FakeProviders::start();
+    let foreign = crate::manifest::ManifestListEntry {
+        manifest_path: "s3://another/warehouse/events/metadata/m0.avro".into(),
+        manifest_length: 1,
+        partition_spec_id: 0,
+        added_snapshot_id: 100,
+        added_files_count: Some(1),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
+        added_rows_count: Some(1),
+        existing_rows_count: Some(0),
+        deleted_rows_count: Some(0),
+        content: Some(0),
+        sequence_number: Some(1),
+        min_sequence_number: Some(1),
+    };
+    remote.state.lock().unwrap().objects.insert(
+        PARENT_PATH.into(),
+        crate::snapshot_write::build_manifest_list_bytes(&[foreign]).unwrap(),
+    );
+    assert_eq!(
+        refusal(&remote),
+        "carried manifest is outside the enrolled table"
+    );
+    assert_eq!(remote.state.lock().unwrap().object_reads, [PARENT_PATH]);
+}
+
 #[test]
 fn a_write_policy_that_cannot_be_followed_stores_nothing() {
     let codec = "write.parquet.compression-codec";
