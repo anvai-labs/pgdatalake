@@ -30,8 +30,10 @@ use super::admission::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
-pub const HEADER_BYTES: usize = 128;
-pub const RECORD_BYTES: usize = 64;
+const HEADER_FIELD: u32 = 128;
+const RECORD_FIELD: u32 = 64;
+pub const HEADER_BYTES: usize = HEADER_FIELD as usize;
+pub const RECORD_BYTES: usize = RECORD_FIELD as usize;
 const MAGIC: [u8; 4] = *b"PGDM";
 const VERSION: u32 = 1;
 
@@ -1083,9 +1085,12 @@ impl<'a> Host<'a> {
 
 fn initialize(bytes: &mut [u8], epoch: u64, limits: Limits, slots: NonZeroUsize) {
     put_u32(bytes, O_VERSION, VERSION);
-    put_u32(bytes, O_HEADER_BYTES, HEADER_BYTES as u32);
-    put_u32(bytes, O_RECORD_BYTES, RECORD_BYTES as u32);
-    put_u32(bytes, O_SLOTS, slots.get() as u32);
+    put_u32(bytes, O_HEADER_BYTES, HEADER_FIELD);
+    put_u32(bytes, O_RECORD_BYTES, RECORD_FIELD);
+    // The low 32 bits: `attach_with` reads the field back against the whole
+    // count and refuses a table whose count does not fit it.
+    let [s0, s1, s2, s3, ..] = slots.get().to_le_bytes();
+    put_u32(bytes, O_SLOTS, u32::from_le_bytes([s0, s1, s2, s3]));
     put_u32(bytes, O_STATE, STATE_CLEAN);
     put_u64(bytes, O_EPOCH, epoch);
     put_u64(bytes, O_NEXT_ID, 0);

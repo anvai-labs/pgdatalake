@@ -506,7 +506,8 @@ impl CacheInner {
         let percent = self.metadata_percent;
         #[cfg(not(test))]
         let percent = METADATA_PERCENT;
-        (u128::from(self.max_bytes) * u128::from(percent) / 100) as u64
+        // A hundredth part of a `u64` times a percentage fits one again.
+        u64::try_from(u128::from(self.max_bytes) * u128::from(percent) / 100).unwrap_or(u64::MAX)
     }
 
     fn data_limit(&self) -> u64 {

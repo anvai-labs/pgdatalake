@@ -294,12 +294,11 @@ impl ScopedPublisher {
         let mut row_count = 0usize;
         for member in members {
             bytes = bytes.saturating_add(member.payload.len());
-            if member.row_count <= 0 {
-                return Err(StorageError::Decode(
-                    "invalid captured segment row count".into(),
-                ));
-            }
-            row_count = row_count.saturating_add(member.row_count as usize);
+            let rows = usize::try_from(member.row_count)
+                .ok()
+                .filter(|&rows| rows != 0)
+                .ok_or_else(|| StorageError::Decode("invalid captured segment row count".into()))?;
+            row_count = row_count.saturating_add(rows);
         }
         if row_count > self.limits.captured_rows || bytes > self.limits.captured_bytes {
             return Err(over_budget());
@@ -383,7 +382,7 @@ impl ScopedPublisher {
         for member in members {
             let rows: Vec<serde_json::Value> = serde_json::from_slice(&member.payload)
                 .map_err(|_| StorageError::Decode("invalid captured segment JSON".into()))?;
-            if rows.len() != member.row_count as usize {
+            if usize::try_from(member.row_count) != Ok(rows.len()) {
                 return Err(StorageError::Decode(
                     "captured segment row count differs from the payload".into(),
                 ));
@@ -404,7 +403,10 @@ impl ScopedPublisher {
         // The snapshot marks every member as published, so a row that no file
         // holds would be lost.
         let captured: i64 = members.iter().map(|m| i64::from(m.row_count)).sum();
-        let written: i64 = files.iter().map(|file| file.rows as i64).sum();
+        let written: i64 = files
+            .iter()
+            .map(|file| crate::num::recorded(file.rows, "written row count"))
+            .sum::<Result<_, _>>()?;
         if written != captured {
             return Err(StorageError::Decode(format!(
                 "the files hold {written} of {captured} captured rows"
@@ -633,8 +635,8 @@ impl PublicationCatalog for ScopedPublisher {
             io.put_bytes_new(&object, bytes)?;
             files.push(NewDataFile {
                 file_path: format!("s3://{bucket}/{object}"),
-                record_count: file.rows as i64,
-                file_size_in_bytes: file.bytes as i64,
+                record_count: crate::num::recorded(file.rows, "data file row count")?,
+                file_size_in_bytes: crate::num::recorded(file.bytes, "data file size")?,
                 column_sizes: file.stats.column_sizes,
                 value_counts: file.stats.value_counts,
                 null_value_counts: file.stats.null_value_counts,
@@ -651,7 +653,9 @@ impl PublicationCatalog for ScopedPublisher {
                 snapshot_id,
                 timestamp_ms: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_millis() as i64),
+                    .map_or(0, |elapsed| {
+                        i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                    }),
                 parent_snapshot_id: base.current_snapshot_id,
                 last_sequence_number: base.last_sequence_number,
                 schema_id: Some(base.current_schema_id),
