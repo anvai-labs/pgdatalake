@@ -10,6 +10,7 @@ struct Grant {
 
 pub(super) struct Grants {
     now: u64,
+    explicit: bool,
     // Existing traces start with non-expiring grants at generation zero.
     scoped: [Option<Grant>; 256],
 }
@@ -18,14 +19,30 @@ impl Default for Grants {
     fn default() -> Self {
         Self {
             now: 0,
+            explicit: false,
             scoped: [None; 256],
         }
     }
 }
 
 impl Grants {
+    pub(super) fn explicit() -> Self {
+        Self {
+            explicit: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn restart(&mut self) {
+        if self.explicit {
+            for grant in self.scoped.iter_mut().flatten() {
+                grant.deadline = self.now;
+            }
+        }
+    }
+
     pub(super) fn permits(&self, scope: u8) -> bool {
-        self.scoped[usize::from(scope)].is_none_or(|grant| self.now < grant.deadline)
+        self.scoped[usize::from(scope)].map_or(!self.explicit, |grant| self.now < grant.deadline)
     }
 
     pub(super) fn generation(&self, scope: u8) -> u64 {
