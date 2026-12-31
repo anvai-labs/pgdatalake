@@ -477,8 +477,8 @@ mod tests {
             .map(|group| {
                 let column = ColumnChunkMetaData::builder(schema.column(0))
                     .set_total_compressed_size(payload)
-                    .set_bloom_filter_offset(Some(1000 + group as i64 * step))
-                    .set_bloom_filter_length(Some(length as i32))
+                    .set_bloom_filter_offset(Some(1000 + i64::try_from(group).unwrap() * step))
+                    .set_bloom_filter_length(Some(i32::try_from(length).unwrap()))
                     .build()
                     .unwrap();
                 RowGroupMetaData::builder(Arc::clone(&schema))

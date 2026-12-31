@@ -978,15 +978,17 @@ mod tests {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
-            (self.0 % end as u64) as usize
+            usize::try_from(self.0 % end as u64).unwrap()
         }
     }
 
     /// `up` ascends, `near` ascends roughly, `any` has no order, `gaps` has
     /// long runs of NULL. Each value follows from the row.
     fn value(column: &str, row: usize) -> Option<i64> {
-        let row = row as i64;
-        let mixed = row.wrapping_mul(7919).rem_euclid(ROWS as i64);
+        let row = i64::try_from(row).unwrap();
+        let mixed = row
+            .wrapping_mul(7919)
+            .rem_euclid(i64::try_from(ROWS).unwrap());
         match column {
             "up" | "day" | "moment" => Some(row / 3),
             "flag" => (row % 17 != 0).then_some(i64::from(row > 9_100)),
@@ -1032,8 +1034,9 @@ mod tests {
         let long = |name: &str| {
             Arc::new(Int64Array::from_iter((0..ROWS).map(|row| value(name, row)))) as ArrayRef
         };
-        let short =
-            |name: &'static str| (0..ROWS).map(move |row| value(name, row).map(|v| v as i32));
+        let short = |name: &'static str| {
+            (0..ROWS).map(move |row| value(name, row).map(|v| i32::try_from(v).unwrap()))
+        };
         let text = (0..ROWS).map(|row| Some(format!("{row:0100}")));
         RecordBatch::try_from_iter([
             ("up", long("up")),
@@ -1099,7 +1102,9 @@ mod tests {
         }
         let column = COLUMNS[dice.below(COLUMNS.len())];
         let field = column.to_owned();
-        let number = value(column, dice.below(ROWS)).unwrap_or(-1) + dice.below(3) as i64 - 1;
+        let number = value(column, dice.below(ROWS)).unwrap_or(-1)
+            + i64::try_from(dice.below(3)).unwrap()
+            - 1;
         let value = literal(column, number);
         match dice.below(9) {
             8 if column == "up" || column == "any" => P::IntegerIn {
@@ -1159,7 +1164,7 @@ mod tests {
         let mut found = Vec::new();
         while let Some(view) = rows.next_batch().unwrap() {
             for &index in &view.live_idx {
-                let row = view.start_abs as usize + index as usize;
+                let row = usize::try_from(view.start_abs).unwrap() + index as usize;
                 assert_eq!(view.cols[2].i64s[index as usize], value("up", row).unwrap());
                 assert_eq!(
                     view.cols[3].i64s[index as usize],
@@ -1292,14 +1297,16 @@ mod tests {
         while rows.next_batch().unwrap().is_some() {}
         let all = read(&fixture.ranges()[opened..]);
         assert!(
-            first <= FIRST_WINDOW as usize && first * 4 < all,
+            first <= usize::try_from(FIRST_WINDOW).unwrap() && first * 4 < all,
             "{first} of {all}"
         );
     }
 
     #[test]
     fn a_page_of_two_windows_is_read_once() {
-        let content: Vec<u8> = (0..400_000_u32).map(|at| (at / 7) as u8).collect();
+        let content: Vec<u8> = (0..400_000_u32)
+            .map(|at| (at / 7).to_le_bytes()[0])
+            .collect();
         let fixture = RangeFixture::new(content.clone());
         let cache = Box::leak(Box::new(BlockCache::new(0)));
         let ranged = RangedReader::new(&fixture.io, cache, "data", 400_000);
@@ -1317,7 +1324,11 @@ mod tests {
         ] {
             let parts = pages(&ranged, &mut held, &due).unwrap();
             for (range, part) in due.iter().zip(&parts) {
-                assert_eq!(part, &content[range.start as usize..range.end as usize]);
+                assert_eq!(
+                    part,
+                    &content[usize::try_from(range.start).unwrap()
+                        ..usize::try_from(range.end).unwrap()]
+                );
             }
             assert_eq!(parts.len(), due.len());
             assert_eq!(held.len(), due.len());
@@ -1551,7 +1562,13 @@ mod tests {
                 rows: n - 1..n,
                 column: column(
                     Type::INT64,
-                    Statistics::int64(Some(n as i64), Some(n as i64), None, Some(0), false),
+                    Statistics::int64(
+                        Some(i64::try_from(n).unwrap()),
+                        Some(i64::try_from(n).unwrap()),
+                        None,
+                        Some(0),
+                        false,
+                    ),
                 ),
                 empty: false,
             })
@@ -1855,7 +1872,7 @@ mod tests {
                 file.len() as u64,
             )
             .unwrap();
-            let index = &file[at.start as usize..at.end as usize];
+            let index = &file[usize::try_from(at.start).unwrap()..usize::try_from(at.end).unwrap()];
             assert!(declares_what_it_holds(index));
             assert!(decode_offset_index(index).is_ok());
         }
