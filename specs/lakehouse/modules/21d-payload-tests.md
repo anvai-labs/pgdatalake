@@ -692,9 +692,11 @@ key for the second five bytes. Never allocate a second reply on replay.
   4  restore room -> retry fresh ID, reject old releases, refill
 ```
 
-Check replies for stale reserve, changed size and stale release before
-client re-registration. The old client cannot fall back to private
-bytes. Check the fresh ID again after two delayed releases. Give the
+The stale reserve gets a retry response. After registration in epoch
+two, a changed size gets a mismatch. In epoch three the stale release
+gets a retry response before the client registers again. The old
+client cannot fall back to private bytes. Two delayed releases leave
+the fresh grant charged and releasable by its own ID. Give the
 last owner exactly 2,061 bytes for the 2,052-byte entry, five-byte
 receiver and four-byte owner output. Refilling the same identity must
 start with a zero check even though the old owner had a positive one.
