@@ -869,8 +869,8 @@ balances. Keep the task free of cache reads so that permitted
 cache traffic stays outside this check.
 
 **2026-12-31 · Interrupted first open.** In the Rust FFI test
-wait for the first request for a grant. Set a one-shot caller
-probe. Check cancellation separately on a repeated pull and on
+wait for the first request for a grant. Clear any earlier error text
+before setting the one-shot caller probe. Check fresh diagnostics separately on a repeated pull and on
 the first valid grant. After the probe clears, require a stale
 grant to fail and the next pull to keep the cancellation error.
 Check stop and verify no further origin request on either path.

@@ -1101,6 +1101,11 @@ checks together read only catalog, metadata and manifests. This
 is a planning test. The published Reader continues to refuse
 prefiltered plans.
 
+**2026-12-31 · Delete metadata after pruning.** The v1 inventory
+does not encode delete kind or equality field IDs. Inspect the
+pruned plan directly for exactly one equality delete using field
+11. Do this before comparing the ordered inventory digest.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,

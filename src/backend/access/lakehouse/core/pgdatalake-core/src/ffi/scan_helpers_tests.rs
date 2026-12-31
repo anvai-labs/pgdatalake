@@ -447,6 +447,8 @@ fn interruption_retires_the_first_pending_open_without_a_request() {
         assert!(matches!(err.pull(id), Err(-1)));
         assert_eq!(stats(id), Some((0, 0, 0, 0)));
 
+        // The successful begin and pending pull may leave the old error intact.
+        err.0.fill(0);
         INTERRUPT.set(true);
         if grant {
             assert_eq!(err.open(id, 1), 2);

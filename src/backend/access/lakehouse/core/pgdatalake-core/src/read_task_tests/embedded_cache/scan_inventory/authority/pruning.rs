@@ -49,6 +49,14 @@ fn pruned_assignment_rejects_the_other_file_before_delete_loading() {
     let bound = fixture.plan(Some(&predicate));
     let plan = bound.inventory();
     assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.delete_tasks.len(), 1);
+    // The inventory digest alone does not encode the delete kind or key IDs.
+    let delete = &plan.delete_tasks[0].entry.data_file;
+    assert_eq!(
+        delete.content,
+        crate::manifest::DataContent::EqualityDeletes
+    );
+    assert_eq!(delete.equality_ids.as_deref(), Some([11].as_slice()));
     let trusted = trusted_inventory_with_facts(
         &reader,
         &bound,

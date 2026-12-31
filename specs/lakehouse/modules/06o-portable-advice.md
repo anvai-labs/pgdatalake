@@ -1125,6 +1125,10 @@ ends. The host continues to own dispatch.
 six cases for version handling, duplicate fields and nullability.
 The supported version and decision to execute stay unchanged.
 
+**2026-12-31 · Independent observations.** The [F2 control][grant06o]
+inspects the equality delete metadata. The [F6 test][hold06o]
+requires fresh caller diagnostics for each interruption.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

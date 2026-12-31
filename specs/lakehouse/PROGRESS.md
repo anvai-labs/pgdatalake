@@ -513,6 +513,10 @@ interior cut and empty coverage over fourteen files.
 distinguish a missing predicate from null and a duplicate version
 from an unsupported version with an extra member.
 
+2026-12-31 UTC · The [pruned plan check](modules/06h-lake-io-frame.md#reader-vectors)
+checks the equality delete kind and key separately from the digest.
+The two FFI interruption cases clear old diagnostics before probing.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
