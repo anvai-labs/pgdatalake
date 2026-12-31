@@ -34,6 +34,7 @@ pub mod managed_delete;
 #[cfg(feature = "host-integration")]
 pub mod managed_visibility;
 pub mod manifest;
+mod num;
 pub mod parquet;
 mod physical_type;
 #[cfg(feature = "host-integration")]
