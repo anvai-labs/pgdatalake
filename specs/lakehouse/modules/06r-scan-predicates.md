@@ -130,7 +130,7 @@ file that the read would refuse. This holds for bound reads too. Such a file
 costs its footer. A filter admitted for file exclusion after planning, as in
 base-only enrolled and published reads, follows the same steps, and so does
 the range of a join or a top N. A mixed enrolled v2 predicate remains
-task-only on the leader and its workers. Every file must pass the full
+task-only. Every file must pass the full
 schema check before that predicate can filter rows. The task checks ignore
 the undecided parts of a condition. A schema that uses a name or an ID twice
 proves nothing at the open either. In the file, every field at any depth needs
@@ -150,8 +150,9 @@ with a file that the manifest rules out:
 | Its name or ID is there twice in the current schema | File is read | File is read | Read the files |
 
 The last column is about `lakehouse.metadata_aggregates`, which only an unbound
-foreign table can use. An ordinary managed table, attached or in staged write
-mode, follows the other columns. In staged write mode it takes no range or key
+foreign table can use. An ordinary managed table follows the filter column. In
+`cow` mode it also follows the range column while the transaction has not
+changed the table. In staged write mode it takes no range. It never uses key
 pairs.
 
 In a bound read and in a table enrolled for managed capture, the read decides
@@ -169,8 +170,8 @@ about a filter, a range or key pairs, not the column:
 An enrolled table in staged write mode takes no range either, with or without
 staged rows. Two states are refused before any of this, with or without
 pruning. A bound read returns `08000` and an enrolled one `55000` for a nested
-field with a selected root's ID. A bound read also returns `08000` for a name
-or ID that is there twice in any kept schema.
+field with a selected root's ID. A bound read also returns `08000` if any
+kept schema has a top-level name or ID twice.
 
 Any other undecided file is read. Skipping it used to hide whatever stops the
 reader from reading it, also where its values could not match. Every such

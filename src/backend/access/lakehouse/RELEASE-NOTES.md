@@ -30,11 +30,12 @@ The [stock README](stock/README.md) describes the packages.
   before opening the manifest list if a selected top-level ID belongs to
   a nested field in any retained schema. A read of a table enrolled for
   managed capture returns `55000`.
-- **Some tables read more as a result, and some queries now fail.** This applies
-  to a column whose name another column had. It applies to every column where old
-  schemas were removed from the table's metadata, or where their numbers never
-  started at 0. A server that names a `storage_root` is affected only while the
-  metadata of a version 2 table holds a single schema.
+- **Some tables read more as a result, and some queries now fail.** This
+  applies to a column whose name another column had, or whose field ID a
+  nested field had. It applies to every column where old schemas were removed
+  from the table's metadata, or where their numbers never started at 0. A
+  server that names a `storage_root` is affected only while the metadata of a
+  version 2 table holds a single schema.
   - A filter, join or top N on it opens each file and reads its footer first.
     A file in which every field, nested ones included, has its own ID can
     then still be skipped. For a version 3 table, planning also loads the
