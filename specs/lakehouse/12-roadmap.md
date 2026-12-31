@@ -312,6 +312,12 @@ because the pull request carried none.
 [serial803]: modules/06q-postgres-batch-aggregates.md#serial-observer
 [rows803]: modules/06l-scan-controls.md#observing-selected-rows
 
+**2026-12-31 · Arrow membership restart.** The owner requested the
+[next reducer checks](modules/06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
+after #904. Exercise the shared algorithm in the Reader test build
+and compare with PostgreSQL offline. No serving, release, new public
+API, timed experiment or change to the closed #724 diagnostics.
+
 **2026-12-31 · Focused owner restart for foreign membership.** Extend
 [entry 4](19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
 to ordinary catalog-current PostgreSQL foreign inputs on the fork and

@@ -1,6 +1,8 @@
 //! Read-only observations over an already authorized Arrow scan. Keep one
 //! partial and one open tile. No batches or projected values are retained.
 
+#[cfg(test)]
+pub(crate) mod membership;
 pub mod overlap;
 
 use anvai_io_contracts::scan_evidence::{

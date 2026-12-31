@@ -12,7 +12,34 @@ inputs still decline even under force. The managed shadow stays pinned.
 
 ## Proposed Arrow reduction for positive membership
 
-**Design only · 2026-12-31.** Today PostgreSQL chooses the relational
+**Test implementation · 2026-12-31.** The owner restarted the shared
+[Arrow kernel](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership.rs)
+for offline checks. It is compiled only for Rust unit tests. The
+[reader cases](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/cases.rs)
+exercise independent integer widths, slices, every partition split in
+the fixture, sparse visibility, nulls, skew, cap refusal, collisions
+and cancellation at each polling point.
+
+The [two-file check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/direct.rs)
+uses the same Parquet bytes with and without applicable Iceberg deletes.
+It compares a direct authorized projection with the compact visible
+batches after a position delete and an equality delete on a hidden
+column. The test supplies the applicable deletes. It checks file
+decoding and visibility without exercising catalog planning.
+
+For a nonempty input of `n` live rows, the prototype requests `4n` bytes
+for positions and at most eight bytes for each slot in a table rounded
+up to the next power of two at or above `2n`. At 8,192 live rows these
+buffers require at most 160 KiB together. This bound covers vector
+capacities, excluding allocator overhead and the borrowed input. A slot
+holds a row position and a flag. Compare full values in the original
+arrays. A probe chain exceeding 64 checks discards the entire selection.
+Both debits must fit the supplied execution window before allocation.
+Drop the scratch table first and fund the position capacity through
+last use, including early stop. A malformed selection or interruption
+is an error even if the budget would have refused the reduction.
+
+**Production boundary.** Today PostgreSQL chooses the relational
 rewrite and performs the grouping. The direct Parquet regression groups
 in the caller. Neither executes a grouped kernel in Anvai Lake I/O.
 Move the repeated work below slot conversion using the
@@ -66,7 +93,7 @@ partial selection, reopen a moving head or retain state across batches.
 Propagate cancellation, authorization, data and read errors. Release
 all scratch on every exit.
 
-**Gates.** First compare an independent pair oracle with the shared
+**Gates.** Compare an independent pair oracle with the shared
 kernel over direct Parquet and visible Iceberg batches. Include deletes,
 slices, nulls, wide keys, arbitrary partition boundaries, skew, empty
 inputs, cap refusal, early stop and error cleanup. Next shadow the

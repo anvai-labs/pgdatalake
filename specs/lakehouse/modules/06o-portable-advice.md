@@ -1,8 +1,13 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Arrow producer tests](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
+now exercise the shared reducer in the core test build on independent
+Parquet and delete-filtered inputs. The earlier proposal below describes
+the original gate. Live adapter shadow, cost and serving remain open.
+
 2026-12-31 · [Arrow membership proposal](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 keeps just enough distinct values per key in each visible producer batch.
-Kernel tests, adapter shadow checks and serving approval remain open.
+The proposed gates were kernel tests, adapter shadow checks and serving approval.
 
 2026-12-31 · [Catalog-current membership](06o-grouped-controls.md#catalog-current-foreign-membership)
 supersedes the [earlier pin requirement](../19-query-shape-taxonomy-and-cost-model.md#superseded)
