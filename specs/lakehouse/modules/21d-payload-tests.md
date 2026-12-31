@@ -847,6 +847,72 @@ preserves the provider error. A stale retry issues no GET. Check
 the replacement state and the next request in both modes.
 Run `cargo test -p pgdatalake-core --lib issued::origin`.
 
+### A conditional response cut short
+
+**2026-12-31 · C2s, embedded Reader.** The
+[loopback relay](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/partial.rs)
+forwards the original 206 headers and writes two body bytes. Close
+the client connection before the declared end. The fixture uses a
+2,049-byte object and explicitly selects prefix validation. This
+makes even the validation response interruptible after a prefix.
+
+| Opening | Requested | Advertised bytes | Completed range bytes |
+|---|---|---:|---:|
+| Cold, with a resident peer | 4–7 | 4 | 0 |
+| Own retained hit, fresh lease | 0–2,047 | 2,048 | 0 |
+
+Cross both requests with separate or linked retention and with or
+without an in-process restart after the prefix write. On restart
+refill the peer and reissue the reader. Restore its range only in the
+warm case. Require an HTTP error, no tail fetch, no automatic retry
+and no change to the current directory, recency or receipts. Count
+the attempted probe but no validated object. The next valid opening
+still needs its own conditional GET.
+
+The relay records a successful write to the socket. It cannot say
+when the Reader consumed those bytes. Completed range counters alone
+undercount network traffic on failure. Run
+`cargo test -p pgdatalake-core --lib issued::origin::partial`.
+
+### Linked delivery across process loss
+
+**2026-12-31 · C2s, Linux Reader.** The
+[process test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/registration/process.rs)
+joins the [registration](#peer-lifetime-and-a-single-registration) to
+the [experimental directory](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin.rs).
+A parent holds a funded four-byte destination across four child
+processes. Each child owns a fresh directory. Compare distinct
+copies and linking under the same independent GETs.
+
+```text
+  1  Start accounting epoch -> enroll parent PID and start time
+  2  Check socket peer -> grant whole file on original scope and pin
+  3  Fetch bytes 4-7 twice, once per grant -> retain two ranges
+  4  Open again -> conditionally validate the reader's own range
+  5  Prepare -> pause -> check live registration -> send
+
+  Epoch    Event                              File bytes delivered
+    1      Child exits at pause                         0
+    2      Revoke at pause                              0
+    3      Cut validation after two bytes               0
+    4      Fresh validation and final approval          4
+```
+
+Verify the prior epoch cannot enroll again. Reject a different
+scope or generation before the send decision. Each child reserves
+four execution bytes for handoff. At a pause the accounting table
+shows eight bytes including the receiver. After a confirmed sender
+exit the next accounting service recovers the original receiver
+reservation by key. Successful cleanup leaves zero records.
+
+Run `cargo test -p pgdatalake-core --lib instance_tests::registration::process`.
+The accounting service uses successive threads and one table in
+the parent. It funds the two transfer buffers. Internal directory
+and copy charges stay in each child's test books. File approvals,
+clock and decision messages are synthetic. The sockets carry real
+file bytes only after the last approval. This does not install a
+new host protocol or evaluate catalog policy.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

@@ -12,7 +12,12 @@ enum Reply {
 struct Client {
     backend: BackendGeneration,
     next: u32,
-    pending: Option<Publication>,
+    pending: Option<Pending>,
+}
+
+enum Pending {
+    Grant(Publication),
+    Release(ReconciledReservation),
 }
 
 // An independent, authenticated publication notice before the ID reply.
@@ -61,13 +66,13 @@ impl Client {
             Ordinary(..) => host.reserve(holder, class, bytes, key)?,
             Drain => host.reserve_drain(holder, bytes)?,
         };
-        self.pending = Some(Publication {
+        self.pending = Some(Pending::Grant(Publication {
             epoch: host.epoch(),
             sequence: u64_at(host.bytes, O_COMMIT),
             key,
             class,
             bytes,
-        });
+        }));
         match reply {
             Reply::Lost => Ok(None),
             Reply::Delivered => {
@@ -81,7 +86,9 @@ impl Client {
     // Normal delivery consumes the same pending slot before any spend.
     // Match the normalized image and issue only an exact release receipt.
     fn abandon(&mut self, host: &Host<'_>, epoch: u64) -> Option<ReconciledReservation> {
-        let pending = self.pending.as_ref()?;
+        let Some(Pending::Grant(pending)) = &self.pending else {
+            return None;
+        };
         if epoch != host.epoch() || epoch <= pending.epoch {
             return None;
         }
@@ -96,11 +103,33 @@ impl Client {
         {
             return None;
         }
-        self.pending = None;
-        Some(ReconciledReservation {
+        self.pending = Some(Pending::Release(ReconciledReservation {
             backend: self.backend,
             id,
-        })
+        }));
+        self.receipt()
+    }
+
+    // Retry only this release, even if the grant's key has been reused.
+    fn receipt(&self) -> Option<ReconciledReservation> {
+        match self.pending {
+            Some(Pending::Release(receipt)) => Some(receipt),
+            _ => None,
+        }
+    }
+
+    // An absent ID alone proves nothing. On this continuous ledger the
+    // exact ID was witnessed live and cannot be assigned a second time.
+    fn acknowledge(&mut self, host: &Host<'_>, epoch: u64, ack: ReconciledReservation) -> bool {
+        if self.receipt() != Some(ack)
+            || host.check(epoch).is_err()
+            || ack.id.get() >= u64_at(host.bytes, O_NEXT_ID)
+            || host.reservation(ack.id).is_some()
+        {
+            return false;
+        }
+        self.pending = None;
+        true
     }
 }
 
@@ -151,6 +180,7 @@ fn only_the_abandoned_drain_can_be_settled_after_restart() {
         assert_eq!(ask(g, 2, holder, 4, Drain), Ok(fresh));
     });
     assert!(host.release(holder, cancelled.id).unwrap());
+    assert!(client.acknowledge(&host, 2, cancelled));
     assert!(host.release(holder, retained).unwrap());
     assert_eq!(host.usage(), Usage::default());
 }
@@ -198,6 +228,12 @@ fn exhausted_ordinary_keys_preserve_cleanup_and_drain() {
     let mut host = attach(host.into_table(), 2);
     let receipt = client.abandon(&host, 2).unwrap();
     assert!(host.release(holder, receipt.id).unwrap());
+    assert!(client.request(None).is_none());
+    let mut host = attach(host.into_table(), 3);
+    let retry = client.receipt().unwrap();
+    assert_eq!(retry, receipt);
+    assert!(!host.release(holder, retry.id).unwrap());
+    assert!(client.acknowledge(&host, 3, retry));
     for class in [Retention, Execution] {
         assert!(client.request(Some(class)).is_none());
     }
@@ -206,8 +242,76 @@ fn exhausted_ordinary_keys_preserve_cleanup_and_drain() {
         .unwrap()
         .unwrap();
     assert_eq!(client.next, DRAIN_KEY);
-    let mut host = attach(host.into_table(), 3);
-    assert_eq!(client.abandon(&host, 3), None);
+    let mut host = attach(host.into_table(), 4);
+    assert_eq!(client.abandon(&host, 4), None);
     assert!(host.release(holder, drain).unwrap());
+    assert_eq!(host.usage(), Usage::default());
+}
+
+#[test]
+fn abandoned_drain_waits_for_retirement_after_lost_release_reply() {
+    use crate::memory::host::Interrupt;
+
+    let mut client = client();
+    let holder = Holder::Backend(client.backend);
+    let mut image = table();
+    let mut host = attach(&mut image, 1);
+    assert_eq!(
+        client.submit(&mut host, None, sized(4), Reply::Lost),
+        Ok(None)
+    );
+    let mut host = attach(host.into_table(), 2);
+    let receipt = client.abandon(&host, 2).unwrap();
+    assert!(client.request(Some(Retention)).is_none());
+    host.inject(Interrupt::BeforeCommit);
+    assert_eq!(
+        host.release(holder, receipt.id),
+        Err(HostError::Interrupted)
+    );
+    let mut host = attach(host.into_table(), 3);
+    assert_eq!(host.reservation(receipt.id), Some((holder, Execution, 4)));
+    assert!(!client.acknowledge(&host, 3, receipt));
+    let retry = client.receipt().unwrap();
+    assert_eq!(retry, receipt);
+    assert!(host.release_at_epoch(3, holder, retry.id).unwrap());
+
+    // The release committed, but its reply never reached the client.
+    let mut host = attach(host.into_table(), 4);
+    assert_eq!(host.usage(), Usage::default());
+    assert!(client.request(None).is_none());
+    assert!(client.request(Some(Execution)).is_none());
+    assert_eq!(client.next, DRAIN_KEY - 1);
+    assert!(!client.acknowledge(&host, 3, receipt));
+    let foreign = ReconciledReservation {
+        backend: backend(7, 101),
+        ..receipt
+    };
+    assert!(!client.acknowledge(&host, 4, foreign));
+    let retry = client.receipt().unwrap();
+    assert_eq!(retry, receipt);
+    assert!(!host.release_at_epoch(4, holder, retry.id).unwrap());
+    let (accepted, sample) = measure(|| client.acknowledge(&host, 4, retry));
+    assert_eq!(sample.allocations, 0);
+    assert!(accepted);
+
+    // A late duplicate must neither refund a replacement under the
+    // same key nor clear the replacement's own outstanding release.
+    assert_eq!(
+        client.submit(&mut host, None, sized(4), Reply::Lost),
+        Ok(None)
+    );
+    let mut host = attach(host.into_table(), 5);
+    let fresh = client.abandon(&host, 5).unwrap();
+    assert_ne!(fresh.id, receipt.id);
+    assert!(!host.release(holder, receipt.id).unwrap());
+    assert_eq!(host.reservation(fresh.id), Some((holder, Execution, 4)));
+    assert!(host.release(holder, fresh.id).unwrap());
+    assert!(!client.acknowledge(&host, 5, receipt));
+    assert_eq!(client.receipt(), Some(fresh));
+    assert!(client.acknowledge(&host, 5, fresh));
+    assert!(matches!(
+        client.request(Some(Execution)),
+        Some(Ordinary(Execution, _))
+    ));
     assert_eq!(host.usage(), Usage::default());
 }

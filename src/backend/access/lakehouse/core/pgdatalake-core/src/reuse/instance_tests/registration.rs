@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[path = "registration/handoff.rs"]
 mod handoff;
+#[path = "registration/process.rs"]
+mod process;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Approval {
@@ -28,8 +30,8 @@ struct Approval {
 
 // Borrow the owner so a previous registration cannot outlive it.
 // Keep the host serial high-water mark even when a slot is revoked.
-struct Slot<'owner> {
-    owner: &'owner Server,
+struct Slot<'owner, T = Server> {
+    owner: &'owner T,
     epoch: u64,
     last: u64,
     current: Option<Approval>,
@@ -37,9 +39,15 @@ struct Slot<'owner> {
 
 impl<'owner> Slot<'owner> {
     fn new(server: &'owner Server) -> Self {
+        Self::bound(server, server.memory()["epoch"].as_u64().unwrap())
+    }
+}
+
+impl<'owner, T> Slot<'owner, T> {
+    fn bound(owner: &'owner T, epoch: u64) -> Self {
         Self {
-            owner: server,
-            epoch: server.memory()["epoch"].as_u64().unwrap(),
+            owner,
+            epoch,
             last: 0,
             current: None,
         }

@@ -3,6 +3,7 @@
 use super::{unchanged, Arc, Binding, Error, Host, Opened};
 use crate::reuse::ranges::{
     bind_embedded, ranges_tests::recorded_handle, ReaderCache, RecordedData, ValidationMaxAge,
+    ValidationProbe,
 };
 use crate::reuse::test_origin::{etag, Answer, Origin, DATA, METADATA};
 use crate::storage::{StorageError, StorageIo};
@@ -13,18 +14,22 @@ const BODY: &[u8; 16] = b"abcdefghijklmnop";
 
 #[path = "origin/fanout.rs"]
 mod fanout;
+#[path = "origin/partial.rs"]
+mod partial;
 #[path = "origin/restart.rs"]
 mod restart;
 
 // Binding numbers stand for the fixture's exact path and strong validator.
-fn object(file: Binding) -> (String, [u8; 16]) {
-    let mut body = *BODY;
+fn object(file: Binding) -> (String, Vec<u8>) {
+    let mut body = BODY.to_vec();
+    body.resize(usize::try_from(file.len).unwrap(), b'x');
     body[7] += u8::try_from(file.tag - 1).unwrap();
     (format!("table/data/a{}.parquet", file.path), body)
 }
 
-fn handle(origin: &Origin, key: &str, tag: &str) -> StorageIo {
-    let (mut io, s3) = recorded_handle(origin, Binding::approved().len);
+fn handle(origin: &Origin, file: Binding, key: &str, tag: &str) -> StorageIo {
+    let (mut io, s3) = recorded_handle(origin, file.len);
+    let probe = ValidationProbe::from_prefix(file.len > 2048);
     let uri = format!("s3://fixture/{key}");
     bind_embedded(
         &mut io,
@@ -32,7 +37,7 @@ fn handle(origin: &Origin, key: &str, tag: &str) -> StorageIo {
         key,
         (uuid::Uuid::from_u128(1), 1, 1),
         &RecordedData {
-            owner: ReaderCache::new(0, 0)
+            owner: ReaderCache::new_with_probe(0, 0, probe)
                 .with_validation_max_age(ValidationMaxAge::resolve(None, Some(0))),
             domain: [1; 32],
             validators: Some(BTreeMap::from([(uri.clone(), tag.into())])),
@@ -54,7 +59,7 @@ enum Failure {
 fn fetch(origin: &Origin, file: Binding, warm: bool) -> Result<Option<Vec<u8>>, StorageError> {
     let (key, body) = object(file);
     let tag = etag(&body);
-    let io = handle(origin, &key, &tag);
+    let io = handle(origin, file, &key, &tag);
     if warm {
         let lease = io.data_lease.as_ref().unwrap();
         io.read(lease.probe(&io, &key, Arc::from(tag)))?;
@@ -111,7 +116,11 @@ fn request(origin: &Origin, mark: usize, file: Binding, warm: bool, status: u16)
     assert_eq!(get.path, format!("/fixture/{key}"));
     assert_eq!(get.if_match.as_ref(), Some(&etag(&body)));
     assert_eq!(get.status, status);
-    let range = if warm { (0, Some(0)) } else { (4, Some(7)) };
+    let range = if warm {
+        (0, Some(if file.len > 2048 { 2047 } else { 0 }))
+    } else {
+        (4, Some(7))
+    };
     assert_eq!(get.byte_range, Some(range));
 }
 
@@ -207,4 +216,57 @@ fn failures(
         origin.replace(DATA, BODY.to_vec());
     }
     errors
+}
+
+// The Linux socket fixture funds the handoff and rechecks its registration.
+#[cfg(target_os = "linux")]
+pub(in crate::reuse::ranges) fn registered_copy(
+    scope: u64,
+    generation: u64,
+    limit: usize,
+    interrupt_probe: bool,
+    authorize_send: impl FnOnce() -> bool,
+) -> Option<Vec<u8>> {
+    let file = Binding {
+        len: 2049,
+        ..Binding::approved()
+    };
+    // In this fixture the registered reader is the second issued context.
+    if scope != 1 || generation != file.generation {
+        return None;
+    }
+    partial::with_origin(file, |origin, cut| {
+        let (mut host, [sibling, reader]) = Host::with_files(limit, [file; 2]);
+        let enroll = |host: &mut Host, context: &Arc<()>| {
+            let opened = host.issue(context, &file).unwrap();
+            let mark = origin.mark();
+            assert_eq!(read(origin, host, &opened, file, true).unwrap(), b"efgh");
+            request(origin, mark, file, false, 206);
+            opened
+        };
+        let _first = enroll(&mut host, &sibling);
+        let opened = enroll(&mut host, &reader);
+        let saving =
+            host.owner.logical.stats().1.retention - host.owner.physical.stats().1.retention;
+        assert_eq!(saving, if limit == 2 { 4 } else { 0 });
+
+        // A new opening must validate its own hit before pinning.
+        let mark = origin.mark();
+        let reply = if interrupt_probe {
+            partial::cut_probe(origin, file, cut)
+        } else {
+            fetch(origin, file, true)
+        };
+        request(origin, mark, file, true, 206);
+        if interrupt_probe {
+            assert!(matches!(reply, Err(StorageError::Http(_))));
+        }
+        assert!(reply.ok()?.is_none());
+        let pin = opened.lookup(&mut host.owner, 4, 8).unwrap().unwrap();
+        let prepared = host.owner.prepare(pin).unwrap();
+        if !authorize_send() {
+            return None;
+        }
+        host.owner.finish(prepared)
+    })
 }

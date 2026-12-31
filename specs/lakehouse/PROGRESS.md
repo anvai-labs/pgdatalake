@@ -131,6 +131,14 @@ includes recovery. [Drain settlement](modules/21e-cache-sizing.md#settling-a-dra
 needs evidence absent from the current protocol. See the [open checks](modules/06o-portable-advice.md#c2-exit-checks).
 No serving or operator changes.
 
+**C2s · 2026-12-31.** A [linked send](modules/21d-payload-tests.md#linked-delivery-across-process-loss)
+now exercises real process loss and a [truncated probe](modules/21d-payload-tests.md#a-conditional-response-cut-short)
+in the test build. The [release model](modules/21e-cache-sizing.md#losing-the-release-reply-too)
+waits for confirmation. [Overlapping recovery and delivery](modules/21e-cache-sizing.md#a-copy-during-concurrent-recovery)
+produce matching decisions but different internal allocation counts.
+[Qualification remains open](modules/06o-portable-advice.md#c2-exit-checks).
+No serving or operator changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
