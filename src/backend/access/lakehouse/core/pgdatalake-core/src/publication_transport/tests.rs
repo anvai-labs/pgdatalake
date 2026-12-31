@@ -905,56 +905,266 @@ fn dropping_owned_preparation_keeps_only_create_only_objects() {
     assert_eq!(state.catalog["metadata"]["current-snapshot-id"], 100);
 }
 
+use crate::ffi::{
+    pg_datalake_drop_managed_send, pg_datalake_prepare_managed_send,
+    pg_datalake_submit_managed_send, PgDatalakeCredentialBytes, PgDatalakeNativeSendAuthorization,
+    PgDatalakeNativeSendCredentials, PgDatalakeNativeSendInputs, PgDatalakeNativeSendMember,
+    PgDatalakeNativeSendProposal, PgDatalakeNativeSendStatus,
+    PgDatalakePublicationCredentialMaterial,
+};
+
+fn credential_span(bytes: &[u8]) -> PgDatalakeCredentialBytes {
+    PgDatalakeCredentialBytes {
+        data: bytes.as_ptr(),
+        len: bytes.len(),
+    }
+}
+
+/// The job of one native send and the bytes the host passes for it. What
+/// the interface's structures point at lives here, on the heap.
+struct NativeJob {
+    hint: PublicationDispatchHint,
+    claim: PublicationClaim,
+    target: Value,
+    target_bytes: Vec<u8>,
+    request: Value,
+    request_bytes: Vec<u8>,
+    expiry: u64,
+}
+
+impl NativeJob {
+    fn new(enrolled: &PublicationTarget) -> Self {
+        use std::fmt::Write;
+
+        let target = json!({
+            "binding": {
+                "authority_id": enrolled.binding.authority_id,
+                "binding_id": enrolled.binding.binding_id,
+                "incarnation_id": enrolled.binding.incarnation_id,
+                "binding_generation": enrolled.binding.binding_generation,
+            },
+            "table_uuid": enrolled.table_uuid,
+            "table_root": enrolled.table_root,
+            "schema_id": enrolled.schema_id,
+            "spec_id": enrolled.spec_id,
+            "ref_name": enrolled.ref_name,
+            "catalog_endpoint": enrolled.catalog_endpoint,
+            "catalog_prefix": enrolled.catalog_prefix,
+            "namespace": enrolled.namespace,
+            "table_name": enrolled.table_name,
+            "object_endpoint": enrolled.object_endpoint,
+            "s3_region": enrolled.s3_region,
+        });
+        let (hint, claim) = acquired_send();
+        let mut input_digest = String::with_capacity(64);
+        for byte in claim.identity.input_digest {
+            write!(input_digest, "{byte:02x}").unwrap();
+        }
+        let request = json!({
+            "target": &target,
+            "operation_id": claim.identity.operation_id,
+            "owner_generation": claim.generation,
+            "input_digest": input_digest,
+            "ledger_id": "77",
+            "observation": {
+                "mode": "send", "operation_id": hint.operation_id, "binding_id": hint.binding_id,
+                "owner_generation": hint.owner_generation,
+            },
+        });
+        let request_bytes = serde_json::to_vec(&request).unwrap();
+        let target_bytes = serde_json::to_vec(&target).unwrap();
+        let expiry = (SystemTime::now() + Duration::from_secs(60))
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Self {
+            hint,
+            claim,
+            target,
+            target_bytes,
+            request,
+            request_bytes,
+            expiry,
+        }
+    }
+
+    /// Credentials of the enrolled target that outlive the test.
+    fn credentials(&self) -> PgDatalakeNativeSendCredentials {
+        PgDatalakeNativeSendCredentials {
+            target: self.target_bytes.as_ptr(),
+            target_len: self.target_bytes.len(),
+            material: PgDatalakePublicationCredentialMaterial {
+                catalog_token: credential_span(b"catalog-token"),
+                access_key: credential_span(b"enrolled-key"),
+                secret_key: credential_span(b"fixture-secret"),
+                session_token: credential_span(b"send-session"),
+                expires_unix_seconds: self.expiry,
+            },
+        }
+    }
+
+    /// The authorization of this job's claim for `snapshot`, with a digest
+    /// no proposal has.
+    fn authorization(&self, snapshot: i64) -> PgDatalakeNativeSendAuthorization {
+        PgDatalakeNativeSendAuthorization {
+            operation_id: *self.claim.identity.operation_id.as_bytes(),
+            owner_generation: self.claim.generation,
+            input_digest: self.claim.identity.input_digest,
+            intent_xid: 42,
+            parent_is_null: false,
+            parent: 100,
+            snapshot,
+            proposal_digest: [0; 32],
+        }
+    }
+}
+
+/// A job whose credentials, observation, options, members, token, ledger or
+/// chain cannot be admitted prepares nothing and reaches no provider. Each
+/// change is undone before the next.
+fn assert_a_job_that_cannot_be_admitted_does_no_io<H>(
+    remote: &FakeProviders,
+    job: &NativeJob,
+    input: &mut PgDatalakeNativeSendInputs,
+    credentials: &mut PgDatalakeNativeSendCredentials,
+    prepare: impl Fn(
+        &PgDatalakeNativeSendInputs,
+        &PgDatalakeNativeSendCredentials,
+    ) -> (*mut H, PgDatalakeNativeSendProposal),
+) {
+    let mut wrong_scope = job.target.clone();
+    wrong_scope["table_root"] = json!(format!("{ROOT}-other"));
+    let wrong_target = serde_json::to_vec(&wrong_scope).unwrap();
+    credentials.target = wrong_target.as_ptr();
+    credentials.target_len = wrong_target.len();
+    let (handle, view) = prepare(input, credentials);
+    assert!(handle.is_null() && view.body.is_null() && view.body_len == 0);
+    credentials.target = job.target_bytes.as_ptr();
+    credentials.target_len = job.target_bytes.len();
+
+    let mut stale_request = job.request.clone();
+    stale_request["observation"]["owner_generation"] = json!(job.hint.owner_generation - 1);
+    let stale_request = serde_json::to_vec(&stale_request).unwrap();
+    input.request = stale_request.as_ptr();
+    input.request_len = stale_request.len();
+    assert!(prepare(input, credentials).0.is_null());
+    input.request = job.request_bytes.as_ptr();
+    input.request_len = job.request_bytes.len();
+
+    let write_options_len = input.write_options_len;
+    input.write_options_len = 0;
+    assert!(prepare(input, credentials).0.is_null());
+    input.write_options_len = write_options_len;
+
+    credentials.material.expires_unix_seconds = 0;
+    assert!(prepare(input, credentials).0.is_null());
+    credentials.material.expires_unix_seconds = job.expiry;
+    let member_count = input.member_count;
+    input.member_count = MAX_PUBLICATION_MEMBERS + 1;
+    assert!(prepare(input, credentials).0.is_null());
+    input.member_count = member_count;
+    let oversized_token = [b'x'; 4097];
+    let approved_token = credentials.material.catalog_token;
+    credentials.material.catalog_token = credential_span(&oversized_token);
+    assert!(prepare(input, credentials).0.is_null());
+    credentials.material.catalog_token = approved_token;
+    for ledger in ["", "0", "042", "-7", "18446744073709551615", "4 2"] {
+        let mut malformed = job.request.clone();
+        malformed["ledger_id"] = json!(ledger);
+        let malformed = serde_json::to_vec(&malformed).unwrap();
+        input.request = malformed.as_ptr();
+        input.request_len = malformed.len();
+        assert!(prepare(input, credentials).0.is_null(), "{ledger:?}");
+    }
+    input.request = job.request_bytes.as_ptr();
+    input.request_len = job.request_bytes.len();
+    // The ledger names at most the 512 most recent snapshots its lineage
+    // verified; a job naming more is refused. The widest 513 still fit the
+    // job's byte bound, so the count is what refuses.
+    let mut oversized_chain = job.request.clone();
+    oversized_chain["chain"] = json!({
+        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES + 1],
+    });
+    let oversized_chain = serde_json::to_vec(&oversized_chain).unwrap();
+    assert!(oversized_chain.len() <= MAX_JOB_BYTES);
+    input.request = oversized_chain.as_ptr();
+    input.request_len = oversized_chain.len();
+    assert!(prepare(input, credentials).0.is_null());
+    input.request = job.request_bytes.as_ptr();
+    input.request_len = job.request_bytes.len();
+    let state = remote.state.lock().unwrap();
+    assert!(state.reads.is_empty() && state.object_reads.is_empty());
+    assert!(state.object_writes.is_empty() && state.posts.is_empty());
+}
+
+fn assert_nothing_stored_and_forget_the_reads(remote: &FakeProviders) {
+    let mut state = remote.state.lock().unwrap();
+    assert!(state.object_writes.is_empty() && state.posts.is_empty());
+    state.reads.clear();
+    state.object_reads.clear();
+}
+
+fn assert_the_proposal_is_retained_and_stamped(
+    job: &NativeJob,
+    view: &PgDatalakeNativeSendProposal,
+    exact_body: &[u8],
+) {
+    let exact = AuthorizedPublication {
+        identity: job.claim.identity,
+        expected_parent: Some(view.parent),
+        snapshot_id: view.snapshot,
+        request_digest: view.digest,
+        request_body: exact_body,
+    };
+    assert!(exact.matches_retained_request());
+    // The job names its ledger (0.3), so the proposal carries the stamps.
+    let body: Value = serde_json::from_slice(exact_body).unwrap();
+    let summary = &body["updates"][0]["snapshot"]["summary"];
+    assert_eq!(summary["pgdatalake.send-ledger-id"], "77");
+    assert_eq!(summary["pgdatalake.send-segment-ids"], "11");
+}
+
+/// One preparation read the route and the parent list once, stored a data
+/// file, a manifest and a list, and sent nothing.
+fn assert_one_uncompressed_file_and_no_post(remote: &FakeProviders) {
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.reads, [ROUTE]);
+    assert_eq!(state.object_reads, [PARENT_PATH]);
+    assert_eq!(state.object_writes.len(), 3);
+    let file = state
+        .object_writes
+        .iter()
+        .find(|path| path.ends_with(".parquet"))
+        .unwrap();
+    let file = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(
+        state.objects[file].clone(),
+    ))
+    .unwrap();
+    // The options crossed the C interface: zstd is the default.
+    assert_eq!(
+        parquet::file::reader::FileReader::metadata(&file)
+            .row_group(0)
+            .column(0)
+            .compression(),
+        parquet::basic::Compression::UNCOMPRESSED
+    );
+    assert_eq!(state.posts, [] as [Value; 0]);
+    assert_eq!(state.catalog["metadata"]["current-snapshot-id"], 100);
+}
+
+fn assert_one_post_moved_main_to(remote: &FakeProviders, snapshot: i64) {
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.posts.len(), 1);
+    assert_eq!(state.catalog["metadata"]["current-snapshot-id"], snapshot);
+}
+
 #[test]
 #[allow(unsafe_code)]
 fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
-    use crate::ffi::{
-        pg_datalake_drop_managed_send, pg_datalake_prepare_managed_send,
-        pg_datalake_submit_managed_send, PgDatalakeCredentialBytes,
-        PgDatalakeNativeSendAuthorization, PgDatalakeNativeSendCredentials,
-        PgDatalakeNativeSendInputs, PgDatalakeNativeSendMember, PgDatalakeNativeSendProposal,
-        PgDatalakeNativeSendStatus, PgDatalakePublicationCredentialMaterial,
-    };
-    use std::{fmt::Write, mem::MaybeUninit};
+    use std::mem::MaybeUninit;
 
     let remote = FakeProviders::start();
-    let target = target(&remote.endpoint());
-    let credential_target = json!({
-        "binding": {
-            "authority_id": target.binding.authority_id,
-            "binding_id": target.binding.binding_id,
-            "incarnation_id": target.binding.incarnation_id,
-            "binding_generation": target.binding.binding_generation,
-        },
-        "table_uuid": target.table_uuid,
-        "table_root": target.table_root,
-        "schema_id": target.schema_id,
-        "spec_id": target.spec_id,
-        "ref_name": target.ref_name,
-        "catalog_endpoint": target.catalog_endpoint,
-        "catalog_prefix": target.catalog_prefix,
-        "namespace": target.namespace,
-        "table_name": target.table_name,
-        "object_endpoint": target.object_endpoint,
-        "s3_region": target.s3_region,
-    });
-    let (hint, claim) = acquired_send();
-    let mut input_digest = String::with_capacity(64);
-    for byte in claim.identity.input_digest {
-        write!(input_digest, "{byte:02x}").unwrap();
-    }
-    let request = json!({
-        "target": &credential_target,
-        "operation_id": claim.identity.operation_id,
-        "owner_generation": claim.generation,
-        "input_digest": input_digest,
-        "ledger_id": "77",
-        "observation": {
-            "mode": "send", "operation_id": hint.operation_id, "binding_id": hint.binding_id,
-            "owner_generation": hint.owner_generation,
-        },
-    });
-    let request_bytes = serde_json::to_vec(&request).unwrap();
+    let job = NativeJob::new(&target(&remote.endpoint()));
     let schema = br#"[{"name":"id","type":"long"}]"#;
     let write_options = br#"{"parquet_compression":"uncompressed"}"#;
     let member = member();
@@ -964,29 +1174,10 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         payload: member.payload.as_ptr(),
         payload_len: member.payload.len(),
     }];
-    let target_bytes = serde_json::to_vec(&credential_target).unwrap();
-    let expiry = (SystemTime::now() + Duration::from_secs(60))
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let span = |bytes: &[u8]| PgDatalakeCredentialBytes {
-        data: bytes.as_ptr(),
-        len: bytes.len(),
-    };
-    let mut credentials = PgDatalakeNativeSendCredentials {
-        target: target_bytes.as_ptr(),
-        target_len: target_bytes.len(),
-        material: PgDatalakePublicationCredentialMaterial {
-            catalog_token: span(b"catalog-token"),
-            access_key: span(b"enrolled-key"),
-            secret_key: span(b"fixture-secret"),
-            session_token: span(b"send-session"),
-            expires_unix_seconds: expiry,
-        },
-    };
+    let mut credentials = job.credentials();
     let mut input = PgDatalakeNativeSendInputs {
-        request: request_bytes.as_ptr(),
-        request_len: request_bytes.len(),
+        request: job.request_bytes.as_ptr(),
+        request_len: job.request_bytes.len(),
         schema: schema.as_ptr(),
         schema_len: schema.len(),
         write_options: write_options.as_ptr(),
@@ -1007,69 +1198,13 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         (handle, unsafe { view.assume_init() })
     };
 
-    let mut wrong_scope = credential_target;
-    wrong_scope["table_root"] = json!(format!("{ROOT}-other"));
-    let wrong_target = serde_json::to_vec(&wrong_scope).unwrap();
-    credentials.target = wrong_target.as_ptr();
-    credentials.target_len = wrong_target.len();
-    let (handle, view) = prepare(&input, &credentials);
-    assert!(handle.is_null() && view.body.is_null() && view.body_len == 0);
-    credentials.target = target_bytes.as_ptr();
-    credentials.target_len = target_bytes.len();
-
-    let mut stale_request = request.clone();
-    stale_request["observation"]["owner_generation"] = json!(hint.owner_generation - 1);
-    let stale_request = serde_json::to_vec(&stale_request).unwrap();
-    input.request = stale_request.as_ptr();
-    input.request_len = stale_request.len();
-    assert!(prepare(&input, &credentials).0.is_null());
-    input.request = request_bytes.as_ptr();
-    input.request_len = request_bytes.len();
-
-    input.write_options_len = 0;
-    assert!(prepare(&input, &credentials).0.is_null());
-    input.write_options_len = write_options.len();
-
-    credentials.material.expires_unix_seconds = 0;
-    assert!(prepare(&input, &credentials).0.is_null());
-    credentials.material.expires_unix_seconds = expiry;
-    input.member_count = MAX_PUBLICATION_MEMBERS + 1;
-    assert!(prepare(&input, &credentials).0.is_null());
-    input.member_count = ffi_members.len();
-    let oversized_token = [b'x'; 4097];
-    let approved_token = credentials.material.catalog_token;
-    credentials.material.catalog_token = span(&oversized_token);
-    assert!(prepare(&input, &credentials).0.is_null());
-    credentials.material.catalog_token = approved_token;
-    for ledger in ["", "0", "042", "-7", "18446744073709551615", "4 2"] {
-        let mut malformed = request.clone();
-        malformed["ledger_id"] = json!(ledger);
-        let malformed = serde_json::to_vec(&malformed).unwrap();
-        input.request = malformed.as_ptr();
-        input.request_len = malformed.len();
-        assert!(prepare(&input, &credentials).0.is_null(), "{ledger:?}");
-    }
-    input.request = request_bytes.as_ptr();
-    input.request_len = request_bytes.len();
-    // The ledger names at most the 512 most recent snapshots its lineage
-    // verified; a job naming more is refused. The widest 513 still fit the
-    // job's byte bound, so the count is what refuses.
-    let mut oversized_chain = request.clone();
-    oversized_chain["chain"] = json!({
-        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES + 1],
-    });
-    let oversized_chain = serde_json::to_vec(&oversized_chain).unwrap();
-    assert!(oversized_chain.len() <= MAX_JOB_BYTES);
-    input.request = oversized_chain.as_ptr();
-    input.request_len = oversized_chain.len();
-    assert!(prepare(&input, &credentials).0.is_null());
-    input.request = request_bytes.as_ptr();
-    input.request_len = request_bytes.len();
-    {
-        let state = remote.state.lock().unwrap();
-        assert!(state.reads.is_empty() && state.object_reads.is_empty());
-        assert!(state.object_writes.is_empty() && state.posts.is_empty());
-    }
+    assert_a_job_that_cannot_be_admitted_does_no_io(
+        &remote,
+        &job,
+        &mut input,
+        &mut credentials,
+        prepare,
+    );
 
     // Options the caller could not build stop a send that needs a file, by name.
     input.write_options = std::ptr::null();
@@ -1078,75 +1213,25 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     assert!(handle.is_null() && view.unwritable && !view.refused && !view.adopted);
     let reason = unsafe { std::ffi::CStr::from_ptr(view.reason.as_ptr()) };
     assert!(reason.to_str().unwrap().contains("writer options"));
-    {
-        let mut state = remote.state.lock().unwrap();
-        assert!(state.object_writes.is_empty() && state.posts.is_empty());
-        state.reads.clear();
-        state.object_reads.clear();
-    }
+    assert_nothing_stored_and_forget_the_reads(&remote);
 
     let (mut handle, view) = prepare(&input, &credentials);
     assert!(!handle.is_null());
     assert!(!view.parent_is_null && view.parent == 100);
     assert!((1..=64 * 1024).contains(&view.body_len));
     let exact_body = unsafe { std::slice::from_raw_parts(view.body, view.body_len) }.to_vec();
-    let exact = AuthorizedPublication {
-        identity: claim.identity,
-        expected_parent: Some(view.parent),
-        snapshot_id: view.snapshot,
-        request_digest: view.digest,
-        request_body: &exact_body,
-    };
-    assert!(exact.matches_retained_request());
-    // The job names its ledger (0.3), so the proposal carries the stamps.
-    let body: Value = serde_json::from_slice(&exact_body).unwrap();
-    let summary = &body["updates"][0]["snapshot"]["summary"];
-    assert_eq!(summary["pgdatalake.send-ledger-id"], "77");
-    assert_eq!(summary["pgdatalake.send-segment-ids"], "11");
+    assert_the_proposal_is_retained_and_stamped(&job, &view, &exact_body);
     unsafe {
         pg_datalake_drop_managed_send(&raw mut handle);
         pg_datalake_drop_managed_send(&raw mut handle);
     }
     assert!(handle.is_null());
 
-    {
-        let state = remote.state.lock().unwrap();
-        assert_eq!(state.reads, [ROUTE]);
-        assert_eq!(state.object_reads, [PARENT_PATH]);
-        assert_eq!(state.object_writes.len(), 3);
-        let file = state
-            .object_writes
-            .iter()
-            .find(|path| path.ends_with(".parquet"))
-            .unwrap();
-        let file = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(
-            state.objects[file].clone(),
-        ))
-        .unwrap();
-        // The options crossed the C interface: zstd is the default.
-        assert_eq!(
-            parquet::file::reader::FileReader::metadata(&file)
-                .row_group(0)
-                .column(0)
-                .compression(),
-            parquet::basic::Compression::UNCOMPRESSED
-        );
-        assert_eq!(state.posts, [] as [Value; 0]);
-        assert_eq!(state.catalog["metadata"]["current-snapshot-id"], 100);
-    }
+    assert_one_uncompressed_file_and_no_post(&remote);
 
     let (mut mismatched, proposal) = prepare(&input, &credentials);
     assert!(!mismatched.is_null());
-    let mut authorization = PgDatalakeNativeSendAuthorization {
-        operation_id: *claim.identity.operation_id.as_bytes(),
-        owner_generation: claim.generation,
-        input_digest: claim.identity.input_digest,
-        intent_xid: 42,
-        parent_is_null: false,
-        parent: 100,
-        snapshot: proposal.snapshot,
-        proposal_digest: [0; 32],
-    };
+    let mut authorization = job.authorization(proposal.snapshot);
     let refused =
         unsafe { pg_datalake_submit_managed_send(&raw mut mismatched, &raw const authorization) };
     assert_eq!(refused, PgDatalakeNativeSendStatus::ManagedSendRefused);
@@ -1156,7 +1241,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     // Control for the chain bound: the same job with 512 prepares, because
     // none of those snapshots is on main and nothing the ledger verified or
     // its anchor stops the walk.
-    let mut bounded_chain = request.clone();
+    let mut bounded_chain = job.request.clone();
     bounded_chain["chain"] = json!({
         "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES],
     });
@@ -1166,8 +1251,8 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     let (mut control, _) = prepare(&input, &credentials);
     assert!(!control.is_null());
     unsafe { pg_datalake_drop_managed_send(&raw mut control) };
-    input.request = request_bytes.as_ptr();
-    input.request_len = request_bytes.len();
+    input.request = job.request_bytes.as_ptr();
+    input.request_len = job.request_bytes.len();
 
     let (mut owner, exact) = prepare(&input, &credentials);
     assert!(!owner.is_null());
@@ -1182,12 +1267,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     assert!(owner.is_null());
     assert_eq!(sent, PgDatalakeNativeSendStatus::ManagedSendUnknown);
     assert_eq!(replay, PgDatalakeNativeSendStatus::ManagedSendRefused);
-    let state = remote.state.lock().unwrap();
-    assert_eq!(state.posts.len(), 1);
-    assert_eq!(
-        state.catalog["metadata"]["current-snapshot-id"],
-        exact.snapshot
-    );
+    assert_one_post_moved_main_to(&remote, exact.snapshot);
 }
 
 #[test]
