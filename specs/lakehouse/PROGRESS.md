@@ -8,7 +8,14 @@ FDW. Costing and visibility stay in PostgreSQL. Managed execution and
 the wider selector remain gated.
 
 The [shared Arrow reduction](modules/06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
-is a design proposal. Today's PostgreSQL executor still groups the rows.
+now runs in the Anvai Lake I/O test build only. Direct Parquet and
+delete-filtered Arrow batches exercise the same reducer. Today's
+PostgreSQL executor still groups the rows. A shared fixture checks keys
+and outer identities on the fork and loaded stock FDW.
+The [ignored comparison](modules/06o-grouped-controls.md#manual-arrow-membership-comparison)
+includes final grouping and requires a separate timing grant.
+[First timings](modules/06o-grouped-controls.md#first-synthetic-result)
+favored the clustered input alone. No serving change.
 
 ## Direct Parquet membership regression
 
