@@ -2,8 +2,9 @@
 """A scan of either face read by CPU helpers equals the serial one (module 06m).
 
 `lakehouse.scan_helpers` lets one backend decode a scan's files on helper
-threads. Every case first proves that helpers started, or why they did not,
-and then compares with the same statement at 0:
+threads. The parity cases compare results with helpers off and check
+helper starts or reasons for refusal on analyzed plans. The timeout case
+checks task membership and fresh grants after cancellation.
 
   * rows of every column type, the text fallback included, position deletes,
     pushed predicates, rescans, LIMIT and cursors;
@@ -42,6 +43,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, os.path.dirname(__file__))
 from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro  # noqa: E402
 from publication_fixture import sql  # noqa: E402
+from scan_helper_checks import check_cancellation, helpers  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
 login = import_module("scoped-read-check").login
@@ -126,15 +128,6 @@ def build(directory, location):
     metadata["last-sequence-number"] = metadata["snapshots"][0]["sequence-number"] = 2
     (directory / "metadata.json").write_text(json.dumps(metadata))
     return FILES * ROWS - len(gone)
-
-
-def helpers(plan, nth=0):
-    """(requested, started, reason) of the nth managed scan of a plan."""
-    found = re.findall(r"Lakehouse Helpers Requested: (\d+)\s+Lakehouse Helpers Started: (\d+)"
-                       r"(?:\s+Lakehouse Helpers Declined: ([^\n]+))?", plan)
-    assert len(found) > nth, plan
-    requested, started, reason = found[nth]
-    return int(requested), int(started), reason.strip() or None
 
 
 def threads(pid):
@@ -526,18 +519,9 @@ def check_failures(db, objects, damaged):
     # A file the store does not have is a lost object, with helpers or without.
     assert seen[0] == "LD001", seen
 
-    # A statement cancelled while its helpers run returns every permit.
+    # Check task membership and helper admission after each timeout.
     with session(db) as run:
-        pid, = run("SELECT pg_backend_pid()")
-        idle = None
-        for _ in range(2):
-            run("SET statement_timeout = '300ms'")
-            run("SELECT count(*) FROM events a, LATERAL (SELECT pg_sleep(0.01), a.score "
-                "OFFSET 0) s", "57014")
-            run("RESET statement_timeout")
-            idle = idle or threads(pid)
-            assert threads(pid) == idle, "cancel left a helper"
-        assert helpers("\n".join(run(ANALYZED + ALL)))[1] == GRANTED
+        check_cancellation(run, ANALYZED + ALL, HELPERS, GRANTED)
     return seen
 
 

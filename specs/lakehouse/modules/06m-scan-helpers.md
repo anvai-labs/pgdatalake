@@ -99,7 +99,7 @@ A `SELECT` of every column without a filter is not a `LakehouseManagedScan`.
 It has neither parallel workers nor helpers.
 
 The [parity fixture](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
-proves that helpers started before it compares anything. It covers every
+checks helper starts on analyzed plans. It covers every
 column type, the text fallback, position deletes, pushed predicates, rescans,
 `LIMIT`, suspended and closed cursors, cancellation, an aborted transaction,
 `COPY TO PROGRAM`, joins, a pass that begins again without its bounds, a
@@ -108,6 +108,19 @@ every reason above except `capture-bound table` and `bound read`.
 The [parallel fixture](../../../src/test/lakehouse/fixtures/managed-parallel-check.py)
 holds a cursor open over uncommitted updates, across rescans and savepoint
 rollbacks. Helpers decline until the last update is rolled back, then start.
+
+**2026-12-31 · Cancellation observations.** In one backend warm
+the scan with helpers off and record its Linux task IDs. Restore
+the helper request before the first timeout. For both 300 ms
+timeouts require SQLSTATE `57014`, reset the timeout and compare
+task IDs immediately with the idle set, twice on the first pass.
+Report added and missing IDs, names and blocked signal masks where
+available, even when counts agree. Fail on the first mismatch.
+A task can disappear while its status is being read. Keep its ID
+in the comparison. After each pass require the full expected grant
+in a new analyzed scan. These checks measure recovery. They cannot
+identify a changed task as a helper or establish that a helper was
+running at the instant of cancellation.
 
 ## Foreign scans on helpers · 2026-12-22
 
@@ -659,6 +672,15 @@ Hold the physical values fixed and move a null from the deleted
 row to each surviving row in turn. Only the deleted-row null may
 pass. This control checks the retained batch after cancellation.
 
+**2026-12-31 · Denial after a partial grant.** In
+`reader-f6-failed-open-v1.json` repeat the refund setup but deny
+the range on `later.parquet`. Require exactly one range GET there.
+Report `ReadDenied` on file 1 with `opened` false. Check for no
+later opens or pruning result. Refuse a stale grant and end the
+stream. Reacquire the whole slot and byte allowance immediately.
+With a responding fixture and the same owner, read all four files
+again and verify the original live scores through teardown.
+
 ### Memory credit across helper lifetimes (S4d)
 
 The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
@@ -834,6 +856,17 @@ After join the backend still owes one release. Flush it and
 require all 128 bytes available. A 71-byte owner must refuse
 startup with a single refusal, no worker and no pending release.
 This test does not enable budgeted scans.
+
+**2026-12-31 · F5 grant at helper exit.** Use
+`reader-f5-helper-terminal-v1.json` with a scripted Linux worker,
+a 56-byte grant and one 28-byte queue slot. Keep only the first
+batch's slice at index 1. Let the worker queue the second batch.
+Return a denial, panic or cancel on the caller before draining.
+Require the matching terminal error once followed by end of
+stream. After join and caller flush, the slice must still hold
+the whole grant and read as 2. Drop it on another thread, check
+for exactly one pending receipt and flush it on the caller.
+Reacquire the full grant. Both budgeted startup refusals remain.
 
 **2026-12-31 · F6 caller probe.** In the Rust FFI
 fixture use `reader-f6-probe-v1.json`. Before the grant,

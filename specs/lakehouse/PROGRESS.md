@@ -532,6 +532,34 @@ from an unsupported version with an extra member.
 checks the equality delete kind and key separately from the digest.
 The two FFI interruption cases clear old diagnostics before probing.
 
+2026-12-31 UTC · The [helper parity check](modules/06m-scan-helpers.md) compares
+Linux task IDs to a serial baseline after each timeout and checks
+that the backend can start its full grant again.
+
+2026-12-31 UTC · The [F6 helper check](modules/06m-scan-helpers.md) denies a
+range on the second file, verifies failure attribution and reuses
+all range capacity before dropping the first batch.
+
+2026-12-31 UTC · The [recorded Reader test][ftile06p] cancels in the delivery
+grant on both bindings and checks the pending lease separately
+from the slice that the caller already owns.
+
+2026-12-31 UTC · The [F5 Linux test](modules/06m-scan-helpers.md) retains an
+Arrow slice across denial, panic and cancellation, then checks
+the last release and reacquires the entire helper grant.
+
+2026-12-31 UTC · The [F2 test host][ftile06p] checks the pruned file digest
+and tile end before reading from the same witness-checked plan.
+It keeps the delete and returns both surviving candidate rows.
+
+2026-12-31 UTC · [Reader fixture comparisons][ftile06p] preserve nulls in
+ordinary and assigned rows and reject a null key on recorded
+retries.
+
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md) carries
+18 portable inputs. Its distribution test checks each name in
+the packaged guide and compares bytes across all three archives.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

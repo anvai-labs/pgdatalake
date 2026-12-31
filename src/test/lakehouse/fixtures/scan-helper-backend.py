@@ -14,6 +14,8 @@ from uuid import UUID
 
 import psycopg2
 
+from scan_helper_checks import task_status
+
 probe = import_module("scan-helper-admission")
 analyze = import_module("managed-analyze-check")
 
@@ -29,10 +31,9 @@ def tasks(pid):
     out = {}
     for path in Path(f"/proc/{pid}/task").iterdir():
         try:
-            values = dict(line.split(":", 1) for line in (path / "status").read_text().splitlines())
+            out[int(path.name)] = task_status(path)
         except FileNotFoundError:
             continue
-        out[int(path.name)] = (values["Name"].strip(), int(values["SigBlk"], 16))
     return out
 
 

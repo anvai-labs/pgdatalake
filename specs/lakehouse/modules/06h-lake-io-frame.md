@@ -1010,6 +1010,13 @@ cannot supply a missing file. The distribution test checks paths,
 leaving anchors, external sites and literal command paths outside
 this check.
 
+**2026-12-31 · Recovery examples in the kit.** Include the
+Linux helper terminal cases, partial grant denial and cancellation
+during delivery in the [replay guide](reader-conformance.md).
+Require the guide in the Reader ZIP to name every portable input
+on the distribution test's independent list. Continue to compare
+the bytes against both source archives.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal
@@ -1086,6 +1093,13 @@ Only the existing read control proceeds to load deletes and
 read its assigned tile. This exercises the Rust fixture host
 without changing the recorded Reader or activating an executor.
 
+**2026-12-31 · Inventory key validity.** Include nulls in the
+key sequence when comparing an assigned tile, both files or the
+shared Puffin example. The recorded fixture also requires a
+non-null key on every row including retries. Otherwise an extra
+null row could disappear before the comparison. These checks
+concern the fixture's known keys only.
+
 **2026-12-31 · F2 pruned plan.** The recorded walk checks the
 manifest list witness and schema pin. Bind the matching evidence
 from the host fixture to that schema. On a second walk over the
@@ -1105,6 +1119,26 @@ prefiltered plans.
 does not encode delete kind or equality field IDs. Inspect the
 pruned plan directly for exactly one equality delete using field
 11. Do this before comparing the ordered inventory digest.
+
+**2026-12-31 · F2 late filter.** In a separate Rust test, approve
+each one-file assignment and check its live grant and evidence.
+For each attempt make one recorded observation with the schema
+pin and list witness. Validate the projection and compare the
+typed hint with the bound integer offer for field 17 equal to 12.
+Preview the matching tasks in order with `may_match`, keeping
+the deletes. Require one equality delete on field 11 before
+comparing digests. Use the preview for both digest and tile ends. With
+room for two files the full tile ends at two and the preview at
+one. Reject the wrong file before consuming an end. Neither check
+may fetch delete or data payloads.
+
+Only after acceptance pass the original unfiltered plan to
+visible preparation with that integer offer. Require one of two
+files selected, one assigned tile and reads of the equality
+delete and first data file alone. Require keys 11 and 12. The
+delete removes 10 and the host still has to filter out 11.
+This exercises a single hint in a synthetic host. It supplies
+neither general hint translation nor an installed executor.
 
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
@@ -1603,6 +1637,20 @@ observation. Before the origin replies, check that the stream and
 range credits have returned. The slice must still read as 12 and
 keep the whole batch charged until its release on the other thread.
 A fresh attempt checks both generations and returns all five keys.
+
+**2026-12-31 · Cancellation in the delivery grant.** In
+`reader-f5-f6-delivery-v1.json` reuse the two-slot case on the
+direct and REST bindings. Observe each funding lease separately.
+Keep the first slice and cancel when the live grant callback sees
+both leases. Return a valid grant. The caller must get an
+interruption and no completion. Only the retained slice may keep
+its lease. Repeat the pull twice from inside the host runtime.
+Require the same error without a fresh grant or more requests.
+
+Check that stream and range capacity is back while the slice
+still reads as 12. Drop the slice, verify the last lease has
+gone and retry on the same owner with a fresh token for all five
+keys. This covers the embedded Rust fixture.
 
 **2026-12-30 · Finite stage cancellation.** Stop a two-worker stage
 while the second tile waits for a range reply. Cancel the stage or

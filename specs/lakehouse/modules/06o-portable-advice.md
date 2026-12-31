@@ -1154,6 +1154,34 @@ The supported version and decision to execute stay unchanged.
 inspects the equality delete metadata. The [F6 test][hold06o]
 requires fresh caller diagnostics for each interruption.
 
+**2026-12-31 · Helper cancellation.** The [parity fixture](06m-scan-helpers.md)
+takes its idle sample before the first timeout. It checks task
+membership and a fresh helper grant after each timeout.
+
+**2026-12-31 · Denied partial open.** The [helper test](06m-scan-helpers.md)
+checks a storage denial after one of three pending opens receives
+a grant. It verifies full range recovery and retries all files.
+
+**2026-12-31 · Cancellation during delivery.** A successful grant
+that also cancels the read must discard the pending batch. The
+[local test][hold06o] checks both leases and retries each binding.
+
+**2026-12-31 · Retained slice at helper exit.** The [Linux
+test](06m-scan-helpers.md) keeps the grant through three terminal
+paths and verifies one receipt after the last slice drops.
+
+**2026-12-31 · Late filtering.** The [F2 test host][hold06o] checks
+the approved inventory and boundary on a metadata preview. One
+recorded plan supplies both that preview and the ordinary read.
+
+**2026-12-31 · Exact key lists.** The [Reader checks][hold06o] compare
+the validity and order of inventory keys and reject unexpected
+nulls during recorded retries.
+
+**2026-12-31 · Recovery examples.** The [kit](reader-conformance.md)
+shares inputs for helper termination, a denied partial open and
+cancellation at delivery with both source archives.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "cancel_at_retained_batches": 2,
+  "terminal_pulls": 2
+}

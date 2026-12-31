@@ -60,7 +60,10 @@ fn manifest_binds_both_shared_puffin_ranges() {
 
     // The recorder still has only metadata requests. The ordinary Reader
     // then removes physical row 1 in FIRST and rows 0 and 2 in LATER.
-    assert_eq!(ordinary_keys(&fixture, bound, &[17], PUFFIN), [10, 12, 21]);
+    assert_eq!(
+        ordinary_keys(&fixture, bound, &[17], PUFFIN),
+        [10, 12, 21].map(Some)
+    );
 }
 
 // Use the vector encoder for each frame. The frames have different lengths

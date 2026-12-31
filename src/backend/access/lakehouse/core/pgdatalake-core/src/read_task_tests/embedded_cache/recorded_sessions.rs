@@ -717,15 +717,19 @@ struct RetainFirst {
     slice_index: usize,
 }
 
-#[test]
-fn host_runtime_cancel_during_fill_keeps_the_delivered_slice_charged() {
+fn retain_first() -> RetainFirst {
     let json = include_str!("../../../tests/fixtures/reader-f5-f6-v1.json");
     assert!(json.trim_start().starts_with('{'));
     let retain: RetainFirst = serde_json::from_str(json).unwrap();
     assert_eq!(retain.version, 1);
     assert_eq!(retain.max_outstanding_batches, 2);
     assert_eq!(retain.slice_index, 1);
-    cancel_during_fill(Some(&retain));
+    retain
+}
+
+#[test]
+fn host_runtime_cancel_during_fill_keeps_the_delivered_slice_charged() {
+    cancel_during_fill(Some(&retain_first()));
 }
 
 fn read_until_interrupted(f: &Fixture, retain: Option<&RetainFirst>) -> Option<(ArrayRef, usize)> {
@@ -790,6 +794,143 @@ fn f6_publication() -> (F6Publication, Fixture) {
     let f = verified_fixture(false, 1 << 20);
     assert_eq!(case.field_ids, f.fields.as_slice());
     (case, f)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delivery {
+    version: u8,
+    cancel_at_retained_batches: usize,
+    terminal_pulls: usize,
+}
+
+fn delivery() -> (Delivery, RetainFirst) {
+    let json = include_str!("../../../tests/fixtures/reader-f5-f6-delivery-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let v: Delivery = serde_json::from_str(json).unwrap();
+    let retain = retain_first();
+    assert_eq!(v.version, 1);
+    assert_eq!(v.cancel_at_retained_batches, retain.max_outstanding_batches);
+    assert_eq!(v.terminal_pulls, 2);
+    (v, retain)
+}
+
+// Observe each host lease independently of the Reader's counters.
+fn funded_delivery(
+    slots: usize,
+    ranges: &crate::published_reader::RangeAdmission,
+) -> (
+    crate::published_reader::ReaderAdmission,
+    mpsc::Receiver<std::sync::Weak<usize>>,
+) {
+    use crate::published_reader::ReaderAdmission;
+    use std::sync::Arc;
+
+    let (issued, leases) = mpsc::channel();
+    let pool = ReaderAdmission::funded(1, slots, BYTE_BUDGET, move |bytes| {
+        let lease = Arc::new(bytes.get());
+        issued.send(Arc::downgrade(&lease)).unwrap();
+        Some(lease)
+    });
+    (pool.with_range_admission(ranges), leases)
+}
+
+#[test]
+fn cancellation_in_the_delivery_grant_discards_only_the_pending_output() {
+    use crate::published_reader::{RangeAdmission, ReaderIoRuntime};
+    use crate::read_task_tests::embedded_cache::finite_tiles::assert_ranges_returned;
+    use std::cell::Cell;
+
+    let (v, retain) = delivery();
+    let (case, mut f) = f6_publication();
+    assert_eq!(retain.first_keys, case.retry_keys[..2]);
+    f.max_outstanding_batches = retain.max_outstanding_batches;
+    let host = ReaderIoRuntime::build(&mut tokio::runtime::Builder::new_current_thread()).unwrap();
+    f.runtime = Some(host.clone());
+
+    for binding in case.bindings {
+        f.rest = binding == "rest";
+        let ranges = RangeAdmission::new(2, BYTE_BUDGET).unwrap();
+        let (pool, leases) = funded_delivery(f.max_outstanding_batches, &ranges);
+        f.admission = Some(pool.clone());
+        let start = f.origin.mark();
+        let meter = S3RequestMeter::default();
+        let snapshot = || (f.origin.mark(), meter.snapshot(), ranges.stats());
+        let cancelled = Cell::new(None);
+        let pending = Cell::new(None);
+        let authorize = || {
+            assert!(cancelled.get().is_none(), "rechecked a cancelled stream");
+            if pool.retained_batches() == v.cancel_at_retained_batches {
+                assert_eq!(pool.active_streams(), 1);
+                let lease = leases.try_recv().unwrap();
+                assert_eq!(lease.strong_count(), 1);
+                pending.set(Some(lease));
+                cancelled.set(Some(snapshot()));
+                // The final grant succeeds. Cancellation must still prevent publication.
+                f.token.cancel();
+            }
+            grant(true)
+        };
+        f.with_stream(f.key, &f.token, &meter, authorize, |stream| {
+            let batch = stream.next_batch()?.unwrap();
+            let keys = long_column(batch.record_batch(), 0);
+            assert_eq!(keys.iter().collect::<Vec<_>>(), retain.first_keys.map(Some));
+            let slice = batch.record_batch().column(0).slice(retain.slice_index, 1);
+            drop(batch);
+            let first = leases.try_recv().unwrap();
+            let bytes = *first.upgrade().unwrap();
+            assert_eq!((pool.retained_batches(), pool.retained_bytes()), (1, bytes));
+
+            let mut interrupted = || {
+                assert!(
+                    matches!(
+                        stream.next_batch(),
+                        Err(VisibleReadError::Storage(StorageError::ReadInterrupted))
+                    ),
+                    "second batch escaped cancellation at delivery"
+                );
+                assert!(stream.completed_observation().is_none());
+                assert_eq!(cancelled.get(), Some(snapshot()));
+                assert_eq!(pool.active_streams(), 0);
+                assert_eq!((pool.retained_batches(), pool.retained_bytes()), (1, bytes));
+                assert_eq!(first.strong_count(), 1);
+            };
+            interrupted();
+            assert_eq!(pending.take().unwrap().strong_count(), 0);
+            // Nested entry would give a different error on a live stream.
+            for _ in 0..v.terminal_pulls {
+                host.runtime().block_on(async { interrupted() });
+            }
+            assert_ranges_returned(&ranges, 2);
+            let keys = slice.as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(
+                keys.iter().collect::<Vec<_>>(),
+                [Some(case.retry_keys[retain.slice_index])]
+            );
+            drop(slice);
+            assert_eq!(first.strong_count(), 0);
+            assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            f.origin.since(start).iter().any(|r| r.path == CATALOG),
+            f.rest
+        );
+        assert!(leases.try_recv().is_err());
+        f.token = ReadCancellation::default();
+        assert_eq!(f.read().unwrap().0, case.retry_keys);
+        assert_eq!(
+            leases
+                .try_iter()
+                .map(|lease| lease.strong_count())
+                .collect::<Vec<_>>(),
+            [0, 0]
+        );
+        assert_eq!(pool.active_streams(), 0);
+        assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+        assert_ranges_returned(&ranges, 2);
+    }
 }
 
 // Both cases replay the same F6 publication. The F5 extension holds a

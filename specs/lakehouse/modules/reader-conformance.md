@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries fifteen JSON examples under `specs/lakehouse/modules/fixtures`.
+carries eighteen JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -107,11 +107,23 @@ witness unless the case supplies a replacement. Digest the exact
 UTF-8 bytes of `predicate` when present. Approve each resulting
 message independently. Check `evidence` against that digest
 and bind it and the projection on schema 0. Compare `result`
-and the planner `ends` consumed. Even the matching evidence
-control stops before delete and data reads. Only the original
-assignment with no predicate proceeds to read its tile.
+and the planner `ends` consumed. All seven binding cases stop
+before delete and data reads. The original assignment without
+a predicate reads its tile in a separate control.
 
-On Linux run both owner fixtures.
+For the late-filter test, use `matching_evidence` for field 17
+equal to 12 and give the two data files their key bounds of
+10 through 12 and 20 through 22. Mint a one-file assignment
+for each with a two-file limit. Use one recorded plan per
+attempt. Check the witness and compare the selected inventory
+and its tile end before loading deletes. The second file's
+assignment must fail before an end. The first must consume
+end 1. Prepare the original plan with the integer offer and
+read only the equality delete and first data file after
+planning. Expect keys 11 and 12. The host applies the residual
+filter.
+
+On Linux run the three owner fixtures.
 
 - For `reader-f5-ledger-v1.json`, fill a 1 MiB ledger with
   execution credit. Refuse one more byte. Retain a 64-byte
@@ -128,6 +140,16 @@ On Linux run both owner fixtures.
   caller and reacquire all 128 bytes. With 71 bytes refuse
   startup before dispatch.
 
+- For `reader-f5-helper-terminal-v1.json`, use one worker and
+  one 28-byte queue slot with a 56-byte grant. Send three
+  Int64 values 1, 2 and 3 with live index 1. Keep the slice
+  of 2. Queue another such batch before returning a denial,
+  panicking or cancelling on the caller. Require the named
+  error once and then end of stream. The slice keeps the
+  grant across join and flush. Drop it on another thread.
+  Only then should one receipt be pending. Flush it on the
+  caller and reacquire all 56 bytes.
+
 For `reader-f6-probe-v1.json`, project `score`. Interrupt
 on the caller's second poll while the read is held. Require
 zero probe calls on helper threads. Two subsequent pulls and
@@ -142,6 +164,25 @@ Retry all four files and compare the file and live row count
 pairs with `retry_file_rows`. Check the first batch's live
 positions and require both scores to be non-null and equal to
 20 after the cancelled pool is gone.
+
+For `reader-f6-failed-open-v1.json`, reuse the refund setup.
+Deny the single range GET on `later.parquet` with HTTP 403
+instead of holding it. Expect `ReadDenied`, attributed to
+file 1 before open. Check that no later file opens, refuse a
+stale grant and require end of stream. Reacquire the whole
+range allowance. Retry with the denial removed on the same
+owner and verify the retained output as above.
+
+For `reader-f5-f6-delivery-v1.json`, take both bindings and
+the retry keys from `reader-f6-v1.json`. Use the slots,
+first keys and slice index from `reader-f5-f6-v1.json`.
+Keep the slice. When the grant callback sees two funded
+batches, cancel and return a valid grant. Expect interruption
+without delivery or completion. Repeat the pull twice within
+the host runtime. No more grants or requests may occur.
+Require the stream, ranges and second lease back while the
+slice still holds the first lease. Release it and retry with
+a fresh token.
 
 **2026-12-31 · Archive consistency.** Before writing a
 candidate, the producer compares the four wire examples and

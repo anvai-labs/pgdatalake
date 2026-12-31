@@ -457,7 +457,7 @@ fn requested(fixture: &SignedFixture) -> Vec<&'static str> {
 fn check_ordinary_read(fixture: &SignedFixture, bound: BoundSnapshotPlan, fields: &[i64]) {
     assert_eq!(
         ordinary_keys(fixture, bound, fields, DELETE),
-        [11, 12, 20, 21, 22]
+        [11, 12, 20, 21, 22].map(Some)
     );
 }
 
@@ -466,7 +466,7 @@ fn ordinary_keys(
     bound: BoundSnapshotPlan,
     fields: &[i64],
     delete: &str,
-) -> Vec<i64> {
+) -> Vec<Option<i64>> {
     assert_eq!(
         requested(fixture),
         [
@@ -490,7 +490,7 @@ fn ordinary_keys(
         .unwrap();
     let mut rows = Vec::new();
     while let Some(batch) = stream.next_batch().unwrap() {
-        rows.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
+        rows.extend(long_column(batch.record_batch(), 0).iter());
     }
     let calls = fixture.requests();
     for name in [delete, FIRST, LATER] {

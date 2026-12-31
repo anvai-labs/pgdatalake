@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "execution_bytes": 56,
+  "queue_bytes": 28,
+  "slice_index": 1,
+  "slice_value": 2,
+  "cases": ["ReadDenied", "Panicked", "Cancelled"]
+}
