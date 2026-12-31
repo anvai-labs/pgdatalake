@@ -74,6 +74,13 @@ compete for the same budget with distinct tables. The read-only scan
 and the fixed index have known requested layouts. Full host recovery
 and serving index growth remain open. No adapter or operator changes.
 
+**C2l · 2026-12-31.** In Linux Reader tests, one execution grant
+covers the [replay indexes and free queue](modules/21e-cache-sizing.md#persistent-lookups-within-one-grant).
+[Host comparisons](modules/21d-payload-tests.md#replay-lookup-and-free-slot-controls)
+cover interrupted grants, FIFO reuse and reattachment. The external
+ledger retains credit until acknowledgement. Production accounting,
+liveness reconciliation and live takeover remain open.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
