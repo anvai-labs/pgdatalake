@@ -751,6 +751,90 @@ differed by 1,264 bytes at identical occupancy. Count capacity
 through removal and splits. A high-water mark alone can hide later
 requests. No allocation rate or latency inference follows.
 
+### Bounded record checks before recovery
+
+**2026-12-31 · C2k, Linux test only.** A read-only [record scan](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded.rs)
+isolates one part of recovery. Start with a stable image in the
+current format. The host remains responsible for header validation,
+exclusive ownership, epoch, fencing, liveness and publication.
+The test never uses a successful scan to grant access or serve data.
+
+```text
+  1  check slot count S and exact table length
+  2  reserve S × size_of(Record) in a separate admission ledger
+                 | denied -> leave image untouched
+  3  allocate one fixed vector -> read effective rows at commit
+  4  check sizes, identifier range, total overflow and execution room
+  5  sort in place by (holder, generation, key) -> reject duplicates
+  6  sort the same rows by reservation ID      -> reject duplicates
+  7  drop scratch -> return credit -> compare with host on a copy
+```
+
+Reuse the Reader's actual `Record::read` interpretation of published
+and interrupted changes. Bound the vector to one row per slot,
+including drain. The two sorts avoid allocating either lookup map.
+The caller supplies the table. Each successful allocation must have
+one requested layout at the reserved size and zero live scratch on
+return, including malformed-record refusals. At 64 bytes per record on the
+sampled x86-64 Linux build, the largest scratch request is 65,536
+bytes. Reserving a ninth record against an eight-row allowance
+raises the observed layout from 512 to 576 bytes. Deny one byte short.
+The probe excludes the external ledger, stack, image and oracle.
+
+Compare record count and retention and execution bytes with a
+same-epoch attach before any owner cleanup. Exercise empty, full
+and partially released images at 1, 8, 64 and 1,024 slots. Include
+pending reserve and release at both edges, repeated backend IDs with
+distinct generations, duplicate identities, overflow, invalid state
+and retention occupying every slot. The bounded check is O(S log S)
+and leaves no persistent index. It does not bound the host's own
+maps or replace its mutation, replay or fencing protocol.
+
+Test live rollback separately from the two publication images.
+For each single-row transition, take the published checkpoint and
+restore only the previous header commit sequence on a copy. Require
+the pending sequence to equal the published marker and exceed the
+restored marker. Check balances independently of the shared decoder.
+The nine-byte reservation takes effect only at publication, and the
+release leaves those nine bytes booked until its own publication.
+The live interrupt hook instead clears the pending marker.
+
+### Fixed capacity under the same churn
+
+**2026-12-31 · C2k.** Repeat both [tree schedules](#growth-between-steady-states)
+using a [sorted vector](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/index/churn.rs)
+with 128 funded slots. Stage the payloads and reference tree
+separately. Fund the backing layout before construction. Check for
+a duplicate or a full vector before taking ownership of a staged
+value. On both initial fill and refill, refusal at the 129th key
+must leave the value with the caller and preserve every lookup.
+
+| Checkpoint | Tree, contiguous removals | Tree, even removals | Fixed vector, either |
+|---|---:|---:|---:|
+| 128 inserted | 13,560 | 13,560 | 7,168 |
+| 64 remaining | 6,416 | 6,416 | 7,168 |
+| 128 restored | 14,192 | 12,928 | 7,168 |
+| 0 remaining | 632 | 632 | 7,168 |
+
+These are requested layout bytes in the Linux test build. Each
+vector requested 128 × 56 bytes once. Subsequent mutations and
+lookups issued zero allocation requests. Compare all 129 predecessor
+positions and all 8,385 nonempty intervals in a 129-byte file with
+the tree after each phase. Keep the capacity charge until the
+backing drops, even after returning all payload receipts.
+
+Use this as a bounded baseline. A fixed vector pays for unused slots,
+moves entries and needs explicit replacement to grow. The tree still
+serves live reads. No new operator limit, workload timing or production
+adoption follows from this trace.
+
+From the Reader workspace on Linux run the C2k controls with
+
+```sh
+cargo test --locked --offline -p pgdatalake-core --lib -- \
+  index::churn recovery_cost::bounded combined_recovery::contenders --nocapture
+```
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)

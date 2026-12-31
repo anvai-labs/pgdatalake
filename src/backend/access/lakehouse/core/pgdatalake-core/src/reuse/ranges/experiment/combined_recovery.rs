@@ -1,6 +1,8 @@
 //! One external budget for a live flat index, a pre-existing host
 //! image and the successor's private recovery heap. The recovering
 //! ledger cannot authorize its own scratch before it exists.
+mod contenders;
+
 use super::{index::FundedFlat, Book, Receipt};
 use crate::ffi::allocation_probe::measure;
 use crate::memory::admission::{BackendGeneration, Class, Holder, Limits};
@@ -70,6 +72,7 @@ struct Recovered<'a> {
 #[derive(Debug)]
 enum Refusal {
     Budget,
+    Cancelled,
     Table(Fenced),
 }
 
@@ -79,8 +82,21 @@ fn recover<'a>(
     probe: Liveness,
     plan: Plan,
 ) -> Result<Recovered<'a>, Refusal> {
+    recover_with(book, bytes, probe, plan, || true)
+}
+
+fn recover_with<'a>(
+    book: &Book,
+    bytes: &'a mut [u8],
+    probe: Liveness,
+    plan: Plan,
+    proceed: impl FnOnce() -> bool,
+) -> Result<Recovered<'a>, Refusal> {
     let floor = book.execution(plan.retained).ok_or(Refusal::Budget)?;
     let extra = book.execution(plan.extra).ok_or(Refusal::Budget)?;
+    if !proceed() {
+        return Err(Refusal::Cancelled);
+    }
     let (host, sample) = measure(|| attach(bytes, plan.slots, 2, probe));
     assert!(
         sample.peak as u64 <= plan.retained + plan.extra,

@@ -466,6 +466,42 @@ cargo test --locked --offline -p pgdatalake-core --lib -- \
   allocation_probe_tests tree_churn index::funded combined_recovery --nocapture
 ```
 
+### Competing recovery grants
+
+**2026-12-31 · C2k.** The [Linux test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/combined_recovery/contenders.rs)
+uses the [C2j allowances](#capacity-during-replacement-and-recovery)
+with two disjoint aligned tables. Let I fund both images and
+alignment, F the allowance per surviving owner and X its scratch.
+Repeat at 8, 64 and 1,024 slots. A zero-capacity channel pauses A
+after admission and before attach. Exercise overlapping reservations
+without racing two owners against one table.
+
+```text
+  1  fund I      -> populate A and B under the previous owners
+  2  pause A     -> hold F + X while B requests its own F + X
+                    |
+                 +--+-- one byte short -> deny scratch, return floor
+                 |  +-- exact, cancel  -> return both grants
+                 |  +-- exact, proceed -> attach, return scratch
+                 |
+  3  resume A    -> unresolved holders stay booked, scratch returned
+  4  settle      -> retry B when funded, replay stale refunds
+  5  both live   -> I + 2F after confirmation, peer has zero holders
+  6  drop hosts  -> I, then free backing and return the last credit
+```
+
+A return starts a delayed refund. No bytes become available until
+acknowledgement. In the short case even settling the peer's failed
+attempt first leaves too little while A's scratch refund is pending.
+Denied and cancelled attempts must preserve the peer image. Replaying
+old receipts cannot release live grants. The negative control pauses
+A before scratch funding and fails the first balance check. The test
+checks reservation overlap, independent cleanup and retry. It makes
+no claim about simultaneous physical peaks. The
+[bounded record scan](21e-cache-sizing.md#bounded-record-checks-before-recovery) is
+a separate control. Only the fixture applies the C2j estimates
+around the real attachment call.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
