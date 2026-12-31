@@ -2895,7 +2895,7 @@ pub(crate) struct FilePredicates<'a> {
     base: Option<&'a ScanPredicate>,
     join: Option<&'a ScanPredicate>,
     guarded: Option<&'a ScanPredicate>,
-    // Deliberately absent from iter(), including at filter-first planning.
+    // Deliberately absent from storage visitors. Only compile after file binding.
     decimal_batch_mask: Option<&'a ScanPredicate>,
 }
 
@@ -3723,7 +3723,6 @@ pub struct ParquetRows {
     pub(crate) mask_rejected: u64,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
-    decimal_coverage: Option<DecimalCoverage>,
     // Drop the filter before refunding its copied UTF-8 contents.
     #[cfg(feature = "host-integration")]
     _filter_text_credit: ExecutionPermit,
@@ -3959,7 +3958,6 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter: None,
-            decimal_coverage: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: ExecutionPermit::Free,
             num_rows_in_current: 0,
@@ -4563,12 +4561,10 @@ impl ParquetRows {
     ) -> RowsLayout {
         let Resolved {
             projection,
-            predicate,
             keys,
             projected_fields,
             missing,
             projected_missing,
-            decimal_mask,
             ..
         } = resolved;
         let PlacedOutputs {
@@ -4584,10 +4580,7 @@ impl ParquetRows {
         // 2b (doc 06 §1 step 6): compile the row-level filter against the
         // projection. Predicate fields outside the projection are dropped
         // (PG re-checks every row); conservative by construction.
-        let row_filter = predicate
-            .or_else(|| decimal_mask.map(|(p, _)| FilePredicates::new(Some(p), None)))
-            .map(|p| RowFilter::compile_all(p, projection))
-            .filter(|f| !f.is_empty());
+        let row_filter = resolved.row_filter(projection);
 
         // eq columns resolve within the masked batch too (they may be
         // projected or internal-only); one the file lacks meets NULL -- or
@@ -4608,7 +4601,6 @@ impl ParquetRows {
         RowsLayout {
             eq_col_indices,
             row_filter,
-            decimal_coverage: decimal_mask.map(|(_, coverage)| coverage),
             #[cfg(feature = "host-integration")]
             filter_text_credit,
             null_schema,
@@ -4706,7 +4698,6 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter: None,
-            decimal_coverage: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: ExecutionPermit::Free,
             batch_start_abs: 0,
@@ -4891,12 +4882,6 @@ impl ParquetRows {
     fn filter_mask(&self) -> Option<arrow::buffer::BooleanBuffer> {
         let batch = self.current.as_ref().expect("just set");
         let filter = self.row_filter.as_ref()?;
-        if self
-            .decimal_coverage
-            .is_some_and(|check| !check.permits_mask(batch))
-        {
-            return None;
-        }
         filter.keeps(batch, &self.column_indices[..self.projection_len])
     }
 
@@ -5685,6 +5670,15 @@ struct Resolved<'a> {
 }
 
 impl Resolved<'_> {
+    /// Both decoding stages must use the same admission and validation.
+    fn row_filter(&self, names: &[&str]) -> Option<RowFilter> {
+        let filter = match self.decimal_mask {
+            Some((mask, coverage)) => RowFilter::compile_decimal(mask, names, coverage),
+            None => RowFilter::compile_all(self.predicate?, names),
+        };
+        (!filter.is_empty()).then_some(filter)
+    }
+
     /// A column's position in the masked batch: its own when the file
     /// carries it, else the column `augment_batch` appends after the
     /// file's columns, in `missing` order.
@@ -5854,7 +5848,6 @@ struct PlacedOutputs {
 struct RowsLayout {
     eq_col_indices: Vec<equality::Layout>,
     row_filter: Option<RowFilter>,
-    decimal_coverage: Option<DecimalCoverage>,
     #[cfg(feature = "host-integration")]
     filter_text_credit: ExecutionPermit,
     null_schema: Option<SchemaRef>,
@@ -5874,7 +5867,6 @@ impl RowsLayout {
         let Self {
             eq_col_indices,
             row_filter,
-            decimal_coverage,
             #[cfg(feature = "host-integration")]
             filter_text_credit,
             null_schema,
@@ -5923,7 +5915,6 @@ impl RowsLayout {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter,
-            decimal_coverage,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: filter_text_credit,
             null_columns,
@@ -6213,30 +6204,47 @@ impl ReadPlan {
         decode_rows_skipped: &Arc<std::sync::atomic::AtomicU64>,
     ) -> Option<filter_first::PlacedBatches> {
         let Resolved {
-            predicate,
             physical,
             read_order,
             read_names,
             projected_fields,
             ..
         } = resolved;
-        let pred = predicate.filter(|_| {
-            self.alternate && self.page_choice.is_none() && uncoalesced && self.row_groups_total > 0
-        })?;
+        if !self.alternate
+            || self.page_choice.is_some()
+            || !uncoalesced
+            || self.row_groups_total == 0
+        {
+            return None;
+        }
         // The columns of the file that the filter asks, by their place among
         // those that are read. One the file lacks stays with the host.
         let known = &read_names[..projected_fields];
-        let mut asked: Vec<(usize, &str)> = RowFilter::compile_all(pred, known)
-            .columns()
+        let mut required = resolved.row_filter(known)?.columns();
+        if resolved.decimal_mask.is_some() {
+            // Conversion dependencies may be absent from the predicate.
+            // Keep their logical names paired with their physical ranks.
+            for (place, &root) in read_order[..projected_fields].iter().enumerate() {
+                if matches!(
+                    resolved.arrow_schema.field(root).data_type(),
+                    arrow::datatypes::DataType::Decimal128(..)
+                ) {
+                    required.insert(place);
+                }
+            }
+            if required.len() == physical.roots.len() {
+                return None;
+            }
+        }
+        let mut asked: Vec<(usize, &str)> = required
             .into_iter()
             .map(|place| (physical.rank(read_order[place]), known[place]))
             .collect();
         asked.sort_unstable();
         asked.dedup_by_key(|(place, _)| *place);
         let names: Vec<&str> = asked.iter().map(|(_, name)| *name).collect();
-        let filter = RowFilter::compile_all(pred, &names);
-        let metadata = decoder_metadata(self.builder.metadata().clone());
-        if let Some(metadata) = metadata.ok().filter(|_| !filter.is_empty()) {
+        let filter = resolved.row_filter(&names)?;
+        if let Ok(metadata) = decoder_metadata(self.builder.metadata().clone()) {
             let source = Box::new(filter_first::Source {
                 ranged: ranged.clone(),
                 metadata,

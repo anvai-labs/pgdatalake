@@ -6028,7 +6028,7 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 	/*
 	 * All selected overlay payloads have now been verified and loaded. Mixed
 	 * and protected reads must retain the full task inventory. A numeric
-	 * descriptor permits only a final, validated batch mask on ordinary v2
+	 * descriptor permits only validated Arrow batch masks on ordinary v2
 	 * cuts. Keep every numeric column in the projection.
 	 */
 	cut_hint = lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL;

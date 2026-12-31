@@ -1,5 +1,5 @@
-//! Conversion coverage for final Arrow masks. Nothing in this module
-//! authorizes exclusion before decoding the input.
+//! Conversion coverage for Arrow masks. Never infer anything about
+//! unread decimal values from the bounds or a previous batch.
 use super::{IcebergType, ScopedFieldMode, ScopedFields};
 use arrow::array::Decimal128Array;
 use arrow::datatypes::DataType;
@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 
 /// The number of distinct decimal fields required by this file binding.
 /// Carries no validation result between batches.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct DecimalCoverage(NonZeroUsize);
 
 impl DecimalCoverage {
