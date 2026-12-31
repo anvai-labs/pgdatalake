@@ -17,12 +17,33 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Fixed: a filter or join could miss rows after a column name was reused.**
+  This needs data files without Iceberg field IDs, such as imported files, and
+  a table where a column was dropped and another was renamed to its name. File
+  statistics and partition values then described the other column, and files
+  with matching rows were left out. On an earlier build, set
+  `lakehouse.rowgroup_pruning = off` and `lakehouse.join_key_pruning = off`.
+- **Some tables read more as a result, and some queries now fail.** This applies
+  to a column whose name another column had. It applies to every column where old
+  schemas were removed from the table's metadata, or where their numbers never
+  started at 0. A server that names a `storage_root` is affected only while the
+  metadata of a version 2 table holds a single schema.
+  - A filter, join or top N on it opens each file and reads its footer first.
+    Files with field IDs can then still be skipped. A file without them is read.
+  - The query fails if such a file lacks a selected column, has it under an
+    older name or stores another type. Skipping the file used to hide that. A
+    managed table checks every column. Rewrite the file with field IDs to read it.
+  - With `lakehouse.metadata_aggregates = on`, `min`, `max` and `count(column)`
+    read the data files there. They fail if a file has the column under an older
+    name.
+
+  [The rule](../../../../specs/lakehouse/modules/06r-scan-predicates.md#column-identity-in-manifests).
+
 - **`ORDER BY key LIMIT n` can skip files that cannot reach the result, if
   you ask.** Set `lakehouse.top_n_pruning = on`. It works for a first sort
   column of an integer or date type with `NULLS LAST`. Write that out for
   `DESC`, whose default is `NULLS FIRST`. It helps where files hold separate
-  ranges of the key. The scan declines the cutoff when a reused column
-  name makes the key ambiguous. It is off by default.
+  ranges of the key. It is off by default.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff).
 
 - **A commit merges the manifests it wrote again.** When an `UPDATE` or a

@@ -21,12 +21,15 @@ Pins:
   6. A column younger than some files is read from the files, and an older
      snapshot answers from its own.
   7. A column renamed after its files were written, or named like a dropped
-     one, is left to the scan: its error or its answer stands.
+     one, is left to the scan: its error or its answer stands. Filters, joins
+     and a top N read such a column right, also where the metadata no longer
+     holds the older schema.
   8. The path never runs in a worker.
 """
 import json
 import os
 import sys
+from datetime import datetime
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -73,6 +76,10 @@ MODES = {
 LATE = [[tuple(None if n == NAMES.index("w") and part == 1 else v for n, v in enumerate(row)) for row in rows]
         for part, rows in enumerate(FILES)]
 SAYS = "Lakehouse aggregate from"
+LATER = ("late_expired", "late_unmarked", "widened_unmarked")
+STAMPS = [datetime(2020, 5, day, 5) for day in (1, 9, 17)]
+EVOLVED = "i integer, l2 bigint, w bigint"
+REUSED = ("reused", "names_twice", "ids_twice")
 PROVED, SCANNED = "file statistics (no data files read)", "the plan below (file statistics prove no answer)"
 
 
@@ -124,14 +131,18 @@ def build(root, db, objects):
 
     pq_write, w = pq.write_table, NAMES.index("w") + 1
     with patch.object(pruning.pq, "write_table", without_w):
-        table("late_column", lambda b: [kept.pop(w, None) for kept in b], files=LATE)
-    def reschema(name, change):
-        """Add a current schema. The reader takes the stored metadata file."""
+        for name in ("late_column", "late_expired"):
+            table(name, lambda b: [kept.pop(w, None) for kept in b], files=LATE)
+    def reschema(name, change, only=None):
+        """Add a current schema 1, or keep only the new one, with this ID. The reader takes the stored metadata file."""
         key = f"/warehouse/{db}/{name}/metadata.json"
         metadata = json.loads(objects[key])
         fields = change([dict(field) for field in metadata["schemas"][0]["fields"]])
-        metadata["schemas"].append({"type": "struct", "schema-id": 1, "fields": fields})
-        metadata["current-schema-id"] = 1
+        current = 1 if only is None else only
+        metadata["schemas"][1 if only is None else 0:] = [{"type": "struct", "schema-id": current, "fields": fields}]
+        metadata["current-schema-id"] = current
+        if only is not None:
+            metadata["snapshots"][0]["schema-id"] = current
         objects[key] = json.dumps(metadata).encode()
         objects[f"/v1/enrolled/namespaces/{db}/tables/{name}"] = json.dumps({
             "metadata-location": f"s3://warehouse/{db}/{name}/metadata.json", "metadata": metadata}).encode()
@@ -147,8 +158,89 @@ def build(root, db, objects):
         pq_write(table.cast(pa.schema([pa.field(f.name, f.type) for f in table.schema])), path, **options)
 
     with patch.object(pruning.pq, "write_table", without_ids):
-        table("reused")
-    reschema("reused", lambda fields: respell("w", "i")([f for f in fields if f["name"] != "i"]))
+        for name in (*REUSED, "expired"):
+            table(name)
+    # One schema that names two fields `i`, and one that gives `i` the ID of `w`.
+    reschema("names_twice", lambda fields: sorted(respell("w", "i")(fields), key=lambda f: -f["id"]), only=0)
+    reschema("ids_twice", lambda fields: [f if f["name"] != "i" else dict(f, id=3) for f in fields], only=0)
+    def reuse(fields):
+        return respell("w", "i")([f for f in fields if f["name"] != "i"])
+
+    reschema("reused", reuse)
+    # The same, and the schema that would show it was removed.
+    reschema("expired", reuse, only=1)
+    # Files with field IDs, the last one from after the change.
+    def by_part(table, path, **options):
+        if Path(path).name == "part-2.parquet":
+            table = table.drop_columns(["i"])
+            fields = [f.with_name("i") if f.name == "w" else f for f in table.schema]
+            table = pa.Table.from_arrays(table.columns, schema=pa.schema(fields))
+        pq_write(table, path, **options)
+
+    with patch.object(pruning.pq, "write_table", by_part):
+        for name in ("changed", "changed_expired"):
+            table(name)
+    reschema("changed", reuse)
+    reschema("changed_expired", reuse, only=1)
+    # Two fields `i` again, in files with IDs and with the first schema gone.
+    table("twice_marked")
+    reschema("twice_marked", lambda fields: sorted(respell("w", "i")(fields), key=lambda f: -f["id"]), only=1)
+    # The ID of `w` twice, in the files and in the one schema left.
+    with patch.object(pruning.pq, "write_table", lambda t, path, **o: pq_write(t.cast(pa.schema(
+            [f if f.name != "i" else f.with_metadata({"PARQUET:field_id": "3"}) for f in t.schema])), path, **o)):
+        table("ids_marked")
+    reschema("ids_marked", lambda fields: [f if f["name"] != "i" else dict(f, id=3) for f in fields], only=1)
+    # The second file is from before `l` was renamed and `w` widened to long.
+    def evolved(table, path, **options):
+        if Path(path).name == "part-0.parquet":
+            table = table.set_column(w - 1, table.schema.field("w").with_type(pa.int64()), table["w"].cast(pa.int64()))
+            table = table.rename_columns(["l2" if c == "l" else c for c in table.column_names])
+        pq_write(table, path, **options)
+
+    with patch.object(pruning.pq, "write_table", evolved):
+        table("evolved", files=[FILES[1][:1], FILES[0][:1]])
+    reschema("evolved", lambda fields: [f if f["name"] != "w" else dict(f, type="long") for f in respell("l", "l2")(fields)], only=1)
+    # Each key of the older file is among those of `pair_keys`, the pair is not.
+    def renamed_l(table, path, **options):
+        names = ["l2" if c == "l" and Path(path).name == "part-0.parquet" else c for c in table.column_names]
+        pq_write(table.rename_columns(names), path, **options)
+
+    def row(i=None, w=None, d=None):
+        return (i, 0, w, None, d, None, None)
+
+    with patch.object(pruning.pq, "write_table", renamed_l):
+        table("pairs", files=[[row(5, -3)], [row(0, 1)]])
+    reschema("pairs", respell("l", "l2"), only=1)
+    table("pair_keys", files=[[row(5, -3), row(0, 50), row(7, 1)]])
+
+    # Files without IDs hold timestamps under the name of the date column `d`.
+    def stamped(table, path, **options):
+        without_ids(table.set_column(NAMES.index("d"), "d", pa.array(STAMPS, pa.timestamp("us"))), path, **options)
+
+    with patch.object(pruning.pq, "write_table", stamped):
+        for name in ("stamped", "stamped_expired"):
+            table(name, files=[[row(d=n) for n in range(len(STAMPS))]])
+    for name, only in (("stamped", None), ("stamped_expired", 1)):
+        reschema(name, lambda fields: [dict(f, id=9) if f["name"] == "d" else f for f in fields], only=only)
+    table("stamped_keys", files=[[row(d=18391)]])
+    table("renamed_expired")
+    reschema("renamed_expired", respell("l", "l2"), only=1)
+    # Only `l` has an ID. Then `i` and `w` still go by name.
+    with patch.object(pruning.pq, "write_table", lambda t, path, **o: pq_write(t.cast(pa.schema(
+            [f if f.name == "l" else pa.field(f.name, f.type) for f in t.schema])), path, **o)):
+        table("partly")
+    reschema("partly", reuse, only=1)
+    # `w` was added after the second file, and the schema before it was removed.
+    reschema("late_expired", lambda fields: fields, only=1)
+    with patch.object(pruning.pq, "write_table", lambda t, path, **o: without_ids(
+            t.drop_columns(["w"]) if Path(path).name == "part-1.parquet" else t, path, **o)):
+        table("late_unmarked", lambda b: [kept.pop(w, None) for kept in b], files=LATE)
+    reschema("late_unmarked", lambda fields: fields, only=1)
+    # `w` was widened to long after the second file, without field IDs.
+    with patch.object(pruning.pq, "write_table", lambda t, path, **o: without_ids(
+            t if Path(path).name == "part-1.parquet" else t.set_column(w - 1, "w", t["w"].cast(pa.int64())), path, **o)):
+        table("widened_unmarked")
+    reschema("widened_unmarked", lambda fields: [f if f["name"] != "w" else dict(f, type="long") for f in fields], only=1)
     # Snapshot 7 of `moved` is the table of the first file alone.
     table("moved")
     table("moved/early", files=FILES[:1])
@@ -211,6 +303,18 @@ def main(db, root):
               "no_values": set(), "no_nulls": set(), "other_rows": set()}
     with pruning.delayed_origins(objects, {}) as (endpoint, calls):
         declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in NAMES)
+
+        def bound_table(name):
+            metadata = json.loads(objects[f"/warehouse/{db}/{name}/metadata.json"])
+            columns = EVOLVED if name == "evolved" else "i integer, l bigint" + (", w bigint" if name in LATER else "")
+            return f"""
+            CREATE SERVER {name}_root FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                (endpoint '{endpoint}', catalog_prefix 'enrolled', warehouse 'smoke', s3_endpoint '{endpoint}', s3_region 'us-east-1',
+                 storage_root '{metadata["location"]}', expected_table_uuid '{metadata["table-uuid"]}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER {name}_root OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+            CREATE FOREIGN TABLE {name}_bound ({columns}) SERVER {name}_root OPTIONS (table '{db}.{name}', snapshot_id '1');"""
+
         sql(db, f"""
             CREATE EXTENSION lakehouse;
             CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
@@ -222,7 +326,14 @@ def main(db, root):
             CREATE FOREIGN TABLE pinned ({declared}) SERVER catalog OPTIONS (table '{db}.moved', snapshot_id '7');
             CREATE FOREIGN TABLE renamed (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed');
             CREATE FOREIGN TABLE renamed_pin (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed', snapshot_id '1');
-            CREATE FOREIGN TABLE reused (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.reused');
+            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked"))}
+            CREATE FOREIGN TABLE evolved ({EVOLVED}) SERVER catalog OPTIONS (table '{db}.evolved');
+            CREATE FOREIGN TABLE pairs (i integer, l2 bigint, w bigint) SERVER catalog OPTIONS (table '{db}.pairs');
+            CREATE FOREIGN TABLE pair_keys (i integer, w bigint) SERVER catalog OPTIONS (table '{db}.pair_keys');
+            {"".join(f"CREATE FOREIGN TABLE {t} (d date) SERVER catalog OPTIONS (table '{db}.{t}');" for t in ("stamped", "stamped_expired", "stamped_keys"))}
+            CREATE FOREIGN TABLE renamed_expired (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed_expired');
+            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint, w bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in LATER)}
+            {"".join(bound_table(t) for t in ("expired", "changed_expired", "evolved", *LATER))}
             CREATE VIEW seen AS SELECT l AS top, i FROM proved;""")
 
         # Off unless asked for; the rest of this fixture asks.
@@ -320,17 +431,93 @@ def main(db, root):
                 calls.clear()
                 assert sql(db, settings + f"SELECT max(i), count(i) FROM {table}") == f"{SMALL}|4"
                 assert not any(".parquet" in path for _, path in calls), calls
+            # No other column was named l2, so its bounds still leave out files
+            # from before the rename, which this read could not open.
+            for table in ("renamed", "renamed_pin"):
+                assert sql(db, settings + f"SELECT i, l2 FROM {table} WHERE l2 = 500") == ""
+                refused(db, settings + f"SELECT i, l2 FROM {table} WHERE l2 = 7", "58030")
+            # Files with field IDs show that the bounds describe their column.
+            # They leave out those from before the change, which this read
+            # refuses, once planning cannot.
+            for table in ("changed", "changed_expired", "changed_expired_bound"):
+                for where, want in ((f"i = {SMALL}", f"{SMALL}|2"), ("i > 100", f"{SMALL}|2"), ("i = 500", ""),
+                                    (f"i = {SMALL} AND l = 1", ""), (f"i = {SMALL} OR i < -100", f"{-SMALL - 1}|1\n{SMALL}|2")):
+                    got = sql(db, settings + f"SELECT i, l FROM {table} WHERE {where} ORDER BY 1")
+                    assert got == want, (settings, table, where, got)
+                query = f"SELECT i, l FROM {table} WHERE i = 8"
+                if table.endswith("_bound"):  # It finds the column by its ID.
+                    assert sql(db, settings + query + " ORDER BY 2") == f"8|{-BIG - 1}\n8|7"
+                else:
+                    refused(db, settings + query, "58030")
+            # A file that is ruled out can lack a column. Without IDs nothing
+            # proves that, so the read opens the file and refuses it.
+            for name in ("", "_bound"):
+                query = "SELECT i, l, w FROM {} WHERE i < 0"
+                assert sql(db, settings + query.format("late_expired" + name)) == f"{-SMALL - 1}|7|8"
+                refused(db, settings + query.format("late_unmarked" + name), "58030")
+            # A bound read checks the type too. An unbound one widens the value.
+            query = "SELECT i, l, w FROM widened_unmarked{} WHERE i < 0"
+            assert sql(db, settings + query.format("")) == f"{-SMALL - 1}|7|8"
+            refused(db, settings + query.format("_bound"), "58030")
+            # A join, and a top N in one Sort, leave out the older file as well,
+            # which either read refuses.
+            for t, column in (("evolved", "l2"), ("evolved_bound", "w")):
+                refused(db, settings + f"SELECT i, {column} FROM {t}", "58030")
+                row = f"{SMALL}|{BIG if column == 'l2' else ''}"
+                join = f"SELECT r.i, r.{column} FROM {t} r JOIN proved p ON r.i = p.i WHERE p.i > 1000"
+                assert sql(db, settings + "SET enable_mergejoin = off; SET enable_nestloop = off; " + join) == row, (settings, t)
+                query = f"SET lakehouse.top_n_pruning = on; SELECT i, {column} FROM {t} ORDER BY i DESC NULLS LAST LIMIT 1"
+                assert sql(db, MODES["serial"] + query) == row, t
+            # Two keys at once, where neither range leaves out the older file.
+            refused(db, settings + "SELECT i, l2 FROM pairs", "58030")
+            hashed = "SET enable_mergejoin = off; SET enable_nestloop = off; "
+            query = "SELECT i, l2 FROM pairs t WHERE EXISTS (SELECT 1 FROM pair_keys k WHERE k.i = t.i AND k.w = t.w)"
+            # Only a serial semi join offers pairs of keys.
+            semi = MODES["serial"] + hashed + "SET enable_hashagg = off; SET enable_sort = off; "
+            assert any(node.get("Join Type") == "Semi" for node in pruning.iter_plans(plan_of(db, query, semi)))
+            assert sql(db, semi + query) == "5|0"
+            # A date range decides nothing about timestamps under that name.
+            for t in ("stamped", "stamped_expired"):
+                join = f"SELECT r.d FROM {t} r JOIN stamped_keys k ON k.d = r.d"
+                assert sql(db, settings + hashed + join) == "2020-05-09", (settings, t)
+                query = f"SET lakehouse.top_n_pruning = on; SELECT d FROM {t} ORDER BY d DESC NULLS LAST LIMIT 1"
+                assert sql(db, settings + query) == "2020-05-17", (settings, t)
+            # With the older schema gone, statistics answer no aggregate, and
+            # the scan refuses the renamed column.
+            refused(db, settings + "SELECT max(l2) FROM renamed_expired", "58030")
+            assert sql(db, settings + "SELECT max(i) FROM renamed_expired") == str(SMALL)
             # The scan reads the old i by name. Bounds for its replacement
             # describe w and would discard the file containing the maximum.
-            for switch in ("off", "on"):
-                query = f"SET lakehouse.top_n_pruning = {switch}; SELECT i FROM reused ORDER BY i DESC NULLS LAST LIMIT 1"
-                got = sql(db, settings + query)
-                assert got == str(SMALL), (settings, switch, got, SMALL)
-            query = settings + "{}SELECT min(i), max(i), count(i), count(*) FROM reused"
-            assert sql(db, query.format("")) == sql(db, query.format(OFF)) == f"{-SMALL - 1}|{SMALL}|4|7"
-            calls.clear()
-            assert sql(db, settings + "SELECT max(l) FROM reused") == str(BIG)
-            assert not any(".parquet" in path for _, path in calls), calls
+            for t in (*REUSED, "expired", "expired_bound", "partly", "twice_marked", "ids_marked"):
+                for switch in ("off", "on"):
+                    query = f"SET lakehouse.top_n_pruning = {switch}; SELECT i FROM {t} ORDER BY i DESC NULLS LAST LIMIT 1"
+                    got = sql(db, settings + query)
+                    assert got == str(SMALL), (settings, t, switch, got, SMALL)
+                    # With a filter, planning compares the schemas for the cutoff.
+                    query = query.replace(" ORDER", " WHERE i >= 0 ORDER")
+                    got = sql(db, settings + query)
+                    assert got == str(SMALL), (settings, t, switch, "filtered", got)
+                # The same for a filter, by bounds and by counts, and for a join.
+                for where in (f"i = {SMALL}", "i > 1000", f"i IN ({SMALL}, {SMALL - 1})", "i < -1000", "i IS NULL",
+                              "i IS NOT NULL", f"i = {SMALL} OR l = 0", f"i > 1000 AND l = {BIG}"):
+                    query = f"SELECT i, l FROM {t} WHERE {where} ORDER BY 1, 2"
+                    got = sql(db, settings + query)
+                    assert got == sql(db, settings + "SET lakehouse.rowgroup_pruning = off; " + query), (settings, t, where, got)
+                    assert got, (settings, t, where)
+                join = f"SELECT r.i FROM {t} r JOIN proved p ON r.i = p.i WHERE p.i > 1000"
+                assert sql(db, settings + "SET enable_mergejoin = off; SET enable_nestloop = off; " + join) == str(SMALL), settings
+                # A column that kept its name still leaves files out, if the
+                # schemas are there to show it.
+                proved = t in REUSED
+                calls.clear()
+                assert sql(db, settings + f"SELECT l FROM {t} WHERE l = {BIG}") == str(BIG)
+                read = {part for part in range(3) if any(f"part-{part}" in path for _, path in calls)}
+                assert read == ({1} if proved else {0, 1, 2}), (settings, t, calls)
+                query = settings + "{}" + f"SELECT min(i), max(i), count(i), count(*) FROM {t}"
+                assert sql(db, query.format("")) == sql(db, query.format(OFF)) == f"{-SMALL - 1}|{SMALL}|4|7"
+                calls.clear()
+                assert sql(db, settings + f"SELECT max(l) FROM {t}") == str(BIG)
+                assert any(".parquet" in path for _, path in calls) != proved, (settings, t, calls)
 
         # Pin 8. The first setting puts a Gather over any plan that allows it.
         def gathers(node, inside=False):

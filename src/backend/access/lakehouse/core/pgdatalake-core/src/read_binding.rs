@@ -323,7 +323,7 @@ fn pinned_snapshot(md: &TableMetadata, snapshot_id: i64) -> Result<&Snapshot, Re
 }
 
 /// How the files of a scoped read bind their columns to the schema.
-fn scoped_field_mode(md: &TableMetadata) -> ScopedFieldMode {
+pub(crate) fn scoped_field_mode(md: &TableMetadata) -> ScopedFieldMode {
     // v3 always binds by physical ID, including files retained by an upgrade.
     if md.format_version == FormatVersion::V3 || md.schemas.len() > 1 {
         ScopedFieldMode::Evolved

@@ -555,3 +555,107 @@ fn helper_snapshots_prevent_late_pruning_and_keep_private_pruning_in_place() {
         format!("{ROOT}/{LATER}")
     );
 }
+
+/// `score` was field 7 and was dropped, then `prefix` (17) took its name. Just
+/// the last schema is left, with this number. The files are from before that.
+/// With field IDs, the first file is also from before `added` (18) was there.
+/// `later_low` starts the manifest's range of the later file, 20 in truth.
+fn objects_after_schema_expiry(
+    schema_id: i64,
+    tagged: bool,
+    later_low: i64,
+) -> BTreeMap<&'static str, Vec<u8>> {
+    let mut objects = fixture_objects(None);
+    let file = |prefix: Vec<i64>, score: Vec<i64>, added: bool| {
+        let id = |id| tagged.then_some(id);
+        let mut columns = vec![
+            (
+                "prefix",
+                id(17),
+                Arc::new(Int64Array::from(prefix)) as ArrayRef,
+            ),
+            ("score", id(7), Arc::new(Int64Array::from(score.clone()))),
+        ];
+        if added {
+            columns.push(("added", id(18), Arc::new(Int64Array::from(score))));
+        }
+        parquet(columns)
+    };
+    let first = file(vec![10, 11, 12], vec![99, 100, 101], !tagged);
+    let later = file(vec![20, 21, 22], vec![1, 2, 3], true);
+    let mut entries =
+        [(FIRST, &first, 10_i64), (LATER, &later, later_low)].map(|(path, bytes, low)| {
+            let mut entry = added_entry(path, bytes, DataContent::Data, 1, 3, None);
+            let bound = |value: i64| value.to_le_bytes().to_vec();
+            entry.data_file.lower_bounds.insert(17, bound(low));
+            entry.data_file.upper_bounds.insert(17, bound(low + 2));
+            entry
+        });
+    entries.sort_by(|a, b| a.data_file.file_path.cmp(&b.data_file.file_path));
+    let data = build_manifest_bytes_entries(&entries).unwrap();
+    let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    list.truncate(1);
+    list[0].manifest_length = i64::try_from(data.len()).unwrap();
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&objects["metadata.json"]).unwrap();
+    metadata["schemas"] = json!([{"type": "struct", "schema-id": schema_id, "fields": [
+        {"id": 17, "name": "score", "type": "long", "required": false},
+        {"id": 18, "name": "added", "type": "long", "required": false}]}]);
+    metadata["current-schema-id"] = json!(schema_id);
+    metadata["snapshots"][0]["schema-id"] = json!(schema_id);
+    objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+    objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+    objects.insert("data.avro", data);
+    objects.insert(FIRST, first);
+    objects.insert(LATER, later);
+    objects
+}
+
+/// A read by name keeps a file until the file itself shows its field IDs, for
+/// a filter that comes after planning as for one that planning has.
+#[test]
+fn removed_schemas_leave_the_filter_to_each_file() {
+    // A later schema alone, without IDs: the names decide, not the manifest.
+    // With IDs, or with the first schema, the manifest describes the column.
+    // A file that is ruled out can lack a column that a bound read requires.
+    for (schema_id, tagged, later_low, value, files, rows) in [
+        (1, false, 20, 100, 2, vec![100]),
+        (1, true, 20, 21, 2, vec![21]),
+        (1, true, 20, 100, 2, vec![]),
+        (0, true, 20, 21, 1, vec![21]),
+        // Only the manifest can rule this file out: its own statistics keep it.
+        (1, true, 30, 21, 2, vec![]),
+        (0, true, 30, 21, 0, vec![]),
+    ] {
+        let case = (schema_id, tagged, later_low, value);
+        let fixture = SignedFixture::new(
+            objects_after_schema_expiry(schema_id, tagged, later_low),
+            ProviderResponse::Available,
+        );
+        let request = VisibleScanRequest::new(PIN, &[17, 18], 1, BYTE_BUDGET);
+        let hints = [bound(Op::Eq, value)];
+        let plan = fixture
+            .published_table()
+            .prepare_pruned(&["ns"], "events", fixture_credentials(), request, &hints)
+            .unwrap();
+        let mut stream = plan.open_all(ReadCancellation::default()).unwrap();
+        let mut got = vec![];
+        while let Some(batch) = stream.next_batch().unwrap() {
+            got.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
+        }
+        got.retain(|&score| score == value);
+        assert_eq!(got, rows, "{case:?}");
+
+        let hint = ScanPredicate::Eq {
+            field: "score".into(),
+            value: json!(value),
+        };
+        let mut read = fixture.plan(None).prepare_managed().unwrap();
+        read.restrict_coverage(hint.clone(), &ReadCancellation::default())
+            .unwrap();
+        let planned = fixture.plan(Some(&hint)).prepare_managed().unwrap();
+        for read in [read, planned] {
+            assert_eq!(read.plan().tasks.len(), files, "{case:?}");
+        }
+    }
+}

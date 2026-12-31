@@ -2895,6 +2895,9 @@ pub(crate) struct FilePredicates<'a> {
     base: Option<&'a ScanPredicate>,
     join: Option<&'a ScanPredicate>,
     guarded: Option<&'a ScanPredicate>,
+    /// The manifest rules the file out, if the file proves that its columns
+    /// are the fields the manifest describes.
+    ruled_out: bool,
     // Deliberately absent from storage visitors. Only compile after file binding.
     decimal_batch_mask: Option<&'a ScanPredicate>,
 }
@@ -2906,7 +2909,12 @@ impl<'a> FilePredicates<'a> {
             join,
             guarded: None,
             decimal_batch_mask: None,
+            ruled_out: false,
         }
+    }
+
+    pub(crate) fn with_ruled_out(self, ruled_out: bool) -> Self {
+        Self { ruled_out, ..self }
     }
 
     pub(crate) fn with_decimal_batch_mask(self, mask: Option<&'a ScanPredicate>) -> Self {
@@ -2926,6 +2934,15 @@ impl<'a> FilePredicates<'a> {
         } else {
             Self { guarded, ..self }
         }
+    }
+
+    /// A file whose every root field has an ID reads by the IDs that the
+    /// manifest's evidence belongs to.
+    fn rules_out(
+        self,
+        parquet: &parquet::schema::types::SchemaDescriptor,
+    ) -> Result<bool, StorageError> {
+        Ok(self.ruled_out && root_field_ids(parquet)?.ids.iter().all(Option::is_some))
     }
 
     fn iter(self) -> impl Iterator<Item = &'a ScanPredicate> {
@@ -4303,6 +4320,11 @@ impl ParquetRows {
             guarded,
         } = read;
         prepare_deletes(&mut deletes, builder.metadata())?;
+        let ruled_out = predicate.rules_out(builder.parquet_schema())?;
+        // Without its binding, no field of the file is resolved or checked.
+        let binding = binding.filter(|_| !ruled_out);
+        let stand_in = AbsentProjection::of(ruled_out, projection, &mut deletes)?;
+        let columns = stand_in.as_ref().map(|absent| &absent.columns).or(columns);
         let arrow_schema = builder.schema().clone();
         let mut set = ReadSet::resolve(
             builder.parquet_schema(),
@@ -4312,7 +4334,6 @@ impl ParquetRows {
             binding,
             columns,
         )?;
-        let projection_len = projection.len();
         set.check_types(&arrow_schema, builder.parquet_schema(), binding)?;
         let shared = set.admit_guarded(guarded, builder.parquet_schema(), &arrow_schema)?;
         let decimal_mask = predicate.decimal_batch_mask.and_then(|mask| {
@@ -4320,7 +4341,7 @@ impl ParquetRows {
             Some((mask, coverage))
         });
         let roots = predicate.with_guarded(shared.map(|guard| guard.predicate));
-        let predicate = roots.iter().next().map(|_| roots);
+        let predicate = roots.iter().next().map(|_| roots).filter(|_| !ruled_out);
         // A funded helper already owns the read-order vector. Strictly
         // increasing roots are also the sorted, unique physical projection.
         #[cfg(feature = "host-integration")]
@@ -4354,6 +4375,7 @@ impl ParquetRows {
             columns,
             read_order,
             projected_fields: set.projected_fields,
+            ruled_out,
         };
         let plan = plan.prune(&ranged, &arrow_schema, predicate, statistics)?;
 
@@ -4396,7 +4418,7 @@ impl ParquetRows {
         #[cfg(feature = "host-integration")]
         drop(set.read_credit);
 
-        let mut column_names = Vec::with_capacity(projection_len);
+        let mut column_names = Vec::with_capacity(projection.len());
         column_names.extend(projection.iter().map(|name| (*name).to_owned()));
         Ok(layout.into_rows(deletes, column_names))
     }
@@ -5248,6 +5270,48 @@ impl ParquetRows {
     }
 }
 
+/// The projection of a file that is ruled out: every column absent, whatever
+/// the file spells its fields. None of them is read, so none needs its name.
+struct AbsentProjection {
+    columns: std::collections::BTreeMap<String, SchemaColumn>,
+    #[cfg(feature = "host-integration")]
+    _credit: ExecutionPermit,
+}
+
+impl AbsentProjection {
+    // Fallible only with the feature, where the helper's memory is reserved.
+    #[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
+    fn of(
+        ruled_out: bool,
+        projection: &[&str],
+        deletes: &mut RowDeletes,
+    ) -> Result<Option<Self>, StorageError> {
+        if !ruled_out {
+            return Ok(None);
+        }
+        #[cfg(feature = "host-integration")]
+        let credit = if front::on_helper() && front::enabled() {
+            let bytes: usize = projection.iter().map(|name| name.len()).sum();
+            ExecutionPermit::take(bytes as u64)?
+        } else {
+            ExecutionPermit::Free
+        };
+        // Its rows are gone, and with them what their delete keys resolve to.
+        deletes.equality = Vec::new();
+        // No file has a field with this ID, so the lookup finds none.
+        let absent = SchemaColumn {
+            id: 0,
+            absent: Some(Absence::Null(arrow::datatypes::DataType::Null)),
+        };
+        let names = projection.iter().map(|name| (*name).to_owned());
+        Ok(Some(Self {
+            columns: names.map(|name| (name, absent.clone())).collect(),
+            #[cfg(feature = "host-integration")]
+            _credit: credit,
+        }))
+    }
+}
+
 /// Checks the deletes against the file and prepares the equality-delete keys.
 fn prepare_deletes(
     deletes: &mut RowDeletes,
@@ -5598,6 +5662,8 @@ struct StatisticNames<'n, 'a> {
     columns: Option<SchemaColumns<'n>>,
     read_order: &'n [usize],
     projected_fields: usize,
+    /// The manifest ruled the file out, so no group is asked.
+    ruled_out: bool,
 }
 
 impl<'n, 'a> StatisticNames<'n, 'a> {
@@ -6078,6 +6144,17 @@ impl ReadPlan {
         })
     }
 
+    /// Reads no row group: the manifest ruled the file out.
+    fn without_groups(mut self) -> Result<Self, StorageError> {
+        let md = self.builder.metadata();
+        self.selected_rows = Some(row_positions::SelectedRows::from_groups(md, &[])?);
+        self.row_groups_pruned = self.row_groups_total;
+        self.single_selected_group = None;
+        self.kept_groups = Some(Vec::new());
+        self.builder = self.builder.with_row_groups(Vec::new());
+        Ok(self)
+    }
+
     /// Keeps the row groups, and where the page indexes serve the pages, that
     /// the conditions do not prove empty.
     fn prune(
@@ -6087,6 +6164,9 @@ impl ReadPlan {
         predicate: Option<FilePredicates<'_>>,
         statistics: StatisticNames<'_, '_>,
     ) -> Result<Self, StorageError> {
+        if statistics.ruled_out {
+            return self.without_groups();
+        }
         self.builder = if let Some(pred) = predicate {
             let md = self.builder.metadata();
             let flat = md.num_row_groups() > 0

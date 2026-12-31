@@ -1,7 +1,7 @@
 use super::tests::{evolution_io, write_evolution_file};
 use super::{
-    Absence, CellValue, EqDeleteMatch, IcebergFields, IcebergType, ParquetRows, RowDeletes,
-    SchemaColumn, ScopedFieldMode, ScopedFields,
+    Absence, CellValue, EqDeleteMatch, FilePredicates, FileRead, IcebergFields, IcebergType,
+    ParquetRows, RowDeletes, SchemaColumn, ScopedFieldMode, ScopedFields,
 };
 use arrow::array::{AsArray, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema};
@@ -162,4 +162,46 @@ fn check_projected_fields(mut rows: ParquetRows) {
     assert_eq!(output.upgrade().unwrap().name(), "label");
     drop(field);
     assert!(output.upgrade().is_none());
+}
+
+/// A file that is ruled out names neither a projected column nor a delete key.
+/// One field without an ID leaves the decision to its names.
+#[test]
+fn a_ruled_out_file_resolves_no_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write_evolution_file(dir.path(), "all", Some([1, 2]), Some(("late", Some(3))));
+    write_evolution_file(dir.path(), "partly", Some([1, 2]), Some(("late", None)));
+    write_evolution_file(dir.path(), "none", None, None);
+    let io = evolution_io(dir.path());
+    let fields = IcebergFields::from([
+        ("id".into(), (1, IcebergType::String)),
+        ("gone".into(), (9, IcebergType::Long)),
+    ]);
+    let absent = BTreeSet::new();
+    let stable = ScopedFields {
+        fields: &fields,
+        mode: ScopedFieldMode::StableFullSchema,
+        absent: &absent,
+    };
+    let open = |key, projection: &[&str], binding| {
+        let read = FileRead {
+            projection,
+            deletes: eight_tuples_of_one_layout(),
+            predicate: FilePredicates::default().with_ruled_out(true),
+            binding,
+            columns: None,
+            guarded: None,
+        };
+        ParquetRows::open_with_guarded_row_groups(&io, key, read)
+    };
+    for binding in [None, Some(stable)] {
+        for projection in [&["gone", "id"][..], &[]] {
+            let mut rows = open("all", projection, binding).unwrap();
+            assert_eq!(rows.row_groups_pruned, 1);
+            assert!(rows.next_batch().unwrap().is_none());
+            for key in ["partly", "none"] {
+                assert!(open(key, projection, binding).is_err(), "{key}");
+            }
+        }
+    }
 }

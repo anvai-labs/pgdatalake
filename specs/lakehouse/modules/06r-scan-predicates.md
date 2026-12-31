@@ -78,6 +78,62 @@ miss can exclude a group. A hit still needs evaluation. A page index
 can cost more requests than it saves. Count file opens, requests,
 bytes and decoded rows separately from mask rejections.
 
+### Column identity in manifests
+
+Bounds, null counts and partition values in a manifest belong to a field ID.
+An unbound scan reads a data file without field IDs by column name. After a
+column is dropped and another takes its name, the file still holds the old
+column's values while the manifest describes the new one. A filter compared
+with that evidence can leave out the file that holds the matching row.
+
+Planning therefore compares the current schema with every schema the metadata
+keeps. A condition cannot rule out a file when another field had its name, or
+when a schema uses the name or the ID twice. The other parts of an `AND` still
+can, and one such part leaves an `OR` undecided. A renamed column whose name no
+other field had keeps its conditions. They can leave out files from before the
+rename, which a read by name refuses to open. For the range of a join or a top N,
+a renamed column counts as undecided. Exact aggregates refuse it.
+
+The comparison needs the whole history. Iceberg numbers schemas from 0, and
+expiry can remove unused ones while their files live on. With a number missing,
+no condition rules out a file by its manifest. A missing schema after the last
+one kept leaves no gap, so this check cannot see it.
+
+| Read | Evidence it needs |
+| --- | --- |
+| Unbound | The whole history, because it can read a file by name |
+| Bound, one schema in v2 | The same: that schema must be number 0 |
+| Bound, several schemas or v3 | None. It resolves physical IDs |
+
+Manifests do not say whether a file has field IDs. Planning keeps the files it
+cannot decide. Each open then decides from the footer:
+
+```text
+ planning             opening the file           reading it
+ --------             ----------------           ----------
+ names proved  -----> manifest rules files out
+ not proved  -------> every root field has an ID?
+                        yes, and the manifest rules it out -> no rows
+                        otherwise ------------------------> read it, PostgreSQL
+                                                            checks every row
+```
+
+The open decides before it resolves a column or checks a type, so it skips a
+file that the read would refuse. This holds for bound reads too. Such a file
+costs its footer. A filter that arrives after planning, as in managed and
+published reads, follows the same steps, and so does the range of a join or a
+top N. The task checks ignore its undecided parts. A schema that uses a name or an ID
+twice proves nothing at the open either.
+
+A file without field IDs is opened. The read refuses it, also where its values
+could not match, if it lacks a selected column, has it under an older name or
+stores a type that does not convert. A managed read checks every column. A
+column that such a file holds and no kept schema lists is not seen here.
+
+Parquet row groups and pages keep their own check, because the footer describes
+the values it stores.
+[Checks](../../../src/test/lakehouse/fixtures/metadata-aggregates-check.py).
+
 ### Decimal bounds before decoding
 
 Compare signed unscaled integers at the column scale. Never compare
@@ -407,12 +463,13 @@ The target may compute with its aggregates. `count(*)` may stand beside
 them and alone keeps its own path. One aggregate outside the list leaves
 the whole statement to the scan.
 
-A writer may drop old schemas from the metadata. A rename known only to
-them goes unseen: the statistics then answer by field ID where the scan
-reports an error. In files without field IDs the scan reads by name alone,
-so there the two can give different numbers without an error. As with
-`count(*)`, a proved answer opens no data file, so it does not report one
-that is missing or damaged.
+A writer may drop old schemas from the metadata. If the kept numbers do not
+run from 0 without a gap, [no column is proved](#column-identity-in-manifests)
+and the scan answers, with its error for a renamed column. Only a schema removed
+after the last one kept goes unseen. The statistics can then answer by field ID
+where the scan reports an error or, in files without field IDs, reads other
+values. As with `count(*)`, a proved answer opens no data file, so it does not
+report one that is missing or damaged.
 
 The proof runs at every execution on the snapshot the scan below has
 pinned, so an answer never mixes two snapshots and a cached plan never
@@ -489,7 +546,7 @@ prefer its row.
 | NULLs | `NULLS LAST` only. A NULL never counts. `NULLS FIRST`, the default of `DESC`, reads every file |
 | Bound | The Sort's own, `OFFSET` included, read again in each pass. More than 10,000 rows, or `WITH TIES`, take no cutoff |
 | Scan | The rules of a join's probe: no expression or filter that can fail, no row security, no other role |
-| Identity | Bind the key to the same field the reader converts. Decline ambiguous names even when the physical type matches |
+| Identity | Bind the key to the same field the reader converts. Decline a name or ID that the schema uses twice, even when the physical type matches |
 | Workers | Each has its own Sort and uses its own cutoff. It may use one only where the leader admitted it |
 | Rescan | Starts without keys and without a cutoff |
 
@@ -501,13 +558,17 @@ For a scan that can resolve a missing file ID by name, check the retained
 schemas before admitting a dynamic range. A dropped column's name may now
 refer to another field. The old file can still supply the original column
 while the manifest bounds describe its replacement. A worker must inherit
-the same decision. For a bound read use the existing field binding proof.
+the same decision. [Which reads need this](#column-identity-in-manifests)
+includes a bound read of a single schema.
 
 At admission, the reader compares current IDs and names against retained
-schemas once. Keep the conflicting IDs in the plan. Helpers share the plan
+schemas. A scan with a static predicate takes the result from planning.
+Keep the conflicting IDs in the plan. Helpers share the plan
 and workers import the list. An empty list means the comparison succeeded
-without conflicts. Missing evidence disables late bounds on an unscoped
-scan. Check both columns of a paired probe. Reject a range or key set
+without conflicts. Missing evidence, or a missing schema, leaves a late range on
+a scan that can read by name to each open. So do the key pairs of a semi join.
+A date range names its unit, because a file read by name can store timestamps
+under that name. Reject a range or key set
 without replacing an earlier valid hint. Exact aggregates reuse the same
 identity check and still require their own opt-in and complete metrics.
 A change to one column leaves stable columns eligible.
