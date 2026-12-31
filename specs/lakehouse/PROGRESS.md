@@ -315,6 +315,10 @@ coverage checks still precede delivery.
 for emitted rules. The sparse range test retains two slots for
 two comparisons in both profiles.
 
+2026-12-31 UTC · [ScanUnit records][sequence06p] release oversized
+tag buffers on receipt and after signing. The bytes passed to
+the host stay unchanged.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

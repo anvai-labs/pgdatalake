@@ -91,11 +91,15 @@ pub struct TrustedInventory<'a> {
     pub tasks: u64,
 }
 
-fn check_tag(tag: &[u8]) -> Result<(), ScanUnitRefusal> {
+fn bounded_tag(tag: Vec<u8>) -> Result<Vec<u8>, ScanUnitRefusal> {
     if tag.is_empty() || tag.len() > MAX_TAG_BYTES {
         return Err(ScanUnitRefusal::InvalidTag);
     }
-    Ok(())
+    // A short tag can arrive in a much larger host scratch buffer.
+    if tag.capacity() > MAX_TAG_BYTES {
+        return Ok(tag.as_slice().to_vec());
+    }
+    Ok(tag)
 }
 
 impl SealedScanUnit {
@@ -105,7 +109,7 @@ impl SealedScanUnit {
         if json.len() > MAX_UNIT_BYTES {
             return Err(ScanUnitRefusal::InvalidUnit);
         }
-        check_tag(&tag)?;
+        let tag = bounded_tag(tag)?;
         // Reuse spare room for the prefix. If it cannot fit, copy once
         // into the final layout instead of reallocating and then shifting.
         let message = if (LABEL.len() + json.len()..=LABEL.len() + MAX_UNIT_BYTES)
@@ -175,8 +179,7 @@ impl ScanUnit {
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, ScanUnitRefusal>,
     ) -> Result<SealedScanUnit, ScanUnitRefusal> {
         let message = wire::encode_message(&self.0)?;
-        let tag = sign(&message)?;
-        check_tag(&tag)?;
+        let tag = bounded_tag(sign(&message)?)?;
         Ok(SealedScanUnit { message, tag })
     }
 
@@ -345,6 +348,36 @@ fn same_scan(a: &ScanUnitClaims, b: &ScanUnitClaims) -> bool {
         && a.tasks == b.tasks
         && a.max_files == b.max_files
         && a.target_file_bytes == b.target_file_bytes
+}
+
+#[test]
+fn small_tags_do_not_retain_oversized_backing() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/scan-unit-v1.json")).unwrap();
+    let json = fixture["unit"].as_str().unwrap().as_bytes();
+    let unit = ScanUnit::new(wire::decode(json).unwrap()).unwrap();
+    for capacity in [MAX_TAG_BYTES, MAX_TAG_BYTES + 1] {
+        for mint in [false, true] {
+            let mut tag = Vec::with_capacity(capacity);
+            tag.extend_from_slice(&[0, 255]);
+            let original = tag.as_ptr();
+            let sealed = if mint {
+                unit.seal(|_| Ok(tag)).unwrap()
+            } else {
+                SealedScanUnit::new(json.to_vec(), tag).unwrap()
+            };
+            assert!(sealed.tag.capacity() <= MAX_TAG_BYTES, "mint={mint}");
+            if capacity == MAX_TAG_BYTES {
+                assert_eq!(sealed.tag.as_ptr(), original);
+            }
+            sealed
+                .open(&unit.claims().audience, |_, bytes| {
+                    assert_eq!(bytes, [0, 255]);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
 }
 
 #[test]

@@ -1120,6 +1120,14 @@ temporary text and JSON with escaped digits. The parser can still
 allocate scratch for escapes. The tag still covers the original
 bytes and the v1 limits and refusal codes stay in force.
 
+**2026-12-31 · F2 tag storage.** A short tag may arrive in a
+large host buffer. On receipt and after signing, check the length
+first. Keep the supplied vector if its capacity is at most 8 KiB.
+Otherwise copy just the valid tag. Test two bytes in buffers at
+the capacity limit and one byte above it, then check the bytes
+seen by the host on open. This bounds retained tag capacity and
+leaves caller scratch outside the bound.
+
 **2026-12-30 · F5 repeated fields.** During visible plan preparation,
 the Rust Reader resolves each projected ID against the selected schema.
 The first occurrence builds an Arrow field. Later occurrences in the
