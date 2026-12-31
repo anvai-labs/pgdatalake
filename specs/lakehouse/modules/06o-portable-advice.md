@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Arrow membership proposal](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
+keeps just enough distinct values per key in each visible producer batch.
+Kernel tests, adapter shadow checks and serving approval remain open.
+
 2026-12-31 · [Catalog-current membership](06o-grouped-controls.md#catalog-current-foreign-membership)
 extends only PostgreSQL's existing positive membership proof. One scan
 supplies the producer. Paired evidence still requires a pin. No new

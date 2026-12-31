@@ -7,6 +7,9 @@ can group a single current foreign producer on the fork and loaded stock
 FDW. Costing and visibility stay in PostgreSQL. Managed execution and
 the wider selector remain gated.
 
+The [shared Arrow reduction](modules/06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
+is a design proposal. Today's PostgreSQL executor still groups the rows.
+
 ## Direct Parquet membership regression
 
 2026-12-31 · The [file regression](modules/02f-file-reader-dispatch.md#current-read-support)
