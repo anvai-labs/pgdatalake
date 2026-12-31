@@ -28,12 +28,12 @@ impl TryFrom<ReadPreferences> for ReadProfileV1 {
             return Err("range_prefetch_concurrency outside the reader limits");
         }
         if p.group_gap_bytes
-            .is_some_and(|v| !(0..=MAX_GAP as i32).contains(&v))
+            .is_some_and(|v| !u64::try_from(v).is_ok_and(|v| v <= MAX_GAP))
         {
             return Err("group_gap_bytes outside the reader limits");
         }
         if p.whole_group_threshold_bps
-            .is_some_and(|v| !(0..=OFF as i32).contains(&v))
+            .is_some_and(|v| !u64::try_from(v).is_ok_and(|v| v <= OFF))
         {
             return Err("whole_group_threshold_bps outside the reader limits");
         }
@@ -61,8 +61,10 @@ impl ReadProfileV1 {
             coalescing: Some(p.coalescing),
             parallel_small_ranges: Some(p.parallel_small_ranges),
             range_prefetch_concurrency: Some(p.range_prefetch_concurrency),
-            group_gap_bytes: Some(p.group_gap_bytes() as i32),
-            whole_group_threshold_bps: Some(p.whole_group_threshold_bps() as i32),
+            // A resolved policy holds at most MAX_GAP and OFF, both far below
+            // the i32 range.
+            group_gap_bytes: i32::try_from(p.group_gap_bytes()).ok(),
+            whole_group_threshold_bps: i32::try_from(p.whole_group_threshold_bps()).ok(),
         })
     }
 

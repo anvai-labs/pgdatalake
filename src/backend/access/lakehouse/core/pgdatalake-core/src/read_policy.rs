@@ -68,7 +68,8 @@ impl ReadPreferences {
             group: if interruptible {
                 GroupPolicy::from_settings(
                     self.group_gap_bytes.unwrap_or(0),
-                    self.whole_group_threshold_bps.unwrap_or(OFF as i32),
+                    self.whole_group_threshold_bps
+                        .unwrap_or(i32::try_from(OFF).unwrap_or(i32::MAX)),
                 )
             } else {
                 GroupPolicy::default()

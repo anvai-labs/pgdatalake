@@ -94,7 +94,7 @@ impl FullPassHistory {
         bytes.sort_unstable();
         let median = requests.len() / 2;
         Some(FullPassEstimate {
-            matching_samples: requests.len() as u32,
+            matching_samples: u32::try_from(requests.len()).ok()?,
             logical_requests: requests[median],
             body_bytes: bytes[median],
         })
