@@ -26,7 +26,7 @@ fn with_caller(batch: RecordBatch, execution_bytes: u64, caller_bytes: usize) ->
         Limits {
             workers: 1,
             batches: 1,
-            bytes: MIB as usize,
+            bytes: usize::try_from(MIB).unwrap(),
             execution_bytes,
             caller_bytes,
         },

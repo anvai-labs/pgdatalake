@@ -593,7 +593,7 @@ fn ranged(
             let end = end.unwrap_or(last).min(last);
             (
                 206,
-                object[start as usize..=end as usize].to_vec(),
+                object[usize::try_from(start).unwrap()..=usize::try_from(end).unwrap()].to_vec(),
                 Some(format!("bytes {start}-{end}/{}", object.len())),
                 e_tag,
             )
@@ -648,17 +648,17 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
             &[crate::manifest::encode::NewDataFile {
                 file_path: format!("{TABLE}/data/a{number}.parquet"),
                 record_count: 3,
-                file_size_in_bytes: data.len() as i64,
+                file_size_in_bytes: i64::try_from(data.len()).unwrap(),
                 ..Default::default()
             }],
             &[],
             42,
-            number as i64,
+            i64::try_from(number).unwrap(),
         )
         .unwrap();
         entries.push(crate::manifest::ManifestListEntry {
             manifest_path: format!("{TABLE}/metadata/mn{number}.avro"),
-            manifest_length: manifest.len() as i64,
+            manifest_length: i64::try_from(manifest.len()).unwrap(),
             partition_spec_id: 0,
             added_snapshot_id: 42,
             added_files_count: Some(1),
@@ -668,8 +668,8 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
             existing_rows_count: Some(0),
             deleted_rows_count: Some(0),
             content: Some(0),
-            sequence_number: Some(number as i64),
-            min_sequence_number: Some(number as i64),
+            sequence_number: Some(i64::try_from(number).unwrap()),
+            min_sequence_number: Some(i64::try_from(number).unwrap()),
         });
         objects.insert(
             format!("{}/metadata/mn{number}.avro", object_path(TABLE)),
