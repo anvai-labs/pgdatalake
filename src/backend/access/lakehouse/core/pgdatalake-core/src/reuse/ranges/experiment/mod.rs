@@ -15,6 +15,8 @@ mod identity;
 mod index;
 mod index_cost;
 mod issued;
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+pub(super) use issued::registered_copy;
 mod links;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
 mod node_cost;

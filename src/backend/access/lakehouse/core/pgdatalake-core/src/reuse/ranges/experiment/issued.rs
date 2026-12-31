@@ -330,3 +330,6 @@ mod revoked_handoff;
 #[cfg(feature = "host-integration")]
 #[path = "origin.rs"]
 mod origin;
+
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+pub(in crate::reuse::ranges) use origin::registered_copy;
