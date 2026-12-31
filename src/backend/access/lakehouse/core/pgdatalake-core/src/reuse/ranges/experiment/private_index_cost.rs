@@ -47,14 +47,17 @@ fn insert_and_resize(files: u8, width: u64, shrink: bool) -> Sample {
         assert_eq!(index.reservations.len() as u64, blocks);
     } else {
         for file in index.files.values() {
-            assert_eq!(file.covered(0, width).unwrap(), vec![b'x'; width as usize]);
+            assert_eq!(
+                file.covered(0, width).unwrap(),
+                vec![b'x'; usize::try_from(width).unwrap()]
+            );
         }
     }
     eprintln!(
         "private files={files} blocks_per_file={width} shrink={shrink} used={} {sample:?}",
         index.used
     );
-    assert!(sample.live >= blocks as usize * size_of::<u64>());
+    assert!(sample.live >= usize::try_from(blocks).unwrap() * size_of::<u64>());
     assert!(sample.peak >= sample.live);
     sample
 }

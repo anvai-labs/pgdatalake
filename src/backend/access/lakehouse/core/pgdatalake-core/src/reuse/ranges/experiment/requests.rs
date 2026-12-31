@@ -32,7 +32,9 @@ impl Provider {
         if pin.is_some_and(|generation| generation != proof.generation) {
             return Err(Error::Denied);
         }
-        Ok((proof, &OBJECT[range.start as usize..range.end as usize]))
+        let start = usize::try_from(range.start).unwrap();
+        let end = usize::try_from(range.end).unwrap();
+        Ok((proof, &OBJECT[start..end]))
     }
 }
 
