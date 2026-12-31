@@ -2877,6 +2877,8 @@ pub(crate) enum Absence {
 
 /// A missing numeric field has one value per physical row and no nulls.
 /// A funded helper owns the aligned vector through the last Arrow slice.
+// Fallible only with the feature, where the helper's memory is reserved.
+// The reader-only build keeps the Result so the callers need no cfg.
 #[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
 fn numeric_default<T: arrow::datatypes::ArrowPrimitiveType>(
     value: T::Native,
@@ -3240,6 +3242,8 @@ struct RootFieldIds {
 /// The Iceberg field ID of each root field of a Parquet schema, in file
 /// order: `None` where the field carries none (an ID starts at 1: anything
 /// else is no ID).
+// Fallible only with the feature, where the helper's memory is reserved.
+// The reader-only build keeps the Result so the callers need no cfg.
 #[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
 fn root_field_ids(
     parquet: &parquet::schema::types::SchemaDescriptor,

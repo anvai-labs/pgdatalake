@@ -237,6 +237,9 @@ pub(crate) enum ExecutionPermit {
 }
 
 impl ExecutionPermit {
+    // Fallible only with the feature, where the grant can be refused. The
+    // reader-only build keeps the Result: this is the one boundary, and its
+    // callers use `?` in both builds without a cfg of their own.
     #[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
     pub(crate) fn take(bytes: u64) -> Result<Self, crate::storage::StorageError> {
         #[cfg(feature = "host-integration")]
