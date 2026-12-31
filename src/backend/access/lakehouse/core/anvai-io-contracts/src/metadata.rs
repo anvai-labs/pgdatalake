@@ -331,14 +331,18 @@ pub struct SortOrder {
 }
 
 /// Orders with keys, by ID, since a catalog may list them in any order.
-/// Duplicates stay, for a writer to refuse. An order this model cannot hold is
-/// left out: no read depends on one, and a sort by its ID then fails.
+/// An order this model cannot hold is left out, and so is every order whose ID
+/// occurs twice: no read depends on one, and a sort by its ID then fails.
 fn sort_orders<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<SortOrder>, D::Error> {
     let orders = Option::<Vec<serde_json::Value>>::deserialize(from)?.unwrap_or_default();
+    let mut seen = std::collections::BTreeMap::<Option<i64>, usize>::new();
+    for order in &orders {
+        *seen.entry(order["order-id"].as_i64()).or_default() += 1;
+    }
     let mut orders = orders
         .into_iter()
         .filter_map(|order| serde_json::from_value::<SortOrder>(order).ok())
-        .filter(|order| !order.fields.is_empty())
+        .filter(|order| !order.fields.is_empty() && seen[&Some(order.order_id)] == 1)
         .collect::<Vec<_>>();
     orders.sort_by_key(|order| order.order_id);
     Ok(orders)

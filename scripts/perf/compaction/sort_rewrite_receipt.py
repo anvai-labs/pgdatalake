@@ -23,7 +23,8 @@ FIXTURES = Path(__file__).resolve().parents[3] / "src/test/lakehouse/fixtures"
 fixture = runpy.run_path(str(FIXTURES / "sort-rewrite-check.py"))
 sql, catalog, objects, head, commit = (fixture[k] for k in ("sql", "catalog", "objects", "head", "commit"))
 
-FILES, ROWS, SCOPES, REPEATS = 12, 100_000, 1000, 5
+FILES, ROWS = 12, 100_000
+REPEATS = 3  # RULES §10 allows no more
 WRITER = "SET lakehouse.parquet_row_group_rows = 20000; SET lakehouse.parquet_compression = 'zstd'; "
 READER = "SET max_parallel_workers_per_gather = 0; SET lakehouse.instance_cache = off; "
 QUERIES = {
@@ -64,7 +65,8 @@ def measure(db, name, conditions=QUERIES):
     out = {}
     for label, condition in conditions.items():
         runs = [scan(db, name, condition) for _ in range(REPEATS)]
-        assert all(r["scan"] == runs[0]["scan"] for r in runs), "a count changed between equal reads"
+        assert all((r["scan"], r["origin"]) == (runs[0]["scan"], runs[0]["origin"]) for r in runs), \
+            "a count changed between equal reads"
         out[label] = {**runs[0], "ms": sorted(round(r["ms"], 2) for r in runs)}
         out[label]["median_ms"] = statistics.median(out[label]["ms"])
     return out

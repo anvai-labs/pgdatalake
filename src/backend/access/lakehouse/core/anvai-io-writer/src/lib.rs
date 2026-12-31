@@ -161,6 +161,46 @@ pub struct GroupWriter {
     failed: bool,
 }
 
+/// Refuse a schema that the writer cannot write.
+fn flat_schema(schema: &SchemaRef, target: Target) -> Result<(), String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    let fields = schema.fields();
+    if fields.is_empty() || fields.len() > 32768 {
+        return Err("invalid Parquet column count".into());
+    }
+    let require_ids = target == Target::Iceberg
+        || fields
+            .iter()
+            .any(|f| f.metadata().contains_key("PARQUET:field_id"));
+    for field in fields {
+        if field.name().is_empty() || !names.insert(field.name()) {
+            return Err("expected nonempty unique column names".into());
+        }
+        if require_ids && !field_id(field).is_some_and(|id| ids.insert(id)) {
+            return Err("expected unique positive field IDs on every column".into());
+        }
+        match field.data_type() {
+            DataType::Boolean
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date32
+            | DataType::Time64(TimeUnit::Microsecond)
+            | DataType::Timestamp(TimeUnit::Microsecond, None)
+            | DataType::Utf8
+            | DataType::Binary
+            | DataType::FixedSizeBinary(16) => (),
+            DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) if tz.as_ref() == "UTC" => (),
+            DataType::Decimal128(p, s)
+                if (1..=38).contains(p) && u8::try_from(*s).is_ok_and(|s| s <= *p) => {}
+            _ => return Err("unsupported Arrow type in Parquet writer".into()),
+        }
+    }
+    Ok(())
+}
+
 impl GroupWriter {
     /// Open a writer of Iceberg data files for one frozen schema.
     ///
@@ -196,42 +236,8 @@ impl GroupWriter {
     }
 
     fn for_target(schema: SchemaRef, policy: WritePolicy, target: Target) -> Result<Self, String> {
-        let mut ids = std::collections::BTreeSet::new();
-        let mut names = std::collections::BTreeSet::new();
-        let fields = schema.fields();
-        if fields.is_empty() || fields.len() > 32768 {
-            return Err("invalid Parquet column count".into());
-        }
-        let require_ids = target == Target::Iceberg
-            || fields
-                .iter()
-                .any(|f| f.metadata().contains_key("PARQUET:field_id"));
+        flat_schema(&schema, target)?;
         policy.notices(&schema)?;
-        for field in fields {
-            if field.name().is_empty() || !names.insert(field.name()) {
-                return Err("expected nonempty unique column names".into());
-            }
-            if require_ids && !field_id(field).is_some_and(|id| ids.insert(id)) {
-                return Err("expected unique positive field IDs on every column".into());
-            }
-            match field.data_type() {
-                DataType::Boolean
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Date32
-                | DataType::Time64(TimeUnit::Microsecond)
-                | DataType::Timestamp(TimeUnit::Microsecond, None)
-                | DataType::Utf8
-                | DataType::Binary
-                | DataType::FixedSizeBinary(16) => (),
-                DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) if tz.as_ref() == "UTC" => (),
-                DataType::Decimal128(p, s)
-                    if (1..=38).contains(p) && u8::try_from(*s).is_ok_and(|s| s <= *p) => {}
-                _ => return Err("unsupported Arrow type in Parquet writer".into()),
-            }
-        }
         Ok(Self {
             target,
             schema,

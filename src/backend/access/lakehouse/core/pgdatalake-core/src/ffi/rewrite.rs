@@ -413,11 +413,9 @@ impl Report {
         })?;
         let rest = ws.writer.staged().map_err(StorageError::Config)?;
         sorter.push(rest).map_err(StorageError::Config)?;
-        // The writer closes a file at about its target. Files that are in
-        // order, say so and are not small gain nothing from another pass.
-        let half = (ws.writer.policy.target_bytes() as u64 / 2).max(1);
-        let most = self.bytes_in.cast_unsigned() / half + 1;
-        if sorter.arrived_sorted() && declared && inputs.len() as u64 <= most {
+        // Files that are in order, say so and have a fitting size gain nothing
+        // from another pass.
+        if sorter.arrived_sorted() && declared && packed(inputs, ws.writer.policy.target_bytes()) {
             return Ok(false);
         }
         let ordered = sorter.finish().map_err(StorageError::Config)?;
@@ -437,6 +435,15 @@ impl Report {
         check_total(ws, self.files_out, total, dry)?;
         Ok(true)
     }
+}
+
+/// Whether a rewrite would cut about the same files. The writer closes a file
+/// at about its target, and only the last one can be much smaller.
+fn packed(inputs: &[DeletedDataFile], target: usize) -> bool {
+    let target = i64::try_from(target).unwrap_or(i64::MAX);
+    let sizes = || inputs.iter().map(|f| f.file_size_in_bytes);
+    sizes().filter(|&size| size < target / 2).count() <= 1
+        && sizes().all(|size| size <= target.saturating_mul(2))
 }
 
 fn check_total(ws: &WriteSession, files: usize, total: i64, dry: bool) -> Result<()> {
@@ -631,7 +638,15 @@ fn prepare(
         return Err(conflict());
     }
     let parent = md.snapshot(source).ok_or_else(conflict)?;
-    let order = sort.map(|_| sort_order(&md)).transpose()?;
+    // On another snapshot this is a replay or a stale call. An order that
+    // cannot be sorted by then shows a change, not an unsupported table.
+    let order =
+        sort.map(|_| sort_order(&md))
+            .transpose()
+            .map_err(|e| match md.current_snapshot_id {
+                Some(current) if current != source => conflict(),
+                _ => e,
+            })?;
     let mut report = Report {
         operation_id: operation_id(ws, &md, parent, limits, order.as_ref())?,
         source_snapshot: source,
@@ -932,6 +947,21 @@ mod reply_tests {
 #[cfg(test)]
 mod digest_tests {
     use super::*;
+
+    #[test]
+    fn only_files_of_a_fitting_size_need_no_second_pass() {
+        let files = |sizes: &[i64]| {
+            let file = |&file_size_in_bytes| DeletedDataFile {
+                file_path: "a".into(),
+                record_count: 1,
+                file_size_in_bytes,
+            };
+            packed(&sizes.iter().map(file).collect::<Vec<_>>(), 100)
+        };
+        assert!(files(&[3]) && files(&[101, 99, 3]) && files(&[50, 200]));
+        // The average of the first set is above the target.
+        assert!(!files(&[190, 190, 190, 3, 3]) && !files(&[201]));
+    }
 
     #[test]
     fn a_sorted_receipt_binds_the_order_and_the_range() {

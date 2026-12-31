@@ -25,8 +25,8 @@ The [stock README](stock/README.md) describes the packages.
   nothing. It takes files of all sizes by default, so a run after a small
   append can rewrite the whole table. Tables with row security, partitions or
   deletes are refused as before.
-- **A binpack in flight now also fails with `40001`** when the table's default
-  sort order changes before it commits.
+- **A binpack now also fails with `40001`** if the table's default sort order
+  changed between its plan and its last look at the catalog.
 
 - **The release candidates `v0.1.0-rc.1` and `v0.1.0-rc.2` lack the fix of
   the next entry** ([#884](https://github.com/anvai-labs/pgdatalake/pull/884)).

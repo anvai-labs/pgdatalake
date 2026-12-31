@@ -137,6 +137,19 @@ fn sort_orders_compare_by_meaning_and_never_fail_a_read() {
         serde_json::from_str::<TableMetadata>(&text).unwrap(),
         forward
     );
+    // An ID that names two orders names none, even if one has no keys or
+    // cannot be read.
+    for other in [
+        two.clone(),
+        r#"{"order-id":2,"fields":[]}"#.to_owned(),
+        r#"{"order-id":2,"fields":[{"source-ids":[1,2]}]}"#.to_owned(),
+    ] {
+        let twice = with(&format!(
+            r#","sort-orders":[{one},{two},{other}],"default-sort-order-id":2"#
+        ));
+        let ids = twice.sort_orders.iter().map(|o| o.order_id);
+        assert_eq!(ids.collect::<Vec<_>>(), [1], "{other}");
+    }
     // An order of a later format is no reason to refuse a scan.
     let odd = with(
         r#","sort-orders":[{"order-id":3,"fields":[{"source-ids":[1,2]}]}],"default-sort-order-id":3"#,

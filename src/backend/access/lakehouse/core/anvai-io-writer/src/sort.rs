@@ -4,20 +4,21 @@
 //! The host owns eligibility, cancellation and publication.
 use super::order::{bind, Key, Observer, SortField};
 use super::stream::{emit, Widths};
-use super::{Encoded, GroupWriter, WritePolicy};
+use super::{flat_schema, Encoded, GroupWriter, Target, WritePolicy};
 use arrow::array::Array;
 use arrow::compute::{interleave_record_batch, SortOptions};
 use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
-use arrow::row::{RowConverter, Rows, SortField as RowField};
+use arrow::row::{Row, RowConverter, Rows, SortField as RowField};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, Write};
 
 /// Starts every refusal for a limit of [`SortLimits`], so that a host can
 /// tell it from a failure of the input.
 pub const SORT_LIMIT: &str = "sort limit reached: ";
+const TOO_WIDE: &str = "sort limit reached: the rows are too wide for the memory";
 
 /// Rows of one spilled or merged batch.
 const BATCH_ROWS: usize = 8192;
@@ -26,7 +27,9 @@ const BATCH_ROWS: usize = 8192;
 /// open row group and the output spool have their own limits.
 #[derive(Clone, Copy, Debug)]
 pub struct SortLimits {
-    /// Arrow buffers, sort keys and row indices held at once.
+    /// Arrow buffers, sort keys and row indices held at once. The padding of
+    /// buffers that are read back, up to 63 bytes each, and a read buffer of
+    /// 8 KiB for each run come on top.
     pub memory_bytes: usize,
     /// All temporary runs together.
     pub spill_bytes: u64,
@@ -101,37 +104,73 @@ impl Keys {
     }
 }
 
-/// The sorted rows of the held batches, cut into batches of a bounded size.
+/// Put a source among those that have rows left, the one with the next row
+/// last. Between equal keys the earlier source holds the earlier rows.
+fn place<'k>(live: &mut Vec<usize>, source: usize, key: impl Fn(usize) -> Row<'k>) {
+    let at = live.partition_point(|&other| {
+        let theirs = key(other).cmp(&key(source));
+        theirs.then_with(|| other.cmp(&source)).is_gt()
+    });
+    live.insert(at, source);
+}
+
+/// Arrow bytes that the rows of a batch use, with their keys. Batches that
+/// were read back share one buffer, so its size would count many times.
+fn charge(batch: &RecordBatch, key_width: usize) -> Result<usize, String> {
+    let mut bytes = batch.num_rows() * key_width;
+    for column in batch.columns() {
+        let data = column.to_data();
+        bytes += data.get_slice_memory_size().map_err(|e| e.to_string())?;
+    }
+    Ok(bytes)
+}
+
+/// The held batches, each with its row numbers in order. They are merged into
+/// batches of a bounded size, so no step works on all rows at once.
 struct Held {
     batches: Vec<RecordBatch>,
-    indices: Vec<(usize, usize)>,
-    next: usize,
+    keys: Vec<Rows>,
+    order: Vec<Vec<usize>>,
+    /// Rows taken of each batch.
+    taken: Vec<usize>,
+    live: Vec<usize>,
     /// Soft limit of one batch, with its keys.
     bytes: usize,
     key_width: usize,
 }
 
 impl Held {
+    fn place(&mut self, batch: usize) {
+        let (keys, order, taken) = (&self.keys, &self.order, &self.taken);
+        place(&mut self.live, batch, |b| keys[b].row(order[b][taken[b]]));
+    }
+
     fn next(&mut self) -> Result<Option<RecordBatch>, String> {
-        let start = self.next;
-        if start == self.indices.len() {
+        if self.live.is_empty() {
             return Ok(None);
         }
-        let batches = self.batches.iter().collect::<Vec<_>>();
-        let widths = batches
+        let widths = self
+            .batches
             .iter()
-            .map(|b| Widths::new(b))
+            .map(Widths::new)
             .collect::<Result<Vec<_>, _>>()?;
         let mut bytes = 0;
-        while self.next < self.indices.len() && self.next - start < BATCH_ROWS {
-            let (batch, row) = self.indices[self.next];
+        let mut picked = Vec::new();
+        while let Some(&batch) = self.live.last() {
+            let row = self.order[batch][self.taken[batch]];
             bytes += widths[batch].row(row) + self.key_width;
-            if self.next > start && bytes > self.bytes {
+            if picked.len() == BATCH_ROWS || (!picked.is_empty() && bytes > self.bytes) {
                 break;
             }
-            self.next += 1;
+            picked.push((batch, row));
+            self.live.pop();
+            self.taken[batch] += 1;
+            if self.taken[batch] < self.order[batch].len() {
+                let (keys, order, taken) = (&self.keys, &self.order, &self.taken);
+                place(&mut self.live, batch, |b| keys[b].row(order[b][taken[b]]));
+            }
         }
-        interleave_record_batch(&batches, &self.indices[start..self.next])
+        interleave_record_batch(&self.batches.iter().collect::<Vec<_>>(), &picked)
             .map(Some)
             .map_err(|e| e.to_string())
     }
@@ -147,9 +186,12 @@ pub struct Sorter<'a> {
     probe: &'a Probe<'a>,
     arrival: Observer,
     arrived_sorted: bool,
-    held: Vec<(RecordBatch, Rows)>,
+    /// Batches with their keys and their row numbers in order.
+    held: Vec<(RecordBatch, Rows, Vec<usize>)>,
     held_bytes: usize,
     runs: Vec<File>,
+    /// The widest batch of each run, added up.
+    widest: usize,
     spill_left: u64,
     rows: u64,
 }
@@ -159,7 +201,8 @@ impl<'a> Sorter<'a> {
     ///
     /// # Errors
     ///
-    /// Returns a message when `order` is empty, names a field ID that the
+    /// Returns a message when the encoder cannot write the schema, when `order`
+    /// is empty, names a field ID that the
     /// schema lacks, names one twice, or names a column that is not a 32-bit
     /// or 64-bit integer.
     pub fn new(
@@ -168,6 +211,7 @@ impl<'a> Sorter<'a> {
         limits: SortLimits,
         probe: &'a Probe<'a>,
     ) -> Result<Self, String> {
+        flat_schema(&schema, Target::Iceberg)?;
         let keys = Keys::new(&schema, order)?;
         Ok(Self {
             schema,
@@ -180,6 +224,7 @@ impl<'a> Sorter<'a> {
             held: Vec::new(),
             held_bytes: 0,
             runs: Vec::new(),
+            widest: 0,
             spill_left: limits.spill_bytes,
             rows: 0,
         })
@@ -222,7 +267,11 @@ impl<'a> Sorter<'a> {
             return Err(format!("{SORT_LIMIT}one input batch exceeds the memory"));
         }
         let rows = self.keys.rows(&batch)?;
-        self.held.push((batch, rows));
+        // The position decides between equal keys. That keeps the order of
+        // arrival without the scratch memory of a stable sort.
+        let mut order = (0..rows.num_rows()).collect::<Vec<_>>();
+        order.sort_unstable_by(|&a, &b| rows.row(a).cmp(&rows.row(b)).then_with(|| a.cmp(&b)));
+        self.held.push((batch, rows, order));
         self.held_bytes += bytes;
         Ok(())
     }
@@ -246,27 +295,26 @@ impl<'a> Sorter<'a> {
     }
 
     fn take_held(&mut self) -> Held {
-        let (batches, keys): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held).into_iter().unzip();
-        self.held_bytes = 0;
-        let mut indices = Vec::with_capacity(keys.iter().map(Rows::num_rows).sum());
-        for (batch, rows) in keys.iter().enumerate() {
-            indices.extend((0..rows.num_rows()).map(|row| (batch, row)));
-        }
-        // The position decides between equal keys. That keeps the order of
-        // arrival without the scratch memory of a stable sort.
-        indices.sort_unstable_by(|a, b| {
-            keys[a.0]
-                .row(a.1)
-                .cmp(&keys[b.0].row(b.1))
-                .then_with(|| a.cmp(b))
-        });
-        Held {
-            batches,
-            indices,
-            next: 0,
+        let count = self.held.len();
+        let mut held = Held {
+            batches: Vec::with_capacity(count),
+            keys: Vec::with_capacity(count),
+            order: Vec::with_capacity(count),
+            taken: vec![0; count],
+            live: Vec::with_capacity(count),
             bytes: self.batch_bytes(),
             key_width: self.keys.width,
+        };
+        for (batch, keys, order) in self.held.drain(..) {
+            held.batches.push(batch);
+            held.keys.push(keys);
+            held.order.push(order);
         }
+        for batch in 0..count {
+            held.place(batch);
+        }
+        self.held_bytes = 0;
+        held
     }
 
     fn spill(&mut self) -> Result<(), String> {
@@ -290,7 +338,7 @@ impl<'a> Sorter<'a> {
         if spill.full {
             return Err(format!("{SORT_LIMIT}temporary space"));
         }
-        written?;
+        self.widest = self.widest.saturating_add(written?);
         self.spill_left = spill.left;
         let mut file = spill
             .file
@@ -301,14 +349,18 @@ impl<'a> Sorter<'a> {
         Ok(())
     }
 
-    fn write_run(&self, held: &mut Held, spill: &mut Spill) -> Result<(), String> {
+    /// Write one run and return the charge of its widest batch.
+    fn write_run(&self, held: &mut Held, spill: &mut Spill) -> Result<usize, String> {
         let text = |e: arrow::error::ArrowError| format!("sort run: {e}");
         let mut run = StreamWriter::try_new(spill, &self.schema).map_err(text)?;
+        let mut widest = 0;
         while let Some(batch) = held.next()? {
             (self.probe)()?;
+            widest = widest.max(charge(&batch, self.keys.width)?);
             run.write(&batch).map_err(text)?;
         }
-        run.finish().map_err(text)
+        run.finish().map_err(text)?;
+        Ok(widest)
     }
 
     /// End the input. No output exists before this call, so a host can still
@@ -317,12 +369,17 @@ impl<'a> Sorter<'a> {
     /// # Errors
     ///
     /// Returns the probe's error, or a message when the last run cannot be
-    /// written or the first batches of the runs do not fit the memory.
+    /// written or the widest batches of the runs do not fit the memory together.
     pub fn finish(mut self) -> Result<Sorted<'a>, String> {
         let source = if self.runs.is_empty() {
             Source::Held(self.take_held())
         } else {
             self.spill()?;
+            // The widest batches of all runs can meet at any point of the
+            // merge, and what they merge into can take as much again.
+            if self.widest.saturating_mul(2) > self.limits.memory_bytes {
+                return Err(TOO_WIDE.into());
+            }
             Source::Merge(Merge::open(&mut self)?)
         };
         Ok(Sorted {
@@ -389,19 +446,13 @@ impl Merge {
             return Ok(());
         };
         let batch = batch.map_err(|e| format!("sort run: {e}"))?;
-        // All arrays of a decoded batch share one buffer: count what each uses.
-        let mut bytes = batch.num_rows() * self.keys.width;
-        for column in batch.columns() {
-            let data = column.to_data();
-            bytes += data.get_slice_memory_size().map_err(|e| e.to_string())?;
-        }
+        cursor.bytes = charge(&batch, self.keys.width)?;
         cursor.keys = self.keys.rows(&batch)?;
         cursor.row = 0;
-        cursor.bytes = bytes;
         self.batches[run] = batch;
-        // The merged batch can take as much again.
+        // `finish` has ruled this out for what the runs were written from.
         if 2 * self.cursors.iter().map(|c| c.bytes).sum::<usize>() > self.memory {
-            return Err(format!("{SORT_LIMIT}the rows are too wide for the memory"));
+            return Err(TOO_WIDE.into());
         }
         self.place(run);
         Ok(())
@@ -409,13 +460,7 @@ impl Merge {
 
     fn place(&mut self, run: usize) {
         let cursors = &self.cursors;
-        let key = cursors[run].keys.row(cursors[run].row);
-        // Between equal keys the earlier run holds the earlier rows.
-        let at = self.live.partition_point(|&other| {
-            let theirs = cursors[other].keys.row(cursors[other].row);
-            theirs.cmp(&key).then_with(|| other.cmp(&run)).is_gt()
-        });
-        self.live.insert(at, run);
+        place(&mut self.live, run, |r| cursors[r].keys.row(cursors[r].row));
     }
 
     fn next(&mut self) -> Result<Option<RecordBatch>, String> {

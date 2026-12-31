@@ -263,6 +263,11 @@ def check_recovery(db, name, path, expected, s3, local_base):
     with gateway(lose) as (port, posts):
         through(db, port, lambda: refuse(db, execute, "40003"))
         assert len(posts) == 1
+    # Under another order, even one that cannot be sorted by, the call is stale.
+    commit(path, [{"action": "add-sort-order", "sort-order": order([(3, "asc", "nulls-first")], 3)},
+                  {"action": "set-default-sort-order", "sort-order-id": -1}])
+    refuse(db, execute, "40001")
+    commit(path, [{"action": "set-default-sort-order", "sort-order-id": 1}])
     landed, installed = head(path), version(path)
     child = landed["current-snapshot-id"]
     assert child != pin and local_base() in (None, pin)
@@ -290,6 +295,32 @@ def check_restore(db, name, path, expected, managed):
     redone = run(db, name, pin, "dry_run => false")
     assert redone["status"] == "replaced" and redone["new_snapshot"] not in (pin, child)
     assert table_rows(db, name) == expected
+
+
+def check_large(db, tables, s3):
+    """More than one output file, and a row that only the end of a merge meets."""
+    settings = "SET lakehouse.parquet_compression = 'uncompressed'; SET maintenance_work_mem = '8MB'; "
+    target = "min_input_files => 1, target_size => '32MB', dry_run => false"
+    with remote(tables, "large") as path:
+        sql(db, f"""CREATE FOREIGN TABLE large(scope bigint, seq integer, note text)
+            SERVER fixture OPTIONS (table '{db}.large', writable 'true'); {settings}
+            INSERT INTO large SELECT n * 7919 % 1000, n, repeat(md5(n::text), 16)
+            FROM generate_series(1, 90000) AS g(n)""")
+        whole = """SELECT count(*), sum(scope), sum(seq), sum(hashtextextended(note, seq)::numeric) FROM large"""
+        truth, pin = sql(db, whole), head(path)["current-snapshot-id"]
+        done = json.loads(sql(db, settings + call("large", pin, target)))
+        assert done["status"] == "replaced" and done["files_out"] >= 2, done
+        after = head(path)
+        live = manifest_files(s3, after, done["new_snapshot"])
+        assert len(live) == done["files_out"] and all(f["sort_order_id"] == 1 for f in live.values())
+        assert len(check_physical_order(s3, live)) == 90000 and sql(db, whole) == truth
+        again = json.loads(sql(db, settings + call("large", done["new_snapshot"], target)))
+        assert again["status"] == "noop", again
+        # The widest row sorts last. The refusal still comes before any upload.
+        sql(db, settings + "INSERT INTO large VALUES (5000, 1, repeat('w', 4400000))")
+        pin, stored, start = head(path)["current-snapshot-id"], objects(s3, after["location"]), version(path)
+        refuse(db, settings + call("large", pin, target), "53400")
+        assert objects(s3, after["location"]) == stored and version(path) == start
 
 
 def check_refusals(db, tables, expected):
@@ -344,6 +375,7 @@ def main():
             done = run(db, "single", pin, "min_input_files => 1, dry_run => false")
             assert (done["status"], done["files_in"], done["files_out"]) == ("replaced", 1, 1), done
             assert table_rows(db, "single") == multiset(files[0])
+        check_large(db, tables, s3)
         check_refusals(db, tables, expected)
         if not fork:
             return

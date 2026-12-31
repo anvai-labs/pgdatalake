@@ -330,6 +330,34 @@ fn rows_too_wide_to_merge_are_refused() {
     );
 }
 
+/// Only the end of the merge meets the wide rows. The runs know them earlier.
+#[test]
+fn a_wide_row_with_a_late_key_is_refused_before_any_output() {
+    let mut sorter = Sorter::new(schema(), &[key(10, false, true)], TIGHT, &|| Ok(())).unwrap();
+    for round in 0..40 {
+        let narrow = (0..200).map(|i| (Some(i * 40 + round), None, None));
+        sorter.push(batch(&narrow.collect::<Vec<_>>())).unwrap();
+        let wide = (Some(1_000_000 + round), None, Some("x".repeat(9000)));
+        sorter.push(batch(&[wide])).unwrap();
+    }
+    assert_eq!(
+        sorter.finish().err().expect("finished"),
+        format!("{SORT_LIMIT}the rows are too wide for the memory")
+    );
+}
+
+#[test]
+fn a_column_that_the_encoder_refuses_is_refused_at_the_start() {
+    let mut fields = schema().fields().to_vec();
+    let odd = fields[0]
+        .as_ref()
+        .clone()
+        .with_data_type(DataType::LargeUtf8);
+    fields[0] = Arc::new(odd);
+    let schema = Arc::new(Schema::new(fields));
+    assert!(Sorter::new(schema, &[key(10, false, true)], ROOMY, &|| Ok(())).is_err());
+}
+
 #[test]
 fn cancellation_ends_every_phase() {
     let inputs = [shuffled(1200)];

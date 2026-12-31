@@ -87,19 +87,29 @@ SELECT * FROM lakehouse.rewrite_data_files(
   output may hold as many files as the input or more. Files outside the
   selection stay, so only the selected range is in order.
 - **No second pass.** The status is `noop` when the rows arrived in order,
-  every selected file carries the order ID and the files are about as full as
-  the target allows. The rows decide the first point, never the declaration.
+  every selected file carries the order ID, at most one is smaller than half of
+  the target and none is larger than twice the target. The rows decide the first
+  point, never the declaration.
 - **Limits.** Memory is `maintenance_work_mem` and spill is `temp_file_limit`,
   with at most 64 runs and one merge. The encoder's group and output spools have
   their own limits. A sort that needs more is `53400` before the first upload.
+  The widest batches of all runs must fit half of the memory together, so a few
+  very wide rows can need more memory than their number suggests.
   Runtime ends with a cancel or `statement_timeout`. Runs are unlinked files.
 - **Truth.** The sorter orders encoded keys. The encoder compares the typed
   values again, across groups and files, and fails on a row out of place. Only
   then do the footer's `sorting_columns` and the manifest's `sort_order_id`
   stand. The output digest binds paths, counts, order ID and first-key bounds.
-- **Publication.** As for binpack, with `assert-default-sort-order-id` added
-  for both strategies. The full comparison of the typed base now sees sort
-  orders, so a changed default order refuses a binpack in flight as well.
+- **Publication.** As for binpack. A sort also sends
+  `assert-default-sort-order-id`, so the catalog itself refuses an order that
+  changes during the commit. The full comparison of the typed base now sees
+  sort orders. A binpack therefore refuses a change that its last catalog load
+  shows, but not one that races its commit. It claims no order, so that is safe.
+- **Retry.** Keep the table's default order until an uncertain commit is
+  reconciled. With another order the same call is another operation and
+  refuses with `40001`. Set the order back, then retry.
+- **Memory budget.** With `lakehouse.memory_budget` on, a sort reserves all of
+  `maintenance_work_mem` from it, whatever the size of the input.
 - **Restore.** After `main` moves back, a foreign table can be rewritten again.
   A managed table whose local cut names the abandoned child stays readable and
   refuses with `40001` until its owner reconciles it.
@@ -108,8 +118,8 @@ SELECT * FROM lakehouse.rewrite_data_files(
 | --- | --- |
 | Shared Arrow comparator and merge | Rust tests in `anvai-io-writer`, without PostgreSQL |
 | Native metadata truth | `sort-rewrite-check.py` with PyArrow and Avro. PyIceberg reads and plans the output in the [receipt](fixtures/sort-rewrite-20261231.md). Iceberg Java: open |
-| Durable replacement | The same fixture: moved catalog, lost reply, commit that never arrived, replay and restore of `main`. A crash of the server during publication: open |
-| Protected consumer | Open. Tables with row security refuse every mode |
+| Durable replacement | The same fixture: a sort order that changes during the commit, a stale source, lost reply, commit that never arrived, replay and restore of `main`. A crash of the server during publication: open |
+| Protected consumer | Open. Tables with row security refuse every mode (same fixture). Partitions, deletes and bound history are refused by the checks that binpack uses |
 | Cost and latency | [Receipt](fixtures/sort-rewrite-20261231.md) on one machine with synthetic rows. CPU time and a real workload: open |
 
 ## Hand-back
