@@ -227,6 +227,70 @@ pub fn build_manifest_bytes(
     build_manifest_bytes_with_header(files, deleted, snapshot_id, sequence, None)
 }
 
+/// The `data_file` record of a file this commit adds.
+fn added_data_file(f: &NewDataFile, col_sizes: &AvroSchema, lower: &AvroSchema) -> V {
+    V::Record(vec![
+        ("content".into(), V::Int(DataContent::Data as i32)),
+        ("file_path".into(), V::String(f.file_path.clone())),
+        ("file_format".into(), V::String("parquet".into())),
+        // unpartitioned (skeleton 27a); per-table partition structs
+        // arrive with partitioned managed tables
+        ("partition".into(), V::Union(1, Box::new(V::Record(vec![])))),
+        ("record_count".into(), V::Long(f.record_count)),
+        ("file_size_in_bytes".into(), V::Long(f.file_size_in_bytes)),
+        (
+            "column_sizes".into(),
+            V::Union(1, Box::new(avro_long_map(col_sizes, &f.column_sizes))),
+        ),
+        (
+            "value_counts".into(),
+            V::Union(1, Box::new(avro_long_map(col_sizes, &f.value_counts))),
+        ),
+        (
+            "null_value_counts".into(),
+            V::Union(1, Box::new(avro_long_map(col_sizes, &f.null_value_counts))),
+        ),
+        (
+            "nan_value_counts".into(),
+            V::Union(1, Box::new(avro_long_map(col_sizes, &BTreeMap::new()))),
+        ),
+        (
+            "lower_bounds".into(),
+            V::Union(1, Box::new(avro_bytes_map(lower, &f.lower_bounds))),
+        ),
+        (
+            "upper_bounds".into(),
+            V::Union(1, Box::new(avro_bytes_map(lower, &f.upper_bounds))),
+        ),
+        ("key_metadata".into(), V::Union(0, Box::new(V::Null))),
+        ("split_offsets".into(), V::Union(0, Box::new(V::Null))),
+        ("equality_ids".into(), V::Union(0, Box::new(V::Null))),
+        ("sort_order_id".into(), V::Union(0, Box::new(V::Null))),
+    ])
+}
+
+/// The `data_file` record of a file this commit removes: its identity only.
+fn deleted_data_file(f: &DeletedDataFile) -> V {
+    V::Record(vec![
+        ("content".into(), V::Int(DataContent::Data as i32)),
+        ("file_path".into(), V::String(f.file_path.clone())),
+        ("file_format".into(), V::String("parquet".into())),
+        ("partition".into(), V::Union(1, Box::new(V::Record(vec![])))),
+        ("record_count".into(), V::Long(f.record_count)),
+        ("file_size_in_bytes".into(), V::Long(f.file_size_in_bytes)),
+        ("column_sizes".into(), V::Union(0, Box::new(V::Null))),
+        ("value_counts".into(), V::Union(0, Box::new(V::Null))),
+        ("null_value_counts".into(), V::Union(0, Box::new(V::Null))),
+        ("nan_value_counts".into(), V::Union(0, Box::new(V::Null))),
+        ("lower_bounds".into(), V::Union(0, Box::new(V::Null))),
+        ("upper_bounds".into(), V::Union(0, Box::new(V::Null))),
+        ("key_metadata".into(), V::Union(0, Box::new(V::Null))),
+        ("split_offsets".into(), V::Union(0, Box::new(V::Null))),
+        ("equality_ids".into(), V::Union(0, Box::new(V::Null))),
+        ("sort_order_id".into(), V::Union(0, Box::new(V::Null))),
+    ])
+}
+
 pub(crate) fn build_manifest_bytes_with_header(
     files: &[NewDataFile],
     deleted: &[DeletedDataFile],
@@ -243,44 +307,7 @@ pub(crate) fn build_manifest_bytes_with_header(
 
     let mut writer = manifest_writer(&schema, header, Codec::Null)?;
     for f in files {
-        let data_file = V::Record(vec![
-            ("content".into(), V::Int(DataContent::Data as i32)),
-            ("file_path".into(), V::String(f.file_path.clone())),
-            ("file_format".into(), V::String("parquet".into())),
-            // unpartitioned (skeleton 27a); per-table partition structs
-            // arrive with partitioned managed tables
-            ("partition".into(), V::Union(1, Box::new(V::Record(vec![])))),
-            ("record_count".into(), V::Long(f.record_count)),
-            ("file_size_in_bytes".into(), V::Long(f.file_size_in_bytes)),
-            (
-                "column_sizes".into(),
-                V::Union(1, Box::new(avro_long_map(&col_sizes, &f.column_sizes))),
-            ),
-            (
-                "value_counts".into(),
-                V::Union(1, Box::new(avro_long_map(&col_sizes, &f.value_counts))),
-            ),
-            (
-                "null_value_counts".into(),
-                V::Union(1, Box::new(avro_long_map(&col_sizes, &f.null_value_counts))),
-            ),
-            (
-                "nan_value_counts".into(),
-                V::Union(1, Box::new(avro_long_map(&col_sizes, &BTreeMap::new()))),
-            ),
-            (
-                "lower_bounds".into(),
-                V::Union(1, Box::new(avro_bytes_map(&lower, &f.lower_bounds))),
-            ),
-            (
-                "upper_bounds".into(),
-                V::Union(1, Box::new(avro_bytes_map(&lower, &f.upper_bounds))),
-            ),
-            ("key_metadata".into(), V::Union(0, Box::new(V::Null))),
-            ("split_offsets".into(), V::Union(0, Box::new(V::Null))),
-            ("equality_ids".into(), V::Union(0, Box::new(V::Null))),
-            ("sort_order_id".into(), V::Union(0, Box::new(V::Null))),
-        ]);
+        let data_file = added_data_file(f, &col_sizes, &lower);
         let entry = V::Record(vec![
             (
                 "status".into(),
@@ -305,24 +332,7 @@ pub(crate) fn build_manifest_bytes_with_header(
     // the data_file record so other engines' readers process the deletion;
     // our own reader excludes by path across all manifests.
     for f in deleted {
-        let data_file = V::Record(vec![
-            ("content".into(), V::Int(DataContent::Data as i32)),
-            ("file_path".into(), V::String(f.file_path.clone())),
-            ("file_format".into(), V::String("parquet".into())),
-            ("partition".into(), V::Union(1, Box::new(V::Record(vec![])))),
-            ("record_count".into(), V::Long(f.record_count)),
-            ("file_size_in_bytes".into(), V::Long(f.file_size_in_bytes)),
-            ("column_sizes".into(), V::Union(0, Box::new(V::Null))),
-            ("value_counts".into(), V::Union(0, Box::new(V::Null))),
-            ("null_value_counts".into(), V::Union(0, Box::new(V::Null))),
-            ("nan_value_counts".into(), V::Union(0, Box::new(V::Null))),
-            ("lower_bounds".into(), V::Union(0, Box::new(V::Null))),
-            ("upper_bounds".into(), V::Union(0, Box::new(V::Null))),
-            ("key_metadata".into(), V::Union(0, Box::new(V::Null))),
-            ("split_offsets".into(), V::Union(0, Box::new(V::Null))),
-            ("equality_ids".into(), V::Union(0, Box::new(V::Null))),
-            ("sort_order_id".into(), V::Union(0, Box::new(V::Null))),
-        ]);
+        let data_file = deleted_data_file(f);
         let entry = V::Record(vec![
             (
                 "status".into(),
@@ -364,6 +374,82 @@ pub fn build_manifest_bytes_entries(
     build_manifest_bytes_entries_with_header(entries, None)
 }
 
+/// The `data_file` record of an entry carried into a rewritten manifest.
+fn rewritten_data_file(
+    df: &crate::manifest::DataFile,
+    col_sizes: &AvroSchema,
+    lower: &AvroSchema,
+) -> V {
+    let opt_long_map = |m: &BTreeMap<i64, i64>| {
+        if m.is_empty() {
+            V::Union(0, Box::new(V::Null))
+        } else {
+            V::Union(1, Box::new(avro_long_map(col_sizes, m)))
+        }
+    };
+    let opt_bytes_map = |m: &BTreeMap<i64, Vec<u8>>| {
+        if m.is_empty() {
+            V::Union(0, Box::new(V::Null))
+        } else {
+            V::Union(1, Box::new(avro_bytes_map(lower, m)))
+        }
+    };
+    V::Record(vec![
+        ("content".into(), V::Int(df.content as i32)),
+        ("file_path".into(), V::String(df.file_path.clone())),
+        ("file_format".into(), V::String(df.file_format.clone())),
+        ("partition".into(), V::Union(1, Box::new(V::Record(vec![])))),
+        ("record_count".into(), V::Long(df.record_count)),
+        ("file_size_in_bytes".into(), V::Long(df.file_size_in_bytes)),
+        ("column_sizes".into(), opt_long_map(&df.column_sizes)),
+        ("value_counts".into(), opt_long_map(&df.value_counts)),
+        (
+            "null_value_counts".into(),
+            opt_long_map(&df.null_value_counts),
+        ),
+        (
+            "nan_value_counts".into(),
+            opt_long_map(&df.nan_value_counts),
+        ),
+        ("lower_bounds".into(), opt_bytes_map(&df.lower_bounds)),
+        ("upper_bounds".into(), opt_bytes_map(&df.upper_bounds)),
+        (
+            "key_metadata".into(),
+            match &df.key_metadata {
+                Some(b) => V::Union(1, Box::new(V::Bytes(b.clone()))),
+                None => V::Union(0, Box::new(V::Null)),
+            },
+        ),
+        (
+            "split_offsets".into(),
+            match &df.split_offsets {
+                Some(v) => V::Union(
+                    1,
+                    Box::new(V::Array(v.iter().map(|x| V::Long(i64::from(*x))).collect())),
+                ),
+                None => V::Union(0, Box::new(V::Null)),
+            },
+        ),
+        (
+            "equality_ids".into(),
+            match &df.equality_ids {
+                Some(v) => V::Union(
+                    1,
+                    Box::new(V::Array(v.iter().map(|x| V::Int(*x)).collect())),
+                ),
+                None => V::Union(0, Box::new(V::Null)),
+            },
+        ),
+        (
+            "sort_order_id".into(),
+            match df.sort_order_id {
+                Some(v) => V::Union(1, Box::new(V::Int(v))),
+                None => V::Union(0, Box::new(V::Null)),
+            },
+        ),
+    ])
+}
+
 /// Compressed, unlike the manifest of a commit's few new files: this one can
 /// hold a table's many, and its size is measured against those of other
 /// writers, which compress.
@@ -391,74 +477,7 @@ pub(crate) fn build_manifest_bytes_entries_with_header(
                 df.file_path
             )));
         }
-        let opt_long_map = |m: &BTreeMap<i64, i64>| {
-            if m.is_empty() {
-                V::Union(0, Box::new(V::Null))
-            } else {
-                V::Union(1, Box::new(avro_long_map(&col_sizes, m)))
-            }
-        };
-        let opt_bytes_map = |m: &BTreeMap<i64, Vec<u8>>| {
-            if m.is_empty() {
-                V::Union(0, Box::new(V::Null))
-            } else {
-                V::Union(1, Box::new(avro_bytes_map(&lower, m)))
-            }
-        };
-        let data_file = V::Record(vec![
-            ("content".into(), V::Int(df.content as i32)),
-            ("file_path".into(), V::String(df.file_path.clone())),
-            ("file_format".into(), V::String(df.file_format.clone())),
-            ("partition".into(), V::Union(1, Box::new(V::Record(vec![])))),
-            ("record_count".into(), V::Long(df.record_count)),
-            ("file_size_in_bytes".into(), V::Long(df.file_size_in_bytes)),
-            ("column_sizes".into(), opt_long_map(&df.column_sizes)),
-            ("value_counts".into(), opt_long_map(&df.value_counts)),
-            (
-                "null_value_counts".into(),
-                opt_long_map(&df.null_value_counts),
-            ),
-            (
-                "nan_value_counts".into(),
-                opt_long_map(&df.nan_value_counts),
-            ),
-            ("lower_bounds".into(), opt_bytes_map(&df.lower_bounds)),
-            ("upper_bounds".into(), opt_bytes_map(&df.upper_bounds)),
-            (
-                "key_metadata".into(),
-                match &df.key_metadata {
-                    Some(b) => V::Union(1, Box::new(V::Bytes(b.clone()))),
-                    None => V::Union(0, Box::new(V::Null)),
-                },
-            ),
-            (
-                "split_offsets".into(),
-                match &df.split_offsets {
-                    Some(v) => V::Union(
-                        1,
-                        Box::new(V::Array(v.iter().map(|x| V::Long(i64::from(*x))).collect())),
-                    ),
-                    None => V::Union(0, Box::new(V::Null)),
-                },
-            ),
-            (
-                "equality_ids".into(),
-                match &df.equality_ids {
-                    Some(v) => V::Union(
-                        1,
-                        Box::new(V::Array(v.iter().map(|x| V::Int(*x)).collect())),
-                    ),
-                    None => V::Union(0, Box::new(V::Null)),
-                },
-            ),
-            (
-                "sort_order_id".into(),
-                match df.sort_order_id {
-                    Some(v) => V::Union(1, Box::new(V::Int(v))),
-                    None => V::Union(0, Box::new(V::Null)),
-                },
-            ),
-        ]);
+        let data_file = rewritten_data_file(df, &col_sizes, &lower);
         let entry = V::Record(vec![
             ("status".into(), V::Int(e.status as i32)),
             ("snapshot_id".into(), V::Long(e.snapshot_id)),
