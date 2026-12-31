@@ -1242,6 +1242,9 @@ or the stream first and verify both slot counts.
 live with the contracts tests. A shared test module keeps parsing
 and expected outcomes identical in both suites.
 
+**2026-12-31 · Fixture location.** Check the [portable inputs][tiles06o]
+for duplicate crate copies in the workspace and stock archives.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

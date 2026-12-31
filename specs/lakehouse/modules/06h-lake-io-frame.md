@@ -1081,6 +1081,12 @@ with the planner. Both call the same test module. This adds no
 dependency or execution capability. The
 [kit paths](reader-conformance.md) remain unchanged.
 
+**2026-12-31 · Single source for replay.** In each source
+archive, require exactly one crate test fixture for each portable
+JSON input and the seed generator. Check its expected location as
+well as byte equality with the kit. A stale copy at the previous
+path could otherwise feed a different test after a later update.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal

@@ -373,6 +373,9 @@ class Distribution(unittest.TestCase):
                     with self.subTest(name=name, component=component):
                         self.assertIn(f"`{name}`", guide)
                         source = f"{kit.LAKE}/core/{crate}/tests/fixtures/{name}"
+                        copies = [path for path in bundle.namelist()
+                                  if path.endswith(f"/tests/fixtures/{name}")]
+                        self.assertEqual(copies, [source])
                         self.assertEqual((inputs / name).read_bytes(), bundle.read(source))
         self.assertFalse((self.dest / kit.LAKE).exists())
 
