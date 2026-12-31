@@ -1,5 +1,15 @@
 # 06o · Grouped PostgreSQL observations
 
+## Catalog-current foreign membership
+
+2026-12-31 · The [PostgreSQL membership regression](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+checks the [single producer](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
+on renamed tables and mixed bindings. With reuse off, one producer and
+one outer scan open the catalog twice instead of three times. A generic
+plan observes a later publish on its next execution. Both statistics
+modes group the dense case and decline the unique key. Scoped current
+inputs still decline even under force. The managed shadow stays pinned.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership

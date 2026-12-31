@@ -1,6 +1,7 @@
-"""Cost-selected grouped membership on pinned Iceberg data with position deletes."""
+"""Cost-selected grouped membership on pinned and catalog-current Iceberg tables."""
 import argparse
 from importlib import import_module
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,6 +35,45 @@ INSERT INTO customer_address VALUES (1,'VA'),(1,'VA'),(2,'CA');
 CREATE TABLE web_site(web_site_sk bigint,web_company_name varchar);
 INSERT INTO web_site VALUES (1,'pri'),(2,'other');
 """
+
+
+class Catalog(dict):
+    """Advance one table after returning the old answer to a prepared execution."""
+
+    pending = None
+
+    def __getitem__(self, key):
+        answer = super().__getitem__(key)
+        if self.pending and key == self.pending[0]:
+            self[key] = self.pending[1]
+            self.pending = None
+        return answer
+
+    def overwrite_after_load(self, route):
+        previous = json.loads(self[route])["metadata"]
+        fields = previous["schemas"][-1]["fields"]
+        # Only the new key has two sources. A stale producer with a fresh
+        # consumer would match one row, the reverse would match none.
+        rows = [(100, 777, 1, 1, 0, 0), (101, 777, 2, 1, 0, 0), (102, 0, 1, 1, 0, 0)]
+        vector = {
+            "table": {"table_uuid": previous["table-uuid"], "snapshot_id": "502",
+                      "schema_id": 1, "ref": "main", "format_version": 2, "partition_spec": []},
+            "schema": fields,
+            "data_files": [{"id": "new.parquet", "physical_fields": fields,
+                            "rows": rows, "data_sequence_number": 3}],
+            "position_deletes": [], "equality_deletes": [],
+        }
+        location = previous["location"] + "/next"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            metadata = stock.materialize(vector, root, location)
+            prefix = location.removeprefix("s3:/")
+            self.update({f"{prefix}/{p.relative_to(root)}": p.read_bytes()
+                         for p in root.rglob("*") if p.is_file()})
+            self.pending = (route, json.dumps({
+                "metadata-location": f"{location}/metadata/{metadata.name}",
+                "metadata": json.loads(metadata.read_bytes()),
+            }).encode())
 
 
 def membership(key="device", value="source_id"):
@@ -99,6 +139,8 @@ def check_managed_shadow(sql, calls, endpoint):
     # A foreign producer must also stay untouched with a managed outer input.
     reverse = dense.replace("FROM signals a, signals b", "FROM remote.signals a, remote.signals b")
     observe(reverse, "grouped", answer="3996")
+    # Catalog-current foreign reads do not expand the pinned mixed shadow.
+    observe(reverse, None, "BEGIN; ALTER FOREIGN TABLE remote.signals OPTIONS (DROP snapshot_id); ")
     # Inline identity and an attachment can coexist. Do not assume their
     # agreement, even if today's endpoints happen to match.
     sql(f"""
@@ -143,7 +185,7 @@ def check_managed_shadow(sql, calls, endpoint):
     observe(dense, None)
 
 
-def check(sql, endpoint, ddl, calls, *, fork):
+def check(sql, endpoint, ddl, calls, objects, *, fork):
     sql(f"""
         CREATE EXTENSION lakehouse;
         CREATE SCHEMA remote;
@@ -282,10 +324,60 @@ def check(sql, endpoint, ddl, calls, *, fork):
     # tables use our FDW and both aliases refer to that same relation.
     sql("CREATE TABLE remote.local_sales (LIKE remote.web_sales)")
     expect(query.replace("web_sales ws1,web_sales ws2", "local_sales ws1,local_sales ws2"), False)
+    # Catalog-current bindings use the same eligibility and cost tests.
+    # Rename both the relation and CTE while keeping the underlying table
+    # and its column statistics. The dense key wins, a unique key does not.
+    sql("ALTER FOREIGN TABLE remote.signals OPTIONS (DROP snapshot_id); "
+        "ALTER FOREIGN TABLE remote.signals RENAME TO readings")
+    dense = membership().replace("signals", "readings").replace("pairs", "candidates")
+    unique = membership("serial_id").replace("signals", "readings")
+    expect(dense, False, off)
+    expect(dense, False, reader)
+    assert sql(reader + dense) == "3996"
+    expect(dense.replace(" IN (", " NOT IN (", 1), False)
+    for mode in (settings, dynamic):
+        expect(dense, True, mode)
+        expect(unique, False, mode)
+        original = mode + "SET lakehouse.grouped_membership=off; "
+        assert sql(mode + dense) == sql(original + dense) == "3996"
+
+    # The grouped producer opens one scan even without reuse. A separate
+    # outer read makes two opens, versus three with the original self-join.
+    load = ("GET", "/v1/local/namespaces/membership/tables/signals")
+    independent = "SET lakehouse.reuse_scope=off; "
+    for prefix, opens in ((off, 3), (settings, 2)):
+        start = len(calls)
+        assert sql(prefix + independent + dense) == "3996"
+        assert calls[start:].count(load) == opens, calls[start:]
+
+    # The generic plan must resolve current inputs on each execution. The
+    # first execution shares one observation and the second opens both
+    # scans against the new head, even with the same prepared plan.
+    objects.overwrite_after_load(load[1])
+    start = len(calls)
+    plan, result = sql(settings + "SET plan_cache_mode=force_generic_plan; "
+                       f"PREPARE current_membership AS {dense}; "
+                       "EXPLAIN (COSTS OFF) EXECUTE current_membership;" + marker +
+                       "EXECUTE current_membership;" + independent +
+                       "EXECUTE current_membership;").split("---NEXT---")
+    assert "Filter: (count(DISTINCT" in plan and plan.count("Foreign Scan") == 2, plan
+    assert result.split() == ["3996", "2"], result
+    assert calls[start:].count(load) == 3, calls[start:]
+
+    # The five-table example is tiny. Use force to isolate legality from
+    # cost for a current producer with pinned consumers, then vice versa,
+    # then the entirely catalog-current query.
     sql("ALTER FOREIGN TABLE remote.web_sales OPTIONS (DROP snapshot_id)")
-    expect(query, False)
-    expect(query, False, dynamic)
-    print("grouped membership matched the oracle and declined unsafe consumers and unpinned scans")
+    expect(query, True)
+    sql("ALTER FOREIGN TABLE remote.web_sales OPTIONS (ADD snapshot_id '501')")
+    for table in ("web_returns", "date_dim", "customer_address", "web_site"):
+        sql(f"ALTER FOREIGN TABLE remote.{table} OPTIONS (DROP snapshot_id)")
+    expect(query, True)
+    sql("ALTER FOREIGN TABLE remote.web_sales OPTIONS (DROP snapshot_id)")
+    expect(query, True)
+    assert sql(off + query) == sql(on + query) == "2|18.00|18.00"
+    expect(query.replace("select ws_order_number\n", "select wh1\n"), False)
+    print("grouped membership matched the oracle on pinned and current tables and declined unsafe consumers")
 
 
 def main():
@@ -301,6 +393,7 @@ def main():
                   for name, values in [("lower_bounds", [0, 0, 0, 1, 0, 0]),
                                        ("upper_bounds", [4095, 31, 6, 1, 511, 4095])]}
         objects, ddl = stock.iceberg("membership", db, Path(tmp), tables, {"signals": bounds})
+        objects = Catalog(objects)
         with stock.origins(objects) as (endpoint, calls), admission.cluster(
                 args.bindir, args.module, 4) as sql:
             if int(sql("SHOW server_version_num")) < 180000:
@@ -315,7 +408,7 @@ def main():
                     raise AssertionError("lakehouse.grouped_membership is defined on PostgreSQL 17")
                 print("grouped membership: not built on PostgreSQL 17, no setting")
                 return
-            check(sql, endpoint, ddl, calls,
+            check(sql, endpoint, ddl, calls, objects,
                   fork=args.module.name == "lakehouse.so" and int(sql("SHOW server_version_num")) >= 200000)
 
 

@@ -150,12 +150,12 @@ def check(sql, endpoint, calls, identity):
                SELECT count(*) FROM events WHERE bucket IN (SELECT bucket FROM pairs)
                  AND bucket IN (SELECT bucket FROM pairs)"""
 
-    def decision(source, expected, role=""):
+    def decision(source, expected, setup=""):
         if not grouped:
             return
         before = len(calls)
         plan = sql(f"SET lakehouse.stats_source={source}; "
-                   f"{role} EXPLAIN (COSTS OFF, VERBOSE) {query}")
+                   f"{setup} EXPLAIN (COSTS OFF, VERBOSE) {query}")
         assert len(calls) == before, calls[before:]
         assert ("Filter: (count(DISTINCT" in plan) == expected, plan
 
@@ -200,7 +200,11 @@ def check(sql, endpoint, calls, identity):
     sql("DROP USER MAPPING FOR sampling_reader SERVER scoped")
     decision("dynamic", False, "SET ROLE sampling_reader;")
     sql("ALTER FOREIGN TABLE events OPTIONS (DROP snapshot_id)")
-    decision("dynamic", False)
+    # A scoped attachment still requires a pin. Even force must decline
+    # before consulting the origin or using the existing local statistics.
+    for source in ("dynamic", "recorded"):
+        decision(source, False)
+        decision(source, False, "SET lakehouse.grouped_membership=force;")
 
     # Keep the valid local statistics, but remove the scope and consult
     # an unscoped table with a malformed count. Only recorded may group.

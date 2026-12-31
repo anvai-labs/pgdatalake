@@ -1,5 +1,10 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Catalog-current membership](06o-grouped-controls.md#catalog-current-foreign-membership)
+extends only PostgreSQL's existing positive membership proof. One scan
+supplies the producer. Paired evidence still requires a pin. No new
+reader advice, managed execution or preference changes.
+
 2026-12-31 · [Direct Parquet](02f-file-reader-dispatch.md#current-read-support)
 now checks grouped membership in an independent host over projected
 Arrow batches. File authorization stays with that host. No scan wire or

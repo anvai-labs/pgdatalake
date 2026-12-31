@@ -70,14 +70,15 @@ flat_select(Query *q)
 
 /*
  * The same walk visits producer aliases, outer inputs and IN consumers.
- * Only foreign pins can authorize a rewrite. A managed input defers the
- * entire candidate to observation, even when the producer is foreign.
+ * A managed input confines the entire candidate to pinned observation.
+ * Ordinary foreign tables may instead resolve at execution.
  */
 typedef struct MembershipInputs
 {
 	Oid			extid;
 	bool		observe;
 	bool		managed;
+	bool		has_current;
 	List	   *relids;
 } MembershipInputs;
 
@@ -91,12 +92,18 @@ struct LakehouseMembershipShadow
 	int			readers;
 };
 
+/*
+ * Absence selects the current table. Never interpret a malformed pin as
+ * absence, or expand the scope of a bound attachment. Inspect catalog
+ * options only, without resolving credentials or contacting the origin.
+ */
 static bool
-foreign_pin(Oid relid)
+membership_foreign_input(Oid relid, MembershipInputs *inputs)
 {
+	ForeignTable *table = GetForeignTable(relid);
 	ListCell   *lc;
 
-	foreach(lc, GetForeignTable(relid)->options)
+	foreach(lc, table->options)
 	{
 		DefElem    *def = lfirst_node(DefElem, lc);
 
@@ -108,7 +115,13 @@ foreign_pin(Oid relid)
 			return !SOFT_ERROR_OCCURRED(&escontext) && id > 0;
 		}
 	}
-	return false;
+	foreach(lc, GetForeignServer(table->serverid)->options)
+	{
+		if (lakehouse_IsBoundServerOption(lfirst_node(DefElem, lc)->defname))
+			return false;
+	}
+	inputs->has_current = true;
+	return true;
 }
 
 static bool
@@ -137,7 +150,7 @@ membership_reader(Query *q, RangeTblEntry *rte, MembershipInputs *inputs)
 	}
 	else if (rte->relkind != RELKIND_FOREIGN_TABLE ||
 			 !lakehouse_is_fdw_relation(rte->relid, inputs->extid) ||
-			 !foreign_pin(rte->relid))
+			 !membership_foreign_input(rte->relid, inputs))
 		return false;
 
 	rel = table_open(rte->relid, NoLock);
@@ -443,7 +456,7 @@ lakehouse_estimate_group_paths(PlannerInfo *root, RelOptInfo *input, RelOptInfo 
 		return;					/* core removes redundant IS NOT NULL tests */
 	rte = root->simple_rte_array[input->relid];
 	inputs.extid = get_extension_oid("lakehouse", true);
-	if (!OidIsValid(inputs.extid) || !membership_reader(q, rte, &inputs))
+	if (!OidIsValid(inputs.extid) || !membership_reader(q, rte, &inputs) || inputs.has_current)
 		return;
 	/* Both positive and negative SELECT checks can change on SET ROLE. */
 	root->glob->dependsOnRole = true;
@@ -508,7 +521,8 @@ typedef enum MembershipChoice
  * extra serial scan of at least the non-NULL key rows. No remote lookup.
  */
 static MembershipChoice
-prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers)
+prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers,
+				bool pinned)
 {
 	LakehouseGroupEstimate estimate;
 	LakehouseColumnEstimate k;
@@ -518,7 +532,7 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 	double		n;
 	double		comparisons;
 	int			input_width = get_typlen(key->vartype) + get_typlen(value->vartype);
-	bool		have_groups = rte->relkind == RELKIND_FOREIGN_TABLE &&
+	bool		have_groups = pinned && rte->relkind == RELKIND_FOREIGN_TABLE &&
 		lakehouse_group_estimate(rte, key, value, &estimate);
 	bool		measured = have_groups && estimate.has_pairs;
 
@@ -584,7 +598,7 @@ lakehouse_membership_observe(const LakehouseMembershipShadow *shadow)
 			return;
 	}
 	choice = prefer_grouping(shadow->source, shadow->key, shadow->value,
-							 shadow->width, shadow->readers);
+							 shadow->width, shadow->readers, true);
 	if (choice != MEMBERSHIP_UNKNOWN)
 		elog(DEBUG1, "lakehouse: grouped membership shadow choice=%s",
 			 choice == MEMBERSHIP_GROUPED ? "grouped" : "pairs");
@@ -668,6 +682,7 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 	Oid			gt;
 	Node	   *limit = q->limitCount;
 	List	   *procs;
+	bool		producer_pinned;
 
 	if (list_length(q->cteList) != 1 || !q->hasSubLinks || !q->hasAggs ||
 		!flat_select(q) || q->limitOffset)
@@ -705,6 +720,7 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 		!membership_reader(body, first, &inputs) ||
 		!membership_reader(body, second, &inputs))
 		return false;
+	producer_pinned = !inputs.has_current;
 	output = linitial_node(TargetEntry, body->targetList);
 	type = exprType((Node *) output->expr);
 	if (type != INT8OID && type != INT4OID)
@@ -734,7 +750,8 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 			return false;
 		width += get_typlen(coltype);
 	}
-	if (!membership_consumers(q, cte, type, eqfn, &inputs))
+	if (!membership_consumers(q, cte, type, eqfn, &inputs) ||
+		(inputs.managed && inputs.has_current))
 		return false;
 	get_sort_group_operators(INT8OID, false, false, true, NULL, NULL, &gt, NULL);
 	if (gt >= FirstUnpinnedObjectId || get_opcode(gt) != F_INT8GT)
@@ -766,9 +783,18 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 		return false;
 	}
 
-	if (!force && prefer_grouping(first, key, value, width, cte->cterefcount) != MEMBERSHIP_GROUPED)
+	if (!force &&
+		prefer_grouping(first, key, value, width, cte->cterefcount,
+						producer_pinned) != MEMBERSHIP_GROUPED)
 		return false;
 
+	/*
+	 * Both Vars now refer to the first alias of one relation under the same
+	 * invoker and selector. One physical scan supplies both sides of the
+	 * membership test, including on a cached plan. The executor opens its
+	 * normal authorized input once per execution. Neither a planning snapshot
+	 * nor a hit in the optional statement cache is required.
+	 */
 	emit_grouped_producer(body, key, value, gt);
 	return true;
 }

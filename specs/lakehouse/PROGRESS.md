@@ -1,5 +1,12 @@
 # Lakehouse progress and release gates
 
+## Catalog-current membership
+
+2026-12-31 · [PostgreSQL membership](modules/06o-grouped-controls.md#catalog-current-foreign-membership)
+can group a single current foreign producer on the fork and loaded stock
+FDW. Costing and visibility stay in PostgreSQL. Managed execution and
+the wider selector remain gated.
+
 ## Direct Parquet membership regression
 
 2026-12-31 · The [file regression](modules/02f-file-reader-dispatch.md#current-read-support)

@@ -312,6 +312,13 @@ because the pull request carried none.
 [serial803]: modules/06q-postgres-batch-aggregates.md#serial-observer
 [rows803]: modules/06l-scan-controls.md#observing-selected-rows
 
+**2026-12-31 · Focused owner restart for foreign membership.** Extend
+[entry 4](19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
+to ordinary catalog-current PostgreSQL foreign inputs on the fork and
+loaded stock FDW. Verify the existing auto decision and result with the
+original SF10 statement. Other selector work, grouped experiments,
+managed serving and release gates remain closed.
+
 **2026-12-31 · Managed membership in shadow, recorded after the merge.**
 #819 merged on 2026-12-30 UTC and added no entry here. With
 `lakehouse.reader_shadow` on, one PostgreSQL matcher now visits both

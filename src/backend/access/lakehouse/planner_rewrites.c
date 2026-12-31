@@ -133,7 +133,7 @@ lakehouse_cte_pivot_guc_init(void)
 							 "Applies to two-column refresh_distinct calls in key, value order and new plans.",
 							 &lakehouse_group_estimates, false, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomEnumVariable("lakehouse.grouped_membership",
-							 "Group integer self-joins used only for positive key membership on pinned Iceberg tables.",
+							 "Group integer self-joins used only for positive key membership on eligible lakehouse foreign tables.",
 							 "Auto compares estimated CTE work. Force skips costing for diagnostics.",
 							 &grouped_membership_mode, MEMBERSHIP_AUTO, membership_options, PGC_USERSET, 0,
 							 NULL, NULL, NULL);

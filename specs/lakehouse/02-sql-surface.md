@@ -442,13 +442,14 @@ See [setup, scope and caveats](08-maintenance.md#42-estimate-groups-with-multipl
 
 **`lakehouse.grouped_membership`** (2026-12-24: not on the PostgreSQL 17 stock package, [module 06n](modules/06n-pg-compat.md)) (`PGC_USERSET`, default `auto` on both
 hosts) controls a cost-based rewrite of a repeated self-join CTE used
-only in positive integer key membership tests on pinned lakehouse foreign
+only in positive integer key membership tests on eligible lakehouse foreign
 tables. On stock PG19, have an administrator
 [preload the module or run `LOAD 'anvai_lake_fdw'` in the session](../../src/backend/access/lakehouse/stock/README.md#opt-in-cte-pivot)
 before planning. Setting the variable alone cannot install the hook.
 Use `SET LOCAL lakehouse.grouped_membership = off` before planning
-to compare the original pair join. A catalog-current attachment keeps the original
-producer. The self-join requires a positive table snapshot pin. Automatic selection estimates the cost of emitting pairs
+to compare the original pair join. An ordinary foreign table can use
+the current catalog head or a positive table snapshot pin. A bound
+server still requires a pin. Automatic selection estimates the cost of emitting pairs
 versus grouping once. It needs table SELECT and usable row and distinct
 counts from the configured statistics source. `force` skips the cost
 comparison for controlled experiments. All semantic and execution

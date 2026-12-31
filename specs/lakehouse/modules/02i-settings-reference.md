@@ -82,7 +82,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `file_open_concurrency` | 1 | 1 to 32 | user | Request concurrent Parquet file opens on continued demand in a scoped Iceberg scan. |
 | `file_open_server_limit` | 4 | 1 to 1024 | postmaster | Maximum simultaneous Iceberg data-file opens across this PostgreSQL instance. |
 | `group_estimates` | off | on, off | user | Collect and use paired integer statistics for grouped distinct counts. |
-| `grouped_membership` | auto | off, auto, force | user | Group integer self-joins used only for positive key membership on pinned Iceberg tables. |
+| `grouped_membership` | auto | off, auto, force | user | Group integer self-joins used only for positive key membership on eligible lakehouse foreign tables. |
 | `instance_cache` | on | on, off | superuser | Share validated Parquet ranges across this PostgreSQL instance on Linux. |
 | `instance_cache_dirs` | (empty) | text | superuser | Disk directories for the instance's Parquet range cache. |
 | `instance_cache_memory_kb` | 512 MB | 0 to 1073741824 kB | postmaster | Memory budget for the instance's Parquet range cache. |
