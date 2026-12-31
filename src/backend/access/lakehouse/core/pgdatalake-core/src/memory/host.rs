@@ -450,24 +450,15 @@ impl<'a> Host<'a> {
         Self::attach_with(bytes, epoch, limits, slots, store, probe_generation)
     }
 
-    /// Attach with an explicit liveness probe. The resolved limits are
-    /// applied and published before the owner serves.
-    ///
-    /// # Errors
-    /// The table is unreadable, already fenced, or held by a newer epoch.
-    ///
-    /// # Panics
-    /// Does not panic: a process ID is never zero, and a funded record always
-    /// has the generation of its backend and, once checked here, a size that
-    /// is not zero.
-    pub fn attach_with(
-        bytes: &'a mut [u8],
+    /// Checks the layout of the table, initializing one that is all zero,
+    /// and refuses a version it does not know, a fenced table and a newer
+    /// epoch. Returns the epoch the table records.
+    fn open_table(
+        bytes: &mut [u8],
         epoch: u64,
         limits: Limits,
         slots: NonZeroUsize,
-        store: MarkerStore,
-        mut probe: impl FnMut(BackendGeneration) -> Liveness,
-    ) -> Result<Self, Fenced> {
+    ) -> Result<u64, Fenced> {
         if bytes.len() != table_bytes(slots.get()).ok_or(Fenced::Layout)?
             || !(bytes.as_ptr() as usize)
                 .is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU64>())
@@ -500,6 +491,28 @@ impl<'a> Host<'a> {
         if epoch < table_epoch {
             return Err(Fenced::StaleEpoch);
         }
+        Ok(table_epoch)
+    }
+
+    /// Attach with an explicit liveness probe. The resolved limits are
+    /// applied and published before the owner serves.
+    ///
+    /// # Errors
+    /// The table is unreadable, already fenced, or held by a newer epoch.
+    ///
+    /// # Panics
+    /// Does not panic: a process ID is never zero, and a funded record always
+    /// has the generation of its backend and, once checked here, a size that
+    /// is not zero.
+    pub fn attach_with(
+        bytes: &'a mut [u8],
+        epoch: u64,
+        limits: Limits,
+        slots: NonZeroUsize,
+        store: MarkerStore,
+        mut probe: impl FnMut(BackendGeneration) -> Liveness,
+    ) -> Result<Self, Fenced> {
+        let table_epoch = Self::open_table(bytes, epoch, limits, slots)?;
         let own = BackendGeneration {
             pid: NonZeroU32::new(std::process::id()).unwrap(),
             started_at: own_start_ticks(),
