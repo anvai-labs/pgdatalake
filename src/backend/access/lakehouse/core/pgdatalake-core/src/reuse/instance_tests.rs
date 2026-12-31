@@ -670,8 +670,30 @@ fn retained_output_stays_outside_the_instance_ledger() {
     use arrow::array::{ArrayRef, Int64Array};
     use arrow::record_batch::RecordBatch;
 
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LedgerVector {
+        version: u8,
+        ledger_capacity_bytes: u64,
+        probe_bytes: u64,
+        input_keys: [i64; 2],
+        input_capacity_bytes: usize,
+        slice_index: usize,
+        slice_key: i64,
+    }
+
+    let json = include_str!("../../tests/fixtures/reader-f5-ledger-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let v: LedgerVector = serde_json::from_str(json).unwrap();
+    assert_eq!(v.version, 1);
+    assert!(v.probe_bytes > 0 && v.probe_bytes < v.ledger_capacity_bytes);
+    assert!(v.input_capacity_bytes > size_of_val(&v.input_keys));
+    assert!(v.input_capacity_bytes as u64 <= v.ledger_capacity_bytes);
+    assert_eq!(v.slice_index, 1);
+    assert_ne!(v.input_keys[0], v.slice_key);
+
     let table = Table::new();
-    let server = Server::start(1, MIB, 0, table.bytes(), &table);
+    let server = Server::start(1, v.ledger_capacity_bytes, 0, table.bytes(), &table);
     super::set_owner(Some(&server.path));
     set_enabled(true);
 
@@ -679,19 +701,24 @@ fn retained_output_stays_outside_the_instance_ledger() {
     // can charge this owner. Start after decode, outside any input credit.
     let check_output = || {
         let before = server.memory();
-        let values = Arc::new(Int64Array::from(vec![11, 22])) as ArrayRef;
+        let mut keys = Vec::with_capacity(v.input_capacity_bytes / size_of::<i64>());
+        keys.extend_from_slice(&v.input_keys);
+        let values = Arc::new(Int64Array::from(keys)) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("k", values)]).unwrap();
         let bytes = batch.column(0).to_data().buffers()[0].capacity();
-        assert!(bytes > 0);
+        assert_eq!(bytes, v.input_capacity_bytes);
         let owner = ReaderAdmission::new(1, 1, bytes);
         let mut budget = RetainedBatchBudget::new(1, bytes);
         budget.attach(&owner);
         let output = budget.retain(batch).unwrap();
+        assert_eq!(owner.retained_batches(), 1);
         assert_eq!(owner.retained_bytes(), bytes);
         assert_eq!(server.memory(), before);
 
-        let slice = output.record_batch().column(0).slice(1, 1);
+        let slice = output.record_batch().column(0).slice(v.slice_index, 1);
         drop((output, budget));
+        let keys = slice.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(keys.values().as_ref(), &[v.slice_key]);
         assert_eq!(owner.retained_batches(), 1);
         assert_eq!(owner.retained_bytes(), bytes);
         assert_eq!(server.memory(), before);
@@ -699,20 +726,43 @@ fn retained_output_stays_outside_the_instance_ledger() {
         flush_all();
         assert_eq!(owner.retained_batches(), 0);
         assert_eq!(owner.retained_bytes(), 0);
+        assert_eq!(owner.peak_retained_bytes(), bytes);
         assert_eq!(server.memory(), before);
     };
 
     // A full ledger exposes a refused charge even if the caller ignores
     // the refusal. A free ledger exposes an opportunistic reservation.
-    let permit = ExecutionPermit::take(MIB).unwrap();
-    assert_eq!(server.memory()["execution_bytes"], MIB);
-    assert!(ExecutionPermit::take(1).is_err());
-    assert_eq!(server.memory()["refused"], 1);
+    let mut idle = server.memory();
+    assert_eq!(idle["records"], 0);
+    assert_eq!(idle["execution_bytes"], 0);
+    assert_eq!(idle["retention_bytes"], 0);
+    assert_eq!(idle["refused"], 0);
+    let permit = ExecutionPermit::take(v.ledger_capacity_bytes).unwrap();
+    let mut full = server.memory();
+    assert_eq!(full["execution_bytes"], v.ledger_capacity_bytes);
+    assert_eq!(full["records"], 1);
+    assert_eq!(full["refused"], 0);
+    assert!(matches!(
+        ExecutionPermit::take(v.probe_bytes),
+        Err(crate::storage::StorageError::MemoryBudgetExhausted(_))
+    ));
+    full["refused"] = 1.into();
+    assert_eq!(server.memory(), full);
     check_output();
     drop(permit);
     flush_all();
-    assert_eq!(server.memory()["records"], 0);
+    idle["refused"] = 1.into();
+    assert_eq!(server.memory(), idle);
     check_output();
+
+    // The same probe must succeed after the full grant has drained.
+    let probe = ExecutionPermit::take(v.probe_bytes).unwrap();
+    let charged = server.memory();
+    assert_eq!(charged["execution_bytes"], v.probe_bytes);
+    assert_eq!(charged["records"], 1);
+    drop(probe);
+    flush_all();
+    assert_eq!(server.memory(), idle);
     set_enabled(false);
     super::set_owner(None);
 }

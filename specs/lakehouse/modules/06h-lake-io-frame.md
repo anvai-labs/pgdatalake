@@ -1512,6 +1512,17 @@ a controlled failure. The original output reservation must
 survive both refusals. Drop it and check the final balance.
 No directory or table access is needed.
 
+**2026-12-31 · F5 ledger exclusion.** In the Linux host
+test, use `reader-f5-ledger-v1.json`. Fill the 1 MiB instance
+ledger with one execution grant and refuse a one-byte probe.
+Separately retain two keys backed by 64 bytes. Keep the second
+key in a slice after dropping its container. Check the entire
+output charge until another thread drops the slice. Require
+zero retained bytes and a peak of 64. Check identical ledger
+status through the output operations. Release the execution
+grant and repeat on an idle ledger. The one-byte probe must
+now succeed and its release must restore the idle balance.
+
 **2026-12-29 · F5 and F6 together.** With host integration enabled,
 `reader-f5-f6-v1.json` extends the F6 case to two batch slots.
 Hold a one-row slice of the first batch while canceling a conditional

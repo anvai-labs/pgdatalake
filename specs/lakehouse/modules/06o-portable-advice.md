@@ -1060,6 +1060,10 @@ This check creates no new planning evidence or qualification.
 checks the local directory boundary in both profiles. The host
 retains its grant decisions and scheduling.
 
+**2026-12-31 · Owner isolation.** The [F5 ledger fixture][hold06o]
+checks retained output against independent execution charges.
+The instance budget and the output ceiling keep separate owners.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
