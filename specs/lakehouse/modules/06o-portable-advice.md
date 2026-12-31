@@ -1105,6 +1105,10 @@ of the guide's relative Markdown links.
 owner exclusion with a worker that reads no cache data. An
 unbudgeted worker still has its existing cache permissions.
 
+**2026-12-31 · Pending first open.** The [caller test][hold06o]
+checks interruption with a grant outstanding. A later grant cannot
+revive the cancelled handle. File scheduling stays in the host.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

@@ -493,6 +493,10 @@ that archive alone. Source checkout files cannot satisfy them.
 counts owner connections in a cache-free task even with budgeting
 off. The caller can register but the worker cannot use its client.
 
+2026-12-31 UTC · The [helper handle](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+test interrupts a pending first open on either the next pull or
+the open call. Neither path sends a file request.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
