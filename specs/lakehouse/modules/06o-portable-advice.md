@@ -1283,6 +1283,22 @@ for duplicate crate copies in the workspace and stock archives.
 compares a completed empty stream with a refused count-only batch.
 Neither terminal pull repeats requests or grant callbacks.
 
+**2026-12-31 · Stream case identity.** The [distribution test](02d-embedded-published-reader.md#portable-oracle-and-handoff)
+binds each case name to its group ordinals, actions and terminal
+evidence before any host replay.
+
+**2026-12-31 · Delete generation.** At both [v2 pins](02d-embedded-published-reader.md#portable-oracle-and-handoff)
+compare physical rows in position order, then compare visible
+bags including duplicate scores and nulls.
+
+**2026-12-31 · Repeated fields.** Both recorded routes keep the
+[original charge](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+for a nullable score after EOF and release it with the last alias.
+
+**2026-12-31 · Reused column name.** The [assignment fixture][tiles06o]
+refuses a premature one-task inventory before taking an end or
+issuing a payload request.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

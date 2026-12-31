@@ -574,6 +574,16 @@ observation. In both cases check released charges before dropping
 the stream. Repeat the terminal pull with no new grant check or
 request. Reopen the empty inventory after the refusal.
 
+**2026-12-31 · Repeated score projection.** Use the five-row
+native fixture with two physical layouts. Request fields 7, 17
+and 7 in that order through the direct and loopback REST routes.
+Apply the equality delete without exposing field 11. Check both
+score columns share one array, verify the field metadata and keep
+the null beside prefix 22. Hold both score references from the
+last batch through EOF. Dropping one must leave the retained
+charge intact. Drop the other and require all credit back. This
+is distinct from the six-row physical example in 02d.
+
 **2026-12-31 · Metadata ownership.** A clone of Arrow
 `Metadata` can keep the original map alive after the last
 field or schema expires. Test the field ID map after the
@@ -1097,6 +1107,19 @@ archive, require exactly one crate test fixture for each portable
 JSON input and the seed generator. Check its expected location as
 well as byte equality with the kit. A stale copy at the previous
 path could otherwise feed a different test after a later update.
+
+**2026-12-31 · Reused name before assignment.** On a pin
+with only schema 1 retained, field 17 now has the former name
+of field 7. Bind the score comparison to field 17. Raw manifest
+bounds alone would discard the first file. Compare the recorded
+inventory with an independent manifest walk using the predicate.
+Both must retain two tasks and the equality delete.
+
+Approve the narrowed assignment separately and require an
+inventory mismatch before consuming any tile end or fetching
+payloads. Accept the complete inventory and verify the single
+cut at two. The existing read path resolves physical IDs at
+open. The host retains responsibility for the exact residual.
 
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for

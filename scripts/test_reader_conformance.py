@@ -304,6 +304,70 @@ class Distribution(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             kit.unpack(self.output, self.pin, "reader", self.dest)
 
+    def check_stream_oracle(self, vector):
+        # The driver chooses the fault from the expected status. Pin its meaning
+        # independently so that switching the two outcomes cannot switch the test.
+        def compare(actual, expected):
+            # Python compares False equal to 0. Preserve JSON types.
+            self.assertEqual(json.dumps(actual, sort_keys=True, indent=2),
+                             json.dumps(expected, sort_keys=True, indent=2))
+
+        fixture = "same-file-two-groups"
+        size = 1024
+        compare(vector["version"], 1)
+        compare(vector["stream_fixture"], {
+            "id": fixture, "data_file": "stream.parquet",
+            "schema": [{"id": 7, "name": "score", "type": "long", "required": True}],
+            "row_groups": [
+                {"ordinal": i, "values": {"start_inclusive": i * size,
+                                          "stop_exclusive": (i + 1) * size, "step": 1}}
+                for i in range(2)
+            ],
+            "position_deletes": [], "equality_deletes": [], "projection": [7],
+            "batch_size": size, "max_in_flight_pulls": 1, "data_read_ahead": False,
+        })
+
+        def outcome(status):
+            return {
+                "delivered_batches": 1, "delivered_row_group_ordinals": [0],
+                "delivered_row_count": size, "terminal_status": status,
+                "post_terminal_pull_status": status, "complete": False,
+                "implicit_replays": 0, "pulls_started_after_terminal": 0,
+                "requests_started_after_terminal": 0,
+            }
+
+        deliver = {"action": "pull_and_deliver", "row_group_ordinal": 0}
+        repeat = {"action": "attempt_pull_after_terminal"}
+        compare(vector["stream_cases"], [
+            {
+                "id": "error-after-first-batch", "fixture": fixture,
+                "steps": [deliver, {"action": "pull_and_fail_decode", "row_group_ordinal": 1}, repeat],
+                "expected": outcome("error"),
+            },
+            {
+                "id": "cancel-after-first-batch", "fixture": fixture,
+                "steps": [deliver, {"action": "pull_and_hold_data_read", "row_group_ordinal": 1},
+                          {"action": "cancel"}, repeat],
+                "expected": outcome("cancelled") | {"terminal_before_held_read_released": True},
+            },
+        ])
+
+    def test_embedded_stream_oracle_in_reader_zip(self):
+        kit.unpack(self.output, self.pin, "reader", self.dest)
+        vector = json.loads((self.dest / kit.VECTORS / "embedded-reader-v1.json").read_bytes())
+        self.check_stream_oracle(vector)
+
+        # Keep the IDs and order intact while changing the evidence.
+        error, cancel = vector["stream_cases"]
+        for defect, first, second in (
+            ("swapped outcomes", error | {"expected": cancel["expected"]},
+             cancel | {"expected": error["expected"]}),
+            ("no pulls", error | {"steps": []}, cancel),
+            ("integer completion", error | {"expected": error["expected"] | {"complete": 0}}, cancel),
+        ):
+            with self.subTest(defect=defect), self.assertRaises(AssertionError):
+                self.check_stream_oracle(vector | {"stream_cases": [first, second]})
+
     def test_governed_observations_replay_from_reader_zip_alone(self):
         kit.unpack(self.output, self.pin, "reader", self.dest)
         suite = self.dest / "scripts/qualification"

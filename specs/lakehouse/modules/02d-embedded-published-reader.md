@@ -956,6 +956,15 @@ underlying source pulls separately from a caller asking for the terminal result 
 Exercise position and equality deletes in this v2 fixture; v3 deletion-vector support
 requires its own physical vector in every host claiming it.
 
+**2026-12-31 · Stream case identity.** Check the two cases in
+the unpacked kit against the protocol below. The fault driver
+selects the mode from the expected status. An independent check
+must catch swapped outcomes, missing actions or a number in place
+of a boolean. Require the specified two groups, the first delivery
+and distinct failure and cancellation steps. Only cancellation
+requires terminal evidence while the read is still held. This
+checks the input to the driver. Execution remains a separate gate.
+
 **2026-12-15 · Same-file terminal checks.** Publish the stream vector as
 a distinct v2 snapshot with one file and no deletes. Use the recorded
 Reader with one batch slot and no retained ranges. Both the Rust and
@@ -972,6 +981,16 @@ call with an exception and exposes no cursor to poll again. Report
 these boundaries separately. A fresh authorized read of the intact
 file must return both groups. These controls cover local clients and
 a loopback origin. They do not establish a remote abort deadline.
+
+**2026-12-31 · Both physical generations.** Run the detached
+file checker against both v2 pins below. Compare the physical
+field layout, sequence and every row in its original position
+before applying deletes. A changed value on a deleted row can
+otherwise escape all four output checks. Require all four named
+cases at each pin. The control changes only the older erase score
+among the input rows. Its visible results must match the original,
+including the newer 12, the repeated 20 and one null. This is a
+file-level check independent of the installed host gates.
 
 The physical fixture builds v2 metadata JSON, a manifest list, separate data
 and delete manifests, two data files and three delete files. In particular,
