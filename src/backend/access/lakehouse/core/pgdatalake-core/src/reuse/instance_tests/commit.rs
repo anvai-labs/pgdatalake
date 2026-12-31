@@ -1,4 +1,4 @@
-//! Kill the owner while a real socket request is waiting for its reply.
+//! Kill a Linux owner inside a socket request or the next owner during recovery.
 use super::super::super::{reply, Operation, Request};
 #[path = "mapped.rs"]
 mod mapped;
@@ -37,7 +37,6 @@ fn stop_at(edge: Edge) {
 #[test]
 fn lost_reply_at_each_ledger_edge() {
     if let Some(dir) = std::env::var_os(DIRECTORY) {
-        OBSERVER.set(Some(stop_at));
         return mapped::serve(Path::new(&dir));
     }
     for edge in [Edge::Prepared, Edge::Published] {
@@ -174,4 +173,73 @@ fn interrupted_batch(edge: Edge) {
         Some(vec![reply::ALREADY_RELEASED; 3])
     );
     assert_eq!(successor.memory()["records"], 0);
+}
+
+// The first owner dies with two retained ranges and a live peer grant.
+// Interrupt the first cleanup transition, then retry either the same
+// recovering epoch or a later one. The parent never maps the table.
+#[test]
+fn interrupted_takeover_replays_only_the_remaining_cleanup() {
+    for edge in [Edge::Prepared, Edge::Published] {
+        for epoch in [2, 3] {
+            resume_takeover(edge, epoch);
+        }
+    }
+}
+
+fn resume_takeover(edge: Edge, epoch: u64) {
+    let (temp, table, owner) = start();
+    let root = temp.path();
+    let class = GrantClass::Execution;
+    let client = &owner.client;
+    assert_eq!(client.register(), Some(Budget::On));
+    let live = client.reserve_with_key(class, 8, 51).unwrap();
+    client.publish(ID, 8, TAG, 0, b"data");
+    client.publish(ID, 8, TAG, 4, b"more");
+    let before = owner.memory();
+    assert_eq!(before["retention_bytes"], super::RETAINED + 1_024 + 4);
+    assert_eq!(before["records"], 3);
+    owner.child.terminate();
+    mapped::interrupt_recovery(root, &table, edge);
+
+    let recovered = Mapped::spawn(root, &table, epoch);
+    let remaining = if edge == Edge::Prepared { 2 } else { 1 };
+    assert_eq!(recovered.cleanup_commits, remaining, "retry epoch {epoch}");
+    let memory = recovered.memory();
+    assert_eq!(memory["epoch"], epoch);
+    assert_eq!(memory["recovering"], false);
+    assert_eq!(memory["retention_bytes"], 0);
+    assert_eq!(memory["records"], 1);
+    assert_eq!(memory["execution_bytes"], 8);
+    assert_eq!(memory["debt_bytes"], 1);
+    let next = &recovered.client;
+    assert_eq!(next.register(), Some(Budget::On));
+    assert_eq!(next.reserve_with_key(class, 8, 51), Some(live));
+    let one = Request {
+        size: 1,
+        ..Request::ledger(Operation::Reserve, 52, 0, class)
+    };
+    assert_eq!(next.exchange_raw(&one), Some(vec![reply::REFUSED]));
+    assert_eq!(next.release(live.id), Some(ReleaseOutcome::Released));
+    let new = next.reserve_with_key(class, 7, 53).unwrap();
+    assert_ne!(new.id, live.id);
+    recovered.child.terminate();
+
+    // Reattach after more commits. Neither old retention nor the peer
+    // grant may return, even if the old release is sent again.
+    let last = Mapped::spawn(root, &table, epoch + 1);
+    assert_eq!(last.cleanup_commits, 0);
+    let client = &last.client;
+    assert_eq!(client.register(), Some(Budget::On));
+    assert_eq!(
+        client.release(live.id),
+        Some(ReleaseOutcome::AlreadyReleased)
+    );
+    assert_eq!(client.reserve_with_key(class, 7, 53), Some(new));
+    let memory = last.memory();
+    assert_eq!(memory["records"], 1);
+    assert_eq!(memory["execution_bytes"], 7);
+    assert_eq!(memory["debt_bytes"], 0);
+    assert_eq!(client.release(new.id), Some(ReleaseOutcome::Released));
+    assert_eq!(last.memory()["records"], 0);
 }
