@@ -23,9 +23,17 @@ Use `scan-unit-v1.json` for the record and tile boundaries,
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
 retained slice. The producer reads each file from the same Git blob
 used in both source archives. It rejects duplicate archive paths.
-The Rust tests and the independent ScanUnit generator remain in the
-workspace. These examples neither authorize execution nor qualify a
-host.
+The Rust tests remain in the workspace. These examples neither
+authorize execution nor qualify a host.
+
+Each archive includes the independent generator `scan_unit_v1.py`
+next to `scan-unit-v1.json`. In that directory of a verified archive,
+regenerate the seed with Python's standard library and compare every
+byte, including the decimal strings for both signed snapshot limits.
+
+```sh
+python3 -I -B scan_unit_v1.py | cmp - scan-unit-v1.json
+```
 
 For `scan-unit-refusals-v1.json`, start each case from the exact
 UTF-8 text in the top-level `unit` of `scan-unit-v1.json`. If

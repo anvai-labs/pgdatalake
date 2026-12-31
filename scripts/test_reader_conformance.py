@@ -378,18 +378,27 @@ class Distribution(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate archive path"):
             kit.source_zip("HEAD", kit.COMMON, rename={kit.COMMON[0]: kit.COMMON[1]})
 
-    def test_workspace_reproduces_signed_snapshot_boundaries(self):
-        kit.unpack(self.output, self.pin, "workspace", self.dest)
-        fixtures = self.dest / kit.LAKE / "core/anvai-io-contracts/tests/fixtures"
-        recorded = (fixtures / "scan-unit-v1.json").read_bytes()
-        regenerated = subprocess.check_output(
-            [sys.executable, "-I", "scan_unit_v1.py"], cwd=fixtures
-        )
-        self.assertEqual(regenerated, recorded)
-        vectors = json.loads(recorded)
-        for name, snapshot in (("snapshot_min", -(2**63)), ("snapshot_max", 2**63 - 1)):
-            unit = json.loads(vectors[name]["unit"])
-            self.assertEqual(unit["input"]["snapshot_id"], str(snapshot))
+    def test_each_archive_reproduces_signed_snapshot_boundaries(self):
+        for component in ("reader", "workspace", "stock"):
+            with self.subTest(component=component):
+                root = self.root / component
+                kit.unpack(self.output, self.pin, component, root)
+                if component == "reader":
+                    fixtures = root / kit.VECTORS
+                    self.assertFalse((root / kit.LAKE).exists())
+                else:
+                    fixtures = root / kit.LAKE / "core/anvai-io-contracts/tests/fixtures"
+                recorded = (fixtures / "scan-unit-v1.json").read_bytes()
+                generator = fixtures / "scan_unit_v1.py"
+                self.assertTrue(generator.is_file(), generator)
+                regenerated = subprocess.check_output(
+                    [sys.executable, "-I", "-B", generator], cwd=root
+                )
+                self.assertEqual(regenerated, recorded)
+                vectors = json.loads(recorded)
+                for name, snapshot in (("snapshot_min", -(2**63)), ("snapshot_max", 2**63 - 1)):
+                    unit = json.loads(vectors[name]["unit"])
+                    self.assertEqual(unit["input"]["snapshot_id"], str(snapshot))
 
     def test_workspace_is_usable_without_the_postgres_extension(self):
         (self.output / kit.ARCHIVES["stock"]).unlink()

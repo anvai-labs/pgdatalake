@@ -588,6 +588,9 @@ reads through a second view of the same cache.
 now runs by itself from the unpacked workspace in Rust CI. This
 checks the features available without the rest of the workspace.
 
+2026-12-31 UTC · The [Reader kit][sequence06p] now reproduces the ScanUnit
+seed, including both signed snapshot limits, without the Rust workspace.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
