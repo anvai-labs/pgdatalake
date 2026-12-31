@@ -1116,6 +1116,71 @@ mod carry_tests {
         }
     }
 
+    /// A local store for one test, with its location.
+    fn local_store() -> (tempfile::TempDir, String, StorageIo) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().display());
+        let loc = parse_location(&location).unwrap();
+        let io = StorageIo::open(&loc, None).unwrap();
+        (dir, location, io)
+    }
+
+    /// Writes a data file of one `id` column holding `ids`, in a writer of
+    /// its own, and returns its key and its description for a manifest.
+    fn id_file(io: &StorageIo, location: &str, ids: &[i64], seq: usize) -> (String, NewDataFile) {
+        let mut w = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
+            name: "id".into(),
+            ty: IcebergType::Long,
+            field_id: Some(1),
+        }])
+        .unwrap();
+        for &id in ids {
+            w.push(&[crate::parquet::CellValue::Int64(id)]).unwrap();
+        }
+        let written = w.write_file(io, "data", seq).unwrap();
+        let file = NewDataFile {
+            file_path: format!("{location}/{}", written.key),
+            record_count: written.record_count,
+            file_size_in_bytes: written.file_size_in_bytes,
+            ..Default::default()
+        };
+        (written.key, file)
+    }
+
+    /// The manifests a snapshot's list names.
+    fn manifests_of(
+        io: &StorageIo,
+        location: &str,
+        snapshot: &Snapshot,
+    ) -> Vec<crate::manifest::ManifestListEntry> {
+        let list_key = snapshot
+            .manifest_list
+            .trim_start_matches(&format!("{location}/"))
+            .to_string();
+        crate::manifest::parse_manifest_list(&io.get_bytes(&list_key).unwrap()).unwrap()
+    }
+
+    /// The one-column table after each snapshot was added in turn and
+    /// `main` moved to it.
+    fn metadata_with_history(location: &str, history: &[(i64, &Snapshot)]) -> TableMetadata {
+        let mut md = one_col_metadata(location);
+        for &(sid, wsnap) in history {
+            md.snapshots.push(wsnap.clone());
+            md.current_snapshot_id = Some(sid);
+            md.refs.insert(
+                "main".into(),
+                SnapshotRef {
+                    snapshot_id: sid,
+                    kind: "branch".into(),
+                    min_snapshots_to_keep: None,
+                    max_snapshot_age_ms: None,
+                },
+            );
+        }
+        md
+    }
+
     /// ACCEPTANCE (13-implementation-review blocker #1): append A, then B
     /// (separate sessions/keys). The child snapshot B must CARRY A's
     /// manifest forward; A's data file must be intact and distinct from
@@ -1124,26 +1189,9 @@ mod carry_tests {
     /// content preserved.
     #[test]
     fn append_a_then_b_preserves_history() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        let location = format!("file://{}", dir.path().display());
-        let loc = parse_location(&location).unwrap();
-        let io = StorageIo::open(&loc, None).unwrap();
+        let (_dir, location, io) = local_store();
 
-        let mut w = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
-            name: "id".into(),
-            ty: IcebergType::Long,
-            field_id: Some(1),
-        }])
-        .unwrap();
-        w.push(&[crate::parquet::CellValue::Int64(1)]).unwrap();
-        let wf_a = w.write_file(&io, "data", 0).unwrap();
-        let file_a = NewDataFile {
-            file_path: format!("{location}/{}", wf_a.key),
-            record_count: wf_a.record_count,
-            file_size_in_bytes: wf_a.file_size_in_bytes,
-            ..Default::default()
-        };
+        let (key_a, file_a) = id_file(&io, &location, &[1], 0);
 
         // snapshot A
         let written_a = write_snapshot(
@@ -1164,30 +1212,11 @@ mod carry_tests {
         .unwrap();
 
         // append B in a FRESH session: the keys must differ from A's
-        let mut w2 = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
-            name: "id".into(),
-            ty: IcebergType::Long,
-            field_id: Some(1),
-        }])
-        .unwrap();
-        w2.push(&[crate::parquet::CellValue::Int64(2)]).unwrap();
-        let wf_b = w2.write_file(&io, "data", 0).unwrap();
-        assert_ne!(wf_a.key, wf_b.key, "equal-size batches MUST NOT collide");
-        let file_b = NewDataFile {
-            file_path: format!("{location}/{}", wf_b.key),
-            record_count: wf_b.record_count,
-            file_size_in_bytes: wf_b.file_size_in_bytes,
-            ..Default::default()
-        };
+        let (key_b, file_b) = id_file(&io, &location, &[2], 0);
+        assert_ne!(key_a, key_b, "equal-size batches MUST NOT collide");
 
         // B carries A's live manifests forward (parsed from A's list)
-        let list_a_key = written_a
-            .snapshot
-            .manifest_list
-            .trim_start_matches(&format!("{location}/"))
-            .to_string();
-        let carried =
-            crate::manifest::parse_manifest_list(&io.get_bytes(&list_a_key).unwrap()).unwrap();
+        let carried = manifests_of(&io, &location, &written_a.snapshot);
         assert_eq!(carried.len(), 1);
         let written_b = write_snapshot(
             &io,
@@ -1207,16 +1236,7 @@ mod carry_tests {
         .unwrap();
 
         // B's list = A's manifest + B's manifest; A's bytes intact
-        let list_b = crate::manifest::parse_manifest_list(
-            &io.get_bytes(
-                written_b
-                    .snapshot
-                    .manifest_list
-                    .trim_start_matches(&format!("{location}/")),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let list_b = manifests_of(&io, &location, &written_b.snapshot);
         assert_eq!(list_b.len(), 2, "A carried + B new");
         let paths: Vec<String> = list_b.iter().map(|e| e.manifest_path.clone()).collect();
         assert!(
@@ -1239,20 +1259,10 @@ mod carry_tests {
         assert!(!rows.advance().unwrap());
 
         // pinned read of A vs current: plan_scan per snapshot
-        let mut md = one_col_metadata(&location);
-        for (sid, wsnap) in [(100i64, &written_a.snapshot), (101, &written_b.snapshot)] {
-            md.snapshots.push(wsnap.clone());
-            md.current_snapshot_id = Some(sid);
-            md.refs.insert(
-                "main".into(),
-                SnapshotRef {
-                    snapshot_id: sid,
-                    kind: "branch".into(),
-                    min_snapshots_to_keep: None,
-                    max_snapshot_age_ms: None,
-                },
-            );
-        }
+        let md = metadata_with_history(
+            &location,
+            &[(100, &written_a.snapshot), (101, &written_b.snapshot)],
+        );
         let plan_cur = crate::scan::plan_scan(&md, None, None, None).unwrap();
         assert_eq!(plan_cur.data_files, 2, "current sees A+B");
         let plan_a = crate::scan::plan_scan(
@@ -1496,32 +1506,15 @@ mod carry_tests {
     /// read-your-writes through our own pipeline, A's rows gone.
     #[test]
     fn overwrite_snapshot_deletes_and_replaces() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        let location = format!("file://{}", dir.path().display());
-        let loc = parse_location(&location).unwrap();
-        let io = StorageIo::open(&loc, None).unwrap();
+        let (_dir, location, io) = local_store();
 
         // A: one file, rows 1 and 2
-        let mut w = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
-            name: "id".into(),
-            ty: IcebergType::Long,
-            field_id: Some(1),
-        }])
-        .unwrap();
-        w.push(&[crate::parquet::CellValue::Int64(1)]).unwrap();
-        w.push(&[crate::parquet::CellValue::Int64(2)]).unwrap();
-        let wf_a = w.write_file(&io, "data", 0).unwrap();
-        let file_a_path = format!("{location}/{}", wf_a.key);
+        let (_, file_a) = id_file(&io, &location, &[1, 2], 0);
+        let file_a_path = file_a.file_path.clone();
         let written_a = write_snapshot(
             &io,
             &location,
-            &[NewDataFile {
-                file_path: file_a_path.clone(),
-                record_count: wf_a.record_count,
-                file_size_in_bytes: wf_a.file_size_in_bytes,
-                ..Default::default()
-            }],
+            std::slice::from_ref(&file_a),
             SnapshotParams {
                 snapshot_id: 200,
                 timestamp_ms: 1,
@@ -1536,37 +1529,18 @@ mod carry_tests {
         .unwrap();
 
         // B: rewrite file (row 2 only) + DELETE A's file
-        let mut w2 = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
-            name: "id".into(),
-            ty: IcebergType::Long,
-            field_id: Some(1),
-        }])
-        .unwrap();
-        w2.push(&[crate::parquet::CellValue::Int64(2)]).unwrap();
-        let wf_b = w2.write_file(&io, "data", 1).unwrap();
-        let file_b_path = format!("{location}/{}", wf_b.key);
+        let (_, file_b) = id_file(&io, &location, &[2], 1);
+        let file_b_path = file_b.file_path.clone();
         let deleted = vec![crate::snapshot_write::DeletedDataFile {
             file_path: file_a_path.clone(),
-            record_count: wf_a.record_count,
-            file_size_in_bytes: wf_a.file_size_in_bytes,
+            record_count: file_a.record_count,
+            file_size_in_bytes: file_a.file_size_in_bytes,
         }];
-        let carried = {
-            let list_a_key = written_a
-                .snapshot
-                .manifest_list
-                .trim_start_matches(&format!("{location}/"))
-                .to_string();
-            crate::manifest::parse_manifest_list(&io.get_bytes(&list_a_key).unwrap()).unwrap()
-        };
+        let carried = manifests_of(&io, &location, &written_a.snapshot);
         let written_b = write_snapshot(
             &io,
             &location,
-            &[NewDataFile {
-                file_path: file_b_path.clone(),
-                record_count: wf_b.record_count,
-                file_size_in_bytes: wf_b.file_size_in_bytes,
-                ..Default::default()
-            }],
+            std::slice::from_ref(&file_b),
             SnapshotParams {
                 snapshot_id: 201,
                 timestamp_ms: 2,
@@ -1607,20 +1581,10 @@ mod carry_tests {
         );
 
         // merged metadata: current view sees ONLY the rewrite
-        let mut md = one_col_metadata(&location);
-        for (sid, wsnap) in [(200i64, &written_a.snapshot), (201, &written_b.snapshot)] {
-            md.snapshots.push(wsnap.clone());
-            md.current_snapshot_id = Some(sid);
-            md.refs.insert(
-                "main".into(),
-                SnapshotRef {
-                    snapshot_id: sid,
-                    kind: "branch".into(),
-                    min_snapshots_to_keep: None,
-                    max_snapshot_age_ms: None,
-                },
-            );
-        }
+        let md = metadata_with_history(
+            &location,
+            &[(200, &written_a.snapshot), (201, &written_b.snapshot)],
+        );
         let plan = crate::scan::plan_scan(&md, None, None, None).unwrap();
         assert_eq!(plan.data_files, 1, "A deleted, only B's rewrite lives");
         assert_eq!(plan.tasks[0].entry.data_file.file_path, file_b_path);
@@ -1695,11 +1659,9 @@ mod carried_count_tests {
         }
     }
 
-    /// The table's default spec is unpartitioned (id 0); one carried manifest
-    /// was written under an earlier spec (id 1) with one identity field.
-    #[test]
-    fn an_append_counts_a_carried_manifest_of_an_earlier_partitioned_spec() {
-        let (_dir, location, io) = store();
+    /// A manifest of one added file, written under a spec with one
+    /// identity field `d`.
+    fn earlier_spec_manifest(location: &str) -> Vec<u8> {
         let schema = apache_avro::Schema::parse_str(PARTITIONED).unwrap();
         let mut w = apache_avro::Writer::new(&schema, Vec::new());
         for (key, value) in [
@@ -1733,7 +1695,15 @@ mod carried_count_tests {
             ),
         ]))
         .unwrap();
-        let bytes = w.into_inner().unwrap();
+        w.into_inner().unwrap()
+    }
+
+    /// The table's default spec is unpartitioned (id 0); one carried manifest
+    /// was written under an earlier spec (id 1) with one identity field.
+    #[test]
+    fn an_append_counts_a_carried_manifest_of_an_earlier_partitioned_spec() {
+        let (_dir, location, io) = store();
+        let bytes = earlier_spec_manifest(&location);
         // The bytes are a readable manifest: the plain reader counts its entry.
         assert_eq!(crate::manifest::parse_manifest(&bytes).unwrap().len(), 1);
         io.put_bytes_new("metadata/earlier-spec.avro", bytes.clone())
@@ -2169,13 +2139,9 @@ mod uncountable_manifest_tests {
         uuid_case(0x20, 1935);
     }
 
-    fn uuid_case(first: u8, rows: i64) {
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        let location = format!("file://{}", dir.path().display());
-        let io =
-            StorageIo::open(&crate::storage::parse_location(&location).unwrap(), None).unwrap();
-
+    /// A manifest with one entry whose partition value is a UUID that
+    /// starts with `first`, under the header Iceberg Java writes for it.
+    fn uuid_manifest(location: &str, first: u8, rows: i64) -> Vec<u8> {
         // Encode the entry with the fixed field undecorated, then put the
         // schema text another engine writes into the header: the entry
         // bytes are the same for both.
@@ -2235,6 +2201,17 @@ mod uncountable_manifest_tests {
         manifest.extend(long(new.len()));
         manifest.extend_from_slice(new.as_bytes());
         manifest.extend_from_slice(&bytes[at + needle.len()..]);
+        manifest
+    }
+
+    fn uuid_case(first: u8, rows: i64) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().display());
+        let io =
+            StorageIo::open(&crate::storage::parse_location(&location).unwrap(), None).unwrap();
+
+        let manifest = uuid_manifest(&location, first, rows);
 
         io.put_bytes_new("metadata/uuid-spec.avro", manifest.clone())
             .unwrap();
