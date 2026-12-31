@@ -967,6 +967,41 @@ whole-range hits and misses. Validation has no simulated byte cost.
 They establish no HTTP count, partial-gap strategy, timing result,
 live catalog permission or adapter behavior.
 
+### Resuming a pinned scan after owner loss
+
+**2026-12-31 · C2o.** Keep three decisions separate in the
+[interrupted transfer](21d-payload-tests.md#interrupted-transfer-with-a-paused-receiver).
+The host can reconcile the receiver's charges without reopening the
+file. Only a new, independent host decision can issue the replacement
+registration. A resumed lease must match the original full file
+binding before it can apply the original generation condition.
+
+```text
+  surviving scan constraint      new owner, empty RAM
+              |                            |
+              +----> fresh registration <--+-- host policy
+                           |
+                     exact file match? --- no --> refuse
+                           |
+                   own retained bytes?
+                   /                 \
+          no, even if peer warm       yes
+                 |                     |
+          conditional data       validate again
+                 |                     |
+          check response         hit or pinned gap
+                 +----------+----------+
+                            |
+                fresh credit before handoff
+```
+
+Carry no positive validation result into the new lease. Do not drop
+the pin on a cold miss. A changed generation ends the lease. A
+replayed reservation can identify existing debt but cannot pay for
+a second handoff. A paused receiver keeps its original credit until
+release or confirmed exit. The test uses synthetic whole-file grants
+and an in-process provider. Live authentication and IPC remain open.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition

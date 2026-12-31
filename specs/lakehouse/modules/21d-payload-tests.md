@@ -638,6 +638,34 @@ storage require their own controls.
 Run both C2n groups from the Reader workspace on Linux with
 `cargo test --locked --offline -p pgdatalake-core --lib bounded::lookup::admission`.
 
+### Interrupted transfer with a paused receiver
+
+**2026-12-31 · C2o, parts of R5 and R6.** Run the
+[transfer trace](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/transfer.rs)
+with independent retention and with up to two references. Use
+one backend generation, two request keys and the real host table
+for the receiver. Keep the issued owner and provider synthetic.
+Model lost replies by discarding successful results at the caller.
+The test oracle can compare the lost ID with its replay.
+
+| Step | Expected receiver accounting and access |
+|---|---|
+| 1. Hold four bytes, then lose the grant reply for a second four-byte copy | Two records. The second copy is prepared but undelivered |
+| 2. Restart, reattach and shrink from eight to four bytes | Four bytes of debt. Reject the stale epoch and changed size. The exact retry recovers one ID. A replay cannot hand off bytes |
+| 3. Try the old lease and an unknown context, then warm another scope | Deny both without provider work. Require fresh issuance even for the same file. Discard the old prepared copy after reissue |
+| 4. Interrupt release before publication, retry and lose the success reply | Debt persists until commit. Reattach and retry again. Only the first four bytes remain charged. Refuse another grant |
+| 5. Drop the held response, release it and resume with the original file pin | Fetch the second interval conditionally even with a warm peer. Save four body bytes only with linking. Deliver on a fresh ID. Reopen with zero records |
+
+Separately reject a different path at resume, validate a warm mapping
+again and deny a changed generation on a later gap. Retrying the
+refused lease adds no request. Run
+`cargo test -p pgdatalake-core --lib issued::requests::transfer`
+also with `--no-default-features`. The scripted reads observe file
+access. Only explicit handoffs charge the receiver table. This trace
+uses ordinary stores and excludes real IPC, process death and durable
+recovery. The [bounded retry comparison](21e-cache-sizing.md#host-retry-and-drain-capacity)
+runs separately against the host.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

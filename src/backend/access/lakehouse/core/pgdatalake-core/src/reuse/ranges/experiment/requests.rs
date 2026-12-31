@@ -40,7 +40,7 @@ impl Provider {
 
 #[derive(Clone, Copy)]
 enum State {
-    Fresh,
+    Fresh(Option<u64>),
     Pinned(u64),
     Refused,
 }
@@ -54,8 +54,18 @@ impl<'a> Lease<'a> {
     fn new(opened: &'a Opened) -> Self {
         Self {
             opened,
-            state: State::Fresh,
+            state: State::Fresh(None),
         }
+    }
+
+    // Preserve the scan's exact file constraint across a new opening.
+    // Neither a warm hit nor the old lease's positive check carries over.
+    fn resume(opened: &'a Opened, original: &Binding) -> Result<Self, Error> {
+        opened.confirm(original)?;
+        Ok(Self {
+            opened,
+            state: State::Fresh(Some(original.generation)),
+        })
     }
 
     fn read(
@@ -73,12 +83,12 @@ impl<'a> Lease<'a> {
         let pin = match state {
             State::Refused => return Err(Error::Denied),
             State::Pinned(generation) => Some(generation),
-            State::Fresh if self.opened.candidate(owner)? => {
+            State::Fresh(_) if self.opened.candidate(owner)? => {
                 let proof = provider.request(Validate)?;
                 self.opened.confirm(&proof)?;
                 Some(proof.generation)
             }
-            State::Fresh => None,
+            State::Fresh(required) => required,
         };
         if let Some(generation) = pin {
             if let Some(hit) = self.opened.lookup(owner, range.start, range.end)? {
@@ -173,3 +183,6 @@ fn refused_first_demand_cannot_fall_back_to_cached_bytes() {
         assert_eq!(host.grant_calls, 2);
     }
 }
+
+#[path = "transfer.rs"]
+mod transfer;
