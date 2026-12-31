@@ -300,15 +300,24 @@ stored as integers. The column index has no mark for a shortened bound, so of
 text and every other type only the null counts decide.
 
 An index decides only when it agrees with the footer. Otherwise its column keeps
-every row, or, when the places of the pages are wrong, the file is read as
-before:
+every row. If page locations are invalid, the reader falls back to reading
+whole groups. The reader checks the following conditions.
 
-- the list of the pages declares no more of them than its bytes can hold;
-- the pages lie in their column one behind the other, and their rows ascend
-  from 0 to the end of the group;
-- the least and the greatest bound of all pages are the exact ones of the group;
-- the null counts add up to that of the group, and a page is marked as NULLs
-  alone exactly when it counts as many as it has rows.
+- The list of pages declares no more pages than its bytes can hold.
+- The pages lie in their column one behind the other, and their rows ascend
+  from 0 to the end of the group.
+- For Boolean and integer physical types, including signed decimals stored
+  as integers, the minimum cannot exceed the maximum on any page with
+  non-NULL values. The extrema across those pages match the exact bounds
+  of the group.
+- Each page counts at most one NULL per row. The counts add up to that
+  of the group, and a page is marked as NULLs alone exactly when it counts
+  as many as it has rows.
+
+One impossible count or reversed interval invalidates the column index
+for the entire group. For example, three ten-row pages reporting 11, 0
+and 0 NULLs could agree with the group total while hiding matches for
+`IS NULL` on the last two pages. Keep all 30 rows for this condition.
 
 Two kinds of damage pass these checks. A wrong bound or null count of a page
 that still fits those of its group can lose rows. A wrong first row of a page

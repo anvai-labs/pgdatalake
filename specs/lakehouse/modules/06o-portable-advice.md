@@ -170,7 +170,7 @@ retain an enabled and disabled control.
 | SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests | Local, ordinary and pinned contracts |
 | SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
-| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
+| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, including impossible page counts and reversed bounds. Protected masks disabled |
 | SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe. Single-build FDW pairs through 1,000 in local I/O controls. Managed-cut proof open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
 | SP8 | SP2–SP5, 06l | [Shared Arrow evidence](06r-scan-predicates.md#shared-arrow-filtering-and-evidence), execution switch parity, delete and open-file controls | Fork and stock 19 controls passed |
@@ -234,6 +234,12 @@ retain an enabled and disabled control.
   complete bounded union. Exercise a hit in the last chunk, all misses,
   mixed columns, unsupported alternatives and overflow.
 
+- SP5. [Index consistency](02g-predicate-evidence.md) controls now reject a
+  page with 11 NULLs in ten rows even if the group sum agrees. The prior
+  `IS NULL` check kept only ten of the 30 candidates. All 30 now remain.
+  Reversed Boolean and signed integer decimal intervals invalidate the
+  column index even if another page supplies the correct group extrema.
+  Consistent indexes still narrow candidates.
 - SP6. [Paired file checks](02d-embedded-published-reader.md#join-observation-cost-control)
   on the fork now skip both crossed files at 257 and 999 observations.
   Probe GETs fell from 15 to six there and to nine at the first late

@@ -262,14 +262,22 @@ fn page_rows(
     (!rows.is_empty() && at <= limit).then_some(rows)
 }
 
-/// The least and the most of all pages.
-fn bounds<T: Copy + PartialOrd>(index: &PrimitiveColumnIndex<T>) -> Option<(T, T)> {
-    let least = index.min_values_iter().flatten().copied();
-    let most = index.max_values_iter().flatten().copied();
-    Some((
-        least.reduce(|a, b| if b < a { b } else { a })?,
-        most.reduce(|a, b| if b > a { b } else { a })?,
-    ))
+/// Check each interval before combining it. Other pages can supply both
+/// group extrema even when one page has its bounds reversed.
+fn bounds_agree<T: Copy + Ord>(index: &PrimitiveColumnIndex<T>, group: Option<(T, T)>) -> bool {
+    let mut bounds: Option<(T, T)> = None;
+    for pair in index.min_values_iter().zip(index.max_values_iter()) {
+        let (lo, hi) = match pair {
+            (None, None) => continue, // All NULL.
+            (Some(&lo), Some(&hi)) if lo <= hi => (lo, hi),
+            _ => return false,
+        };
+        bounds = Some(match bounds {
+            Some((min, max)) => (min.min(lo), max.max(hi)),
+            None => (lo, hi),
+        });
+    }
+    bounds == group
 }
 
 /// The pages of a column with their statistics, if they agree with those of
@@ -299,7 +307,7 @@ fn column_pages(
         ($index:expr, $whole:expr) => {{
             let exact = $whole.min_is_exact() && $whole.max_is_exact();
             let total = $whole.min_opt().copied().zip($whole.max_opt().copied());
-            if bounds($index) != total || (total.is_some() && !exact) {
+            if (total.is_some() && !exact) || !bounds_agree($index, total) {
                 return None;
             }
         }};
@@ -316,7 +324,8 @@ fn column_pages(
         let empty = index.is_null_page(number);
         let nulls = nulls[number];
         // A page of NULLs alone counts them all, any other fewer.
-        if empty != (nulls == rows.end - rows.start) {
+        let count = rows.end - rows.start;
+        if nulls > count || empty != (nulls == count) {
             return None;
         }
         let nulls = Some(nulls);
@@ -1416,6 +1425,80 @@ mod tests {
         // Another type than the footer says.
         let short = Statistics::int32(Some(1), Some(9), None, Some(12), false);
         assert!(!used(&good, short));
+    }
+
+    #[test]
+    fn page_null_counts_cannot_exceed_page_rows_even_when_the_sum_agrees() {
+        let rows = [0..10, 10..20, 20..30];
+        let whole = Statistics::byte_array(None, None, None, Some(11), false);
+        let column = column(Type::BYTE_ARRAY, whole);
+        let left = |counts: [i64; 3]| {
+            let mut index = ColumnIndexBuilder::new(Type::BYTE_ARRAY);
+            for nulls in counts {
+                index.append(false, vec![1], vec![2], nulls, None);
+            }
+            let mut pages = BTreeMap::new();
+            if let Some(found) = column_pages(&index.build().unwrap(), &rows, &column) {
+                pages.insert(0, found);
+            }
+            let pred = ScanPredicate::IsNull { field: "c".into() };
+            candidates(&pred, &["c"], &pages, 30)
+        };
+        assert_eq!(left([9, 2, 0]), vec![0..20]);
+        // A corrupt count on the first page invalidates the zeroes on the others.
+        assert_eq!(left([11, 0, 0]), vec![0..30]);
+    }
+
+    #[test]
+    fn page_bounds_must_be_ordered_even_when_group_extrema_agree() {
+        use parquet::basic::ConvertedType;
+
+        for (kind, whole, low, high) in [
+            (
+                Type::BOOLEAN,
+                Statistics::boolean(Some(false), Some(true), None, Some(0), false),
+                vec![0],
+                vec![1],
+            ),
+            (
+                Type::INT32,
+                Statistics::int32(Some(-1), Some(1), None, Some(0), false),
+                (-1_i32).to_le_bytes().to_vec(),
+                1_i32.to_le_bytes().to_vec(),
+            ),
+            (
+                Type::INT64,
+                Statistics::int64(Some(-1), Some(1), None, Some(0), false),
+                (-1_i64).to_le_bytes().to_vec(),
+                1_i64.to_le_bytes().to_vec(),
+            ),
+        ] {
+            let mut field = SchemaType::primitive_type_builder("c", kind);
+            if kind != Type::BOOLEAN {
+                field = field
+                    .with_converted_type(ConvertedType::DECIMAL)
+                    .with_precision(9)
+                    .with_scale(2);
+            }
+            let descriptor = ColumnDescriptor::new(
+                Arc::new(field.build().unwrap()),
+                1,
+                0,
+                ColumnPath::from("c"),
+            );
+            let column = ColumnChunkMetaData::builder(Arc::new(descriptor))
+                .set_statistics(whole)
+                .build()
+                .unwrap();
+            let used = |min, max| {
+                let mut index = ColumnIndexBuilder::new(kind);
+                index.append(false, low.clone(), high.clone(), 0, None);
+                index.append(false, min, max, 0, None);
+                column_pages(&index.build().unwrap(), &[0..10, 10..20], &column).is_some()
+            };
+            assert!(used(low.clone(), low.clone()), "{kind:?}");
+            assert!(!used(high.clone(), low.clone()), "{kind:?}");
+        }
     }
 
     #[test]
