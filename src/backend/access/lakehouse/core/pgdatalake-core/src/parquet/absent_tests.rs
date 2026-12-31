@@ -183,10 +183,10 @@ fn a_ruled_out_file_resolves_no_name() {
         mode: ScopedFieldMode::StableFullSchema,
         absent: &absent,
     };
-    let open = |key, projection: &[&str], binding| {
+    let open = |key, projection: &[&str], binding, deletes| {
         let read = FileRead {
             projection,
-            deletes: eight_tuples_of_one_layout(),
+            deletes,
             predicate: FilePredicates::default().with_ruled_out(Some(&[])),
             binding,
             columns: None,
@@ -196,14 +196,38 @@ fn a_ruled_out_file_resolves_no_name() {
     };
     for binding in [None, Some(stable)] {
         for projection in [&["gone", "id"][..], &[]] {
-            let mut rows = open("all", projection, binding).unwrap();
+            let mut rows = open("all", projection, binding, eight_tuples_of_one_layout()).unwrap();
             assert_eq!(rows.row_groups_pruned, 1);
             assert!(rows.next_batch().unwrap().is_none());
             for key in ["partly", "none"] {
-                assert!(open(key, projection, binding).is_err(), "{key}");
+                let deletes = eight_tuples_of_one_layout();
+                assert!(open(key, projection, binding, deletes).is_err(), "{key}");
             }
         }
     }
+}
+
+/// Deletes that cannot be applied matter only to a file that has rows left.
+#[test]
+fn a_ruled_out_file_needs_no_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_evolution_file(dir.path(), "all", Some([1, 2]), None);
+    write_evolution_file(dir.path(), "none", None, None);
+    let io = evolution_io(dir.path());
+    let open = |key| {
+        let read = FileRead {
+            projection: &["id"],
+            deletes: RowDeletes::refused("cannot apply".into()),
+            predicate: FilePredicates::default().with_ruled_out(Some(&[])),
+            binding: None,
+            columns: None,
+            guarded: None,
+        };
+        ParquetRows::open_with_guarded_row_groups(&io, key, read)
+    };
+    assert!(open("all").unwrap().next_batch().unwrap().is_none());
+    let error = open("none").err().unwrap().to_string();
+    assert!(error.contains("cannot apply"), "{error}");
 }
 
 /// Metrics share one ID space, so a file must show which column owns each.
@@ -239,6 +263,8 @@ fn only_a_file_with_an_id_of_its_own_for_every_field_is_ruled_out() {
         "optional int64 b = 0;",
         "optional group g { optional int64 b = 3; }",
         "optional group g = 2 { optional int64 b; }",
+        "optional group g = 2 { optional group h { optional int64 b = 3; } }",
+        "repeated group g { optional int64 b = 3; }",
         "optional group g = 2 { optional int64 b = 1; }",
         "optional group g = 2 { optional int64 b = 2; }",
         "optional group g = 2 { optional int64 b = 9; }",

@@ -2249,6 +2249,18 @@ pub struct RowDeletes {
     check_position_bounds: bool,
     /// Equality delete tuples applicable to this data file.
     pub equality: Vec<EqDeleteMatch>,
+    /// Why the deletes of this file cannot be applied. The open reports it,
+    /// unless the footer shows that the file has no row to delete from.
+    refused: Option<String>,
+}
+
+impl RowDeletes {
+    pub(crate) fn refused(reason: String) -> Self {
+        Self {
+            refused: Some(reason),
+            ..Self::default()
+        }
+    }
 }
 
 /// serde shim: `Arc<RoaringTreemap>` has no Serialize/Deserialize itself, but
@@ -2372,6 +2384,7 @@ impl LoadedDeletes {
                 .filter(|m| m.sequence_number > task_sequence_number)
                 .cloned()
                 .collect(),
+            refused: None,
         })
     }
 }
@@ -5335,15 +5348,14 @@ struct AbsentProjection {
 }
 
 impl AbsentProjection {
-    // Fallible only with the feature, where the helper's memory is reserved.
-    #[cfg_attr(not(feature = "host-integration"), allow(clippy::unnecessary_wraps))]
     fn of(
         ruled_out: bool,
         projection: &[&str],
         deletes: &mut RowDeletes,
     ) -> Result<Option<Self>, StorageError> {
         if !ruled_out {
-            return Ok(None);
+            let refused = deletes.refused.take();
+            return refused.map_or(Ok(None), |reason| Err(StorageError::Config(reason)));
         }
         #[cfg(feature = "host-integration")]
         let credit = if front::on_helper() && front::enabled() {

@@ -28,7 +28,7 @@ The [stock README](stock/README.md) describes the packages.
   Keep `lakehouse.top_n_pruning` and `lakehouse.metadata_aggregates` off.
 - **Bound reads reject conflicting IDs.** A bound read returns `08000`
   before opening the manifest list if a selected top-level ID belongs to
-  a nested field in any retained schema.
+  a nested field in any retained schema. A managed read returns `55000`.
 - **Some tables read more as a result, and some queries now fail.** This applies
   to a column whose name another column had. It applies to every column where old
   schemas were removed from the table's metadata, or where their numbers never
@@ -36,16 +36,21 @@ The [stock README](stock/README.md) describes the packages.
   metadata of a version 2 table holds a single schema.
   - A filter, join or top N on it opens each file and reads its footer first.
     A file in which every field, nested ones included, has its own ID can
-    then still be skipped. Other files proceed to the normal read checks.
-  - The query fails if a column it needs has no field ID in such a file and is
-    missing there, has an older name or stores another type. Skipping the file
-    used to hide that. The key columns of equality deletes count as needed. A
-    managed table needs every column.
-  - With a `storage_root`, the query also fails if only some columns of the
-    file have IDs and a needed one has none, or if the file has no IDs and the
-    table sets `schema.name-mapping.default`.
-  - Rewrite such a file with field IDs to read it. A file that is missing from
-    storage or denied also fails the query now, since its footer is read.
+    then still be skipped. For a version 3 table, planning also loads the
+    deletion vectors of these files.
+  - Anything that stops the reader from reading a file now fails the query.
+    Skipping the file used to hide it. The cause can be the file: it is ORC or
+    Avro, or it or its deletion vector is missing or denied. An equality delete
+    may not apply to it because it is partitioned.
+  - The cause can also be a column that the query needs, if it has no field ID
+    in the file and is missing there, has an older name or stores another type.
+    The key columns of equality deletes count as needed. A managed table needs
+    every column. With a `storage_root`, it is enough that other columns have
+    IDs, or that the table sets `schema.name-mapping.default`.
+  - A top N can open a file before it has a cutoff. It can then fail on a
+    renamed column, in a parallel plan depending on timing.
+  - Rewrite such files as Parquet with field IDs to read them.
+    The spec lists each state of a column and what happens in it.
   - With `lakehouse.metadata_aggregates = on`, `min`, `max` and `count(column)`
     read the data files there. They fail if a file has the column under an older
     name.

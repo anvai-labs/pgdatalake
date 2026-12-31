@@ -862,6 +862,23 @@ impl PreparedReadPlan {
         self.open_task_with_lookahead(task_index, projection, options, None)
     }
 
+    /// The deletes of one file. Where its footer can still rule it out, the
+    /// open reports what cannot be applied.
+    fn task_deletes(
+        &self,
+        task: &crate::scan::ScanTask,
+        ruled_out: bool,
+    ) -> Result<crate::parquet::RowDeletes, StorageError> {
+        let path = &task.entry.data_file.file_path;
+        let loaded = &self.inventory.deletes;
+        match loaded.for_task(path, task.sequence_number, task.partitioned) {
+            Err(StorageError::Config(reason)) if ruled_out => {
+                Ok(crate::parquet::RowDeletes::refused(reason))
+            }
+            deletes => deletes,
+        }
+    }
+
     pub(crate) fn open_task_with_lookahead(
         &self,
         task_index: u64,
@@ -880,11 +897,8 @@ impl PreparedReadPlan {
         }
         self.refuse_dropped_columns(projection)?;
         let maps = &self.inventory.maps;
-        let deletes = self.inventory.deletes.for_task(
-            &file.file_path,
-            task.sequence_number,
-            task.partitioned,
-        )?;
+        let ruled_out = self.rules_out(index, &options);
+        let deletes = self.task_deletes(task, ruled_out)?;
 
         let fields = scope.map(|scope| ScopedFields {
             fields: &maps.fields,
@@ -896,10 +910,7 @@ impl PreparedReadPlan {
             options.join_predicate.map(Arc::as_ref),
         )
         .with_decimal_batch_mask(self.inventory.decimal_batch_mask.as_deref())
-        .with_ruled_out(
-            self.rules_out(index, &options)
-                .then_some(&self.schema().fields[..]),
-        );
+        .with_ruled_out(ruled_out.then_some(&self.schema().fields[..]));
         let open = |index: usize| {
             let file = &plan.tasks[index].entry.data_file;
             let root = scope.map(|scope| &scope.root);
@@ -1648,6 +1659,24 @@ mod v3_position_tests {
     }
 
     #[test]
+    fn a_file_that_may_be_ruled_out_defers_deletes_it_cannot_apply() {
+        let mut read = plan();
+        let inventory = Arc::get_mut(&mut read.inventory).unwrap();
+        inventory
+            .deletes
+            .equality
+            .push(crate::parquet::EqDeleteMatch {
+                columns: vec!["id".into()],
+                values: vec![crate::parquet::CellValue::Int64(7)],
+                sequence_number: 9,
+            });
+        let mut task = read.plan().tasks[0].clone();
+        task.partitioned = true;
+        assert!(read.task_deletes(&task, false).is_err());
+        assert!(read.task_deletes(&task, true).is_ok());
+    }
+
+    #[test]
     fn late_coverage_needs_field_identity_on_every_worker() {
         let bounded = |mut read: PreparedReadPlan| {
             let inventory = Arc::get_mut(&mut read.inventory).unwrap();
@@ -1711,9 +1740,15 @@ mod v3_position_tests {
             field.id = id;
             field.name = name.into();
             duplicate.schema.fields.push(field);
-            assert!(!PreparedReadPlan::from_export(duplicate)
-                .unwrap()
-                .permits_join_coverage("id"));
+            // Neither does a pair of keys decide at the open.
+            duplicate.ambiguous_field_ids = None;
+            let duplicate = PreparedReadPlan::from_export(duplicate).unwrap();
+            assert!(!duplicate.permits_join_coverage("id"));
+            let paired = ReadTaskOptions {
+                paired_out: true,
+                ..Default::default()
+            };
+            assert!(duplicate.names_unproved() && !duplicate.rules_out(0, &paired));
         }
     }
 

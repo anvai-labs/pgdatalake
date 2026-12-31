@@ -92,7 +92,7 @@ when a schema uses the name or the ID twice. The other parts of an `AND` still
 can, and one such part leaves an `OR` undecided. A renamed column whose name no
 other field had keeps its conditions. They can leave out files from before the
 rename, which a read by name refuses to open. For the range of a join or a top N,
-a renamed column counts as undecided. Exact aggregates refuse it.
+a renamed column counts as undecided. Exact aggregates read the files then.
 
 Struct fields, list elements and map keys and values share the field ID
 space. A nested name is local to its parent. A nested ID matching a current
@@ -138,18 +138,43 @@ its own positive ID, and no nested field may have the ID of a root of the
 schema. The repeated group inside a list or a map is no field. A file that
 fails this still uses its own row group and page statistics once it is read.
 
-Any other undecided file is opened. The read can refuse it, also where its
-values could not match:
+The state of a column decides what each operation may do with a file that the
+manifest rules out:
 
-| Read | It refuses a file when |
+| State of the column | Filter | Range of a join or top N, key pairs | Exact aggregates |
+| --- | --- | --- | --- |
+| Proved: whole history, own name and ID in every kept schema. Or a bound read of several schemas or v3 | Skipped without an open | Skipped without an open | From statistics |
+| Renamed, and no other field had the name | Skipped without an open | Each open decides | Read the files |
+| Another field had its name, or a nested one its ID | Each open decides | Each open decides | Read the files |
+| History incomplete, or a bound v2 read whose one schema is not number 0 | Each open decides | Each open decides | Read the files |
+| Its name or ID is there twice in the current schema | File is read | File is read | Read the files |
+| Any, in a managed v2 read with staged rows | File is read | No range is taken | Not offered |
+
+A bound read refuses a nested field with a selected root's ID with `08000`, and
+a managed read with `55000`, before any of this.
+
+Any other undecided file is read. Skipping it used to hide whatever stops the
+reader from reading it, also where its values could not match. Every such
+refusal now fails the query. Those known are:
+
+| Refused | When |
 | --- | --- |
-| Any | A column it needs has no field ID and is missing, has an older name or stores a type that does not convert |
-| Bound | A column it needs has no field ID while another one has, or the file has no field IDs and the table sets a name mapping |
+| Before the open | The manifest declares another format than Parquet. A v3 deletion vector, which planning loads for each kept file, is missing or denied |
+| Footer | The object is missing or denied |
+| Any read | A column it needs has no field ID and is missing, has an older name or stores a type that does not convert. An equality delete cannot be applied to a partitioned file |
+| Bound read | A column it needs has no field ID while another one has, or the file has no field IDs and the table sets a name mapping |
 
-A read needs its selected columns and the key columns of the file's equality
-deletes. A managed read needs every column. The open also needs the footer
-itself, so an object that is missing or denied now fails the query. A column
-that a file without IDs holds and no kept schema lists is not seen here.
+A file that its footer rules out is not checked for the last two rows. A read
+needs its selected columns and the key columns of the file's equality deletes.
+A managed read needs every column.
+
+A top N has no cutoff until its Sort is full. Until then it opens files that a
+filter would leave to their footer, and reads them, so an unbound read can
+refuse one under an older name although it has IDs. In a parallel plan this
+depends on timing.
+
+A column that a file without IDs holds and no kept schema lists is not seen
+here.
 
 Parquet row groups and pages keep their own check, because the footer describes
 the values it stores.

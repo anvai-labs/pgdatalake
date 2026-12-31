@@ -275,6 +275,17 @@ def build(root, db, objects):
             with patch.object(pruning.pq, "write_table", unproved):
                 table(name + known, files=[[row(1)], [row(5)]])
             reschema(name + known, lambda fields: fields, only=0 if known else 1, properties=properties)
+    # The older file is declared ORC, which no open can read.
+    def declared_orc(path, schema, metadata, entries):
+        if Path(path).name == "data.avro":
+            entries[0]["data_file"]["file_format"] = "ORC"
+        return write_avro(path, schema, metadata, entries)
+
+    write_avro = pruning.write_avro
+    for name, only in (("orc_known", 0), ("orc", 1)):
+        with patch.object(pruning, "write_avro", declared_orc):
+            table(name, files=[[row(1)], [row(5)]])
+        reschema(name, lambda fields: fields, only=only)
     table("renamed_expired")
     reschema("renamed_expired", respell("l", "l2"), only=1)
     # Only `l` has an ID. Then `i` and `w` still go by name.
@@ -379,7 +390,7 @@ def main(db, root):
             CREATE FOREIGN TABLE pinned ({declared}) SERVER catalog OPTIONS (table '{db}.moved', snapshot_id '7');
             CREATE FOREIGN TABLE renamed (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed');
             CREATE FOREIGN TABLE renamed_pin (i integer, l2 bigint) SERVER catalog OPTIONS (table '{db}.renamed', snapshot_id '1');
-            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked", "past_duplicate", "listed", *ONE_UNPROVED))}
+            {"".join(f"CREATE FOREIGN TABLE {t} (i integer, l bigint) SERVER catalog OPTIONS (table '{db}.{t}');" for t in (*REUSED, "expired", "changed", "changed_expired", "partly", "twice_marked", "ids_marked", "past_duplicate", "listed", "orc", "orc_known", *ONE_UNPROVED))}
             CREATE FOREIGN TABLE nested_same (i integer) SERVER catalog OPTIONS (table '{db}.nested_same');
             CREATE FOREIGN TABLE nested_past (l bigint, i integer) SERVER catalog OPTIONS (table '{db}.nested_past');
             CREATE FOREIGN TABLE evolved ({EVOLVED}) SERVER catalog OPTIONS (table '{db}.evolved');
@@ -561,6 +572,8 @@ def main(db, root):
                 assert sql(db, settings + query) == "2020-05-17", (settings, t)
             # With the older schema gone, statistics answer no aggregate, and
             # the scan refuses the renamed column.
+            assert sql(db, settings + "SELECT i FROM orc_known WHERE i = 5") == "5", settings
+            refused(db, settings + "SELECT i FROM orc WHERE i = 5", "0A000", "ORC")
             # A bound read finds the older name by its ID.
             refused(db, settings + "SELECT i, l FROM listed", "58030")
             for t in ("listed", "listed_bound"):
