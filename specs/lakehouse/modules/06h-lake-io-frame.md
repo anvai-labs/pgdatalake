@@ -1045,6 +1045,23 @@ host integration and synthetic authority. The test supplies no
 production verifier, live grant, cross-executor proof or general
 ScanUnit execution. The recorded Reader path stays unchanged.
 
+**2026-12-31 · F2 bindings after approval.** Use
+`scan-unit-bindings-v1.json` with the local test host. Keep
+schema 0 pinned. Add field 19 only to the latest schema. Check
+that a hint and projection using that field bind there, then
+refuse both against the pin. Changing just the whitespace of
+the evidence must fail the digest check. Refuse a stale witness
+or a changed data sequence before taking a tile end.
+
+For each case, approve its exact message independently and use
+the current grant. Use the unit's limits to plan tile ends.
+With two files per tile, the first end is two and a cut at one
+fails. With one file per tile, matching evidence and the same
+cut pass after one end. Check the recorder after every case.
+Only the existing read control proceeds to load deletes and
+read its assigned tile. This exercises the Rust fixture host
+without changing the recorded Reader or activating an executor.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,

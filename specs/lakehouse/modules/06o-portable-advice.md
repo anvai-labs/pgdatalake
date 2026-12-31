@@ -1064,6 +1064,10 @@ retains its grant decisions and scheduling.
 checks retained output against independent execution charges.
 The instance budget and the output ceiling keep separate owners.
 
+**2026-12-31 · Pinned bindings.** The [F2 host fixture][grant06o]
+checks evidence and projection against the pinned schema. Passing
+a check grants no new preference or execution capability.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

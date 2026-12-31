@@ -449,6 +449,10 @@ attempt exercises both callbacks with the original output held.
 output allocation charged through the last slice without changing
 the idle or full instance ledger. A real probe checks both states.
 
+2026-12-31 UTC · Seven [F2 binding cases](modules/06h-lake-io-frame.md#reader-vectors)
+exercise evidence, pinned schema, inventory, witness and tile
+cuts after the test host accepts each message and grant.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
