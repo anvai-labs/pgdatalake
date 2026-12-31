@@ -99,30 +99,13 @@ fn reserve(budget: &Arc<ReadBudget>, count: usize) -> Option<(Selection, BufferP
 
 const STRIDE: usize = 1024;
 
-/// The host binds two distinct column ordinals and supplies the exact live
-/// positions after deletes and filters. Absent positions mean all rows.
-/// A successful `None` preserves the entire *visible* input unchanged.
-pub(crate) fn reduce(
-    batch: &RecordBatch,
+fn validate<'a>(
+    batch: &'a RecordBatch,
     key: usize,
     value: usize,
     live: Option<&[u32]>,
-    budget: &Arc<ReadBudget>,
-    cancel: &ReadCancellation,
-) -> Result<Option<Selection>, StorageError> {
-    reduce_checked(batch, key, value, live, budget, || cancel.check())
-}
-
-// Poll both sides of allocation and during validation, initialization and
-// reduction. Never expose a partial selection on interruption.
-fn reduce_checked(
-    batch: &RecordBatch,
-    key: usize,
-    value: usize,
-    live: Option<&[u32]>,
-    budget: &Arc<ReadBudget>,
-    mut poll: impl FnMut() -> Result<(), StorageError>,
-) -> Result<Option<Selection>, StorageError> {
+    poll: &mut impl FnMut() -> Result<(), StorageError>,
+) -> Result<(Columns<'a>, u32), StorageError> {
     poll()?;
     if key == value {
         return Err(StorageError::Config(
@@ -164,6 +147,34 @@ fn reduce_checked(
         }
     }
     poll()?;
+    Ok((columns, count))
+}
+
+/// The host binds two distinct column ordinals and supplies the exact live
+/// positions after deletes and filters. Absent positions mean all rows.
+/// A successful `None` preserves the entire *visible* input unchanged.
+pub(crate) fn reduce(
+    batch: &RecordBatch,
+    key: usize,
+    value: usize,
+    live: Option<&[u32]>,
+    budget: &Arc<ReadBudget>,
+    cancel: &ReadCancellation,
+) -> Result<Option<Selection>, StorageError> {
+    reduce_checked(batch, key, value, live, budget, || cancel.check())
+}
+
+// Poll both sides of allocation and during validation, initialization and
+// reduction. Never expose a partial selection on interruption.
+fn reduce_checked(
+    batch: &RecordBatch,
+    key: usize,
+    value: usize,
+    live: Option<&[u32]>,
+    budget: &Arc<ReadBudget>,
+    mut poll: impl FnMut() -> Result<(), StorageError>,
+) -> Result<Option<Selection>, StorageError> {
+    let (columns, count) = validate(batch, key, value, live, &mut poll)?;
     if count == 0 {
         return Ok(None);
     }
@@ -194,6 +205,8 @@ fn reduce_checked(
     Ok((selected.indices.len() < count as usize).then_some(selected))
 }
 
+pub(crate) mod adaptive;
+mod adaptive_cases;
 mod cases;
 mod direct;
 mod manual;

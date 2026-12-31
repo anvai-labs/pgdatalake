@@ -32,6 +32,8 @@ pub use orphans::*;
 mod instance_tests;
 #[cfg(test)]
 mod managed_read_tests;
+#[cfg(test)]
+mod membership_shadow;
 #[cfg(all(test, feature = "host-integration"))]
 mod panic_tests;
 #[cfg(test)]

@@ -1,5 +1,17 @@
 # Lakehouse progress and release gates
 
+## Adaptive Arrow membership
+
+2026-12-31 · The [Reader experiment](modules/06o-grouped-controls.md#adaptive-arrow-membership)
+can skip the per-row hash. The original reducer remains a control.
+Both require a host proof of positive membership. Neither serves queries.
+
+The [three-arm result](modules/06o-grouped-controls.md#adaptive-synthetic-result)
+covers eight synthetic shapes. All 72 samples matched the oracle.
+Four shapes benefited from reduction. The [adapter check](modules/06o-grouped-controls.md#adapter-batch-check)
+covers the Rust batch boundary. Live executor shadow, conversion costs
+and spill measurements remain open.
+
 ## Catalog-current membership
 
 2026-12-31 · [PostgreSQL membership](modules/06o-grouped-controls.md#catalog-current-foreign-membership)
