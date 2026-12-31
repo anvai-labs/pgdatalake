@@ -310,11 +310,13 @@ of those files is in a merged manifest of the same commit. Were one, it would
 stay ADDED there, as in Iceberg's writer; the list reports a merged manifest
 by what its entries say.
 
-**Measured (2026-12-31).** Two servers with the stock PostgreSQL 19 package,
-one built from `lakehouse-dev` at `f481dd4b73ad` and one from the same commit
-with this change merged in, on one Linux host of 32 CPUs with the catalog and
-the object store on that host. Each table got 99 commits of four files, then
-three `UPDATE`s of one row of every commit, a `count(*)` after each, and one
+**Measured (2026-12-31)**
+([receipt](fixtures/manifest-own-merge-before-after.json)). Two servers with
+the stock PostgreSQL 19 package (a release build, without assertions), one
+built from `lakehouse-dev` at `f481dd4b73ad` and one from the same commit with
+this change merged in, on one Linux host of 32 CPUs with the catalog and the
+object store on that host. Each table got 99 commits of four files, then three
+`UPDATE`s of one row of every commit, a `count(*)` after each, and one
 `INSERT` of a row. The first `UPDATE` writes 99 manifests again on both sides;
 the later ones do so only without the change. Three tables a side, one sample
 each, the sides taking turns; median and range in seconds:
@@ -332,15 +334,20 @@ each, the sides taking turns; median and range in seconds:
 The table's list had 100, 101, 101 and 2 manifests after the four statements
 before, and 2, 3, 4 and 5 with the change; 297 and 2 manifests written again
 were in the store, and none that no list names. The 99 commits of the build
-show no difference (medians of 0.144 and 0.147 s a commit, with ranges that
-overlap). The gain is that of tables whose updates touch many manifests, and
-of the statements after them; this shape was chosen to show it. The host was
-reserved from 10:17 to 10:33 UTC, and the runs took from 10:21:40 to 10:26:53.
-The reservation was not a quiet one: other services of the host ran on, among
-them a database server and the store itself, at a load of 3.4 to 5.2, and no
-compiler ran in any sample taken every ten seconds. The figures do not compare
-with those of other hosts. No cost is claimed: requests by class, bytes moved
-and the CPU and memory used were not recorded.
+show no difference (0.144 and 0.147 s for the `COMMIT` alone, each the median
+over three tables of the table's own median, with ranges that overlap). The
+gain is that of tables whose updates touch many manifests, and of the
+statements after them; this shape was chosen to show it. The host was reserved
+from 10:17 to 10:33 UTC, and the runs took from 10:21:40 to 10:26:53. The
+reservation was not a quiet one: other services of the host ran on, among them
+a database server and the store itself, at a load of 3.4 to 4.9, and no
+compiler ran in any sample taken every ten seconds. A file copy that is not
+part of the run used about one CPU at the start; how long it ran is not known.
+The first table, without the change, came right after that, and gives the
+upper ends of the "before" ranges of `UPDATE` 1, of the `count(*)` after it,
+and of `UPDATE` 2. The figures do not compare with those of other hosts. No
+cost is claimed: requests by class, bytes moved and the CPU and memory used
+were not recorded.
 
 **Where this differs from Iceberg's writer**
 

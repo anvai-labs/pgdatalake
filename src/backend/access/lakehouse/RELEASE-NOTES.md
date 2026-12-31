@@ -32,8 +32,8 @@ The [stock README](stock/README.md) describes the packages.
   a run of such commits put one more manifest on the table's list each time:
   in a test 99 became 104 after five. On a table of 99 commits of four files,
   the second and third `UPDATE` of a row of every commit took 1.7 and 1.5 s
-  instead of 12.5 and 10.3 s (medians of three tables, on one host with a
-  local store;
+  instead of 12.5 and 10.3 s (medians of three tables, with the object store
+  on the same host;
   [figures](../../../../specs/lakehouse/modules/05d-parquet-emission.md)). A
   manifest that the commit writes again and merges is not stored, so such a
   commit sends fewer objects than before; past 256 manifests written again in
