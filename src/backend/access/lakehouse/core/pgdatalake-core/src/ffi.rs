@@ -4097,6 +4097,57 @@ pub(crate) fn markers_stored() -> u64 {
     MARKER_STORES.with(std::cell::Cell::get)
 }
 
+// Only a disposable owner child calls this. Its parent passes a fresh
+// memory file on stdin, keeps no mapping and reaps each child before
+// handing the same descriptor to the next one.
+#[cfg(all(test, target_os = "linux", feature = "host-integration"))]
+pub(crate) fn start_mapped_test_owner(path: &std::path::Path, epoch: u64, total: u64, slots: u32) {
+    use rustix::fs::{fcntl_get_seals, fstat, SealFlags};
+    use std::os::fd::AsRawFd;
+    // This fixture retains the mapping for the life of the child.
+    // Never allow another start in this process to alias its bytes.
+    static MAPPED: AtomicBool = AtomicBool::new(false);
+    assert!(!MAPPED.swap(true, Ordering::Relaxed));
+    let input = std::io::stdin();
+    assert!(fcntl_get_seals(&input)
+        .unwrap()
+        .contains(SealFlags::SHRINK | SealFlags::GROW));
+    let len = usize::try_from(fstat(&input).unwrap().st_size).unwrap();
+    assert_eq!(len, pg_datalake_core_memory_table_bytes(slots));
+    let socket = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: The sealed descriptor has exactly len initialized bytes.
+    // The kernel chooses a page-aligned address. The mapping lives until
+    // process exit, including after the start call returns.
+    let table = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            input.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(table, libc::MAP_FAILED);
+    assert!(!table.is_null());
+    // SAFETY: The terminated strings live through this call. The table
+    // is exclusively held by this child and has never been borrowed here.
+    assert!(unsafe {
+        pg_datalake_instance_start(
+            socket.as_ptr(),
+            4,
+            c"none".as_ptr(),
+            7,
+            c"/pgdata".as_ptr(),
+            table.cast(),
+            len,
+            epoch,
+            total,
+            0,
+        )
+    });
+}
+
 /// Publish an aligned DSM marker. The host is the only process that has
 /// a mutable view of the segment when this runs.
 fn store_memory_marker(word: &mut [u8; 8], value: u64) {

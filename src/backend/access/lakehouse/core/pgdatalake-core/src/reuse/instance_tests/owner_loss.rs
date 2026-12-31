@@ -1,5 +1,5 @@
-//! Freeze a Linux owner between requests or on either side of a ledger
-//! commit. Carry only the frozen image, with no shared mapping or torn store.
+//! Freeze a Linux owner between requests for the live takeover control.
+//! The commit tests use a shared mapping across successive owner processes.
 #[path = "commit.rs"]
 mod commit;
 use super::super::local;

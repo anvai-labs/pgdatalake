@@ -303,9 +303,11 @@ in the test owner. Neither suite transfers authority between scopes.
 [Interrupt a ledger request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/commit.rs)
 after preparing the pending record. The child stops immediately before
 or after the [commit marker](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
-and copies the table while the client waits. Kill and reap the child.
-Require a lost reply. Attach that image at epoch two with seven bytes
-available and an unrelated three-byte grant still held.
+while the client waits. Kill and reap the child. Require a lost reply.
+Reattach at epoch two with a seven-byte limit and an unrelated
+three-byte grant still held. C2g transferred a frozen image. The
+[mapped control](#one-mapping-across-owner-processes) now exercises
+the same outcomes without copying the table.
 
 | Interrupted operation | Stop before marker | Stop after marker |
 |---|---|---|
@@ -318,8 +320,8 @@ two and four bytes in that order. Stop at the second marker. Expect
 six or four bytes left respectively. Replaying the whole batch must
 report the first released previously, the middle according to its
 marker and the last released now. Repeat to check all three receipts.
-The table crosses processes as a frozen copy. Torn stores and the
-production shared mapping remain untested.
+Keep interruption inside a store and PostgreSQL process takeover as
+separate gates.
 
 [Disconnect during upload](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/disconnect.rs)
 after admission for a declared four-byte extent. Send zero through
@@ -329,6 +331,36 @@ bytes sent, check rejection one byte below the retention peak and
 successful publication at exact fit despite losing the reply. Retry
 without growing retention. Distinguish invalid bounds closed before
 admission from a valid maximum body refused by the budget.
+
+### One mapping across owner processes
+
+**2026-12-30 · C2h.** The [Linux fixture](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/mapped.rs)
+creates one anonymous memory file. Seal its length against growth
+and shrink. Pass it on standard input to successive child processes.
+The parent holds no mapping. Each child uses the
+[existing FFI start and atomic store](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi.rs)
+with a separate socket. The kernel removes the mapping on exit.
+Never map it in two owners simultaneously.
+
+```text
+ parent       sealed file, no byte access ----------------------+
+                 |                         |                    |
+ epoch 1      map shared                epoch 2              epoch 3
+              pending row               reattach             reattach
+              stop at marker            replay               drain
+                 |                         |                    |
+              kill + reap ------------> kill + reap --------> verify
+```
+
+Use both edges for reserve, release and the middle of a three-item
+release. On the single-item paths also leave 2,052 owner bytes
+resident. Recover zero retention and only the expected client credit.
+Run the third epoch after those single-item retries. Changing the
+mapping to private loses the unrelated three-byte grant, a negative
+control for the fixture. Keep the [frozen takeover test](#linux-owner-and-peer-exit)
+for the separate refusal while the previous owner is alive.
+No PostgreSQL DSM lifecycle, live permissions, power loss or torn
+atomic write is simulated.
 
 ### C2a partitioned owner cases
 
