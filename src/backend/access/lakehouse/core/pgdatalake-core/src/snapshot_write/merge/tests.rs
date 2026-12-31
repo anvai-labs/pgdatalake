@@ -202,6 +202,30 @@ impl Table {
         std::fs::read_dir(dir).unwrap().count()
     }
 
+    /// The manifests in the store that this writer wrote again (`-rn0`) or
+    /// merged (`-mm0`) and that the list of no snapshot names.
+    fn unlisted(&self) -> Vec<String> {
+        let listed: BTreeSet<String> = self
+            .md
+            .snapshots
+            .iter()
+            .flat_map(|s| {
+                let bytes = self.io.get_bytes(&self.key(&s.manifest_list)).unwrap();
+                crate::manifest::parse_manifest_list(&bytes).unwrap()
+            })
+            .map(|m| m.manifest_path.rsplit('/').next().unwrap().to_string())
+            .collect();
+        let dir = self.location.trim_start_matches("file://").to_string() + "/metadata";
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with("-rn0.avro") || n.ends_with("-mm0.avro"))
+            .filter(|n| !listed.contains(n))
+            .collect();
+        out.sort();
+        out
+    }
+
     /// The first version of the writer: a deletion in a manifest of its own.
     fn delete_as_the_first_writer_did(&mut self, name: &str) {
         let sequence = self.md.last_sequence_number.unwrap() + 1;
@@ -395,26 +419,586 @@ fn the_tables_property_turns_merging_off() {
     assert_eq!(t.list().len(), 6);
 }
 
-/// What a snapshot deletes is told by its own manifests, so a merge in the
-/// same commit leaves those alone.
+/// What a snapshot deletes is told by its manifests, so a merge in the same
+/// commit keeps the deletions of that snapshot: the manifest it wrote again
+/// goes into the merged one with its deletion, counted as deleted there.
 #[test]
 fn a_merge_keeps_the_deletions_of_its_own_snapshot() {
+    let mut t = Table::new(&[(COUNT, "4")]);
+    // An earlier merge left "a" of sequence 1 and "a2" of 2 in one manifest.
+    let both = [
+        t.entry("a", Status::Existing, 1, Some(1)),
+        t.entry("a2", Status::Existing, 2, Some(2)),
+    ];
+    let both = t.manifest(&both, 2);
+    t.install(&[both], 2);
+    for name in ["b", "c"] {
+        t.commit(&[name], &[]);
+    }
+    let summary = t.commit(&["d"], &["a"]);
+    assert_eq!(summary["manifests-replaced"], "3");
+    let id = t.md.current_snapshot_id.unwrap();
+    let list = t.list();
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        (
+            list[0].existing_files_count,
+            list[0].deleted_files_count,
+            list[0].added_files_count
+        ),
+        (Some(3), Some(1), Some(0))
+    );
+    assert_eq!(
+        (list[0].existing_rows_count, list[0].deleted_rows_count),
+        (Some(3), Some(1))
+    );
+    // The least sequence is of the live files: "a2" of 2, not "a" of 1.
+    assert_eq!(list[0].min_sequence_number, Some(2));
+    // The deletion is as the commit wrote it, with the file's own numbers.
+    let deleted: Vec<_> = list
+        .iter()
+        .flat_map(|m| t.entries(m))
+        .filter(|e| e.status == Status::Deleted)
+        .map(|e| {
+            (
+                e.data_file.file_path,
+                e.snapshot_id,
+                e.sequence_number,
+                e.file_sequence_number,
+            )
+        })
+        .collect();
+    assert_eq!(deleted, [(t.path("a"), id, Some(1), Some(1))]);
+    assert_eq!(t.scanned(), ["a2", "b", "c", "d"]);
+}
+
+/// A manifest the commit wrote again and then merged is never stored: the
+/// list does not name it, and no reader would ask for it. One that the
+/// merge leaves in the list is stored, as before.
+#[test]
+fn a_manifest_the_merge_replaces_is_never_stored() {
+    let mut t = Table::new(&[(COUNT, "4")]);
+    t.commit(&["a", "a2"], &[]);
+    for name in ["b", "c"] {
+        t.commit(&[name], &[]);
+    }
+    let summary = t.commit(&["d"], &["a"]);
+    assert_eq!(summary["rewritten-manifests"], "1");
+    assert_eq!(summary["manifests-replaced"], "3");
+    assert_eq!(t.unlisted(), Vec::<String>::new());
+    assert_eq!(t.scanned(), ["a2", "b", "c", "d"]);
+    // Below the merge count the manifest written again is in the list, and
+    // in the store.
+    let mut t = Table::new(&[]);
+    t.commit(&["a", "a2"], &[]);
+    for name in ["b", "c"] {
+        t.commit(&[name], &[]);
+    }
+    let summary = t.commit(&["d"], &["a"]);
+    assert_eq!(summary["rewritten-manifests"], "1");
+    assert!(!summary.contains_key("manifests-replaced"), "{summary:?}");
+    let list = t.list();
+    let again: Vec<_> = list
+        .iter()
+        .filter(|m| m.manifest_path.ends_with("-rn0.avro"))
+        .collect();
+    assert_eq!(again.len(), 1);
+    assert_eq!(t.entries(again[0]).len(), 2);
+    assert_eq!(t.unlisted(), Vec::<String>::new());
+    assert_eq!(t.scanned(), ["a2", "b", "c", "d"]);
+}
+
+/// A manifest the commit wrote again and left without a live file is not
+/// merged. It stays as it is, with its deletion, and goes with the next
+/// commit, as before: in a merged manifest the deletion would stay for as
+/// long as that manifest does.
+#[test]
+fn a_manifest_written_again_without_a_live_file_waits_for_the_next_commit() {
+    let mut t = Table::new(&[(COUNT, "3")]);
+    for name in ["a", "b"] {
+        t.commit(&[name], &[]);
+    }
+    // Two carried and one new would be merged, were "a" not left dead.
+    let summary = t.commit(&["c"], &["a"]);
+    assert!(!summary.contains_key("manifests-replaced"), "{summary:?}");
+    let id = t.md.current_snapshot_id.unwrap();
+    let list = t.list();
+    assert_eq!(list.len(), 3);
+    assert!(list[0].manifest_path.ends_with("-rn0.avro"));
+    assert_eq!(
+        (list[0].existing_files_count, list[0].deleted_files_count),
+        (Some(0), Some(1))
+    );
+    let entries = t.entries(&list[0]);
+    assert_eq!(
+        (entries.len(), entries[0].status, entries[0].snapshot_id),
+        (1, Status::Deleted, id)
+    );
+    assert_eq!(t.scanned(), ["b", "c"]);
+    // The next commit leaves it out and merges the others.
+    let summary = t.commit(&["d"], &[]);
+    assert_eq!(summary["manifests-replaced"], "2");
+    let list = t.list();
+    assert_eq!(list.len(), 2);
+    assert!(list
+        .iter()
+        .flat_map(|m| t.entries(m))
+        .all(|e| e.status != Status::Deleted));
+    assert_eq!(t.scanned(), ["b", "c", "d"]);
+    assert_eq!(t.unlisted(), Vec::<String>::new());
+}
+
+/// A manifest left without a live file is not merged, and counts towards
+/// the merge count all the same: one-file commits that each remove a file
+/// alone in its manifest still merge the others.
+#[test]
+fn a_manifest_left_without_a_live_file_counts_towards_the_merge_count() {
     let mut t = Table::new(&[(COUNT, "4")]);
     for name in ["a", "b", "c"] {
         t.commit(&[name], &[]);
     }
+    // Two that can merge, the dead one and the new one: four.
     let summary = t.commit(&["d"], &["a"]);
     assert_eq!(summary["manifests-replaced"], "2");
+    assert_eq!(t.list().len(), 3);
+    assert_eq!(t.scanned(), ["b", "c", "d"]);
+    // It counts once: at a count of five those four do not merge.
+    let mut t = Table::new(&[(COUNT, "5")]);
+    for name in ["a", "b", "c"] {
+        t.commit(&[name], &[]);
+    }
+    let summary = t.commit(&["d"], &["a"]);
+    assert!(!summary.contains_key("manifests-replaced"), "{summary:?}");
+    assert_eq!(t.list().len(), 4);
+    // A run of such commits stays far below the count it would else sit at:
+    // the first merges the eight others, and the list stays that short.
+    let mut t = Table::new(&[(COUNT, "10")]);
+    let name = |n: usize| format!("f{n:03}");
+    for n in 0..9 {
+        t.commit(&[&name(n)], &[]);
+    }
+    for n in 9..60 {
+        t.commit(&[&name(n)], &[&name(n - 1)]);
+        assert!(t.list().len() <= 4, "{n}: {}", t.list().len());
+    }
+    assert_eq!(t.scanned().len(), 9);
+}
+
+/// A body the commit holds is stored under the table's key prefix, like
+/// one stored at once: an object store's keys start at the bucket.
+#[test]
+fn a_held_body_is_stored_under_the_key_prefix() {
+    use crate::snapshot_write::overwrite::Bodies;
+    use crate::snapshot_write::{put_held, put_rewritten, Deletions, Placement};
+    let t = Table::new(&[]);
+    let old = t.manifest(&[t.entry("gone", Status::Existing, 1, Some(1))], 1);
+    let mut gone = t.entry("gone", Status::Deleted, 2, Some(1));
+    gone.sequence_number = Some(1);
+    let place = Placement {
+        io: &t.io,
+        loc: &t.location,
+        key_prefix: "warehouse/t",
+        snapshot_id: 7,
+        sequence: 2,
+    };
+    let paths = std::collections::HashSet::new();
+    let mut bodies = Bodies::default();
+    let mut deletions = Deletions {
+        paths: &paths,
+        unchanged: &[],
+        bodies: &mut bodies,
+        held: Vec::new(),
+    };
+    let again = put_rewritten(&place, &[gone], 1, &old, None, &mut deletions).unwrap();
+    let key = format!("warehouse/t/{}", t.key(&again.manifest_path));
+    assert_eq!(deletions.held, [(again.manifest_path.clone(), key.clone())]);
+    // Held, so not stored yet.
+    assert!(t.io.get_bytes(&key).is_err());
+    let held = std::mem::take(&mut deletions.held);
+    put_held(&place, held, std::slice::from_ref(&again), deletions.bodies).unwrap();
+    assert!(t.io.get_bytes(&key).is_ok());
+    assert!(t.io.get_bytes(&t.key(&again.manifest_path)).is_err());
+}
+
+/// What counts towards the merge count beside the manifest a commit adds:
+/// each manifest it left without a live file, with or without a new one,
+/// and none that an earlier commit left so.
+#[test]
+fn what_counts_towards_the_merge_count() {
+    let four = |t: &Table| -> Vec<ManifestListEntry> {
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| t.manifest(&[t.entry(name, Status::Added, 1, Some(1))], 1))
+            .collect()
+    };
+    // Two left dead count as two: with the two others and the new one, five.
+    let mut t = Table::new(&[(COUNT, "5")]);
+    let list = four(&t);
+    t.install(&list, 1);
+    let summary = t.commit(&["e"], &["a", "b"]);
+    assert_eq!(summary["manifests-replaced"], "2");
+    assert_eq!(t.scanned(), ["c", "d", "e"]);
+    // One left dead counts in a commit that adds no manifest.
+    let mut t = Table::new(&[(COUNT, "4")]);
+    let list = four(&t);
+    t.install(&list, 1);
+    let summary = t.commit(&[], &["a"]);
+    assert_eq!(summary["manifests-replaced"], "3");
+    assert_eq!(t.scanned(), ["b", "c", "d"]);
+    // One that an earlier commit left dead, and that stays for its
+    // tombstone, does not count: two and the new one are three.
+    let mut t = Table::new(&[(COUNT, "4")]);
+    let tombstone = t.entry("hidden", Status::Deleted, 1, None);
+    let list = [
+        t.manifest(&[tombstone], 1),
+        t.manifest(&[t.entry("x", Status::Added, 1, Some(1))], 1),
+        t.manifest(&[t.entry("y", Status::Added, 1, Some(1))], 1),
+    ];
+    t.install(&list, 1);
+    let summary = t.commit(&["z"], &[]);
+    assert!(!summary.contains_key("manifests-replaced"), "{summary:?}");
+    assert_eq!(t.list().len(), 4);
+}
+
+/// A manifest that an earlier commit left without a live file, and that
+/// this one did not get to leave out, is merged like any other: only what
+/// this commit itself left dead waits.
+#[test]
+fn a_dead_manifest_of_an_earlier_commit_is_merged_when_not_left_out() {
+    let mut t = Table::new(&[(COUNT, "2")]);
+    let mut list: Vec<ManifestListEntry> = (0..BATCH_MAX + 2)
+        .map(|n| {
+            let mut gone = t.entry(&format!("gone{n}"), Status::Deleted, 1, Some(1));
+            gone.sequence_number = Some(1);
+            t.manifest(&[gone], 1)
+        })
+        .collect();
+    for name in ["x", "y"] {
+        list.push(t.manifest(&[t.entry(name, Status::Existing, 1, Some(1))], 1));
+    }
+    t.install(&list, 1);
+    t.commit(&["z"], &[]);
+    let list = t.list();
+    assert!(list
+        .iter()
+        .all(|m| m.existing_files_count != Some(0) || m.added_files_count != Some(0)));
+    assert_eq!(list.len(), 2);
+    assert_eq!(t.scanned(), ["x", "y", "z"]);
+}
+
+/// A manifest written again that the commit could not hold is stored at
+/// once. If the merge takes it, it is read back, and it stays in the store,
+/// named by no list. Here two manifests of five megabytes are written
+/// again. The commit holds eight for them, counted as allocated, so it
+/// cannot hold both.
+#[test]
+fn a_merged_body_the_commit_did_not_hold_is_read_back_and_left() {
+    use std::fmt::Write;
+    let mut t = Table::new(&[(COUNT, "2"), (SIZE, "67108864")]);
+    let mut state = 88_172_645_463_325_252_u64;
+    let mut long = |name: &str| {
+        let mut out = String::from(name);
+        while out.len() < 128 * 1024 {
+            write!(out, "{:016x}", random(&mut state)).unwrap();
+        }
+        out
+    };
+    let mut names: Vec<Vec<String>> = Vec::new();
+    let list: Vec<ManifestListEntry> = (0..2)
+        .map(|n| {
+            let mine: Vec<String> = (0..80).map(|k| long(&format!("m{n}k{k}_"))).collect();
+            let entries: Vec<_> = mine
+                .iter()
+                .map(|name| t.entry(name, Status::Added, 1, Some(1)))
+                .collect();
+            names.push(mine);
+            t.manifest(&entries, 1)
+        })
+        .collect();
+    assert!(list.iter().all(|m| m.manifest_length > 9 * 1024 * 1024 / 2));
+    t.install(&list, 1);
+    let gone = [names[0][0].as_str(), names[1][0].as_str()];
+    let summary = t.commit(&[], &gone);
+    assert_eq!(summary["rewritten-manifests"], "2");
+    assert_eq!(summary["manifests-replaced"], "2");
+    assert_eq!(t.list().len(), 1);
+    assert_eq!(t.scanned().len(), 158);
+    let left = t.unlisted();
+    assert!((1..=2).contains(&left.len()), "{left:?}");
+    assert!(left.iter().all(|name| name.ends_with("-rn0.avro")));
+}
+
+/// A deletion of an earlier snapshot is not carried into a merged manifest:
+/// the merged one would grow with every commit, and no reader needs it.
+#[test]
+fn an_older_deletion_is_not_carried_into_a_merged_manifest() {
+    let mut t = Table::new(&[(COUNT, "4")]);
+    t.commit(&["a1", "a2"], &[]);
+    t.commit(&["b"], &[]);
+    // The commit that deletes a1 writes its manifest again, with the
+    // deletion; three manifests are one short of the count.
+    t.commit(&["c"], &["a1"]);
     let id = t.md.current_snapshot_id.unwrap();
+    let list = t.list();
+    assert_eq!(list.len(), 3);
+    assert_eq!(
+        (list[0].existing_files_count, list[0].deleted_files_count),
+        (Some(1), Some(1))
+    );
     let deleted: Vec<_> = t
-        .list()
+        .entries(&list[0])
+        .iter()
+        .filter(|e| e.status == Status::Deleted)
+        .map(|e| (e.data_file.file_path.clone(), e.snapshot_id))
+        .collect();
+    assert_eq!(deleted, [(t.path("a1"), id)]);
+    // The next commit merges that manifest with two others: the deletion of
+    // the earlier snapshot is gone, the live files are all there.
+    let summary = t.commit(&["d"], &[]);
+    assert_eq!(summary["manifests-replaced"], "3");
+    let list = t.list();
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        (list[0].existing_files_count, list[0].deleted_files_count),
+        (Some(3), Some(0))
+    );
+    assert_eq!(t.entries(&list[0]).len(), 3);
+    assert_eq!(t.scanned(), ["a2", "b", "c", "d"]);
+}
+
+/// Iceberg's rule for a live entry of a merged manifest: one the merging
+/// snapshot added stays ADDED, any other is EXISTING. A commit merges before
+/// it writes the manifest of the files it adds, so no batch holds one of the
+/// first kind today. The rule holds for a commit that does.
+#[test]
+fn a_file_the_merging_snapshot_added_stays_added() {
+    let t = Table::new(&[]);
+    // The snapshot 1008 merges a manifest it wrote itself, which also holds
+    // a file that the snapshot 1006 added.
+    let merging = 1008;
+    let mine = t.entry("mine", Status::Added, 8, None);
+    let theirs = t.entry("theirs", Status::Added, 6, None);
+    let manifest = t.manifest(&[mine, theirs], 8);
+    assert_eq!(manifest.added_snapshot_id, merging);
+    let bytes = t.io.get_bytes(&t.key(&manifest.manifest_path)).unwrap();
+    let out = survivors(&bytes, &manifest, merging).unwrap();
+    let of = |name: &str| {
+        out.iter()
+            .find(|e| e.data_file.file_path == t.path(name))
+            .unwrap()
+    };
+    assert_eq!(of("mine").status, Status::Added);
+    assert_eq!(of("theirs").status, Status::Existing);
+    // Each keeps the snapshot that added it and its own data sequence. The
+    // file sequence of both is the one their manifest gave them.
+    for (name, snapshot, sequence) in [("mine", 1008, 8), ("theirs", 1006, 6)] {
+        let e = of(name);
+        assert_eq!(
+            (e.snapshot_id, e.sequence_number, e.file_sequence_number),
+            (snapshot, Some(sequence), Some(8))
+        );
+    }
+}
+
+/// A commit holds at most so many bodies. A manifest written again whose
+/// body it cannot hold is stored at once, as before, and is in the list.
+#[test]
+fn a_body_the_commit_cannot_hold_is_stored_at_once() {
+    let mut t = Table::new(&[(ENABLED, "false")]);
+    let list: Vec<ManifestListEntry> = (0..300)
+        .map(|n| {
+            let entries: Vec<_> = ["gone", "kept"]
+                .iter()
+                .map(|k| t.entry(&format!("{k}{n}"), Status::Added, 1, Some(1)))
+                .collect();
+            t.manifest(&entries, 1)
+        })
+        .collect();
+    t.install(&list, 1);
+    let gone: Vec<String> = (0..300).map(|n| format!("gone{n}")).collect();
+    let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+    let summary = t.commit(&[], &gone);
+    assert_eq!(summary["rewritten-manifests"], "300");
+    let list = t.list();
+    assert_eq!(list.len(), 300);
+    assert!(list.iter().all(|m| t.entries(m).len() == 2));
+    assert_eq!(t.scanned().len(), 300);
+    assert_eq!(t.unlisted(), Vec::<String>::new());
+}
+
+/// A deletion of this snapshot whose file has no file sequence number is
+/// merged like any other, and stays as the commit wrote it. It is no
+/// tombstone of the first writer: its data sequence is older than its
+/// manifest. A scan tells what a deletion hides by the manifest's sequence,
+/// which the merge does not change: the file stays hidden, and a file of
+/// that path that is added again is read, through later merges too.
+#[test]
+fn a_deletion_without_a_file_sequence_is_merged_as_it_is() {
+    let mut t = Table::new(&[(COUNT, "2")]);
+    // a writer before Iceberg 1.1.0 left the file sequence out of a file
+    // it carried as existing
+    let old = [
+        t.entry("old", Status::Existing, 1, None),
+        t.entry("stays", Status::Existing, 1, None),
+    ];
+    let old = t.manifest(&old, 2);
+    let other = t.manifest(&[t.entry("other", Status::Existing, 1, None)], 2);
+    t.install(&[old, other], 2);
+    let summary = t.commit(&["new"], &["old"]);
+    assert_eq!(summary["manifests-replaced"], "2");
+    let id = t.md.current_snapshot_id.unwrap();
+    let list = t.list();
+    assert_eq!(list.len(), 2);
+    let deleted: Vec<_> = list
         .iter()
         .flat_map(|m| t.entries(m))
         .filter(|e| e.status == Status::Deleted)
-        .map(|e| (e.data_file.file_path, e.snapshot_id))
+        .map(|e| {
+            (
+                e.data_file.file_path,
+                e.snapshot_id,
+                e.sequence_number,
+                e.file_sequence_number,
+            )
+        })
         .collect();
-    assert_eq!(deleted, [(t.path("a"), id)]);
-    assert_eq!(t.scanned(), ["b", "c", "d"]);
+    assert_eq!(deleted, [(t.path("old"), id, Some(1), None)]);
+    assert_eq!(t.scanned(), ["new", "other", "stays"]);
+    t.commit(&["old"], &[]);
+    assert_eq!(t.scanned(), ["new", "old", "other", "stays"]);
+    for n in 0..3 {
+        let summary = t.commit(&[&format!("later{n}")], &[]);
+        assert!(summary.contains_key("manifests-replaced"), "{summary:?}");
+    }
+    assert_eq!(
+        t.scanned(),
+        ["later0", "later1", "later2", "new", "old", "other", "stays"]
+    );
+}
+
+/// What `survivors` lets into a merged manifest, case by case.
+#[test]
+fn what_a_merged_manifest_takes_of_an_entry() {
+    let t = Table::new(&[]);
+    let merging = 1008;
+    let of = |entries: &[ManifestEntry]| {
+        let manifest = t.manifest(entries, 8);
+        let bytes = t.io.get_bytes(&t.key(&manifest.manifest_path)).unwrap();
+        survivors(&bytes, &manifest, merging).map(|out| out.len())
+    };
+    // A file without rows is a file like any other.
+    let mut empty = t.entry("empty", Status::Existing, 5, Some(5));
+    empty.data_file.record_count = 0;
+    assert_eq!(of(&[empty]), Some(1));
+    // A row count below zero keeps the manifest out, on a deletion too.
+    let mut gone = t.entry("gone", Status::Deleted, 8, Some(5));
+    gone.sequence_number = Some(5);
+    assert_eq!(of(&[gone.clone()]), Some(1));
+    gone.data_file.record_count = -1;
+    assert_eq!(of(&[gone.clone()]), None);
+    // A deletion of this snapshot needs its data sequence: with a file
+    // sequence number alone it is no tombstone, and stays out all the same.
+    gone.data_file.record_count = 1;
+    gone.sequence_number = None;
+    assert_eq!(of(&[gone.clone()]), None);
+    gone.file_sequence_number = None;
+    assert_eq!(of(&[gone]), None);
+    // One of an earlier snapshot is left out, whatever it lacks.
+    let mut earlier = t.entry("earlier", Status::Deleted, 6, Some(5));
+    earlier.sequence_number = Some(5);
+    assert_eq!(of(&[earlier]), Some(0));
+}
+
+/// A file with a row count below zero is not valid, and the list of a
+/// merged manifest could not count its rows. Its manifest stays as it is,
+/// the others are merged, and the commit goes on.
+#[test]
+fn a_file_with_a_negative_row_count_keeps_its_manifest_out_of_the_merge() {
+    let mut t = Table::new(&[(COUNT, "2")]);
+    let mut bad = t.entry("bad", Status::Existing, 1, Some(1));
+    bad.data_file.record_count = -1;
+    let bad = t.manifest(&[bad], 2);
+    let one = t.manifest(&[t.entry("one", Status::Existing, 1, Some(1))], 2);
+    let two = t.manifest(&[t.entry("two", Status::Existing, 1, Some(1))], 2);
+    t.install(&[bad.clone(), one, two], 2);
+    let summary = t.commit(&["new"], &[]);
+    assert_eq!(summary["manifests-replaced"], "2");
+    let list = t.list();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0].manifest_path, bad.manifest_path);
+    assert_eq!(t.scanned(), ["bad", "new", "one", "two"]);
+}
+
+/// Rows that do not fit the list's count are no error of the merge step:
+/// it merges nothing and leaves the list as it is.
+#[test]
+fn rows_too_many_to_count_are_not_merged() {
+    let t = Table::new(&[]);
+    let mut carried: Vec<ManifestListEntry> = ["one", "two"]
+        .iter()
+        .map(|name| {
+            let mut huge = t.entry(name, Status::Existing, 1, Some(1));
+            huge.data_file.record_count = i64::MAX;
+            t.manifest(&[huge], 2)
+        })
+        .collect();
+    let before = carried.clone();
+    let schema = t.md.current_schema().unwrap().clone();
+    let merged = merge_one_batch(
+        &t.io,
+        &mut carried,
+        0,
+        policy(&[(COUNT, "2")]),
+        later(&t, &schema),
+        soon(),
+    )
+    .unwrap();
+    assert!(merged.is_none());
+    assert_eq!(carried, before);
+}
+
+/// The list reports a merged manifest by what its entries say, the files
+/// the merging snapshot added among them.
+#[test]
+fn the_list_counts_the_added_files_of_a_merged_manifest() {
+    let t = Table::new(&[]);
+    let mine = t.entry("mine", Status::Added, 8, None);
+    let theirs = t.entry("theirs", Status::Added, 6, None);
+    let own = t.manifest(&[mine, theirs], 8);
+    let earlier = t.manifest(&[t.entry("earlier", Status::Existing, 5, Some(5))], 6);
+    let schema = t.md.current_schema().unwrap().clone();
+    let target = Target {
+        snapshot_id: 1008,
+        sequence: 8,
+        ..later(&t, &schema)
+    };
+    let mut carried = vec![earlier, own];
+    let merged = merge_one_batch(
+        &t.io,
+        &mut carried,
+        0,
+        policy(&[(COUNT, "2")]),
+        target,
+        soon(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(merged.replaced, 2);
+    assert_eq!(carried.len(), 1);
+    let m = &carried[0];
+    assert_eq!(
+        (m.added_files_count, m.added_rows_count),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (m.existing_files_count, m.existing_rows_count),
+        (Some(2), Some(2))
+    );
+    assert_eq!(
+        (m.deleted_files_count, m.deleted_rows_count),
+        (Some(0), Some(0))
+    );
+    assert_eq!(m.min_sequence_number, Some(5));
 }
 
 /// The first writer's tombstone hides a file that another manifest still
@@ -1034,8 +1618,13 @@ fn bound(bytes: u64) -> usize {
 /// What one commit does to lengths, as `the_limit_holds_as_a_formula`
 /// documents it. `pending` is the bytes of the manifest the commit adds, if
 /// it adds one. `write_again` and `leave_without` are asked of each manifest
-/// by its place. Returns the count of manifests and their bytes together
-/// after the commit.
+/// by its place; only a manifest with a live file is written again, and
+/// only one written again can lose its last live file. The order is the
+/// writer's: it writes manifests again, leaves out those that an earlier
+/// commit left without a live file, and merges one batch, in which a
+/// manifest it wrote again is like any other while it has a live file. One
+/// it left without stays, and goes with the next commit. Returns the count
+/// of manifests and their bytes together after the commit.
 fn commit(
     policy: &MergePolicy,
     next: &mut impl FnMut() -> u64,
@@ -1048,8 +1637,8 @@ fn commit(
         manifest.1 = false;
     }
     for (at, manifest) in list.iter_mut().enumerate() {
-        manifest.1 = write_again(at);
-        manifest.2 |= leave_without(at);
+        manifest.1 = !manifest.2 && write_again(at);
+        manifest.2 |= manifest.1 && leave_without(at);
     }
     let mut seen = 0;
     list.retain(|m| {
@@ -1058,11 +1647,12 @@ fn commit(
             seen <= BATCH_MAX
         })
     });
-    let pending_count = usize::from(pending.is_some());
-    let positions: Vec<usize> = (0..list.len()).filter(|&i| !list[i].1).collect();
+    let stays = |m: &(u64, bool, bool)| m.1 && m.2;
+    // What stays is in the list, and counts like the manifest it adds.
+    let pending_count = usize::from(pending.is_some()) + list.iter().filter(|m| stays(m)).count();
+    let positions: Vec<usize> = (0..list.len()).filter(|&i| !stays(&list[i])).collect();
     let sizes: Vec<u64> = positions.iter().map(|&i| list[i].0).collect();
-    let own = list.len() - positions.len();
-    if let Some(batch) = policy.batch(&sizes, pending_count + own) {
+    if let Some(batch) = policy.batch(&sizes, pending_count) {
         let first = positions[batch.start];
         let total: u64 = batch.clone().map(|i| sizes[i]).sum();
         let live = batch.clone().any(|i| !list[positions[i]].2);
@@ -1093,15 +1683,14 @@ fn random(state: &mut u64) -> u64 {
 /// The limit as a formula over what a reader sees in a snapshot: with N the
 /// manifests of its list and S their bytes together, at the defaults
 /// N is at most 99 + 2 * ceil(S / 8,388,608) - 1, and at most 99 while S
-/// is at most 8,388,608 and no manifest was written again. Checked on what
-/// a commit does to lengths alone, without files: the policy chooses one
-/// batch, which becomes one manifest of at most the bytes of its parts at
-/// the place of the oldest; what a commit wrote, or wrote again, is not
-/// merged before the next commit; and what it left without a live file
-/// goes with the next one, at most `BATCH_MAX` a commit. Not in it: the
-/// read limit and the two seconds, manifests that have to stay, and a run
-/// of commits that each write again every manifest, which the tests after
-/// this one show.
+/// is at most 8,388,608 and nothing was left without a live file. Checked
+/// on what a commit does to lengths alone, without files: the policy
+/// chooses one batch, which becomes one manifest of at most the bytes of
+/// its parts at the place of the oldest; what a commit wrote again is
+/// merged like any other while it has a live file; and what a commit left
+/// without a live file goes with the next one, at most `BATCH_MAX` a
+/// commit. Not in it: the read limit
+/// and the two seconds, and manifests that have to stay.
 #[test]
 fn the_limit_holds_as_a_formula() {
     let policy = MergePolicy::of(&BTreeMap::new());
@@ -1168,9 +1757,9 @@ fn the_limit_holds_as_a_formula() {
                     count <= bound(bytes),
                     "{name}: {count} manifests of {bytes} bytes"
                 );
-                // Nothing written again, and all within one target: a single
-                // bin, which waits for the count.
-                if again == 0 && bytes <= target {
+                // Nothing left without a live file, and all within one
+                // target: a single bin, which waits for the count.
+                if gone == 0 && bytes <= target {
                     assert!(count <= 99, "{name}: {count} manifests of {bytes} bytes");
                 }
                 most = most.max(count);
@@ -1185,14 +1774,38 @@ fn the_limit_holds_as_a_formula() {
     assert!(tightest <= 1, "{tightest}");
 }
 
-/// A commit does not merge what it wrote again itself. So commits that each
-/// write again every carried manifest, each keeping a live file, and add
-/// one put each new manifest on top of the last count: the one case in
-/// this model in which the formula does not hold (module 05d names four).
-/// Here one commit that leaves them alone merges them all.
+/// Commits that each write again every carried manifest, each keeping a
+/// live file, and add one, are merged like any others: the count comes down
+/// before it reaches the limit, whether every commit is such or every other
+/// one. (Until 2026-12-30 a commit could not merge what it wrote itself,
+/// and each such commit put one more manifest on the last count.)
 #[test]
-fn commits_that_write_again_every_manifest_are_the_exception() {
+fn commits_that_write_again_every_manifest_are_merged_like_any_other() {
     let policy = MergePolicy::of(&BTreeMap::new());
+    for every_other in [false, true] {
+        let mut next = || 1_u64;
+        let mut list = Vec::new();
+        let (mut most, mut least_slack) = (0, usize::MAX);
+        for step in 0..2_000 {
+            let again = !every_other || step % 2 == 1;
+            let (count, bytes) = commit(
+                &policy,
+                &mut next,
+                &mut list,
+                Some(1_000),
+                |_| again,
+                |_| false,
+            );
+            assert!(
+                count <= bound(bytes),
+                "every other {every_other}, step {step}: {count} of {bytes}"
+            );
+            most = most.max(count);
+            least_slack = least_slack.min(bound(bytes) - count);
+        }
+        assert_eq!((most, least_slack), (99, 1), "every other {every_other}");
+    }
+    // The first such commit after a full bin merges it at once.
     let mut next = || 1_u64;
     let mut list = Vec::new();
     for _ in 0..99 {
@@ -1205,98 +1818,125 @@ fn commits_that_write_again_every_manifest_are_the_exception() {
             |_| false,
         );
     }
-    assert_eq!(list.len(), 99);
-    for step in 1..=5 {
-        let (count, bytes) = commit(
+    assert_eq!(
+        commit(
             &policy,
             &mut next,
             &mut list,
             Some(1_000),
             |_| true,
-            |_| false,
-        );
-        assert_eq!((count, bytes), (99 + step, 1_000 * (99 + step) as u64));
-        if step == 1 {
-            assert_eq!(count, bound(bytes));
-        } else {
-            assert!(count > bound(bytes), "{count} manifests of {bytes} bytes");
-        }
-    }
-    let (count, bytes) = commit(
-        &policy,
-        &mut next,
-        &mut list,
-        Some(1_000),
-        |_| false,
-        |_| false,
+            |_| false
+        ),
+        (2, 50_500)
     );
-    assert_eq!((count, bytes), (2, 53_000));
 }
 
-/// Every other such commit: the count comes back to the formula's bound
-/// exactly, one under two for each target, and no further. This is what
-/// holds the "less one".
+/// The same through the real writer, at a merge count of 10. Every one of
+/// 110 commits writes again every carried manifest, each keeping a live
+/// file, and adds one: the count stays within the limit of module 05d for
+/// that merge count (9 where the defaults have 99), each commit's deletions
+/// are told by its manifests, and no manifest is stored that no list names.
 #[test]
-fn every_other_such_commit_reaches_the_bound_and_no_further() {
-    let policy = MergePolicy::of(&BTreeMap::new());
-    let mut next = || 1_u64;
-    let mut list = Vec::new();
-    let (mut most, mut least_slack) = (0, usize::MAX);
-    for step in 0..2_000 {
-        let again = step % 2 == 1;
-        let (count, bytes) = commit(
-            &policy,
-            &mut next,
-            &mut list,
-            Some(1_000),
-            |_| again,
-            |_| false,
-        );
-        most = most.max(count);
-        least_slack = least_slack.min(bound(bytes) - count);
-    }
-    assert_eq!((most, least_slack), (100, 0));
-}
-
-/// The same through the real writer. Each of five commits deletes one file
-/// of every carried manifest and adds a manifest, and every manifest keeps
-/// a live file: nothing merges, and the count grows by one each time. A
-/// commit that deletes nothing merges them.
-#[test]
-fn the_writer_does_not_merge_what_it_wrote_again() {
-    let mut t = Table::new(&[]);
-    let list: Vec<ManifestListEntry> = (0..99)
+fn a_commit_merges_the_manifests_it_wrote_again() {
+    // So many files a manifest that one can go with each of the commits a
+    // manifest is carried through before it is merged.
+    const FILES: usize = 12;
+    let mut t = Table::new(&[(COUNT, "10")]);
+    let list: Vec<ManifestListEntry> = (0..9)
         .map(|n| {
-            let entries: Vec<_> = (0..6)
+            let entries: Vec<_> = (0..FILES)
                 .map(|k| t.entry(&format!("m{n}_{k}"), Status::Added, 1, Some(1)))
                 .collect();
             t.manifest(&entries, 1)
         })
         .collect();
     t.install(&list, 1);
-    for step in 0..5 {
-        let added: Vec<String> = (0..6).map(|k| format!("s{step}_{k}")).collect();
-        let mut gone: Vec<String> = (0..99).map(|n| format!("m{n}_{step}")).collect();
-        for earlier in 0..step {
-            gone.push(format!("s{earlier}_{step}"));
-        }
-        let added: Vec<&str> = added.iter().map(String::as_str).collect();
+    let mut live = 9 * FILES;
+    let mut most = 0;
+    let mut merges = 0;
+    for step in 0..110 {
+        // One file of every carried manifest goes, and each keeps a live
+        // file; and a manifest of as many files comes.
+        let carried = t.list().len();
+        let gone: Vec<String> = t
+            .list()
+            .iter()
+            .filter_map(|m| {
+                let entries = t.entries(m);
+                let live: Vec<&ManifestEntry> = entries
+                    .iter()
+                    .filter(|e| e.status != Status::Deleted)
+                    .collect();
+                live.first().filter(|_| live.len() > 1).map(|e| {
+                    e.data_file
+                        .file_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .trim_end_matches(".parquet")
+                        .to_string()
+                })
+            })
+            .collect();
+        let added: Vec<String> = (0..FILES).map(|k| format!("s{step}_{k}")).collect();
         let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+        let added: Vec<&str> = added.iter().map(String::as_str).collect();
+        assert_eq!(gone.len(), carried, "{step}");
         let summary = t.commit(&added, &gone);
-        assert!(!summary.contains_key("manifests-replaced"), "{summary:?}");
-        assert_eq!(t.list().len(), 100 + step);
+        assert_eq!(summary["rewritten-manifests"], carried.to_string());
+        merges += usize::from(summary.contains_key("manifests-replaced"));
+        let list = t.list();
+        let count = list.len();
+        let bytes: u64 = list
+            .iter()
+            .map(|m| u64::try_from(m.manifest_length).unwrap())
+            .sum();
+        // All of them fit one bin, so the limit is one short of the count.
+        assert!(
+            bytes <= 8 * 1024 * 1024 && count <= 9,
+            "{step}: {count} manifests of {bytes} bytes"
+        );
+        most = most.max(count);
+        live += FILES;
+        live -= gone.len();
+        if step % 10 == 0 {
+            let id = t.md.current_snapshot_id.unwrap();
+            let deleted = list
+                .iter()
+                .flat_map(|m| t.entries(m))
+                .filter(|e| e.status == Status::Deleted && e.snapshot_id == id)
+                .count();
+            assert_eq!(
+                deleted,
+                gone.len(),
+                "{step}: {:?}",
+                summary.get("manifests-replaced")
+            );
+            assert_eq!(t.scanned().len(), live, "{step}");
+        }
     }
-    assert_eq!(t.scanned().len(), 119);
+    // The count comes down before it reaches the limit: at most one short
+    // of the merge count, as for appends.
+    assert_eq!(most, 9);
+    assert!(merges >= 12, "{merges}");
+    assert_eq!(t.scanned().len(), live);
+    assert_eq!(t.unlisted(), Vec::<String>::new());
+    // A commit that deletes nothing adds one manifest and merges nothing
     let summary = t.commit(&["last"], &[]);
-    assert_eq!(summary["manifests-replaced"], "104");
-    assert_eq!(t.list().len(), 2);
-    assert_eq!(t.scanned().len(), 120);
+    assert!(!summary.contains_key("manifests-replaced"), "{summary:?}");
+    let list = t.list();
+    assert!(list.len() <= 9);
+    assert_eq!(t.scanned().len(), live + 1);
 }
 
+/// The bodies a commit's walk read serve its merge: nothing is read twice.
+/// The manifest the commit wrote again is served the same way, so the merge
+/// takes it with the two untouched ones and keeps the commit's deletion.
 #[test]
 fn overwrite_merges_untouched_manifests_from_the_same_walk() {
     let mut t = Table::new(&[(ENABLED, "false")]);
-    for name in ["a", "b", "c"] {
+    t.commit(&["a", "a2"], &[]);
+    for name in ["b", "c"] {
         t.commit(&[name], &[]);
     }
     t.md.properties.clear();
@@ -1335,6 +1975,7 @@ fn overwrite_merges_untouched_manifests_from_the_same_walk() {
         let path = t.dir.path().join(t.key(&item.manifest_path));
         std::fs::rename(&path, path.with_extension("moved")).unwrap();
     }
+    crate::storage::begin_origin_capture();
     let written = write_table_snapshot(
         &t.io,
         &t.location,
@@ -1354,9 +1995,30 @@ fn overwrite_merges_untouched_manifests_from_the_same_walk() {
         Some(walk),
     )
     .unwrap();
-    assert_eq!(written.snapshot.summary["manifests-replaced"], "2");
+    // The originals were moved, so any read of one would have failed; the
+    // one written again is not read back either.
+    let operations = crate::storage::end_origin_capture();
+    assert_eq!(
+        (operations.whole_gets, operations.stream_gets),
+        (0, 0),
+        "{operations:?}"
+    );
+    assert_eq!(written.snapshot.summary["manifests-replaced"], "3");
     t.make_current(written.snapshot);
-    assert_eq!(t.scanned(), ["b", "c"]);
+    let list = t.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        (list[0].existing_files_count, list[0].deleted_files_count),
+        (Some(3), Some(1))
+    );
+    let gone: Vec<_> = t
+        .entries(&list[0])
+        .iter()
+        .filter(|e| e.status == Status::Deleted)
+        .map(|e| (e.data_file.file_path.clone(), e.snapshot_id))
+        .collect();
+    assert_eq!(gone, [(t.path("a"), 77)]);
+    assert_eq!(t.scanned(), ["a2", "b", "c"]);
 }
 
 #[test]
