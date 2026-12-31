@@ -142,9 +142,9 @@ impl<'a> PuffinFile<'a> {
                 b.compression_codec
             )));
         }
-        let start = b.offset as usize;
+        let start = crate::num::addressable(b.offset, "puffin blob offset")?;
         let end = start
-            .checked_add(b.length as usize)
+            .checked_add(crate::num::addressable(b.length, "puffin blob length")?)
             .ok_or_else(|| StorageError::Decode("puffin: blob length overruns".into()))?;
         self.bytes
             .get(start..end)

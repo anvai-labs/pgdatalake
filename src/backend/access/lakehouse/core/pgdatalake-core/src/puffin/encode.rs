@@ -87,11 +87,16 @@ pub fn encode_deletion_vector(
         .map_err(|error| StorageError::Config(format!("puffin: writing footer: {error}")))?;
     let footer = footer.0;
 
-    let mut bytes =
-        Vec::with_capacity(3 * MAGIC.len() + content_size_in_bytes as usize + footer.len() + 8);
+    // Both are within their byte limits, checked above and by `BoundedFooter`.
+    let content = crate::num::addressable(content_size_in_bytes, "dv blob size")?;
+    let framed = u32::try_from(content_size_in_bytes - 8)
+        .map_err(|_| StorageError::Config("dv: blob exceeds the byte limit".into()))?;
+    let footer_length = u32::try_from(footer.len())
+        .map_err(|_| StorageError::Config("puffin: footer exceeds the byte limit".into()))?;
+    let mut bytes = Vec::with_capacity(3 * MAGIC.len() + content + footer.len() + 8);
     bytes.extend_from_slice(MAGIC);
     // The big-endian length and CRC cover the DV magic plus portable vector.
-    bytes.extend_from_slice(&((content_size_in_bytes - 8) as u32).to_be_bytes());
+    bytes.extend_from_slice(&framed.to_be_bytes());
     let crc_start = bytes.len();
     bytes.extend_from_slice(&DV_MAGIC);
     bytes.extend_from_slice(&bitmap_count.to_le_bytes());
@@ -104,7 +109,7 @@ pub fn encode_deletion_vector(
     bytes.extend_from_slice(&crc32(&bytes[crc_start..]).to_be_bytes());
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&footer);
-    bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&footer_length.to_le_bytes());
     bytes.extend_from_slice(&[0; 4]);
     bytes.extend_from_slice(MAGIC);
     Ok(EncodedDeletionVector {
@@ -120,7 +125,7 @@ struct BoundedFooter(Vec<u8>);
 
 impl Write for BoundedFooter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_FOOTER_PAYLOAD_BYTES as usize - self.0.len() {
+        if bytes.len() as u64 > MAX_FOOTER_PAYLOAD_BYTES - self.0.len() as u64 {
             return Err(io::Error::other("footer exceeds the byte limit"));
         }
         self.0.extend_from_slice(bytes);

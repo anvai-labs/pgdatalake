@@ -125,7 +125,9 @@ impl PuffinDvReader {
             let bytes = read_exact_range(&self.io, &self.key, first.offset, length)?;
             let mut rest = bytes.as_slice();
             for (dv, state) in &remaining[..count] {
-                let frame = take(&mut rest, dv.length as usize)
+                let frame = usize::try_from(dv.length)
+                    .ok()
+                    .and_then(|length| take(&mut rest, length))
                     .ok_or_else(|| decode_error("puffin: short vector range"))?;
                 let positions = self.decode(frame, dv.cardinality)?;
                 accept(dv.target, state, positions)?;
@@ -234,7 +236,7 @@ pub(super) fn decode_frame(
     allow_historical: bool,
 ) -> Result<RoaringTreemap, StorageError> {
     interrupt.map_or(Ok(()), ReadInterrupt::check)?;
-    if payload.len() < MIN_DV_BLOB_BYTES as usize {
+    if (payload.len() as u64) < MIN_DV_BLOB_BYTES {
         return Err(decode_error("dv: payload is too short"));
     }
     let (body, crc) = payload.split_at(payload.len() - 4);
@@ -305,7 +307,7 @@ fn portable_bitmap_bytes(bytes: &[u8]) -> Option<usize> {
             return None;
         }
         (containers, &[][..])
-    } else if cookie as u16 == COOKIE_RUN {
+    } else if cookie & 0xffff == u32::from(COOKIE_RUN) {
         let containers = 1 + (cookie >> 16) as usize;
         (containers, take(&mut remaining, containers.div_ceil(8))?)
     } else {
