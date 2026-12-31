@@ -8879,23 +8879,10 @@ mod tests {
         );
     }
 
-    /// Spec 05 §4 on the unscoped read path: a column the table's schema
-    /// added with an initial default reads that default from a file written
-    /// before the column, of every type the reader carries a default for —
-    /// never NULL — and an equality delete keyed on the column meets the
-    /// default in every row of such a file, as it meets a stored value.
-    #[test]
-    fn a_defaulted_column_added_after_a_file_reads_the_default() {
-        let dir = tempfile::tempdir().unwrap();
-        write_evolution_file(dir.path(), "before.parquet", Some([1, 2]), None);
-        write_evolution_file(
-            dir.path(),
-            "has_grade.parquet",
-            Some([1, 2]),
-            Some(("grade", Some(3))),
-        );
-        let io = evolution_io(dir.path());
-        let defaulted = BTreeMap::from([
+    /// `id`, `val` and four columns that read a default where a file lacks
+    /// them.
+    fn defaulted_columns() -> BTreeMap<String, SchemaColumn> {
+        BTreeMap::from([
             (
                 "id".to_owned(),
                 SchemaColumn {
@@ -8941,7 +8928,313 @@ mod tests {
                     )),
                 },
             ),
-        ]);
+        ])
+    }
+
+    fn int_field_with_id(name: &str, id: i64) -> Field {
+        Field::new(name, DataType::Int64, true).with_metadata(std::collections::HashMap::from([(
+            "PARQUET:field_id".to_string(),
+            id.to_string(),
+        )]))
+    }
+
+    fn a_dropped_column_of_the_name_reads_the_default(
+        dir: &std::path::Path,
+        io: &StorageIo,
+        defaulted: &BTreeMap<String, SchemaColumn>,
+    ) {
+        // the column's name spelled in a file under ANOTHER ID belongs to a
+        // dropped column: the defaulted column is absent there and reads
+        // its default, never the dropped values
+        write_evolution_file(
+            dir,
+            "old_grade.parquet",
+            Some([1, 2]),
+            Some(("grade", Some(9))),
+        );
+        let mut rows = ParquetRows::open_with_field_ids(
+            io,
+            "old_grade.parquet",
+            &["id", "grade"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(defaulted),
+        )
+        .unwrap();
+        for id in [1, 2, 3] {
+            assert!(rows.advance().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            assert_eq!(rows.value(1), CellValue::Int64(7));
+        }
+        assert!(!rows.advance().unwrap(), "exhausted");
+    }
+
+    fn a_stored_value_wins_over_the_default(
+        dir: &std::path::Path,
+        io: &StorageIo,
+        defaulted: &BTreeMap<String, SchemaColumn>,
+    ) {
+        // a stored value wins over the default, a stored NULL included
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                int_field_with_id("id", 1),
+                int_field_with_id("grade", 3),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![Some(5), None, Some(6)])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.join("stored_grade.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut rows = ParquetRows::open_with_field_ids(
+            io,
+            "stored_grade.parquet",
+            &["id", "grade"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(defaulted),
+        )
+        .unwrap();
+        for (id, grade) in [(1, 5), (2, 0), (3, 6)] {
+            assert!(rows.advance().unwrap(), "row {id}");
+            assert_eq!(rows.value(0), CellValue::Int64(id));
+            if id == 2 {
+                assert_eq!(rows.value(1), CellValue::Null);
+            } else {
+                assert_eq!(rows.value(1), CellValue::Int64(grade));
+            }
+        }
+        assert!(!rows.advance().unwrap(), "exhausted");
+    }
+
+    fn statistics_under_a_dropped_id_prune_nothing(
+        dir: &std::path::Path,
+        io: &StorageIo,
+        defaulted: &BTreeMap<String, SchemaColumn>,
+    ) {
+        // the same file with numeric values under the dropped ID: its
+        // statistics (9..9) are not the column's, so a predicate on the
+        // column prunes nothing -- every row reads 7, and `grade = 7` and
+        // `grade < 8` return them all
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                int_field_with_id("id", 1),
+                int_field_with_id("grade", 9),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![9, 9, 9])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.join("old_grade_int.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        for predicate in [
+            ScanPredicate::Eq {
+                field: "grade".into(),
+                value: serde_json::json!(7),
+            },
+            ScanPredicate::Lt {
+                field: "grade".into(),
+                value: serde_json::json!(8),
+            },
+        ] {
+            let mut rows = ParquetRows::open_with_field_ids(
+                io,
+                "old_grade_int.parquet",
+                &["id", "grade"],
+                RowDeletes::default(),
+                Some(&predicate),
+                None,
+                Some(defaulted),
+            )
+            .unwrap();
+            for id in [1, 2, 3] {
+                assert!(rows.advance().unwrap(), "row {id} under {predicate:?}");
+                assert_eq!(rows.value(0), CellValue::Int64(id));
+                assert_eq!(rows.value(1), CellValue::Int64(7));
+            }
+            assert!(!rows.advance().unwrap(), "exhausted under {predicate:?}");
+        }
+    }
+
+    fn the_columns_own_statistics_still_prune(
+        dir: &std::path::Path,
+        io: &StorageIo,
+        defaulted: &BTreeMap<String, SchemaColumn>,
+    ) {
+        // a predicate on a column the file carries under its own ID still
+        // prunes by the file's statistics, projected or not: the blanking
+        // spares a field that IS the column (round 3: the first form of the
+        // fix disabled pruning for every predicate-only column)
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                int_field_with_id("id", 1),
+                int_field_with_id("grade", 3),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.join("prunable.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let predicate = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Gt {
+            field: "grade".into(),
+            value: serde_json::json!(10),
+        }));
+        let mut rows = ParquetRows::open_with_field_ids(
+            io,
+            "prunable.parquet",
+            &["id"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(defaulted),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.row_groups_pruned, 1,
+            "the column's own statistics prune"
+        );
+        assert!(!rows.advance().unwrap(), "every row was pruned");
+
+        // a file without field IDs is pruned by name, as it always was:
+        // there is no ID to hold the field to, and the read resolves the
+        // column by name too
+        let plain = |name: &str| arrow::datatypes::Field::new(name, DataType::Int64, true);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![plain("id"), plain("grade")])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.join("no_ids.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let mut rows = ParquetRows::open_with_field_ids(
+            io,
+            "no_ids.parquet",
+            &["id"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(defaulted),
+        )
+        .unwrap();
+        assert_eq!(rows.row_groups_pruned, 1, "pruned by name: no IDs here");
+        assert!(!rows.advance().unwrap(), "every row was pruned");
+    }
+
+    fn an_equality_delete_meets_the_default(
+        io: &StorageIo,
+        defaulted: &BTreeMap<String, SchemaColumn>,
+    ) {
+        // an equality delete keyed on the column meets the default
+        let remaining = |key: CellValue| {
+            let mut deletes = RowDeletes::default();
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["label".into()],
+                values: vec![key],
+                sequence_number: 0,
+            });
+            let mut rows = ParquetRows::open_with_field_ids(
+                io,
+                "before.parquet",
+                &["id"],
+                deletes,
+                None,
+                None,
+                Some(defaulted),
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            while rows.advance().unwrap() {
+                let CellValue::Int64(id) = rows.value(0) else {
+                    panic!("id");
+                };
+                seen.push(id);
+            }
+            seen
+        };
+        assert!(
+            remaining(CellValue::Str("none".into())).is_empty(),
+            "a key equal to the default deletes every row of the file"
+        );
+        assert_eq!(
+            remaining(CellValue::Str("other".into())),
+            vec![1, 2, 3],
+            "any other key matches nothing"
+        );
+    }
+
+    fn an_uncarried_default_is_an_error(
+        io: &StorageIo,
+        defaulted: &BTreeMap<String, SchemaColumn>,
+    ) {
+        // a default the reader does not carry for the column's type is an
+        // error at the first batch, never a NULL column (the column map
+        // refuses to build such a pair; a reader handed one invents nothing)
+        let mut uncarried = defaulted.clone();
+        uncarried.insert(
+            "label".to_owned(),
+            SchemaColumn {
+                id: 6,
+                absent: Some(Absence::Default(DataType::Date32, CellValue::Int64(0))),
+            },
+        );
+        let mut rows = ParquetRows::open_with_field_ids(
+            io,
+            "before.parquet",
+            &["label"],
+            RowDeletes::default(),
+            None,
+            None,
+            Some(&uncarried),
+        )
+        .unwrap();
+        let Err(error) = rows.advance() else {
+            panic!("a default the reader does not carry read as NULL");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("a default the reader does not carry"),
+            "{error}"
+        );
+    }
+
+    /// Spec 05 §4 on the unscoped read path: a column the table's schema
+    /// added with an initial default reads that default from a file written
+    /// before the column, of every type the reader carries a default for —
+    /// never NULL — and an equality delete keyed on the column meets the
+    /// default in every row of such a file, as it meets a stored value.
+    #[test]
+    fn a_defaulted_column_added_after_a_file_reads_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        write_evolution_file(dir.path(), "before.parquet", Some([1, 2]), None);
+        write_evolution_file(
+            dir.path(),
+            "has_grade.parquet",
+            Some([1, 2]),
+            Some(("grade", Some(3))),
+        );
+        let io = evolution_io(dir.path());
+        let defaulted = defaulted_columns();
         let projection = ["id", "val", "grade", "ok", "ratio", "label"];
 
         // the file written before the columns were added carries the defaults
@@ -8992,247 +9285,12 @@ mod tests {
         )
         .unwrap();
 
-        // the column's name spelled in a file under ANOTHER ID belongs to a
-        // dropped column: the defaulted column is absent there and reads
-        // its default, never the dropped values
-        write_evolution_file(
-            dir.path(),
-            "old_grade.parquet",
-            Some([1, 2]),
-            Some(("grade", Some(9))),
-        );
-        let mut rows = ParquetRows::open_with_field_ids(
-            &io,
-            "old_grade.parquet",
-            &["id", "grade"],
-            RowDeletes::default(),
-            None,
-            None,
-            Some(&defaulted),
-        )
-        .unwrap();
-        for id in [1, 2, 3] {
-            assert!(rows.advance().unwrap(), "row {id}");
-            assert_eq!(rows.value(0), CellValue::Int64(id));
-            assert_eq!(rows.value(1), CellValue::Int64(7));
-        }
-        assert!(!rows.advance().unwrap(), "exhausted");
-
-        // a stored value wins over the default, a stored NULL included
-        let field = |name: &str, id: i64| {
-            Field::new(name, DataType::Int64, true).with_metadata(std::collections::HashMap::from(
-                [("PARQUET:field_id".to_string(), id.to_string())],
-            ))
-        };
-        let batch = RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 3)])),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(Int64Array::from(vec![Some(5), None, Some(6)])),
-            ],
-        )
-        .unwrap();
-        let file = std::fs::File::create(dir.path().join("stored_grade.parquet")).unwrap();
-        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let mut rows = ParquetRows::open_with_field_ids(
-            &io,
-            "stored_grade.parquet",
-            &["id", "grade"],
-            RowDeletes::default(),
-            None,
-            None,
-            Some(&defaulted),
-        )
-        .unwrap();
-        for (id, grade) in [(1, 5), (2, 0), (3, 6)] {
-            assert!(rows.advance().unwrap(), "row {id}");
-            assert_eq!(rows.value(0), CellValue::Int64(id));
-            if id == 2 {
-                assert_eq!(rows.value(1), CellValue::Null);
-            } else {
-                assert_eq!(rows.value(1), CellValue::Int64(grade));
-            }
-        }
-        assert!(!rows.advance().unwrap(), "exhausted");
-
-        // the same file with numeric values under the dropped ID: its
-        // statistics (9..9) are not the column's, so a predicate on the
-        // column prunes nothing -- every row reads 7, and `grade = 7` and
-        // `grade < 8` return them all
-        let batch = RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 9)])),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(Int64Array::from(vec![9, 9, 9])),
-            ],
-        )
-        .unwrap();
-        let file = std::fs::File::create(dir.path().join("old_grade_int.parquet")).unwrap();
-        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        for predicate in [
-            ScanPredicate::Eq {
-                field: "grade".into(),
-                value: serde_json::json!(7),
-            },
-            ScanPredicate::Lt {
-                field: "grade".into(),
-                value: serde_json::json!(8),
-            },
-        ] {
-            let mut rows = ParquetRows::open_with_field_ids(
-                &io,
-                "old_grade_int.parquet",
-                &["id", "grade"],
-                RowDeletes::default(),
-                Some(&predicate),
-                None,
-                Some(&defaulted),
-            )
-            .unwrap();
-            for id in [1, 2, 3] {
-                assert!(rows.advance().unwrap(), "row {id} under {predicate:?}");
-                assert_eq!(rows.value(0), CellValue::Int64(id));
-                assert_eq!(rows.value(1), CellValue::Int64(7));
-            }
-            assert!(!rows.advance().unwrap(), "exhausted under {predicate:?}");
-        }
-
-        // a predicate on a column the file carries under its own ID still
-        // prunes by the file's statistics, projected or not: the blanking
-        // spares a field that IS the column (round 3: the first form of the
-        // fix disabled pruning for every predicate-only column)
-        let batch = RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![field("id", 1), field("grade", 3)])),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-            ],
-        )
-        .unwrap();
-        let file = std::fs::File::create(dir.path().join("prunable.parquet")).unwrap();
-        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let predicate = ScanPredicate::PruningOnly(Box::new(ScanPredicate::Gt {
-            field: "grade".into(),
-            value: serde_json::json!(10),
-        }));
-        let mut rows = ParquetRows::open_with_field_ids(
-            &io,
-            "prunable.parquet",
-            &["id"],
-            RowDeletes::default(),
-            Some(&predicate),
-            None,
-            Some(&defaulted),
-        )
-        .unwrap();
-        assert_eq!(
-            rows.row_groups_pruned, 1,
-            "the column's own statistics prune"
-        );
-        assert!(!rows.advance().unwrap(), "every row was pruned");
-
-        // a file without field IDs is pruned by name, as it always was:
-        // there is no ID to hold the field to, and the read resolves the
-        // column by name too
-        let plain = |name: &str| arrow::datatypes::Field::new(name, DataType::Int64, true);
-        let batch = RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![plain("id"), plain("grade")])),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-            ],
-        )
-        .unwrap();
-        let file = std::fs::File::create(dir.path().join("no_ids.parquet")).unwrap();
-        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let mut rows = ParquetRows::open_with_field_ids(
-            &io,
-            "no_ids.parquet",
-            &["id"],
-            RowDeletes::default(),
-            Some(&predicate),
-            None,
-            Some(&defaulted),
-        )
-        .unwrap();
-        assert_eq!(rows.row_groups_pruned, 1, "pruned by name: no IDs here");
-        assert!(!rows.advance().unwrap(), "every row was pruned");
-
-        // an equality delete keyed on the column meets the default
-        let remaining = |key: CellValue| {
-            let mut deletes = RowDeletes::default();
-            deletes.equality.push(EqDeleteMatch {
-                columns: vec!["label".into()],
-                values: vec![key],
-                sequence_number: 0,
-            });
-            let mut rows = ParquetRows::open_with_field_ids(
-                &io,
-                "before.parquet",
-                &["id"],
-                deletes,
-                None,
-                None,
-                Some(&defaulted),
-            )
-            .unwrap();
-            let mut seen = Vec::new();
-            while rows.advance().unwrap() {
-                let CellValue::Int64(id) = rows.value(0) else {
-                    panic!("id");
-                };
-                seen.push(id);
-            }
-            seen
-        };
-        assert!(
-            remaining(CellValue::Str("none".into())).is_empty(),
-            "a key equal to the default deletes every row of the file"
-        );
-        assert_eq!(
-            remaining(CellValue::Str("other".into())),
-            vec![1, 2, 3],
-            "any other key matches nothing"
-        );
-
-        // a default the reader does not carry for the column's type is an
-        // error at the first batch, never a NULL column (the column map
-        // refuses to build such a pair; a reader handed one invents nothing)
-        let mut uncarried = defaulted.clone();
-        uncarried.insert(
-            "label".to_owned(),
-            SchemaColumn {
-                id: 6,
-                absent: Some(Absence::Default(DataType::Date32, CellValue::Int64(0))),
-            },
-        );
-        let mut rows = ParquetRows::open_with_field_ids(
-            &io,
-            "before.parquet",
-            &["label"],
-            RowDeletes::default(),
-            None,
-            None,
-            Some(&uncarried),
-        )
-        .unwrap();
-        let Err(error) = rows.advance() else {
-            panic!("a default the reader does not carry read as NULL");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("a default the reader does not carry"),
-            "{error}"
-        );
+        a_dropped_column_of_the_name_reads_the_default(dir.path(), &io, &defaulted);
+        a_stored_value_wins_over_the_default(dir.path(), &io, &defaulted);
+        statistics_under_a_dropped_id_prune_nothing(dir.path(), &io, &defaulted);
+        the_columns_own_statistics_still_prune(dir.path(), &io, &defaulted);
+        an_equality_delete_meets_the_default(&io, &defaulted);
+        an_uncarried_default_is_an_error(&io, &defaulted);
     }
 
     /// Spec 05 §4: an int and a float default read through the constant
