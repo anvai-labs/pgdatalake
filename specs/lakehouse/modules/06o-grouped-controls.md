@@ -12,7 +12,43 @@ inputs still decline even under force. The managed shadow stays pinned.
 
 ## Proposed Arrow reduction for positive membership
 
-**Design only · 2026-12-31.** Today PostgreSQL chooses the relational
+**Test implementation · 2026-12-31.** The owner restarted the shared
+[Arrow kernel](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership.rs)
+for offline checks. It is compiled only for Rust unit tests. The
+[reader cases](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/cases.rs)
+exercise independent integer widths, slices, every partition split in
+the fixture, sparse visibility, nulls, skew, cap refusal, collisions
+and cancellation at each polling point.
+
+The [two-file check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/direct.rs)
+uses the same Parquet bytes with and without applicable Iceberg deletes.
+It compares a direct authorized projection with the compact visible
+batches after a position delete and an equality delete on a hidden
+column. The test supplies the applicable deletes. It checks file
+decoding and visibility without exercising catalog planning.
+
+For a nonempty input of `n` live rows, the prototype requests `4n` bytes
+for positions and at most eight bytes for each slot in a table rounded
+up to the next power of two at or above `2n`. At 8,192 live rows these
+buffers require at most 160 KiB together. This bound covers vector
+capacities, excluding allocator overhead and the borrowed input. A slot
+holds a row position and a flag. Compare full values in the original
+arrays. A probe chain exceeding 64 checks discards the entire selection.
+Both debits must fit the supplied execution window before allocation.
+Drop the scratch table first and fund the position capacity through
+last use, including early stop. A malformed selection or interruption
+is an error even if the budget would have refused the reduction.
+
+**Offline parity.** One [input](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/fixtures/membership-batches.json)
+defines 13 rows, three batch boundaries and the expected keys and
+outer row identities. The [Rust check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/parity.rs)
+combines reduced batches. The [PostgreSQL check](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+uses the same rows in a synthetic Iceberg table, with the self-join
+and the grouped plan. Both must preserve all seven matching outer
+rows, including a null discriminator. Only Rust uses the specified
+batch boundaries. Live PostgreSQL shadow integration remains open.
+
+**Production boundary.** Today PostgreSQL chooses the relational
 rewrite and performs the grouping. The direct Parquet regression groups
 in the caller. Neither executes a grouped kernel in Anvai Lake I/O.
 Move the repeated work below slot conversion using the
@@ -66,7 +102,7 @@ partial selection, reopen a moving head or retain state across batches.
 Propagate cancellation, authorization, data and read errors. Release
 all scratch on every exit.
 
-**Gates.** First compare an independent pair oracle with the shared
+**Gates.** Compare an independent pair oracle with the shared
 kernel over direct Parquet and visible Iceberg batches. Include deletes,
 slices, nulls, wide keys, arbitrary partition boundaries, skew, empty
 inputs, cap refusal, early stop and error cleanup. Next shadow the
@@ -75,6 +111,81 @@ positions, conversions avoided, peak bytes and CPU on dense and sparse
 data before requesting serving approval. The [scalar observer](06q-postgres-batch-aggregates.md#serial-observer)
 remains separate. Each adapter needs its own adoption and qualification.
 No runtime, ABI, release or wider grouped experiment is enabled here.
+
+## Manual Arrow membership comparison
+
+The [ignored Rust test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/manual.rs)
+compares the reference caller with the same caller preceded by the
+shared reduction. Use a [reserved window](../RULES.md#102-reserving-shared-machines-owner-2026-12-27).
+From the core workspace run the release test on one thread.
+
+```sh
+cargo test --locked --offline --release -p pgdatalake-core --no-default-features \
+  --lib shadow::membership::manual::compare_membership -- \
+  --ignored --exact --nocapture --test-threads=1
+```
+
+Each case supplies 96 visible batches of 8,192 non-null Int64 pairs.
+The dense case has 32 keys, the unique case has no repetitions and
+the skewed case directs about nine rows in ten to eight keys. The
+clustered and shuffled cases have identical rows with twelve copies
+of each key and differ only in order. Materialize, sort and group
+the pairs in Rust in both arms. Include the reducer in the second
+arm's clock. Compare exact qualifying keys against a separate map of
+minima and maxima outside the measured interval.
+
+Use one warm-up per arm and three pairs, alternating which arm starts.
+Each line records the case, zero-based round, reduction flag, input and
+submitted row counts, batches reduced, number of qualifying keys and
+elapsed nanoseconds. Keep the wall interval for the whole process,
+including construction and warm-ups, for the single-launch cost model.
+This measures a local Rust caller over visible arrays. It excludes
+decoding, object access, PostgreSQL conversion and executor spill.
+
+### First synthetic result
+
+**2026-12-31 · Keep the reducer out of serving.** All 30 samples
+agreed with the independent map on the exact set of qualifying keys.
+Only clustered input improved the median. Compare elapsed milliseconds
+as median (minimum–maximum), three samples per arm. Each full input
+contained 786,432 pairs. Submitted counts are before the final sort.
+
+| Case | Submitted with reduction | Qualifying keys | Full | With reduction | Median change |
+|---|---:|---:|---:|---:|---:|
+| Dense | 5,376 | 24 | 10.150 (7.404–12.813) | 12.675 (12.600–12.750) | +24.9% |
+| Unique | 786,432 | 0 | 25.927 (25.798–26.164) | 39.296 (39.277–39.949) | +51.6% |
+| Clustered | 114,816 | 49,152 | 16.669 (16.450–20.671) | 13.170 (13.027–16.204) | −21.0% |
+| Shuffled | 772,115 | 49,152 | 19.319 (18.885–19.783) | 33.623 (33.352–38.792) | +74.0% |
+| Skewed | 79,987 | 6 | 7.632 (7.302–7.827) | 14.934 (14.851–15.283) | +95.7% |
+
+Clustering and shuffling preserve global key counts. They changed
+the fraction of rows removed from 85.4% to 1.8%. Even 99.3% removal
+on dense keys did not pay for the reducer in this caller. The unique
+input did all the lookup work before passing through unchanged.
+Do not select the algorithm from global distinct counts or reduction
+ratio alone. A future comparison should test a low-cost path for
+adjacent duplicates and include the cost of declining the other cases.
+No PostgreSQL runtime, spill or object-read benefit was measured here.
+
+**Receipt.** Revision `7c3a658e73f96c573247c9d805554ef115b7d636`,
+Linux x86-64, Rust 1.100.0, locked offline release, no default features,
+PIC, one test thread. Executable SHA-256
+`b1b396e54447b5b5b0a229d58c891f7bfeb3df89104332c0a474d08099429c1d`.
+The development machine exposed 16 logical CPUs and about 126 GiB RAM.
+The non-quiet reservation was 19:06–19:30 UTC. The process ran at
+19:06:03–19:06:04 UTC alongside PostgreSQL, Rust compilation and Python.
+Total wall time 1.143 s, user CPU 1.07 s, system CPU 0.05 s and peak
+RSS 79,620 KiB across both arms, setup and oracle. These are single-run
+observations with concurrent load.
+
+The [execution cost model](../../../scripts/perf/aws-cost.md) uses one
+60-second minimum for the process including setup and warm-ups. The
+December 2026 us-east-1 r8id.4xlarge reference uses 16 vCPUs, 128 GiB,
+a 32 GiB gp3 OS volume and instance NVMe. Partial modeled subtotals were
+$0.00779 Spot and $0.02224 On-Demand. Synthetic in-memory data incurred
+zero object GET, HEAD or LIST requests and no network or object storage.
+Compilation and provisioning outside the process are unpriced. No
+provider price or per-arm cost advantage follows.
 
 ## Pinned membership in shadow
 

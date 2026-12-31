@@ -5,9 +5,27 @@ writes files whose bounds let the existing file and group pruning leave more
 out. The declared order is not a scan fact here: no reader uses it, and the
 06l input, the preferences wire and the 08d gates are unchanged.
 
+2026-12-31 · [Synthetic timing](06o-grouped-controls.md#first-synthetic-result)
+favored the reducer in one of five shapes. Keep serving disabled.
+Global distinct counts did not predict the effect of batch locality.
+
+2026-12-31 · The [manual comparison](06o-grouped-controls.md#manual-arrow-membership-comparison)
+includes final grouping in both arms and checks the qualifying keys.
+It supplies no planner cost or per-host serving authorization.
+
+2026-12-31 · [Offline parity](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
+compares the same membership keys and outer identities in the Rust
+test build and PostgreSQL SQL plans. The adapter still runs its
+ordinary executor.
+
+2026-12-31 · [Arrow producer tests](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
+now exercise the shared reducer in the core test build on independent
+Parquet and delete-filtered inputs. The earlier proposal below describes
+the original gate. Live adapter shadow, cost and serving remain open.
+
 2026-12-31 · [Arrow membership proposal](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 keeps just enough distinct values per key in each visible producer batch.
-Kernel tests, adapter shadow checks and serving approval remain open.
+The proposed gates were kernel tests, adapter shadow checks and serving approval.
 
 2026-12-31 · [Catalog-current membership](06o-grouped-controls.md#catalog-current-foreign-membership)
 supersedes the [earlier pin requirement](../19-query-shape-taxonomy-and-cost-model.md#superseded)
