@@ -600,6 +600,15 @@ At the local `anvai-io-plan` root require no edges. Resolve each
 root at its own declared or inherited version. This checks names
 and graph shape. It does not authenticate a source.
 
+**2026-12-31 · Contracts in isolation.** After testing the
+unpacked workspace, run the locked release tests offline with
+only `anvai-io-contracts` selected. A workspace build can
+combine features requested by different packages. For example,
+the core enables UUID generation while the contracts crate
+requests serialization. A direct consumer cannot depend on the
+core enabling a feature. Keep the separate dependency checks
+and the standalone Reader tests.
+
 **2026-12-31 · Core dependencies.** Check that the packaged core
 names the two local crates in its manifest and uses their relative
 paths. For each one require a single direct lock edge from the
@@ -1140,6 +1149,18 @@ delete removes 10 and the host still has to filter out 11.
 This exercises a single hint in a synthetic host. It supplies
 neither general hint translation nor an installed executor.
 
+**2026-12-31 · F2 ordinal after filtering.** Repeat the
+late-filter test with 21 and 15. For 21 only the second file
+remains. Verify its path, sequence 2 and manifest bytes at
+ordinal zero. Require the projected schema with field 17 and
+keys 20, 21 and 22. The equality delete at sequence 2 leaves
+key 20 intact. The host still applies the residual predicate.
+
+For 15 neither file remains. Require an empty dispatch with no
+tile end and reject a phantom end. Reject either one-file
+assignment as an inventory mismatch without polling even an
+empty end iterator. Read no delete or data file in those cases.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,
@@ -1651,6 +1672,21 @@ Check that stream and range capacity is back while the slice
 still reads as 12. Drop the slice, verify the last lease has
 gone and retry on the same owner with a fresh token for all five
 keys. This covers the embedded Rust fixture.
+
+**2026-12-31 · Validation grant on cancellation.** On warmed
+direct and REST reads, cancel while the second batch is funded.
+In that same delivery callback grant access, deny it or report a
+new generation. Expect interruption, denial or binding change
+respectively, including on repeated pulls. Require no completion,
+new grant callback or additional requests. Only the first slice
+may keep its charge.
+
+Attach the original validation grant to another view of that
+cache. With fresh read authorization and cancellation state,
+reopen twice. A successful delivery grant followed by interruption
+leaves probe skipping intact. Denial and generation change require
+one conditional byte per data file on each reopen. A successful
+probe cannot restore revoked permission.
 
 **2026-12-30 · Finite stage cancellation.** Stop a two-worker stage
 while the second tile waits for a range reply. Cancel the stage or

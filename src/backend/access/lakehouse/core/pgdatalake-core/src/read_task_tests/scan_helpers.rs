@@ -872,7 +872,6 @@ fn assert_refund_retry(
     fixture: &SignedFixture,
     owner: &crate::published_reader::RangeAdmission,
     pool: crate::scan_helpers::ScanPool,
-    first: &crate::scan_helpers::OutputBatch,
 ) {
     // A fresh attempt reuses the same capacity while the old pool still exists.
     let admitted = owner.stats().admitted;
@@ -885,6 +884,9 @@ fn assert_refund_retry(
     assert!(after.admitted > admitted);
     assert_eq!((after.active_requests, after.active_bytes), (0, 0));
     drop(pool);
+}
+
+fn assert_retained_scores(case: &RefundVector, first: &crate::scan_helpers::OutputBatch) {
     assert_eq!(first.live_idx, case.first_live_idx);
     let scores = first.columns[0]
         .as_any()
@@ -938,13 +940,16 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
     assert!(pool.failed_file().is_none());
     assert_refunded(&case, &fixture, &owner, &mut pool, before, admitted);
     release.send(()).unwrap();
-    assert_refund_retry(&case, &fixture, &owner, pool, &first);
+    assert_refund_retry(&case, &fixture, &owner, pool);
+    assert_retained_scores(&case, &first);
 }
 
-#[test]
-fn a_denied_partial_grant_returns_ranges_and_retires_pending_opens() {
-    use crate::published_reader::RangeAdmission;
-
+fn assert_denied_open(
+    case: &RefundVector,
+    fixture: &SignedFixture,
+    owner: &crate::published_reader::RangeAdmission,
+    pool: &mut crate::scan_helpers::ScanPool,
+) {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct FailedOpen {
@@ -967,10 +972,6 @@ fn a_denied_partial_grant_returns_ranges_and_retires_pending_opens() {
     assert_eq!(failure.error, "ReadDenied");
     assert_eq!((failure.failed_file, failure.opened), (1, false));
 
-    let case = refund_vector();
-    let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::DenyRange(LATER));
-    let owner = RangeAdmission::new(case.range_slots, case.range_bytes).unwrap();
-    let (mut pool, first) = request_partial_grant(&case, &fixture, &owner);
     let before = fixture.requests().len();
     let admitted = owner.stats().admitted;
     let result = pool.open(case.open_grant, || false);
@@ -981,20 +982,83 @@ fn a_denied_partial_grant_returns_ranges_and_retires_pending_opens() {
                 StorageError::ReadDenied(_)
             )))
         ),
-        "expected ReadDenied during partial open, got {result:?}"
+        "expected ReadDenied during open, got {result:?}"
     );
     let failed = pool.failed_file().unwrap();
     assert_eq!(
         (failed.file, failed.opened),
         (failure.failed_file, failure.opened)
     );
-    let denied = object_requests(&fixture, 0, LATER);
+    let denied = object_requests(fixture, 0, LATER);
     assert_eq!(denied.len(), failure.range_gets);
     assert_eq!(denied[0].method, Method::Get);
     assert!(denied[0].range.is_some());
-    assert_refunded(&case, &fixture, &owner, &mut pool, before, admitted);
+    assert_refunded(case, fixture, owner, pool, before, admitted);
+}
+
+#[test]
+fn a_denied_partial_grant_returns_ranges_and_retires_pending_opens() {
+    use crate::published_reader::RangeAdmission;
+
+    let case = refund_vector();
+    let fixture = SignedFixture::new(lookahead_objects(), ProviderResponse::DenyRange(LATER));
+    let owner = RangeAdmission::new(case.range_slots, case.range_bytes).unwrap();
+    let (mut pool, first) = request_partial_grant(&case, &fixture, &owner);
+    assert_denied_open(&case, &fixture, &owner, &mut pool);
     let available = SignedFixture::new(lookahead_objects(), ProviderResponse::Available);
-    assert_refund_retry(&case, &available, &owner, pool, &first);
+    assert_refund_retry(&case, &available, &owner, pool);
+    assert_retained_scores(&case, &first);
+}
+
+#[test]
+fn a_denied_first_open_after_pruning_reports_the_physical_file() {
+    use crate::published_reader::RangeAdmission;
+    use crate::scan_helpers::Pull;
+
+    let case = refund_vector();
+    let mut objects = lookahead_objects();
+    let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
+    let first = &mut entries[0].data_file;
+    first.lower_bounds.insert(17, 10_i64.to_le_bytes().to_vec());
+    first.upper_bounds.insert(17, 12_i64.to_le_bytes().to_vec());
+    replace_data_manifest(&mut objects, &entries);
+    let fixture = SignedFixture::new(objects.clone(), ProviderResponse::DenyRange(LATER));
+    let owner = RangeAdmission::new(case.range_slots, case.range_bytes).unwrap();
+    let mut pool = refund_pool(&case, &fixture, &owner);
+    let before = fixture.requests();
+    let idle = owner.stats();
+    pool.narrow(Some(&Arc::new(ScanPredicate::Eq {
+        field: "prefix".into(),
+        value: json!(21),
+    })));
+
+    // Until a row is delivered, only one file may open. Invalid grants
+    // must leave the same request pending without touching storage.
+    for invalid in [0, 2] {
+        assert!(matches!(
+            pool.next_interruptible(|| false),
+            Ok(Pull::Open(1))
+        ));
+        assert!(matches!(
+            pool.open(invalid, || false),
+            Err(UnitError::InvalidGrant)
+        ));
+    }
+    assert!(matches!(
+        pool.next_interruptible(|| false),
+        Ok(Pull::Open(1))
+    ));
+    assert_eq!(fixture.requests(), before);
+    assert_eq!(owner.stats(), idle);
+    let stats = pool.pruning_stats().unwrap();
+    assert_eq!((stats.files_skipped, stats.files_opened), (1, 0));
+
+    // The first authorized open still belongs to physical file 1.
+    assert_denied_open(&case, &fixture, &owner, &mut pool);
+    assert_eq!(object_requests(&fixture, 0, FIRST), []);
+    assert_eq!(pool.work().batches, vec![0; case.workers]);
+    let available = SignedFixture::new(objects, ProviderResponse::Available);
+    assert_refund_retry(&case, &available, &owner, pool);
 }
 
 #[test]

@@ -123,6 +123,13 @@ read only the equality delete and first data file after
 planning. Expect keys 11 and 12. The host applies the residual
 filter.
 
+Repeat the late-filter case with field 17 equal to 21. Change
+the evidence and its digest together. The second file now
+occupies ordinal zero. Its keys are 20, 21 and 22 because the
+delete and data file have the same sequence number. With
+field 17 equal to 15, both assignments are stale. Dispatch
+no units. Neither refusal may trigger a delete or data read.
+
 On Linux run the three owner fixtures.
 
 - For `reader-f5-ledger-v1.json`, fill a 1 MiB ledger with
@@ -219,8 +226,15 @@ python3 scripts/reader_conformance.py unpack candidate reader kit --sha256 "$PIN
 python3 scripts/reader_conformance.py unpack candidate workspace io --sha256 "$PIN"
 python3 scripts/reader_conformance.py unpack candidate stock pg19 --sha256 "$PIN"
 python3 kit/scripts/qualification/test_run_input.py
+python3 -I -B -m unittest discover -s kit/scripts/qualification -p test_governed_read.py -v
 python3 kit/src/test/lakehouse/fixtures/embedded-reader-physical-check.py
 ```
+
+The governed-read replay uses only the standard library. It compares
+18 synthetic attempts against `governed-read-v1.json` in the Reader
+ZIP and checks that the CLI rejects ambiguous observations. This
+fixture is separate from the eighteen portable crate inputs. It
+cannot establish provider authorization or qualify a live deployment.
 
 The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and
 native Arrow runner checks use `pyarrow==27.0.0`, the wheel and Glue checks

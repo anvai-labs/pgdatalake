@@ -1186,6 +1186,27 @@ nulls during recorded retries.
 shares inputs for helper termination, a denied partial open and
 cancellation at delivery with both source archives.
 
+**2026-12-31 · Detached governed reads.** The [kit](reader-conformance.md)
+ships the synthetic oracle beside the verifier's other inputs.
+Discovery runs outside the checkout and must exercise the CLI.
+
+**2026-12-31 · Physical file after pruning.** The [helper
+check](06m-scan-helpers.md) verifies that the first dispatched
+file still carries its original number on denial and recovery.
+
+**2026-12-31 · Second file and empty selection.** The [test
+host][tiles06o] maps the remaining file to tile zero. An empty
+selection takes no assignment and rejects an invented end.
+
+**2026-12-31 · Validation after cancellation.** The [recorded
+test][hold06o] checks the original grant across two reopens.
+Only denial and generation change force renewed probes.
+
+**2026-12-31 · Contracts alone.** Rust CI tests the
+[packaged contracts](06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+in a separate Cargo invocation so other members cannot supply
+missing dependency features.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

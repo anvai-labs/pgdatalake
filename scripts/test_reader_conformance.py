@@ -304,6 +304,22 @@ class Distribution(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             kit.unpack(self.output, self.pin, "reader", self.dest)
 
+    def test_governed_observations_replay_from_reader_zip_alone(self):
+        kit.unpack(self.output, self.pin, "reader", self.dest)
+        suite = self.dest / "scripts/qualification"
+        replay = subprocess.run(
+            [sys.executable, "-I", "-B", "-m", "unittest", "discover",
+             "-s", str(suite), "-p", "test_governed_read.py", "-v"],
+            cwd=self.root, capture_output=True, text=True,
+            env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+        )
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        # Some unittest versions report success when no tests are found.
+        for case in ("test_file_cli", "test_failures", "test_complete_unordered_evidence"):
+            self.assertIn(case, replay.stderr)
+        oracle = f"{kit.VECTORS}/governed-read-v1.json"
+        self.assertEqual((self.dest / oracle).read_bytes(), kit.git("show", f"HEAD:{oracle}"))
+
     def test_reject_changed_or_missing_inputs_before_extraction(self):
         path = self.output / kit.ARCHIVES["reader"]
         path.write_bytes(path.read_bytes() + b"changed")

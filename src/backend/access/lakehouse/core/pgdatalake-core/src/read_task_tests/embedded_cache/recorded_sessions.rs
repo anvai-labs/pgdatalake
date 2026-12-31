@@ -933,6 +933,119 @@ fn cancellation_in_the_delivery_grant_discards_only_the_pending_output() {
     }
 }
 
+fn check_validation_reopens(f: &Fixture, expected: &[i64], revoked: bool) {
+    let validators = &f.validators.as_ref().unwrap().files;
+    for _ in 0..2 {
+        let (retry, requests) = f.read().unwrap();
+        assert_eq!(retry, expected);
+        for path in [FIRST_PATH, SECOND_PATH] {
+            let reads: Vec<_> = requests.iter().filter(|r| r.path == path).collect();
+            assert_eq!(reads.len(), usize::from(revoked));
+            for read in reads {
+                assert_eq!(read.method, Method::Get);
+                assert_eq!(read.status, 206);
+                assert_eq!(read.byte_range, Some((0, Some(0))));
+                assert_eq!(
+                    read.if_match.as_ref(),
+                    Some(&validators[&format!("s3:/{path}")])
+                );
+            }
+        }
+    }
+}
+
+// A delivery callback can both cancel this read and refuse its grant.
+// Only the refusal should retire the permission to skip validation probes.
+#[test]
+fn a_refused_delivery_grant_still_revokes_validation_on_cancellation() {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Outcome {
+        Cancelled,
+        Denied,
+        Rotated,
+    }
+    use Outcome::{Cancelled, Denied, Rotated};
+
+    for rest in [false, true] {
+        for outcome in [Cancelled, Denied, Rotated] {
+            let mut f = verified_fixture(rest, 1 << 20);
+            let cache = f.ranges.take().unwrap();
+            let validation = crate::ValidationGrant::new(Instant::now() + Duration::from_secs(300));
+            f.ranges = Some(cache.with_validation_grant(&validation));
+            f.max_outstanding_batches = 2;
+            let pool = f.admission.as_ref().unwrap();
+            let (rows, cold) = f.read().unwrap();
+            assert_eq!(rows, [11, 12, 20, 21, 22]);
+            for path in [FIRST_PATH, SECOND_PATH] {
+                assert!(cold.iter().any(|r| r.path == path && r.status == 206));
+            }
+
+            let start = f.origin.mark();
+            let meter = S3RequestMeter::default();
+            let snapshot = || (f.origin.mark(), meter.snapshot());
+            let stopped = Cell::new(None);
+            let authorize = || {
+                assert!(stopped.get().is_none(), "rechecked a terminal grant");
+                if pool.retained_batches() != 2 {
+                    return grant(true);
+                }
+                stopped.set(Some(snapshot()));
+                f.token.cancel();
+                match outcome {
+                    Cancelled => grant(true),
+                    Denied => grant(false),
+                    Rotated => Ok(RunAccess::Direct {
+                        generation: f.generation + 1,
+                    }),
+                }
+            };
+            f.with_stream(f.key, &f.token, &meter, authorize, |stream| {
+                let batch = stream.next_batch()?.unwrap();
+                let first = long_column(batch.record_batch(), 0);
+                assert_eq!(first.iter().collect::<Vec<_>>(), [Some(11), Some(12)]);
+                let slice = batch.record_batch().column(0).slice(1, 1);
+                drop(batch);
+                let bytes = pool.retained_bytes();
+                assert!(bytes > 0);
+                for _ in 0..3 {
+                    let actual = match stream.next_batch().unwrap_err() {
+                        VisibleReadError::Storage(StorageError::ReadInterrupted) => Cancelled,
+                        VisibleReadError::PermissionDenied(_) => Denied,
+                        VisibleReadError::BindingChanged(_) => Rotated,
+                        other => panic!("unexpected delivery failure: {other:?}"),
+                    };
+                    assert_eq!(actual, outcome);
+                    assert_eq!(stopped.get(), Some(snapshot()));
+                    assert!(f.token.is_cancelled());
+                    assert!(stream.completed_observation().is_none());
+                    assert_eq!(pool.active_streams(), 0);
+                    assert_eq!((pool.retained_batches(), pool.retained_bytes()), (1, bytes));
+                }
+                let keys = slice.as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(keys.iter().collect::<Vec<_>>(), [Some(12)]);
+                drop(slice);
+                assert_eq!((pool.retained_batches(), pool.retained_bytes()), (0, 0));
+                Ok(())
+            })
+            .unwrap();
+            let warm = f.origin.since(start);
+            assert_eq!(warm.iter().any(|r| r.path == CATALOG), rest);
+            assert!(!warm
+                .iter()
+                .any(|r| r.path == FIRST_PATH || r.path == SECOND_PATH));
+
+            // A separately constructed view observes the same grant. A
+            // successful probe must not renew a previously revoked grant.
+            f.ranges = Some(cache.with_validation_grant(&validation));
+            f.token = ReadCancellation::default();
+            check_validation_reopens(&f, &rows, outcome != Cancelled);
+        }
+    }
+}
+
 // Both cases replay the same F6 publication. The F5 extension holds a
 // slice from the first file and cancels a cold range on the second.
 fn cancel_during_fill(retain: Option<&RetainFirst>) {

@@ -568,6 +568,26 @@ retries.
 18 portable inputs. Its distribution test checks each name in
 the packaged guide and compares bytes across all three archives.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md) now contains
+the governed-read oracle and runs its CLI and negative controls
+from the extracted archive alone.
+
+2026-12-31 UTC · The [helper test](modules/06m-scan-helpers.md) prunes file 0,
+denies file 1 as the first open and checks that invalid grants
+consume no requests or range capacity.
+
+2026-12-31 UTC · The [recorded pruning checks][sequence06p] select only the
+second file or neither file. They check ordinal changes, empty
+coverage and the absence of data and delete reads on refusal.
+
+2026-12-31 UTC · The [recorded delivery check][ftile06p] cancels during
+authorization and verifies the resulting error and conditional
+reads through a second view of the same cache.
+
+2026-12-31 UTC · The [contracts crate](modules/06h-lake-io-frame.md#group-3-contracts-crate-first-part-2026-12-22)
+now runs by itself from the unpacked workspace in Rust CI. This
+checks the features available without the rest of the workspace.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
