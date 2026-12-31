@@ -739,13 +739,16 @@ impl PreparedReadPlan {
     /// Scoped admission binds evolved files by physical ID. A legacy worker
     /// without history evidence cannot prove the name it reads describes the
     /// ID used for manifest metrics.
-    #[cfg(feature = "host-integration")]
     pub(crate) fn metric_field(&self, name: &str) -> Option<&crate::catalog::metadata::Field> {
         let fields = &self.schema().fields;
         let field = fields.iter().find(|f| f.name == name)?;
         let unproved = match &self.scope {
             Some(_) => self.names_unproved(),
+            #[cfg(feature = "host-integration")]
             None => (self.inventory.ambiguous_field_ids.as_ref()?).contains(&field.id),
+            // This build keeps no history evidence outside a scope.
+            #[cfg(not(feature = "host-integration"))]
+            None => true,
         };
         if unproved {
             return None;
@@ -760,7 +763,6 @@ impl PreparedReadPlan {
 
     /// No scalar or paired join coverage before decimal validation. The name
     /// need not be proved: until it is, only an open applies the range.
-    #[cfg(feature = "host-integration")]
     pub(crate) fn permits_join_coverage(&self, name: &str) -> bool {
         let fields = &self.schema().fields;
         let Some(field) = fields.iter().find(|f| f.name == name) else {
@@ -774,7 +776,6 @@ impl PreparedReadPlan {
 
     /// Evaluate a late join hint without changing physical task indexes. A
     /// range on a column that is not proved leaves the file to its open.
-    #[cfg(feature = "host-integration")]
     pub(crate) fn join_keeps_task(&self, index: usize, hint: Option<&ScanPredicate>) -> bool {
         match hint {
             None => true,
@@ -957,10 +958,15 @@ impl PreparedReadPlan {
                         && scope.is_some_and(|s| s.recorded_cache.is_none())
                 }) {
                     // The queue reads Parquet footers. Stop a speculative wave at
-                    // the first task with a different physical encoding.
-                    let same_format = |next| self.same_file_format(index, next);
+                    // the first task with a different physical encoding,
+                    // or the first that the late conditions leave out: the
+                    // stream will not open it.
+                    let join = options.join_predicate.map(Arc::as_ref);
+                    let wanted = |next| {
+                        self.same_file_format(index, next) && self.join_keeps_task(next, join)
+                    };
                     if let Some(mut footer) =
-                        queue.take(index, end.min(plan.tasks.len()), same_format, open)?
+                        queue.take(index, end.min(plan.tasks.len()), wanted, open)?
                     {
                         footer.io = configure_io(footer.io, options);
                         return Ok(ParquetRows::open_with_footer(

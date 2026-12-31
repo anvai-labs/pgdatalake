@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use anvai_io_contracts::predicate::IntegerBuildDomain;
-use anvai_io_plan::top_n::{Cutoff, KeyOrder, TopKeys};
+pub use anvai_io_plan::top_n::KeyOrder;
+pub use anvai_io_plan::top_n::TOP_KEYS_MAX;
+use anvai_io_plan::top_n::{Cutoff, TopKeys};
 
 use crate::catalog::metadata::Schema;
 use crate::scan::ScanPredicate;
@@ -19,6 +21,8 @@ struct TopN {
     is_date: bool,
     keys: TopKeys,
     installed: Option<Cutoff>,
+    /// A row was counted: the conditions of the query are settled.
+    offered: bool,
 }
 
 /// What asking for the current cutoff did.
@@ -44,7 +48,10 @@ pub enum CutoffChange {
 /// a file by its manifest entry: only the open file can prove the field.
 #[derive(Default)]
 pub struct LateCoverage {
+    /// The ranges and keys, and the cutoff.
     hint: Option<Arc<ScanPredicate>>,
+    /// The ranges and keys alone.
+    joined: Option<Arc<ScanPredicate>>,
     top: Option<TopN>,
 }
 
@@ -64,6 +71,10 @@ impl LateCoverage {
     /// earlier calls said. `is_date` says that the bounds are days since 1970.
     /// Returns false, and changes nothing, for an unknown field, another type,
     /// an inverted range, or days outside 32 bits.
+    ///
+    /// Also refused once a row was offered to a top. If the query has this
+    /// condition, that row was counted without it, and the cutoff can already
+    /// leave out rows of the result: the caller has to read again.
     pub fn add_range(
         &mut self,
         schema: &Schema,
@@ -72,23 +83,43 @@ impl LateCoverage {
         is_date: bool,
     ) -> bool {
         let range = IntegerBuildDomain::range(lo, hi);
-        crate::scan::narrow_join_hint(schema, &mut self.hint, field, &range, is_date)
+        self.narrow(schema, field, &range, is_date)
     }
 
     /// Only rows whose integer `field` equals one of `keys` still matter. The
     /// caller has every key of a complete build, and has proved that a row
-    /// left out would have converted without an error.
+    /// left out would have converted without an error. Refused as
+    /// [`Self::add_range`] is.
     pub fn add_keys(&mut self, schema: &Schema, field: &str, keys: &[i64]) -> bool {
         let mut domain = IntegerBuildDomain::default();
         for &key in keys {
             domain.include(key);
         }
-        crate::scan::narrow_join_hint(schema, &mut self.hint, field, &domain, false)
+        self.narrow(schema, field, &domain, false)
     }
 
-    /// Start a pass that wants the `bound` best rows by `field`, without any
-    /// condition or key of an earlier pass. Returns false when the read can
-    /// have no cutoff: the bound is zero or too large, the field takes no
+    fn narrow(
+        &mut self,
+        schema: &Schema,
+        field: &str,
+        domain: &IntegerBuildDomain,
+        is_date: bool,
+    ) -> bool {
+        if self.top.as_ref().is_some_and(|top| top.offered) {
+            return false;
+        }
+        // No cutoff is installed yet. Let go of the second reference, so that
+        // the conjunction grows in place unless a file still holds it.
+        self.hint = None;
+        let added = crate::scan::narrow_join_hint(schema, &mut self.joined, field, domain, is_date);
+        self.hint.clone_from(&self.joined);
+        added
+    }
+
+    /// Start a pass that wants the `bound` best rows by `field`. The cutoff and
+    /// the keys of an earlier pass are forgotten, and ranges and join keys
+    /// stay. Returns false, and changes nothing, when the read can have no
+    /// cutoff: the bound is zero or above [`TOP_KEYS_MAX`], the field takes no
     /// range, or there is no memory for the keys.
     pub fn start_top(
         &mut self,
@@ -98,7 +129,6 @@ impl LateCoverage {
         bound: usize,
         order: KeyOrder,
     ) -> bool {
-        self.clear();
         // Any range shows whether the column takes one.
         if crate::scan::null_or_range_hint(schema, field, 0, 0, is_date).is_none() {
             return false;
@@ -106,11 +136,13 @@ impl LateCoverage {
         let Ok(Some(keys)) = TopKeys::new(bound, order) else {
             return false;
         };
+        self.hint.clone_from(&self.joined);
         self.top = Some(TopN {
             field: field.to_owned(),
             is_date,
             keys,
             installed: None,
+            offered: false,
         });
         true
     }
@@ -122,12 +154,13 @@ impl LateCoverage {
         let Some(top) = &mut self.top else {
             return false;
         };
+        top.offered |= !keys.is_empty() || nulls > 0;
         top.keys.offer(keys, nulls);
         true
     }
 
-    /// Put the newest cutoff in place of the last one, and of any range or key
-    /// set added since the pass started.
+    /// Put the newest cutoff in place of the last one, beside the ranges and
+    /// join keys.
     pub fn install_cutoff(&mut self, schema: &Schema) -> CutoffChange {
         let Some(top) = &mut self.top else {
             return CutoffChange::Declined;
@@ -137,12 +170,24 @@ impl LateCoverage {
             return CutoffChange::Unchanged;
         }
         let Some(hint) = cutoff.and_then(|cutoff| top.hint(schema, cutoff)) else {
-            self.clear();
+            self.drop_top();
             return CutoffChange::Declined;
         };
         top.installed = cutoff;
-        self.hint = Some(Arc::new(hint));
+        self.hint = Some(Arc::new(match self.joined.as_deref().cloned() {
+            None => hint,
+            Some(ScanPredicate::And(mut parts)) => {
+                parts.push(hint);
+                ScanPredicate::And(parts)
+            }
+            Some(joined) => ScanPredicate::And(vec![joined, hint]),
+        }));
         CutoffChange::Installed
+    }
+
+    fn drop_top(&mut self) {
+        self.top = None;
+        self.hint.clone_from(&self.joined);
     }
 }
 

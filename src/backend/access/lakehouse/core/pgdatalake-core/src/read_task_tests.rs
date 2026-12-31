@@ -31,6 +31,7 @@ use tiny_http::{Header, Method, Response, Server};
 
 mod embedded_cache;
 mod integer_filter;
+mod late_stream;
 mod optional_bloom;
 mod partitioned_join;
 pub(crate) mod scan_helpers;
