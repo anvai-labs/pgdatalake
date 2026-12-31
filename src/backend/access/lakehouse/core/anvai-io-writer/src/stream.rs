@@ -48,7 +48,7 @@ impl<'a> Widths<'a> {
             .iter()
             .fold(self.fixed, |sum, (offsets, col)| {
                 // append_array copies the full offset span, even under a null.
-                let bytes = 4 + (offsets[index + 1] - offsets[index]) as usize;
+                let bytes = 4 + offsets[index + 1].abs_diff(offsets[index]) as usize;
                 sum.saturating_add(if col.is_null(index) {
                     bytes.max(8)
                 } else {

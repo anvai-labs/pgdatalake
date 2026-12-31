@@ -37,7 +37,7 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
                 live(i).then_some(match i {
                     1 => i32::MIN,
                     2 => i32::MAX,
-                    _ => (i % 2000) as i32 - 1000,
+                    _ => i32::try_from(i % 2000).unwrap() - 1000,
                 })
             }))) as ArrayRef,
         ),
@@ -47,7 +47,7 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
                 live(i).then_some(match i {
                     1 => i64::MIN,
                     2 => i64::MAX,
-                    _ => i as i64 * 1_000_003_007 - 500_000_000_000,
+                    _ => i64::try_from(i).unwrap() * 1_000_003_007 - 500_000_000_000,
                 })
             }))) as ArrayRef,
         ),
@@ -87,27 +87,27 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
         ),
         (
             "day",
-            Arc::new(Date32Array::from_iter(
-                (0..ROWS).map(|i| live(i).then_some((i % 40_000) as i32 - 20_000)),
-            )) as ArrayRef,
+            Arc::new(Date32Array::from_iter((0..ROWS).map(|i| {
+                live(i).then_some(i32::try_from(i % 40_000).unwrap() - 20_000)
+            }))) as ArrayRef,
         ),
         (
             "time",
-            Arc::new(Time64MicrosecondArray::from_iter(
-                (0..ROWS).map(|i| live(i).then_some((i % 86_400) as i64 * 1_000_000)),
-            )) as ArrayRef,
+            Arc::new(Time64MicrosecondArray::from_iter((0..ROWS).map(|i| {
+                live(i).then_some(i64::try_from(i % 86_400).unwrap() * 1_000_000)
+            }))) as ArrayRef,
         ),
         (
             "moment",
             Arc::new(TimestampMicrosecondArray::from_iter((0..ROWS).map(|i| {
-                live(i).then_some(i as i64 * 1_000_003 - 5_000_000_000_000)
+                live(i).then_some(i64::try_from(i).unwrap() * 1_000_003 - 5_000_000_000_000)
             }))) as ArrayRef,
         ),
         (
             "utc",
             Arc::new(
                 TimestampMicrosecondArray::from_iter(
-                    (0..ROWS).map(|i| live(i).then_some(i as i64 * 60_000_007)),
+                    (0..ROWS).map(|i| live(i).then_some(i64::try_from(i).unwrap() * 60_000_007)),
                 )
                 .with_timezone("UTC"),
             ) as ArrayRef,
@@ -160,7 +160,7 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
         (
             "raw",
             Arc::new(BinaryArray::from_iter(
-                (0..ROWS).map(|i| live(i).then(|| vec![i as u8; i % 5])),
+                (0..ROWS).map(|i| live(i).then(|| vec![i.to_le_bytes()[0]; i % 5])),
             )) as ArrayRef,
         ),
         (
@@ -249,6 +249,22 @@ fn floats(group: &RecordBatch, c: usize) -> Option<(f64, f64, u64)> {
     Some((least, most, u64::try_from(nans).unwrap()))
 }
 
+/// `floats` for a column of `f32`, in its own width.
+fn singles(group: &RecordBatch, c: usize) -> Option<(f32, f32, u64)> {
+    let column = group.column(c);
+    let column = column.as_any().downcast_ref::<Float32Array>().unwrap();
+    let mut values = (0..column.len())
+        .filter(|&i| !column.is_null(i))
+        .map(|i| column.value(i))
+        .collect::<Vec<_>>();
+    let nans = values.iter().filter(|v| v.is_nan()).count();
+    let only = nans == values.len();
+    values.retain(|v| !v.is_nan() || only);
+    let least = values.iter().copied().min_by(f32::total_cmp)?;
+    let most = values.iter().copied().max_by(f32::total_cmp)?;
+    Some((least, most, u64::try_from(nans).unwrap()))
+}
+
 /// The least and greatest non-null Boolean values.
 fn flags(group: &RecordBatch, c: usize) -> Option<(bool, bool)> {
     let column = group.column(c).as_any().downcast_ref::<BooleanArray>()?;
@@ -311,7 +327,7 @@ fn check(mut spool: File, rows: &RecordBatch, way: &str) {
     let schema = rows.schema();
     let mut at = 0;
     for g in 0..metadata.num_row_groups() {
-        let count = metadata.row_group(g).num_rows() as usize;
+        let count = usize::try_from(metadata.row_group(g).num_rows()).unwrap();
         let group = rows.slice(at, count);
         at += count;
         let index = metadata.page_index_for_row_group(g);
@@ -364,13 +380,13 @@ fn check(mut spool: File, rows: &RecordBatch, way: &str) {
                     assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
                 }
                 Statistics::Float(t) => {
-                    let (least, most, nans) = floats(&group, c).unwrap();
+                    let (least, most, nans) = singles(&group, c).unwrap();
                     assert_eq!(
                         (
                             t.min_opt().unwrap().to_bits(),
                             t.max_opt().unwrap().to_bits()
                         ),
-                        ((least as f32).to_bits(), (most as f32).to_bits()),
+                        (least.to_bits(), most.to_bits()),
                         "{said}"
                     );
                     assert_eq!(t.nan_count_opt(), Some(nans), "{said}: count of NaN");
@@ -492,12 +508,12 @@ fn check_manifest(stats: &ColumnStats, rows: &RecordBatch) {
         let upper = stats.upper_bounds.get(&id).map(Vec::as_slice);
         assert_eq!(
             stats.value_counts.get(&id),
-            Some(&(rows.num_rows() as i64)),
+            Some(&i64::try_from(rows.num_rows()).unwrap()),
             "{name}: count of values"
         );
         assert_eq!(
             stats.null_value_counts.get(&id),
-            Some(&(rows.column(c).null_count() as i64)),
+            Some(&i64::try_from(rows.column(c).null_count()).unwrap()),
             "{name}: count of NULLs"
         );
         let pair = |least: Vec<u8>, most: Vec<u8>| (Some(least), Some(most));
@@ -527,14 +543,11 @@ fn check_manifest(stats: &ColumnStats, rows: &RecordBatch) {
                 )
             }
             DataType::Float32 => {
-                let (least, most, nans) = floats(rows, c).unwrap();
+                let (least, most, nans) = singles(rows, c).unwrap();
                 if nans != 0 && least.is_nan() {
                     (None, None)
                 } else {
-                    pair(
-                        (least as f32).to_le_bytes().to_vec(),
-                        (most as f32).to_le_bytes().to_vec(),
-                    )
+                    pair(least.to_le_bytes().to_vec(), most.to_le_bytes().to_vec())
                 }
             }
             DataType::Float64 => {

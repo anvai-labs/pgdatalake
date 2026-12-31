@@ -110,11 +110,10 @@ impl WritePolicy {
     }
 
     pub fn set_target(&mut self, bytes: i64) {
-        self.target_bytes = if bytes <= 0 {
-            usize::MAX
-        } else {
-            bytes as usize
-        };
+        self.target_bytes = usize::try_from(bytes)
+            .ok()
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(usize::MAX);
         self.group_bytes = self.group_bytes.min(self.target_bytes);
     }
 
@@ -165,7 +164,7 @@ impl WritePolicy {
         Ok(Self {
             target_bytes,
             group_bytes: group_bytes.min(target_bytes),
-            group_rows: group_rows as usize,
+            group_rows: usize::try_from(group_rows).map_err(|e| e.to_string())?,
             codec,
             blooms: Arc::new(Blooms::resolve(
                 properties,

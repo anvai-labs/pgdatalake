@@ -177,17 +177,18 @@ impl ColumnStats {
             }
         }
         let mut stats = Self::default();
-        stats.observe(batch);
+        stats.observe(batch)?;
         Ok(stats)
     }
 
-    pub(crate) fn observe(&mut self, batch: &RecordBatch) {
+    pub(crate) fn observe(&mut self, batch: &RecordBatch) -> Result<(), String> {
         for (field, arr) in batch.schema().fields().iter().zip(batch.columns()) {
             let Some(id) = super::field_id(field) else {
                 continue;
             };
-            *self.value_counts.entry(id).or_default() += arr.len() as i64;
-            *self.null_value_counts.entry(id).or_default() += arr.null_count() as i64;
+            let count = |n: usize| i64::try_from(n).map_err(|_| "column length exceeds i64");
+            *self.value_counts.entry(id).or_default() += count(arr.len())?;
+            *self.null_value_counts.entry(id).or_default() += count(arr.null_count())?;
             let ty = field.data_type();
             if let Some((lo, hi)) = column_bounds(ty, arr) {
                 if self
@@ -206,6 +207,7 @@ impl ColumnStats {
                 }
             }
         }
+        Ok(())
     }
 }
 #[cfg(test)]

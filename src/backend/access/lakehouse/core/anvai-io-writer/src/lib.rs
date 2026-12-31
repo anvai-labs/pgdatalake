@@ -198,8 +198,8 @@ impl GroupWriter {
                 | DataType::Binary
                 | DataType::FixedSizeBinary(16) => (),
                 DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) if tz.as_ref() == "UTC" => (),
-                DataType::Decimal128(p, s) if (1..=38).contains(p) && *s >= 0 && *s as u8 <= *p => {
-                }
+                DataType::Decimal128(p, s)
+                    if (1..=38).contains(p) && u8::try_from(*s).is_ok_and(|s| s <= *p) => {}
                 _ => return Err("unsupported Arrow type in Parquet writer".into()),
             }
         }
@@ -293,7 +293,7 @@ impl GroupWriter {
         f.encode(batch)?;
         f.rows += batch.num_rows();
         if self.target == Target::Iceberg {
-            f.stats.observe(batch);
+            f.stats.observe(batch)?;
         }
         Ok(())
     }
