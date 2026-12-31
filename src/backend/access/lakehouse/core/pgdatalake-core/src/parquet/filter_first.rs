@@ -222,6 +222,15 @@ impl Join {
     }
 }
 
+/// What a look at the filter's columns of a group found.
+struct Looked {
+    /// The batches read, in order.
+    held: VecDeque<RecordBatch>,
+    matches: Matches,
+    /// Whether all of the group was looked at.
+    complete: bool,
+}
+
 /// Runs of matching rows found so far.
 #[derive(Default)]
 struct Matches {
@@ -453,25 +462,19 @@ impl FilterFirst {
         starts.into()
     }
 
-    /// Decides how to read what is left of a group. `others` stands where the
-    /// part begins, if it was opened.
-    fn look_ahead(
+    /// Reads the filter's columns for as long as looking on pays, or to the
+    /// end of the group.
+    fn look(
         &mut self,
-        part: Part,
-        mut asked: ParquetRecordBatchReader,
-        others: Option<ParquetRecordBatchReader>,
-    ) -> Result<Group, StorageError> {
-        let ranged = self.source.ranged.clone();
-        if part.done != 0 {
-            self.grow_windows();
-        }
-        let left = part.count.saturating_sub(part.done);
-        let at = part.first + part.done;
+        ranged: &RangedReader,
+        asked: &mut ParquetRecordBatchReader,
+        left: u64,
+        started: bool,
+    ) -> Result<Looked, StorageError> {
         let places: Vec<usize> = (0..self.source.asked.len()).collect();
         let mut held = VecDeque::new();
         let mut size = 0;
         let mut matches = Matches::default();
-        let started = others.is_some();
         let mut seen = 0;
         // Whether all of the group was looked at.
         let complete = loop {
@@ -500,6 +503,33 @@ impl FilterFirst {
             }
             self.grow_windows();
         };
+        Ok(Looked {
+            held,
+            matches,
+            complete,
+        })
+    }
+
+    /// Decides how to read what is left of a group. `others` stands where the
+    /// part begins, if it was opened.
+    fn look_ahead(
+        &mut self,
+        part: Part,
+        mut asked: ParquetRecordBatchReader,
+        others: Option<ParquetRecordBatchReader>,
+    ) -> Result<Group, StorageError> {
+        let ranged = self.source.ranged.clone();
+        if part.done != 0 {
+            self.grow_windows();
+        }
+        let left = part.count.saturating_sub(part.done);
+        let at = part.first + part.done;
+        let started = others.is_some();
+        let Looked {
+            mut held,
+            matches,
+            complete,
+        } = self.look(&ranged, &mut asked, left, started)?;
         let join = self.join();
         if complete && matches.rows == 0 {
             self.skip(left);

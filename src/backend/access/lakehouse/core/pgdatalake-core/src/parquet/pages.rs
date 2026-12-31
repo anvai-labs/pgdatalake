@@ -17,7 +17,7 @@ use parquet::arrow::push_decoder::{ParquetPushDecoder, ParquetPushDecoderBuilder
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::page_index::PageIndexBuilder;
-use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::column_index::{ColumnIndexMetaData, PrimitiveColumnIndex};
 use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
@@ -513,75 +513,8 @@ impl<'a> Question<'a> {
                 continue;
             }
             total += count;
-            let mut places = BTreeMap::new();
-            let mut pages = BTreeMap::new();
-            for (&(_, leaf), at) in wanted.places.range((number, 0)..(number + 1, 0)) {
-                if !declares_what_it_holds(cut(at)?) {
-                    return None;
-                }
-                let section = |kind, start| Section {
-                    group: number,
-                    leaf,
-                    start,
-                    kind,
-                };
-                let column = group.column(leaf);
-                // The builder takes ownership. Keep the ordinary path
-                // move-only when optional retention is unavailable.
-                // A single page cannot narrow a group by subdividing it.
-                // Compact Thrift field 1 (list), one struct. Use the prefix
-                // only to decline retention. Always run the same decoder.
-                let retain = ranged.cache.retain_sections()
-                    && ranged.descriptor_scope()
-                    && !cut(at)?.starts_with(&[0x19, 0x1c]);
-                let (places_of, rows) = if retain {
-                    ranged.section(
-                        section(Kind::Offset, at.start),
-                        cut(at)?,
-                        |input| decode_offset_index(input).ok().map(Physical::Offset),
-                        |physical| {
-                            let Physical::Offset(places) = physical else {
-                                return None;
-                            };
-                            let rows = page_rows(places, column, count)?;
-                            observe_metadata(|work| {
-                                work.offset_locations_copied += rows.len() as u64;
-                            });
-                            Some((places.clone(), rows))
-                        },
-                    )?
-                } else {
-                    let places = decode_offset_index(cut(at)?).ok()?;
-                    let rows = page_rows(&places, column, count)?;
-                    (places, rows)
-                };
-                if let Some(at) = wanted.bounds.get(&(number, leaf)) {
-                    let ty = column.column_type();
-                    let found = if retain && rows.len() > 1 {
-                        ranged.section(
-                            section(Kind::Column(ty), at.start),
-                            cut(at)?,
-                            |input| decode_column_index(input, ty).ok().map(Physical::Column),
-                            |physical| {
-                                let Physical::Column(index) = physical else {
-                                    return None;
-                                };
-                                column_pages(index, &rows, column)
-                            },
-                        )
-                    } else {
-                        decode_column_index(cut(at)?, ty)
-                            .ok()
-                            .and_then(|index| column_pages(&index, &rows, column))
-                    };
-                    if let Some(found) = found {
-                        observe_metadata(|work| work.page_columns_built += found.len() as u64);
-                        pages.insert(leaf, found);
-                    }
-                }
-                places.insert(leaf, (places_of, rows));
-            }
-            observe_metadata(|work| work.predicate_groups += 1);
+            let GroupIndexes { mut places, pages } =
+                group_indexes(ranged, wanted, number, group, count, &cut)?;
             let rows = conjunction(self.predicates.iter(), self.names, &pages, count);
             if rows.is_empty() {
                 continue;
@@ -643,6 +576,96 @@ impl<'a> Question<'a> {
             runs: joined(runs),
         })
     }
+}
+
+/// What the page indexes of one row group say.
+struct GroupIndexes {
+    /// The offset index of each wanted column, with the rows of its pages.
+    places: BTreeMap<usize, (OffsetIndexMetaData, Rows)>,
+    /// The pages of each column a condition names, where its index serves.
+    pages: BTreeMap<usize, Vec<Page>>,
+}
+
+/// Decodes the wanted indexes of the group `number`, which has `count` rows.
+/// `None` when an index cannot be used.
+fn group_indexes<'b>(
+    ranged: &RangedReader,
+    wanted: &Wanted,
+    number: usize,
+    group: &RowGroupMetaData,
+    count: u64,
+    cut: &impl Fn(&Range<u64>) -> Option<&'b [u8]>,
+) -> Option<GroupIndexes> {
+    let mut places = BTreeMap::new();
+    let mut pages = BTreeMap::new();
+    for (&(_, leaf), at) in wanted.places.range((number, 0)..(number + 1, 0)) {
+        if !declares_what_it_holds(cut(at)?) {
+            return None;
+        }
+        let section = |kind, start| Section {
+            group: number,
+            leaf,
+            start,
+            kind,
+        };
+        let column = group.column(leaf);
+        // The builder takes ownership. Keep the ordinary path
+        // move-only when optional retention is unavailable.
+        // A single page cannot narrow a group by subdividing it.
+        // Compact Thrift field 1 (list), one struct. Use the prefix
+        // only to decline retention. Always run the same decoder.
+        let retain = ranged.cache.retain_sections()
+            && ranged.descriptor_scope()
+            && !cut(at)?.starts_with(&[0x19, 0x1c]);
+        let (places_of, rows) = if retain {
+            ranged.section(
+                section(Kind::Offset, at.start),
+                cut(at)?,
+                |input| decode_offset_index(input).ok().map(Physical::Offset),
+                |physical| {
+                    let Physical::Offset(places) = physical else {
+                        return None;
+                    };
+                    let rows = page_rows(places, column, count)?;
+                    observe_metadata(|work| {
+                        work.offset_locations_copied += rows.len() as u64;
+                    });
+                    Some((places.clone(), rows))
+                },
+            )?
+        } else {
+            let places = decode_offset_index(cut(at)?).ok()?;
+            let rows = page_rows(&places, column, count)?;
+            (places, rows)
+        };
+        if let Some(at) = wanted.bounds.get(&(number, leaf)) {
+            let ty = column.column_type();
+            let found = if retain && rows.len() > 1 {
+                ranged.section(
+                    section(Kind::Column(ty), at.start),
+                    cut(at)?,
+                    |input| decode_column_index(input, ty).ok().map(Physical::Column),
+                    |physical| {
+                        let Physical::Column(index) = physical else {
+                            return None;
+                        };
+                        column_pages(index, &rows, column)
+                    },
+                )
+            } else {
+                decode_column_index(cut(at)?, ty)
+                    .ok()
+                    .and_then(|index| column_pages(&index, &rows, column))
+            };
+            if let Some(found) = found {
+                observe_metadata(|work| work.page_columns_built += found.len() as u64);
+                pages.insert(leaf, found);
+            }
+        }
+        places.insert(leaf, (places_of, rows));
+    }
+    observe_metadata(|work| work.predicate_groups += 1);
+    Some(GroupIndexes { places, pages })
 }
 
 impl Places {
