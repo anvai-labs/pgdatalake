@@ -574,6 +574,19 @@ impl RangedReader {
             .clone()
     }
 
+    fn lookup_section(
+        &self,
+        section: crate::cache::descriptors::Section,
+        bytes: &[u8],
+    ) -> crate::cache::descriptors::Lookup {
+        if self.cache.retain_sections() && self.descriptor_scope() {
+            self.cache
+                .lookup_descriptor(|| self.descriptor_identity(), bytes, Some(section))
+        } else {
+            crate::cache::descriptors::Lookup::Parse
+        }
+    }
+
     fn section<T>(
         &self,
         section: crate::cache::descriptors::Section,
@@ -581,13 +594,17 @@ impl RangedReader {
         decode: impl FnOnce(&[u8]) -> Option<crate::cache::descriptors::Physical>,
         validate: impl FnOnce(&crate::cache::descriptors::Physical) -> Option<T>,
     ) -> Option<T> {
+        self.decode_section(self.lookup_section(section, bytes), bytes, decode, validate)
+    }
+
+    fn decode_section<T>(
+        &self,
+        lookup: crate::cache::descriptors::Lookup,
+        bytes: &[u8],
+        decode: impl FnOnce(&[u8]) -> Option<crate::cache::descriptors::Physical>,
+        validate: impl FnOnce(&crate::cache::descriptors::Physical) -> Option<T>,
+    ) -> Option<T> {
         use crate::cache::descriptors::Lookup;
-        let lookup = if self.cache.retain_sections() && self.descriptor_scope() {
-            self.cache
-                .lookup_descriptor(|| self.descriptor_identity(), bytes, Some(section))
-        } else {
-            Lookup::Parse
-        };
         if let Lookup::Hit(pin) = lookup {
             return validate(&pin.physical);
         }
@@ -16383,7 +16400,7 @@ mod pos_delete_applicability_tests {
 
         // A reset hides both entries but does not refund their pins.
         cache.set_metadata_mode(MetadataMode::Full);
-        assert!(publish("fourth").is_none());
+        assert!(matches!(lookup("fourth"), Lookup::Parse));
         drop(first);
         drop(publish("fourth").unwrap());
         // One retired pin and one idle entry. Reclaim the latter.

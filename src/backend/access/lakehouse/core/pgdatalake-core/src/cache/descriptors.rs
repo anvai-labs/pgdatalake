@@ -153,6 +153,7 @@ pub(super) struct Directory {
     sections: RecencyMap<Key, Arc<Entry>>,
     scopes: HashMap<Arc<str>, HashSet<Arc<Key>>>,
     resident: u64,
+    resident_sections: u64,
     live: Arc<AtomicU64>,
 }
 
@@ -189,6 +190,30 @@ impl Directory {
         self.live.load(Ordering::Relaxed)
     }
 
+    /// Optimistic room for a miss if every eligible resident were idle.
+    /// Retired readers still owe their full charge. Only a footer may
+    /// displace other footers. Publication rechecks actual pins and credit.
+    fn miss_budget(&self, key: &Key, cap: u64) -> u64 {
+        let reclaimable = if key.section.is_some() {
+            if self.footers.len() == MAX_ENTRIES {
+                return 0;
+            }
+            self.resident_sections
+        } else {
+            self.resident
+        };
+        cap.saturating_sub(self.charged() - reclaimable)
+    }
+
+    fn unlink(&mut self, key: &Key) -> Option<Arc<Entry>> {
+        let entry = self.map(key).remove(key)?;
+        self.resident -= entry.charge.cost;
+        if key.section.is_some() {
+            self.resident_sections -= entry.charge.cost;
+        }
+        Some(entry)
+    }
+
     pub(super) fn clear(&mut self) -> Self {
         let next = Self {
             mode: self.mode,
@@ -203,8 +228,7 @@ impl Directory {
         let mut retired = Vec::new();
         if let Some(keys) = self.scopes.remove(scope) {
             for key in keys {
-                if let Some(entry) = self.map(&key).remove(&key) {
-                    self.resident -= entry.charge.cost;
+                if let Some(entry) = self.unlink(&key) {
                     retired.push(entry);
                 }
             }
@@ -267,7 +291,7 @@ impl Directory {
     }
 
     fn evict(&mut self, key: &Key) -> Arc<Entry> {
-        let entry = self.map(key).remove(key).expect("selected under the lock");
+        let entry = self.unlink(key).expect("selected under the lock");
         if let Scope::Handle(name, _) = &key.identity.scope {
             if let Some(keys) = self.scopes.get_mut(name) {
                 keys.remove(key);
@@ -276,7 +300,6 @@ impl Directory {
                 }
             }
         }
-        self.resident -= entry.charge.cost;
         observe_metadata(|work| work.evictions += 1);
         entry
     }
@@ -390,10 +413,12 @@ impl BlockCache {
         }
         let key = Key { identity, section };
         let Some(entry) = d.map(&key).peek(&key).cloned() else {
-            // Even an empty decoded object needs the exact input and
-            // directory overhead. Skip sizing the parse if that alone
-            // cannot fit. A later open observes any increase in capacity.
-            if key.cost(bytes.len(), 0).is_none_or(|minimum| minimum > cap) {
+            // Skip sizing when the exact input and directory overhead
+            // alone cannot fit. A later open can observe released pins.
+            if key
+                .cost(bytes.len(), 0)
+                .is_none_or(|minimum| minimum > d.miss_budget(&key, cap))
+            {
                 return Lookup::Parse;
             }
             return Lookup::Load(Miss {
@@ -517,6 +542,9 @@ impl BlockCache {
                 .entry(name.clone())
                 .or_default()
                 .insert(key.clone());
+        }
+        if key.section.is_some() {
+            d.resident_sections += cost;
         }
         d.map(&key).insert(key, entry.clone());
         d.resident += cost;

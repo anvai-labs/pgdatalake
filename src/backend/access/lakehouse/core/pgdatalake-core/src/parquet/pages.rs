@@ -6,7 +6,7 @@ use super::{
     row_positions::SelectedRows, BatchReader, FilePredicates, RangeBatch, RangedReader, RgTruth,
     StorageError,
 };
-use crate::cache::descriptors::{Kind, Physical, Section};
+use crate::cache::descriptors::{Kind, Lookup, Physical, Section};
 use crate::num::addressable;
 use crate::read_profile::{observe_metadata, ParquetRangePath};
 use anvai_io_contracts::predicate::ScanPredicate;
@@ -599,7 +599,8 @@ fn group_indexes<'b>(
     let mut places = BTreeMap::new();
     let mut pages = BTreeMap::new();
     for (&(_, leaf), at) in wanted.places.range((number, 0)..(number + 1, 0)) {
-        if !declares_what_it_holds(cut(at)?) {
+        let offsets = cut(at)?;
+        if !declares_what_it_holds(offsets) {
             return None;
         }
         let section = |kind, start| Section {
@@ -616,11 +617,22 @@ fn group_indexes<'b>(
         // only to decline retention. Always run the same decoder.
         let retain = ranged.cache.retain_sections()
             && ranged.descriptor_scope()
-            && !cut(at)?.starts_with(&[0x19, 0x1c]);
-        let (places_of, rows) = if retain {
-            ranged.section(
-                section(Kind::Offset, at.start),
-                cut(at)?,
+            && !offsets.starts_with(&[0x19, 0x1c]);
+        let lookup = if retain {
+            ranged.lookup_section(section(Kind::Offset, at.start), offsets)
+        } else {
+            Lookup::Parse
+        };
+        // A refused offset is private to this decoder. Move it
+        // into the plan. Column bounds qualify independently.
+        let (places_of, rows) = if matches!(lookup, Lookup::Parse) {
+            let places = decode_offset_index(offsets).ok()?;
+            let rows = page_rows(&places, column, count)?;
+            (places, rows)
+        } else {
+            ranged.decode_section(
+                lookup,
+                offsets,
                 |input| decode_offset_index(input).ok().map(Physical::Offset),
                 |physical| {
                     let Physical::Offset(places) = physical else {
@@ -633,10 +645,6 @@ fn group_indexes<'b>(
                     Some((places.clone(), rows))
                 },
             )?
-        } else {
-            let places = decode_offset_index(cut(at)?).ok()?;
-            let rows = page_rows(&places, column, count)?;
-            (places, rows)
         };
         if let Some(at) = wanted.bounds.get(&(number, leaf)) {
             let ty = column.column_type();
@@ -2022,6 +2030,41 @@ mod tests {
         }
         assert_eq!(found, expected, "{predicate:?}");
         cache.metadata_stats()
+    }
+
+    #[test]
+    fn a_footer_only_budget_moves_offsets_and_rechecks_after_growth() {
+        use crate::read_profile;
+
+        let data = paged(20_000, 1_000);
+        let len = data.len() as u64;
+        let io = memory(data).with_declared_len(len);
+        let cache = Box::leak(Box::new(BlockCache::new(2 << 20)));
+        cache.set_metadata_mode(crate::cache::MetadataMode::Footer);
+        let cost = read_indexed_value(&io, cache, 1_000).charged;
+        cache.set_metadata_mode(crate::cache::MetadataMode::Full);
+        cache.set_max_bytes((100 * cost).div_ceil(13));
+        read_profile::set_enabled(true);
+        for n in [5, 19_999] {
+            assert_eq!(read_indexed_value(&io, cache, n).charged, cost);
+        }
+        let work = read_profile::metadata_work();
+        assert_eq!(
+            (work.parses, work.hits, work.page_columns_built),
+            (1, 1, 40)
+        );
+        assert_eq!(work.offset_locations_copied, 0);
+        assert_eq!(work.sizing_attempts, 1);
+
+        cache.set_max_bytes(2 << 20);
+        for n in [19_999, 5] {
+            read_indexed_value(&io, cache, n);
+        }
+        let work = read_profile::metadata_work();
+        read_profile::set_enabled(false);
+        assert_eq!((work.hits, work.offset_hits, work.column_hits), (3, 1, 1));
+        assert_eq!(cache.metadata_stats().pinned, 0);
+        cache.set_max_bytes(0);
     }
 
     #[test]

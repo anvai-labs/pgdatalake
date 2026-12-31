@@ -175,8 +175,14 @@ directory and fences unpublished misses. Skip descriptor identity
 construction and lookups while that limit holds. Keep the selected
 mode, ordinary byte cache and validation rules. Restoring capacity
 allows a fresh admission and cannot revive an old miss. At a larger
-limit, a miss whose input, scope and fixed charge alone exceed the
-allowance still parses normally but skips sizing the decoded object.
+limit, exclude retired charges from available capacity. For optional
+sections also exclude the charge of every resident footer. When
+input, scope and fixed cost alone cannot fit even with all eligible
+residents reclaimed, skip sizing the decoded object. Keep parsing,
+validating and binding the current inputs. A private offset index
+can move to the decoder when lookup declines retention. This decision
+cannot disable a later hit or admission after release. See the
+[pressure checks](../parquet-descriptor-study.md#retired-pins-and-footer-priority).
 
 A key match alone must not change eviction order. Compare the exact
 parser input outside the lock. Promote only the same resident allocation

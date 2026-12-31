@@ -84,7 +84,7 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
     # attachment qualifies for retained Parquet ranges in this fixture.
     conditional = []
     requests = []
-    reject_probe = None
+    reject_status = None
     target = "/warehouse/ns/events/data/part-0.parquet"
     replacement = target.replace("part-0", "part-1")
     old, new = '"123456789abcdef0123456789abcdef0"', '"223456789abcdef0123456789abcdef0"'
@@ -108,17 +108,17 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
             return 412, [("Content-Length", "0")], b""
         status, response, body = objects(method, replacement if changed else path, headers)
         if status in (200, 206):
-            if reject_probe and path == target:
+            if reject_status and path == target:
                 if restored.exists():
                     if method == "GET" and status == 206:
                         reacquired.append(headers["Range"])
-                elif refused or headers.get("Range") == "bytes=0-0":
+                elif refused or (target in conditional if demand else headers.get("Range") == "bytes=0-0"):
                     refused.append(request)
-                    return reject_probe, [("Content-Length", "0")], b""
+                    return reject_status, [("Content-Length", "0")], b""
             tag = new if changed else old
             response = [(key, tag if key == "ETag" else value) for key, value in response]
             if method == "GET" and path in data_paths and headers.get("If-Match") == tag:
-                if headers.get("Range") == "bytes=0-0" and status == 206:
+                if headers.get("Range") == "bytes=0-0" and status == 206 and len(body) == 1:
                     conditional.append(path)
                     if replace_on_probe and path == target:
                         replaced = True
@@ -293,30 +293,57 @@ def check_validation_age(sql, catalog, objects, data_paths, pin, expected, diagn
                 assert after["parsed"] - before["parsed"] == len(data_paths), (before, after)
             assert list(map(json.loads, output)) == [expected] * 4, output
             sql("ALTER USER MAPPING FOR limited SERVER age_source OPTIONS (SET s3_secret_key 'fixture-secret')")
-        # Keep the object unavailable from its first mandatory probe until
-        # psql opens the result file after the error. A retry in the failing
-        # statement cannot count as a fresh read by the next one.
-        for reject_probe, state in ((403, "58030"), (404, "LD001"), (412, "58030")):
+        # Fail at the mandatory probe or on the next demand after a
+        # successful probe. Restore only when psql opens the result file
+        # after the error, so a retry cannot masquerade as recovery.
+        failures = (("probe", 403, "58030"), ("probe", 404, "LD001"), ("probe", 412, "58030"),
+                    ("demand", 403, "22000"), ("demand", 404, "LD001"))
+        for phase, reject_status, state in failures:
+            demand = phase == "demand"
+            warm = "SELECT sum(disjoint_key) FROM age_events;" if demand else query
             for mode in ("off", "shadow", "footer", "full"):
-                restored = Path(tmp) / f"{reject_probe}-{mode}"
+                restored = Path(tmp) / f"{phase}-{reject_status}-{mode}"
                 refused.clear()
+                conditional.clear()
                 reacquired = []
                 messages = []
                 output = sql(strict + f"""
+                    {diagnostic}
                     SET lakehouse.parquet_metadata_cache={mode};
+                    SET lakehouse.read_profile=on;
                     SET ROLE batch;
-                    {query}
+                    {warm}
                     \\set ON_ERROR_STOP off
                     {query}
                     \\echo :SQLSTATE
                     \\set ON_ERROR_STOP on
+                    RESET ROLE;
+                    {WORK if diagnostic else ""}
+                    SET ROLE batch;
                     \\o '{restored}'
                     {query}
                 """, messages=messages).splitlines()
-                assert refused == [(target, "GET", "bytes=0-0", old)], (mode, reject_probe, refused)
-                assert len(output) == 2 and output[1] == state, (mode, reject_probe, output, messages)
-                assert json.loads(output[0]) == json.loads(restored.read_text()) == expected, output
-                assert any(span != "bytes=0-0" for span in reacquired), (mode, reject_probe, reacquired)
+                if diagnostic:
+                    work = json.loads(output.pop())
+                assert len(output) == 2 and output[1] == state, (phase, mode, reject_status, output, messages)
+                assert json.loads(restored.read_text()) == expected, output
+                if demand:
+                    assert output[0] == str(1000 * len(expected)), output
+                    assert len(refused) == 1, refused
+                    path, method, span, tag = refused[0]
+                    assert (path, method, tag) == (target, "GET", old), refused
+                    assert span.startswith("bytes=") and span != "bytes=0-0" and span in reacquired, reacquired
+                    if diagnostic:
+                        # Count every warm open through the failed demand,
+                        # so another file's hit cannot hide a cold footer.
+                        opened = work["opens"] - len(data_paths)
+                        assert opened > 0, work
+                        assert work["hits"] == (opened if mode in ("footer", "full") else 0), work
+                        assert work["matches"] == (opened if mode != "off" else 0), work
+                else:
+                    assert json.loads(output[0]) == expected, output
+                    assert refused == [(target, "GET", "bytes=0-0", old)], (mode, reject_status, refused)
+                    assert any(span != "bytes=0-0" for span in reacquired), (mode, reject_status, reacquired)
 
 
 # What a foreign scan's EXPLAIN ANALYZE prints from the executor's own state,

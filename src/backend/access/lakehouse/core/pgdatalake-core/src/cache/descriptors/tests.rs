@@ -26,6 +26,20 @@ impl Fixture {
         self.cache.lookup_footer(&self.io, path, 128, INPUT)
     }
 
+    fn section(&self, start: u64, bytes: &[u8]) -> Lookup {
+        let section = Section {
+            group: 0,
+            leaf: 1,
+            start,
+            kind: Kind::Bloom,
+        };
+        self.cache.lookup_descriptor(
+            || OpenIdentity::new(&self.io, "a", 128),
+            bytes,
+            Some(section),
+        )
+    }
+
     fn miss(&self, path: &str) -> Miss {
         let Lookup::Load(miss) = self.lookup(path) else {
             panic!("expected a miss for {path}");
@@ -102,7 +116,9 @@ fn already_lost_publications_skip_credit() {
     f.limit_to_residents();
     f.expect_no_credit_request(f.miss("b"));
     f.cache.set_metadata_mode(MetadataMode::Full);
-    f.expect_no_credit_request(f.miss("b"));
+    // Retirement removes every possible victim, but the reader still
+    // holds the charge. Decline before sizing until it drops.
+    assert!(matches!(f.lookup("b"), Lookup::Parse));
     drop(pin);
     drop(f.insert("b"));
 }
@@ -163,20 +179,14 @@ fn insufficient_capacity_fences_in_flight_misses_even_in_an_empty_cache() {
 fn optional_sections_cannot_spend_a_footer_and_refusal_preserves_it() {
     let f = Fixture::new();
     drop(f.insert("a"));
-    f.limit_to_residents();
-    let section = Section {
-        group: 0,
-        leaf: 1,
-        start: 32,
-        kind: Kind::Bloom,
-    };
     let bytes = [0u8; 32];
-    let Lookup::Load(miss) =
-        f.cache
-            .lookup_descriptor(|| OpenIdentity::new(&f.io, "a", 128), &bytes, Some(section))
-    else {
+    let Lookup::Load(miss) = f.section(32, &bytes) else {
         panic!("expected an empty section directory");
     };
+    // New misses skip retention altogether. A miss obtained before
+    // the resize still hits the original publication check.
+    f.limit_to_residents();
+    assert!(matches!(f.section(32, &bytes), Lookup::Parse));
     let bloom = Physical::Bloom(parquet::bloom_filter::Sbbf::new_with_num_of_bytes(32));
     assert!(
         miss.key
@@ -207,6 +217,42 @@ fn optional_sections_cannot_spend_a_footer_and_refusal_preserves_it() {
         .is_none());
     assert!(requested);
     assert!(matches!(f.lookup("a"), Lookup::Hit(_)));
+}
+
+#[test]
+fn only_resident_sections_can_make_room_for_another_section() {
+    let f = Fixture::new();
+    let bytes = [0u8; 32];
+    let publish = |start| {
+        let Lookup::Load(miss) = f.section(start, &bytes) else {
+            panic!("missing reclaimable section budget");
+        };
+        let bloom = Physical::Bloom(parquet::bloom_filter::Sbbf::new_with_num_of_bytes(32));
+        f.cache.publish(&f.io, miss, &bytes, bloom).unwrap()
+    };
+    drop(f.insert("a"));
+    drop(publish(32));
+    f.limit_to_residents();
+    // Replacing an idle section leaves the footer and the same budget.
+    let pin = publish(64);
+    let cost = pin.charge.cost;
+    assert_eq!(f.cache.lock().metadata.resident_sections, cost);
+    assert!(matches!(f.lookup("a"), Lookup::Hit(_)));
+    assert!(matches!(f.section(64, &bytes), Lookup::Hit(_)));
+
+    // Scope retirement hides both entries. The retired section cannot
+    // fund a new one until its last pin is released.
+    let retired = f.cache.lock().metadata.retire(&f.io.scope_id);
+    drop(retired);
+    assert_eq!(f.cache.lock().metadata.resident_sections, 0);
+    assert_eq!(f.cache.metadata_stats().charged, cost);
+    drop(f.insert("a"));
+    assert!(matches!(f.section(32, &bytes), Lookup::Parse));
+    drop(pin);
+    drop(publish(32));
+    f.cache.set_metadata_mode(MetadataMode::Off);
+    assert_eq!(f.cache.lock().metadata.resident_sections, 0);
+    assert_eq!(f.cache.metadata_stats().charged, 0);
 }
 
 #[test]
@@ -258,6 +304,7 @@ fn a_spare_byte_budget_cannot_replace_a_pinned_slot() {
     let before = f.cache.metadata_stats();
     assert_eq!(before.entries, MAX_ENTRIES);
     assert!(before.charged + pins[0].charge.cost <= f.cache.lock().metadata_limit());
+    assert!(matches!(f.section(32, &[0; 32]), Lookup::Parse));
     f.expect_no_credit_request(f.miss("extra"));
     drop(pins.pop().unwrap());
     drop(f.insert("extra"));
