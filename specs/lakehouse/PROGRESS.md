@@ -323,6 +323,10 @@ the host stay unchanged.
 wrong manifest-list witness even with identical data and delete
 tasks. The matching record passes before the ordinary read.
 
+2026-12-31 UTC · [Helper filter tests][pred06p] require credit for
+projected UTF-8 literals before copying. The debit lasts through
+batch discard. Host admission stays closed for budgeted helpers.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

@@ -1824,6 +1824,22 @@ makes three. Check both edges, a second alternative and a NULL.
 The host still applies residuals. Compiled storage still needs
 bounds before budgeted helpers can run.
 
+**2026-12-31 · Filter text on a funded helper.** Before compiling
+the final Arrow filter, reserve local execution credit for the UTF-8
+contents of projected text comparisons. Count the base, join and
+admitted guarded roots. Include duplicates and the rest of an OR
+even if an earlier alternative prevents compilation. Skip pruning-only
+trees, integer hints and comparisons outside the projection. Refuse
+overflow or insufficient credit before copying literals. Keep the
+conservative debit through batch discard until cursor drop.
+
+The Rust fixture uses repeated multibyte literals and a second
+root. Check one byte short, exact credit, the surviving row and
+release on drop or unwind. Unprojected and pruning-only text adds
+no debit. This leaves rule slots, lookup tables, prepared metadata,
+escaping fields and decoder storage open. Real budgeted helpers
+still refuse before starting.
+
 [pred-open]: ../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs
 
 ### Transfer the projected batch

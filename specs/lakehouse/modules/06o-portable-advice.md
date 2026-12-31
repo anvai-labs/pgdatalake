@@ -914,6 +914,11 @@ distinguishes manifest lists with equal inventories. The trusted
 witness still comes from the host. No change to 06l evidence,
 preferences or 08d gates.
 
+**2026-12-31 · Filter text.** The [helper test][pred06o] charges
+projected text before the final Arrow filter copies it. Keep
+budgeted helpers disabled. No change to 06l evidence, preferences
+or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

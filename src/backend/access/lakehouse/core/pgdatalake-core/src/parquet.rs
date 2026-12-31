@@ -53,6 +53,8 @@ pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, Di
 pub use direct::{DirectParquet, DirectSetReader};
 #[cfg(test)]
 mod direct_tests;
+#[cfg(all(test, feature = "host-integration"))]
+mod filter_credit_tests;
 #[cfg(test)]
 #[path = "parquet/footer_types_tests.rs"]
 mod footer_types_tests;
@@ -3551,6 +3553,9 @@ pub struct ParquetRows {
     pub(crate) mask_rejected: u64,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
+    // Drop the filter before refunding its copied UTF-8 contents.
+    #[cfg(feature = "host-integration")]
+    _filter_text_credit: ExecutionPermit,
     /// The file gave a row, whether or not a condition or a delete drops it.
     pub(crate) read_rows: bool,
     num_rows_in_current: usize,
@@ -3783,6 +3788,8 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter: None,
+            #[cfg(feature = "host-integration")]
+            _filter_text_credit: ExecutionPermit::Free,
             num_rows_in_current: 0,
             read_rows: false,
             batch_start_abs: 0,
@@ -4849,6 +4856,18 @@ impl ParquetRows {
         // 2b (doc 06 §1 step 6): compile the row-level filter against the
         // projection. Predicate fields outside the projection are dropped
         // (PG re-checks every row); conservative by construction.
+        #[cfg(feature = "host-integration")]
+        let filter_text_credit = if funded_helper {
+            // Include temporary OR alternatives before grouping or refusal.
+            let bytes = RowFilter::text_bytes(roots, projection)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| {
+                    StorageError::MemoryBudgetExhausted("helper filter text too large".into())
+                })?;
+            ExecutionPermit::take(bytes)?
+        } else {
+            ExecutionPermit::Free
+        };
         let row_filter = predicate
             .map(|p| RowFilter::compile_all(p, projection))
             .filter(|f| !f.is_empty());
@@ -4909,6 +4928,8 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter,
+            #[cfg(feature = "host-integration")]
+            _filter_text_credit: filter_text_credit,
             null_columns,
             null_schema,
             absent_as,
@@ -4991,6 +5012,8 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter: None,
+            #[cfg(feature = "host-integration")]
+            _filter_text_credit: ExecutionPermit::Free,
             batch_start_abs: 0,
             deletes: RowDeletes::default(),
             eq_col_indices: Vec::new(),
