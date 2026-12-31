@@ -1,7 +1,8 @@
 """Local paired Parquet reader study. Requires a reserved Linux benchmark window.
 
 Supply the bin directories of two isolated installed fork builds (one for
---same-build) and the SF10 web_sales extract. Every round creates a fresh backend per client and mode.
+--same-build) and the SF10 web_sales extract
+(plus sibling web_returns for --broader). Every round creates a fresh backend per client and mode.
 JSON lines hold one synchronized query wave each. No external endpoint.
 """
 import argparse
@@ -27,12 +28,13 @@ import pyarrow.parquet as pq
 from aws_cost import RunCost
 from pinned_receipt import set_block_cache, set_range_cache
 
+from parquet_descriptor_workloads import PINS, WORKLOADS, prepare
 from parquet_descriptor_summary import FULL_PAIR, LAYOUTS, MODES, SAME_LAYOUTS, SAME_MODES, block_kb, order
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/test/lakehouse/fixtures"))
 fixture = import_module("fdw-file-open-admission-check")
 embedded = import_module("embedded_reader_fixture")
-PIN = "b60d4778aa06c8bf8814ef99aaa519e41e3ee9f27e039ceb0287edcc9b2c3be7"
+BIGINT_OID = 20
 N = 262144
 ROOT = fixture.root
 
@@ -41,7 +43,7 @@ def inputs(source, directory, layout):
     if layout in ("pressure", "dense"):
         values = list(range(N))
     else:
-        if hashlib.sha256(source.read_bytes()).hexdigest() != PIN:
+        if hashlib.sha256(source.read_bytes()).hexdigest() != PINS["sales_ship_date"]:
             raise ValueError("expected the pinned SF10 web_sales Parquet extract")
         values = next(pq.ParquetFile(source).iter_batches(N, columns=["ws_order_number"]))[0].to_pylist()
         assert len(values) == N and None not in values
@@ -113,7 +115,7 @@ def origins(metadata, objects, events):
     return catalog, storage
 
 
-def start(stack, bindir, endpoint, storage, pin, *, identify=False):
+def start(stack, bindir, endpoint, storage, pin, *, identify=False, columns="score bigint"):
     lib = Path(subprocess.check_output([bindir / "pg_config", "--pkglibdir"], text=True).strip())
     build = None
     if identify:
@@ -128,7 +130,7 @@ def start(stack, bindir, endpoint, storage, pin, *, identify=False):
             endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{storage}');
         CREATE USER MAPPING FOR CURRENT_USER SERVER source OPTIONS
             (s3_access_key 'fixture-key', s3_secret_key 'fixture-secret');
-        CREATE FOREIGN TABLE events(score bigint) SERVER source
+        CREATE FOREIGN TABLE events({columns}) SERVER source
             OPTIONS (table 'ns.events', snapshot_id '{pin}');
     """)
     return sql("SHOW unix_socket_directories"), build
@@ -153,10 +155,17 @@ def scan(conn, barrier, query, expected, timed, same):
         if timed:
             first_ns = perf_counter_ns()
         rows = [first, *cur.fetchall()]
+        description = cur.description
     if timed:
         end_ns = perf_counter_ns()
         used = cpu() - before
-    assert sorted(row[0] for row in rows) == expected
+    # Validate after the measured interval. NULLs have no total ordering
+    # with integers. Preserve duplicate tuples and check the SQL types.
+    if isinstance(expected[0], tuple):
+        assert [column.type_code for column in description] == [BIGINT_OID] * len(expected[0])
+        assert Counter(rows) == Counter(expected)
+    else:
+        assert sorted(row[0] for row in rows) == expected
     if not timed:
         return None
     return dict(start=start_ns, end=end_ns, first_ms=(first_ns-start_ns)/1e6,
@@ -164,7 +173,7 @@ def scan(conn, barrier, query, expected, timed, same):
                 rss=proc.memory_info().rss)
 
 
-def series(host, clients, mode, layout, rnd, events, query, expected, timed, build):
+def series(host, clients, mode, layout, rnd, events, query, expected, timed, build, evidence):
     with ExitStack() as stack:
         connections = []
         controls = {}
@@ -227,7 +236,7 @@ def series(host, clients, mode, layout, rnd, events, query, expected, timed, bui
                 counts.update(GET=0, HEAD=0, LIST=0)
             print(json.dumps(dict(layout=layout, mode=mode, clients=clients, round=rnd,
                                   turn=turn, diagnostic=diagnostic, rows=len(expected),
-                                  load=os.getloadavg()[0], **timing, **controls,
+                                  load=os.getloadavg()[0], **timing, **controls, **evidence,
                                   counts=counts, probes=observed.count(("GET", 1)),
                                   bytes=sum(n for _, n in observed),
                                   work=[s.get("parquet_metadata") for s in stats],
@@ -246,10 +255,16 @@ def main():
     parser.add_argument("--timed", action="store_true", help="requires an active benchmark reservation")
     parser.add_argument("--full-pair", action="store_true",
                         help="compare two full-mode builds on 5,464 small row groups")
+    parser.add_argument("--broader", action="store_true",
+                        help="use pinned SF10 sales and returns projections with --same-build")
     parser.add_argument("--cost", type=Path, help="reference-only cost receipt for timed --same-build")
     args = parser.parse_args()
     if not __debug__:
         parser.error("enable assertions")
+    if args.broader and not args.same_build:
+        parser.error("--broader requires --same-build")
+    if args.broader and args.timed and args.rounds != 3:
+        parser.error("timed --broader comparison requires three rounds")
     if args.full_pair and args.same_build:
         parser.error("--full-pair not allowed with --same-build")
     if bool(args.cost) != (args.same_build and args.timed):
@@ -270,18 +285,29 @@ def run(args, cost):
     layouts, modes = (("dense",), FULL_PAIR) if args.full_pair else (LAYOUTS, MODES)
     if args.same_build:
         layouts, modes = SAME_LAYOUTS, SAME_MODES
+    if args.broader:
+        layouts = WORKLOADS
     first_build = None
     for layout in layouts:
         with ExitStack() as stack:
             directory = Path(stack.enter_context(TemporaryDirectory()))
-            metadata, objects, query, expected, pin = inputs(args.source, directory, layout)
+            columns, evidence = "score bigint", {}
+            if args.broader:
+                metadata, objects, query, expected, pin, columns, source_hash = prepare(
+                    args.source, directory, layout, embedded, ROOT)
+                evidence = dict(source_sha256=source_hash, columns=len(expected[0]),
+                                distinct_rows=len(set(expected)),
+                                null_rows=sum(None in row for row in expected))
+            else:
+                metadata, objects, query, expected, pin = inputs(args.source, directory, layout)
             events = []
             catalog, origin = origins(metadata, objects, events)
             endpoint = stack.enter_context(fixture.recorder(catalog))
             storage = stack.enter_context(fixture.recorder(origin))
             if args.baseline:
                 base, _ = start(stack, args.baseline, endpoint, storage, pin)
-            candidate, build = start(stack, args.candidate, endpoint, storage, pin, identify=args.same_build)
+            candidate, build = start(stack, args.candidate, endpoint, storage, pin,
+                                     identify=args.same_build, columns=columns)
             if first_build is None:
                 first_build = build
             assert build == first_build
@@ -294,7 +320,7 @@ def run(args, cost):
                         status = "failed"
                         try:
                             series(base if mode in ("baseline", "previous_full") else candidate,
-                                   clients, mode, layout, rnd, events, query, expected, args.timed, build)
+                                   clients, mode, layout, rnd, events, query, expected, args.timed, build, evidence)
                             status = "ok"
                         finally:
                             if cost:

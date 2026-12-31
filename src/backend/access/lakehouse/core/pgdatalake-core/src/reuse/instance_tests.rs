@@ -6,6 +6,8 @@ mod child;
 mod disconnect;
 #[path = "instance_tests/owner_loss.rs"]
 mod owner_loss;
+#[path = "instance_tests/parquet_retention.rs"]
+mod parquet_retention;
 #[path = "instance_tests/peer_exit.rs"]
 mod peer_exit;
 

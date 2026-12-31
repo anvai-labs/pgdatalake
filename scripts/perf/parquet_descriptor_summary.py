@@ -1,14 +1,22 @@
 """Tabulate complete cold/warm workloads and their untimed descriptor checks."""
 import csv
 import json
+import re
 from statistics import median
 import sys
+
+from parquet_descriptor_workloads import PINS, ROW_COUNTS, WORKLOADS
 
 LAYOUTS = ("sorted", "overlap", "pressure")
 MODES = ("baseline", "off", "shadow", "footer", "full")
 FULL_PAIR = ("previous_full", "full")
 SAME_LAYOUTS = ("sorted", "overlap", "constrained")
 SAME_MODES = ("off", "shadow", "footer", "full")
+PROJECTIONS = {
+    "sales_ship_date": dict(columns=4, distinct_rows=1352, null_rows=1),
+    "returns_disjunction": dict(columns=1, distinct_rows=721, null_rows=0),
+}
+TIMINGS = ("first_ms", "complete_ms", "wave_ms", "cpu_ms", "rss")
 
 
 def block_kb(layout):
@@ -18,12 +26,15 @@ def block_kb(layout):
 def check_controls(wave, build):
     pressure = wave["layout"] == "constrained"
     mode = wave["mode"]
-    if (wave["build"] != build or len(build) != 64 or wave["ttl_sec"] != 0
-            or wave["block_kb"] != block_kb(wave["layout"])):
+    if (wave.get("build") != build or not isinstance(build, str)
+            or not re.fullmatch("[0-9a-f]{64}", build)
+            or wave.get("ttl_sec") != 0 or wave.get("block_kb") != block_kb(wave["layout"])):
         raise ValueError("unexpected build, validation age or cache budget")
     if set(wave["counts"]) != {"catalog", "HEAD", "GET", "LIST"}:
         raise ValueError("unexpected request coverage")
     if wave["turn"] != 2:
+        if wave.get("work") != [] or wave.get("memory") != []:
+            raise ValueError("unexpected reader diagnostic")
         return
     if any(len(wave[key]) != wave["clients"] for key in ("work", "memory")):
         raise ValueError("missing per-client diagnostic")
@@ -62,10 +73,13 @@ def summarize(records):
     # Validate the actual recorded order before reducing to medians.
     paired = any(key[0] == "dense" for key in waves)
     layouts, modes = (("dense",), FULL_PAIR) if paired else (LAYOUTS, MODES)
-    same = any("build" in w or w["layout"] == "constrained" for w in waves.values())
+    broader = any(key[0] in WORKLOADS for key in waves)
+    same = broader or any("build" in w or w["layout"] == "constrained" for w in waves.values())
     if same:
-        layouts, modes = SAME_LAYOUTS, SAME_MODES
-        build = next(iter(waves.values()))["build"]
+        layouts = WORKLOADS if broader else SAME_LAYOUTS
+        modes = SAME_MODES
+    if broader and timed and len(rounds) != 3:
+        raise ValueError("expected three timed rounds for the SF10 projections")
     expected_keys = [(layout, clients, mode, rnd, turn)
                      for layout in layouts for clients in (1, 4)
                      for rnd in sorted(rounds) for mode in order(modes, rnd)
@@ -73,9 +87,17 @@ def summarize(records):
     if list(waves) != expected_keys:
         raise ValueError("incomplete or out-of-order comparison")
     if same:
+        build = next(iter(waves.values())).get("build")
         for wave in waves.values():
             check_controls(wave, build)
+            if broader:
+                layout = wave["layout"]
+                if (wave.get("source_sha256") != PINS[layout]
+                        or any(type(wave.get(key)) is not int or wave[key] != value
+                               for key, value in PROJECTIONS[layout].items())):
+                    raise ValueError(f"unexpected source or projection for {layout}")
     for layout in layouts:
+        rows = ROW_COUNTS.get(layout, 256 if layout in ("pressure", "dense") else 266)
         for clients in (1, 4):
             for mode in modes:
                 key = layout, clients, mode
@@ -83,9 +105,9 @@ def summarize(records):
                 def take(turn):
                     found = [waves.pop((*key, rnd, turn)) for rnd in sorted(rounds)]
                     for wave in found:
-                        if ("wave_ms" in wave) != (timed and turn != 2):
+                        if any((field in wave) != (timed and turn != 2) for field in TIMINGS):
                             raise ValueError("timings missing or profiling timed")
-                        if wave["rows"] != (256 if layout in ("pressure", "dense") else 266):
+                        if type(wave.get("rows")) is not int or wave["rows"] != rows:
                             raise ValueError("unexpected result cardinality")
                     return found
 

@@ -31,6 +31,8 @@ def multiple_files(fixture, login, reload_gate, mode="off"):
             ALTER ROLE {role} LOGIN;
             ALTER TABLE managed SET (managed_rls=on);
             ALTER ROLE {role} SET lakehouse.parquet_metadata_cache={mode};
+            ALTER ROLE {role} SET lakehouse.read_profile=on;
+            GRANT EXECUTE ON FUNCTION lakehouse.cache_memory_stats() TO {role};
             INSERT INTO managed VALUES (1, NULL, 99);
             ALTER TABLE managed ENABLE ROW LEVEL SECURITY;
             ALTER TABLE managed FORCE ROW LEVEL SECURITY;
@@ -60,6 +62,29 @@ def multiple_files(fixture, login, reload_gate, mode="off"):
             assert sorted(reader("SELECT extra FROM managed")) == ["11", "12", "13", "88", "99"]
             fixture.sql(db, "ALTER POLICY visible ON managed USING (id < 1)")
             assert reader("SELECT extra FROM managed") == []
+            # Rebind both policy and projection in this backend. Each file
+            # has one NULL pad, and both staged rows have NULL pads.
+            fixture.sql(db, "ALTER POLICY visible ON managed USING (pad IS NULL)")
+            for key in files:
+                objects[key] = TracedFile(objects[key])
+                objects[key].ranges = []
+            work = "SELECT lakehouse.cache_memory_stats()->'parquet_metadata'"
+            before = json.loads(reader(work)[0])
+            responses.clear()
+            ids = sorted(reader("SELECT id FROM managed"))
+            assert ids == ["1", "1", "1", "11", "21", "31", "41", "51"], (mode, ids)
+            after = json.loads(reader(work)[0])
+            # Each scoped open must acquire and parse its own footer.
+            expected = dict(opens=len(files), parses=len(files), hits=0,
+                            admissions=len(files) if mode == "full" else 0)
+            delta = {key: after[key] - before[key] for key in expected}
+            assert delta == expected, (mode, delta)
+            for key in files:
+                data = objects[key]
+                total = sum(n for _, name, n in responses if name == key)
+                assert total == sum(hi - lo for lo, hi in data.ranges) > 0
+                chunks = parquet_chunks(pq.read_metadata(pa.BufferReader(data)))
+                assert touched_chunks(chunks, data.ranges) == {(0, "id"), (0, "pad")}, (mode, key)
             fixture.sql(db, "ALTER POLICY visible ON managed USING (id < 3)")
             # A staged answer and a disjoint manifest cannot hide a missing file.
             del objects[next(key for key in files if key.endswith("band-50.parquet"))]
@@ -291,6 +316,11 @@ def parquet_chunks(meta):
             yield group, col.path_in_schema, start, start + col.total_compressed_size
 
 
+def touched_chunks(chunks, ranges):
+    return {(g, name) for g, name, lo, hi in chunks
+            if any(start < hi and end > lo for start, end in ranges)}
+
+
 def covers_chunk(ranges, start, end):
     for lo, hi in sorted(ranges):
         if lo > start:
@@ -454,8 +484,7 @@ def check():
                     total = sum(n for _, key, n in responses if key == path)
                     assert total == sum(end - start for start, end in data.ranges) > 0
                     expected_groups = range(groups) if isinstance(groups, int) else groups
-                    touched = {(g, name) for g, name, lo, hi in chunks
-                               if any(start < hi and end > lo for start, end in data.ranges)}
+                    touched = touched_chunks(chunks, data.ranges)
                     assert touched == {(g, col) for g in expected_groups for col in columns}, (
                         statement, mixed, touched, columns, groups)
                     print(json.dumps(dict(case="protected-projection", mixed=mixed,
