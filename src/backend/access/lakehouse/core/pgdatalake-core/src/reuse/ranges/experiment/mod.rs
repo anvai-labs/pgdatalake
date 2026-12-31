@@ -22,6 +22,8 @@ mod privacy;
 mod private_index_cost;
 mod recovery;
 mod traces;
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+mod tree_churn;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
