@@ -114,6 +114,16 @@ is independent of shared ranges and parsed Parquet retention.
 | Local admission | [Store tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/store/retention_tests.rs) exercise grant refusal, concurrent publication, authority-specific cancellation and disqualification. [W14](../../../src/test/lakehouse/fixtures/reader-reuse-smoke.py) checks the probe and whole-read sequence across an oversized replacement | Each index owns its own payload. No TTL or permission changes |
 | Two-index lifetime | Six release orders with independent copies and a synthetic link under the real test owner | Test only. Measure peak allocation, failure between insertions, authority, invalidation and host parity before adoption |
 
+### Parquet page reads with execution credit
+
+[21a M2](21a-instance-ranges.md)
+keeps one unread tail within an open. The
+[reader tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/funded_header_tests.rs)
+cover a dictionary followed by a page, exact local credit, pressure,
+interruption and separate opens. The host still chooses the memory
+budget and authorizes the scan. No change to 06l evidence, preferences,
+08d gates or parsed metadata admission.
+
 ## Parquet metadata
 
 [21b contract](21b-parquet-metadata.md) · [Design](../ADR-parquet-metadata.md).

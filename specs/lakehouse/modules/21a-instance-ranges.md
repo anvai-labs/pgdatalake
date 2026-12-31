@@ -351,6 +351,61 @@ read. Once a suffix request is issued, propagate failure without retrying
 the whole body. Count the known overlap as reused on successful assembly
 or reread on a successful full request. Failed requests contribute neither.
 
+**Next page in the same chunk (M2).** A dictionary and a following
+data page can arrive together. After successfully assembling an exact
+body entirely inside the last header read, keep a slice of the unread
+tail in the same slot only when the read reached the projected chunk
+end. This adds no speculative request. A partial header that stopped
+at the 8 KiB limit before the chunk end cannot supply the next full
+refill. Do not assemble such a refill from multiple sources.
+
+```text
+one open, one projected column       4             1621      1889
+                                     | dictionary  | data page |
+first sequential read                [-------------------------)
+dictionary body after its header       [-----------)
+remaining slice in the same slot                   [-----------)
+next sequential refill exactly matches             [-----------)
+```
+
+The next read takes the slot. Recheck interruption and any earlier
+storage error first. Only a sequential refill with matching start
+and end can use the tail. The slice keeps the earlier buffer charged
+until the copy ends or the opportunity passes. Reserve the smaller
+refill size plus one tier byte from unused **local** execution credit
+before copying. Its stream and header share that compact debit until
+the last reference drops. A shortfall or mismatched request drops the
+old slice before ordinary admission. A competing reader can occupy the
+slot, in which case skip publication. No cache entry crosses file opens.
+No change to the proof, projected columns, footer reads or growth policy.
+
+The [Rust cases](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/funded_header_tests.rs)
+check the byte sequence and the extra byte of credit at the exact
+limit. A hit skips a sequential GET. Only exact body reuse contributes
+to the existing exact-overlap counters. For the SQL control use
+[W1](../../../src/test/lakehouse/fixtures/reader-reuse-smoke.py) with
+`lakehouse.memory_budget=on`, `lakehouse.memory_total_kb=64MB` and
+`lakehouse.instance_cache_memory_kb=16MB` in the preloaded fork. These
+are fixture settings. The synthetic offsets above are specific to
+the writer and sample, never constants in the reader.
+
+Local synthetic W1 control against #852, with the default, off, on
+and validate reader-reuse arms, foreign and managed tables, first and
+repeat reads. Each of 16 matched statements returned 20,100. The
+loopback origin and product request ledgers agreed.
+
+| Per statement | Parent | With tail reuse |
+|---|---:|---:|
+| Parquet footer GETs | 2 | 2 |
+| Parquet data GETs | 2 | 1 |
+| Parquet data bytes | 2,153 | 1,885 |
+
+The second data GET on the parent repeated bytes 1621 through 1888
+inclusive. All other request counts matched within each pair. A hit
+costs a local copy, and the old buffer can stay charged until the next
+request or the open closes. The example establishes a request saving
+for this layout. It does not measure wall time or provider costs.
+
 **Continued files (M2).** With admission enabled, a projected open has
 one slot for the demand header above or one complete projected range.
 Only an interruptible scan that has continued to another file can grow
@@ -974,6 +1029,10 @@ eager delete files are admitted before they open. A manifest-only count
 takes no read-window credit. Workers may join an existing owner.
 
 ## Superseded · 2026-12-30
+
+M2 previously discarded the rest of a funded header after one exact
+body. That repeated a page already received in W1. The rule above
+permits one exact sequential continuation in the same projected chunk.
 
 The original disk-tier summary said zero on either private limit
 selected private memory only. That holds for zero disk with positive
