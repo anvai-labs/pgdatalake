@@ -909,6 +909,35 @@ pub(crate) enum SnapshotScope<'a> {
     },
 }
 
+impl<'a> SnapshotScope<'a> {
+    /// The root a bound walk reads under, the recorded digest of its manifest
+    /// list, and its inventory attempt. The inventory serves only a walk that
+    /// has the digest and no predicate.
+    fn bound_parts(
+        self,
+        predicate: Option<&ScanPredicate>,
+    ) -> (
+        Option<&'a ScopedReadRoot>,
+        Option<&'a str>,
+        Option<&'a crate::reuse::inventory::Attempt>,
+    ) {
+        match self {
+            SnapshotScope::Bound {
+                root,
+                manifest_sha256,
+                inventory,
+            } => (
+                Some(root),
+                manifest_sha256,
+                inventory.filter(|_| manifest_sha256.is_some() && predicate.is_none()),
+            ),
+            SnapshotScope::Ordinary => (None, None, None),
+            #[cfg(feature = "host-integration")]
+            SnapshotScope::Replacement => (None, None, None),
+        }
+    }
+}
+
 // Inheritance from a plausible but incorrect list sequence would
 // silently change file history when the writer materializes tombstones.
 // A carried manifest can outlive the snapshot that originally added it.
@@ -1037,37 +1066,42 @@ pub(crate) struct PinnedSnapshot<'a> {
     pub(crate) schema: Option<&'a Schema>,
 }
 
-// Keep the commit witness out of ScanPlan and all exported worker state.
-pub(crate) fn walk_snapshot(
-    pinned: PinnedSnapshot<'_>,
-    s3: Option<&S3Options>,
-    predicate: Option<&ScanPredicate>,
-    scope: SnapshotScope<'_>,
-    authority: &crate::reuse::authority::ReadAuthority,
-    #[cfg(feature = "host-integration")] mut overwrite: Option<
-        &mut crate::snapshot_write::Overwrite<'_>,
-    >,
-) -> Result<ScanPlan, StorageError> {
-    let PinnedSnapshot {
-        md,
-        snapshot,
-        schema,
-    } = pinned;
-    let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
-    let (bound_root, manifest_sha256, inventory) = match scope {
-        SnapshotScope::Bound {
-            root,
-            manifest_sha256,
-            inventory,
-        } => (
-            Some(root),
-            manifest_sha256,
-            inventory.filter(|_| manifest_sha256.is_some() && predicate.is_none()),
-        ),
-        SnapshotScope::Ordinary => (None, None, None),
-        #[cfg(feature = "host-integration")]
-        SnapshotScope::Replacement => (None, None, None),
-    };
+/// What one walk reads and under which rules: the pinned table, the storage
+/// options and authority, the caller's predicate, and the scope with the root
+/// it binds every read to.
+#[derive(Clone, Copy)]
+struct WalkInputs<'a> {
+    pinned: PinnedSnapshot<'a>,
+    s3: Option<&'a S3Options>,
+    predicate: Option<&'a ScanPredicate>,
+    #[cfg(feature = "host-integration")]
+    scope: SnapshotScope<'a>,
+    authority: &'a crate::reuse::authority::ReadAuthority,
+    bound_root: Option<&'a ScopedReadRoot>,
+}
+
+impl WalkInputs<'_> {
+    /// Open an object that the manifest list or a manifest names, after
+    /// checking its path under the current root.
+    fn open_child(&self, path: &str) -> Result<(StorageIo, String), StorageError> {
+        check_read_object(path, &self.pinned.md.location, self.bound_root)?;
+        self.authority.open(path, self.s3, self.bound_root)
+    }
+
+    fn scoped_v3(&self) -> bool {
+        self.bound_root.is_some() && self.pinned.md.format_version == FormatVersion::V3
+    }
+}
+
+/// Open and read the manifest list of the pinned snapshot, and check it
+/// against the digest that a bound read or a replacement recorded.
+fn read_manifest_list(
+    inputs: &WalkInputs<'_>,
+    manifest_sha256: Option<&str>,
+    writing: bool,
+) -> Result<(StorageIo, Vec<u8>), StorageError> {
+    let PinnedSnapshot { md, snapshot, .. } = inputs.pinned;
+    let (s3, authority, bound_root) = (inputs.s3, inputs.authority, inputs.bound_root);
     // 13-review #6: scope every hop to the table's own location root
     check_read_object(&snapshot.manifest_list, &md.location, bound_root)?;
     let (list_io, list_key) = authority.open(&snapshot.manifest_list, s3, bound_root)?;
@@ -1076,10 +1110,6 @@ pub(crate) fn walk_snapshot(
     // validate` a one-byte conditional GET of bytes an earlier statement
     // stored. A bound read's handles carry no storage authority and always
     // fetch.
-    #[cfg(feature = "host-integration")]
-    let writing = overwrite.is_some();
-    #[cfg(not(feature = "host-integration"))]
-    let writing = false;
     let list_bytes = if let Some(expected) = manifest_sha256 {
         use crate::catalog::digest::{hex_digest, sha256};
         use crate::read_root::{SCOPED_METADATA_BYTES, SCOPED_METADATA_DEADLINE};
@@ -1101,7 +1131,7 @@ pub(crate) fn walk_snapshot(
         crate::reuse::validate::read_list(&list_io, &list_key)?
     };
     #[cfg(feature = "host-integration")]
-    if matches!(scope, SnapshotScope::Replacement)
+    if matches!(inputs.scope, SnapshotScope::Replacement)
         && snapshot
             .summary
             .contains_key(crate::catalog::digest::REWRITE_KEY)
@@ -1115,88 +1145,173 @@ pub(crate) fn walk_snapshot(
             ));
         }
     }
-    let scoped_v3 = bound_root.is_some() && md.format_version == FormatVersion::V3;
-    let manifests = match scope {
-        #[cfg(feature = "host-integration")]
-        SnapshotScope::Replacement => ManifestReadProfile::replacement(md.format_version),
-        _ => ManifestReadProfile::new(md.format_version, bound_root.is_some()),
-    };
-    // The exact list bytes were authenticated above. The inventory domain
-    // includes that witness and the complete metadata publication. Always
-    // check the child paths under the current root, even on a warm open.
-    let open_child = |path: &str| {
-        check_read_object(path, &md.location, bound_root)?;
-        authority.open(path, s3, bound_root)
-    };
-    if let Some(attempt) = inventory {
-        if let Some(plan) = attempt.lookup(&list_io, open_child)? {
-            return Ok(plan);
+    Ok((list_io, list_bytes))
+}
+
+// A COW tombstone identifies a data file by path. Delete entries may
+// share a path, even when one Puffin blob is removed and another lives.
+fn is_data_file(file: &DataFile) -> bool {
+    file.content == DataContent::Data && !file.file_format.eq_ignore_ascii_case("puffin")
+}
+
+/// How the manifests of one walk are read: as the recorded bytes of a bound
+/// read, kept for the inventory when it collects, or else through the
+/// writer's required window, the validator's window, or one at a time.
+struct ManifestReads<'r, 'a> {
+    /// The list's digest was recorded, so each manifest is read as recorded.
+    recorded: bool,
+    inventory: Option<&'a crate::reuse::inventory::Attempt>,
+    capture: &'r mut Option<crate::reuse::inventory::Collection<'a>>,
+    #[cfg(feature = "host-integration")]
+    required: &'r mut Option<crate::snapshot_write::RequiredWindow>,
+    #[cfg(feature = "host-integration")]
+    window: &'r mut Option<crate::reuse::validate::window::Window<'static>>,
+}
+
+#[cfg(feature = "host-integration")]
+impl ManifestReads<'_, '_> {
+    /// Read a manifest whose bytes are not recorded. A window may read ahead
+    /// into `remaining`, what follows the manifest in the list, as far as the
+    /// partition specs are known.
+    fn read_unrecorded(
+        &mut self,
+        inputs: &WalkInputs<'_>,
+        io: &StorageIo,
+        key: &str,
+        mle: &crate::manifest::ManifestListEntry,
+        remaining: &[crate::manifest::ManifestListEntry],
+        spec_index: &BTreeMap<i32, &PartitionSpec>,
+    ) -> Result<Vec<u8>, StorageError> {
+        let open_child = |path: &str| inputs.open_child(path);
+        if let Some(batch) = self.required.as_mut() {
+            let later = remaining
+                .iter()
+                .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
+                .map(|entry| {
+                    open_child(&entry.manifest_path)
+                        .map(|(handle, path)| (handle, path, entry.manifest_length))
+                });
+            batch.read(io, key, mle.manifest_length, later)
+        } else if let Some(window) = self.window.as_mut() {
+            let later = remaining
+                .iter()
+                .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
+                .map(|entry| open_child(&entry.manifest_path));
+            window.read(io, key, later)
+        } else {
+            crate::reuse::validate::read(io, key)
         }
     }
-    let mut list_entries = manifests.list(&list_bytes)?;
-    let mut capture = inventory.map(crate::reuse::inventory::Attempt::collect);
-    #[cfg(feature = "host-integration")]
-    if matches!(scope, SnapshotScope::Replacement) {
-        check_manifest_history(md, &list_entries)?;
-    }
+}
 
-    // 13-review #4: with a predicate and no current schema (corrupt
-    // metadata), planning errors loudly — a per-file `continue` here would
-    // silently discard EVERY file and produce a plausible empty result.
-    if predicate.is_some() && schema.is_none() {
-        return Err(StorageError::Decode(
-            "table metadata has no current schema; cannot apply scan predicates".into(),
-        ));
-    }
-    let mut tasks = Vec::new();
-    let mut delete_tasks = Vec::new();
-    let mut total_rows = 0i64;
-    let mut data_files = 0usize;
-    let mut files_before_pruning = 0usize;
-    let mut files_after_pruning = 0usize;
-    let mut scoped_v3_data = scoped_v3.then(BTreeMap::new);
-    let mut spec_index = index_partition_specs(&md.partition_specs, scope)?;
-    let mut partition_specs = BTreeMap::new();
-    let implicit_spec = crate::catalog::metadata::PartitionSpec {
-        spec_id: 0,
-        fields: Vec::new(),
-    };
+/// A live manifest entry with the manifest and the partition spec it came
+/// from, and whether its partition tuple may prune.
+type LiveEntry<'a> = (
+    &'a crate::manifest::ManifestListEntry,
+    &'a PartitionSpec,
+    bool,
+    ManifestEntry,
+);
 
-    // Use the same admissible IDs for demand reads and lookahead. Older
-    // writers can omit the specs of an unpartitioned table (spec 06).
-    if spec_index.is_empty() {
-        spec_index.insert(implicit_spec.spec_id, &implicit_spec);
-    }
+/// The kinds of delete files among the live entries of a snapshot.
+#[derive(Clone, Copy, Default)]
+struct LiveDeletes {
+    // A referenced snapshot needs unique live data paths regardless of
+    // which data files survive its predicate.
+    has_named_vectors: bool,
+    needs_legacy_inventory: bool,
+    has_position_rows: bool,
+}
 
+/// What pass 1 of a walk keeps of the manifests it read.
+struct LiveEntries<'a> {
+    live: Vec<LiveEntry<'a>>,
     // The scoped Iceberg scan takes the union of live manifest entries.
     // Older Anvai overwrites read through the legacy path relied on a
     // separate tombstone manifest to mask files in a carried manifest.
     // Compare the deleting manifest's sequence with the *file* sequence,
     // never the data sequence, which a replacement can inherit. Without
     // ordering evidence keep the legacy exclusion for old COW snapshots.
-    let mut legacy_tombstones = bound_root.is_none().then(std::collections::HashMap::new);
-    // A referenced snapshot needs unique live data paths regardless of
-    // which data files survive its predicate.
-    let mut has_named_vectors = false;
-    let mut pruned_targets = Vec::new();
-    let mut needs_legacy_inventory = false;
-    let mut has_position_rows = false;
-    // A COW tombstone identifies a data file by path. Delete entries may
-    // share a path, even when one Puffin blob is removed and another lives.
-    let is_data = |file: &DataFile| {
-        file.content == DataContent::Data && !file.file_format.eq_ignore_ascii_case("puffin")
+    legacy_tombstones: Option<std::collections::HashMap<String, i64>>,
+    partition_specs: BTreeMap<i32, PartitionSpec>,
+    deletes: LiveDeletes,
+}
+
+impl<'a> LiveEntries<'a> {
+    /// Keep the live entries of one manifest. A tombstone is not kept: that
+    /// of a data file is remembered by path, for the legacy mask.
+    fn keep(
+        &mut self,
+        inputs: &WalkInputs<'_>,
+        mle: &'a crate::manifest::ManifestListEntry,
+        spec: &'a PartitionSpec,
+        can_prune_by_partition: bool,
+        entries: Vec<ManifestEntry>,
+    ) -> Result<(), StorageError> {
+        let md = inputs.pinned.md;
+        let bound_root = inputs.bound_root;
+        let scoped_v3 = inputs.scoped_v3();
+        for e in entries {
+            if e.status == ManifestEntryStatus::Deleted {
+                if let Some(paths) = self
+                    .legacy_tombstones
+                    .as_mut()
+                    .filter(|_| is_data_file(&e.data_file))
+                {
+                    let removed = mle.sequence_number.unwrap_or(i64::MAX);
+                    let last = paths.entry(e.data_file.file_path).or_insert(removed);
+                    *last = (*last).max(removed);
+                }
+                continue;
+            }
+            // 13-review #6: data/delete file paths stay inside the root too
+            check_read_object(&e.data_file.file_path, &md.location, bound_root)?;
+            if !scoped_v3 && e.data_file.file_format.eq_ignore_ascii_case("puffin") {
+                if e.data_file.referenced_data_file.is_some() {
+                    self.deletes.has_named_vectors = true;
+                } else {
+                    // A legacy vector names its target only inside the
+                    // object. Keep all data tasks until delete admission.
+                    self.deletes.needs_legacy_inventory = true;
+                }
+            }
+            self.deletes.has_position_rows |= !scoped_v3
+                && e.data_file.content == DataContent::PositionDeletes
+                && !e.data_file.file_format.eq_ignore_ascii_case("puffin");
+            self.live.push((mle, spec, can_prune_by_partition, e));
+        }
+        Ok(())
+    }
+}
+
+/// Pass 1 of a walk: read every manifest of the list in order, and keep its
+/// live entries, the paths its tombstones remove and the kinds of delete files
+/// among them.
+fn collect_live_entries<'a>(
+    inputs: &WalkInputs<'_>,
+    manifests: &ManifestReadProfile,
+    reads: &mut ManifestReads<'_, '_>,
+    list_entries: &'a mut [crate::manifest::ManifestListEntry],
+    spec_index: &BTreeMap<i32, &'a PartitionSpec>,
+    #[cfg(feature = "host-integration")] overwrite: &mut Option<
+        &mut crate::snapshot_write::Overwrite<'_>,
+    >,
+) -> Result<LiveEntries<'a>, StorageError> {
+    #[cfg(feature = "host-integration")]
+    let (scope, snapshot, writing) = (inputs.scope, inputs.pinned.snapshot, overwrite.is_some());
+    let mut kept = LiveEntries {
+        live: Vec::new(),
+        legacy_tombstones: inputs
+            .bound_root
+            .is_none()
+            .then(std::collections::HashMap::new),
+        partition_specs: BTreeMap::new(),
+        deletes: LiveDeletes::default(),
     };
-    let mut live = Vec::new();
-    #[cfg(feature = "host-integration")]
-    let mut window = (matches!(scope, SnapshotScope::Ordinary)
-        && authority.owns_statement_handle(&list_io)
-        && list_io.read_interrupt().is_some()
-        && crate::reuse::validate::window::enabled())
-    .then(|| crate::reuse::validate::window::Window::new(crate::cache::global()));
-    let mut cold = inventory.and_then(crate::reuse::inventory::Attempt::cold_window);
-    #[cfg(feature = "host-integration")]
-    let mut required = writing.then(crate::snapshot_write::RequiredWindow::default);
-    let mut remaining = list_entries.as_mut_slice();
+    let mut cold = reads
+        .inventory
+        .and_then(crate::reuse::inventory::Attempt::cold_window);
+    let mut remaining = list_entries;
     while let Some((mle, tail)) = remaining.split_first_mut() {
         remaining = tail;
         let spec = spec_index
@@ -1208,8 +1323,8 @@ pub(crate) fn walk_snapshot(
                     mle.manifest_path, mle.partition_spec_id
                 ))
             })?;
-        let (io, key) = open_child(&mle.manifest_path)?;
-        let bytes = if manifest_sha256.is_some() {
+        let (io, key) = inputs.open_child(&mle.manifest_path)?;
+        let bytes = if reads.recorded {
             // Only a recorded REST or native S3 run supplies this witness.
             // A valid Avro header alone can otherwise look like an empty
             // manifest, even with storage reuse disabled.
@@ -1218,36 +1333,22 @@ pub(crate) fn walk_snapshot(
                     .iter()
                     .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
                     .map(|entry| {
-                        open_child(&entry.manifest_path)
+                        inputs
+                            .open_child(&entry.manifest_path)
                             .map(|(handle, path)| (handle, path, entry.manifest_length))
                     });
                 window.read(&io, &key, mle.manifest_length, later)?
             } else {
                 io.recorded_manifest(&key, mle.manifest_length)?
             };
-            if let Some(walk) = &mut capture {
+            if let Some(walk) = reads.capture.as_mut() {
                 walk.record(&mle.manifest_path, &bytes, metadata);
             }
             bytes
         } else {
             #[cfg(feature = "host-integration")]
-            if let Some(batch) = &mut required {
-                let later = remaining
-                    .iter()
-                    .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
-                    .map(|entry| {
-                        open_child(&entry.manifest_path)
-                            .map(|(handle, path)| (handle, path, entry.manifest_length))
-                    });
-                batch.read(&io, &key, mle.manifest_length, later)?
-            } else if let Some(window) = &mut window {
-                let later = remaining
-                    .iter()
-                    .take_while(|entry| spec_index.contains_key(&entry.partition_spec_id))
-                    .map(|entry| open_child(&entry.manifest_path));
-                window.read(&io, &key, later)?
-            } else {
-                crate::reuse::validate::read(&io, &key)?
+            {
+                reads.read_unrecorded(inputs, &io, &key, mle, remaining, spec_index)?
             }
             #[cfg(not(feature = "host-integration"))]
             crate::reuse::validate::read(&io, &key)?
@@ -1259,7 +1360,7 @@ pub(crate) fn walk_snapshot(
             writer_profile = manifests.for_overwrite();
             &writer_profile
         } else {
-            &manifests
+            manifests
         };
         let (entries, can_prune_by_partition) = manifests.entries(&bytes, mle, spec)?;
         #[cfg(feature = "host-integration")]
@@ -1267,64 +1368,227 @@ pub(crate) fn walk_snapshot(
             check_replacement_sequences(snapshot, mle, &entries)?;
         }
         #[cfg(feature = "host-integration")]
-        if let Some(walk) = &mut overwrite {
+        if let Some(walk) = overwrite.as_mut() {
             walk.observe(mle, &entries, bytes, spec.fields.is_empty())?;
         }
         let mle = &*mle;
         let can_prune_by_partition = can_prune_by_partition && !spec.fields.is_empty();
         if can_prune_by_partition {
-            partition_specs
+            kept.partition_specs
                 .entry(spec.spec_id)
                 .or_insert_with(|| spec.clone());
         }
-        for e in entries {
-            if e.status == ManifestEntryStatus::Deleted {
-                if let Some(paths) = legacy_tombstones.as_mut().filter(|_| is_data(&e.data_file)) {
-                    let removed = mle.sequence_number.unwrap_or(i64::MAX);
-                    let last = paths.entry(e.data_file.file_path).or_insert(removed);
-                    *last = (*last).max(removed);
-                }
-                continue;
-            }
-            // 13-review #6: data/delete file paths stay inside the root too
-            check_read_object(&e.data_file.file_path, &md.location, bound_root)?;
-            if !scoped_v3 && e.data_file.file_format.eq_ignore_ascii_case("puffin") {
-                if e.data_file.referenced_data_file.is_some() {
-                    has_named_vectors = true;
-                } else {
-                    // A legacy vector names its target only inside the
-                    // object. Keep all data tasks until delete admission.
-                    needs_legacy_inventory = true;
-                }
-            }
-            has_position_rows |= !scoped_v3
-                && e.data_file.content == DataContent::PositionDeletes
-                && !e.data_file.file_format.eq_ignore_ascii_case("puffin");
-            live.push((mle, spec, can_prune_by_partition, e));
-        }
+        kept.keep(inputs, mle, spec, can_prune_by_partition, entries)?;
     }
     drop(cold);
+    Ok(kept)
+}
 
+/// Whether a tombstone that a later manifest holds removed this live data
+/// file: the mask of older overwrites, which did not rewrite the manifest
+/// that carries the file.
+fn masked_by_legacy_tombstone(
+    legacy_tombstones: Option<&std::collections::HashMap<String, i64>>,
+    mle: &crate::manifest::ManifestListEntry,
+    e: &ManifestEntry,
+) -> bool {
+    if let Some(removed) = legacy_tombstones
+        .filter(|_| is_data_file(&e.data_file))
+        .and_then(|paths| paths.get(&e.data_file.file_path))
+    {
+        // Some historical ADDED entries used an ordinal as the
+        // file sequence. A file cannot postdate its own manifest.
+        let added = match e.status {
+            ManifestEntryStatus::Added => mle.sequence_number,
+            _ => e
+                .file_sequence_number
+                .filter(|&n| mle.sequence_number.is_some_and(|m| n <= m)),
+        };
+        if added.is_none_or(|seq| seq <= *removed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The data sequence number of a live entry, as its format version gives it.
+fn data_sequence_number(
+    md: &TableMetadata,
+    mle: &crate::manifest::ManifestListEntry,
+    e: &ManifestEntry,
+    is_delete: bool,
+) -> Result<i64, StorageError> {
+    let sequence_number = if md.format_version == FormatVersion::V3 {
+        // Inherited v1 data has sequence zero. A rewritten existing v2/v3
+        // file carries its own sequence even when the manifest is newer.
+        match (e.sequence_number, e.status, mle.sequence_number) {
+            (Some(sequence), _, _) | (None, ManifestEntryStatus::Added, Some(sequence))
+                if sequence >= 0 =>
+            {
+                sequence
+            }
+            (None, _, None | Some(0)) if !is_delete => 0,
+            _ => {
+                return Err(StorageError::Decode(
+                    "missing or invalid file data sequence number".into(),
+                ))
+            }
+        }
+    } else {
+        e.sequence_number.or(mle.sequence_number).unwrap_or(0)
+    };
+    Ok(sequence_number)
+}
+
+/// Record a live file of a scoped v3 snapshot. An encrypted file is refused,
+/// and so is a data file that carries delete metadata or repeats a path.
+fn record_scoped_v3_file(
+    data_files: &mut BTreeMap<String, ScopedDataFile>,
+    mle: &crate::manifest::ManifestListEntry,
+    e: &ManifestEntry,
+    is_delete: bool,
+    sequence_number: i64,
+    selected: bool,
+) -> Result<(), StorageError> {
+    let file = &e.data_file;
+    if file.key_metadata.is_some() {
+        return Err(StorageError::Decode(
+            "scoped v3 does not support encrypted files".into(),
+        ));
+    }
+    let partition = partition_tuple(file);
+    if !is_delete {
+        if file.content_offset.is_some()
+            || file.content_size_in_bytes.is_some()
+            || file.referenced_data_file.is_some()
+        {
+            return Err(StorageError::Decode(
+                "data file carries delete metadata".into(),
+            ));
+        }
+        let record_count = u64::try_from(file.record_count)
+            .map_err(|_| StorageError::Decode("negative data file record_count".into()))?;
+        let data = ScopedDataFile {
+            file_format: file.file_format.clone(),
+            record_count,
+            sequence_number,
+            partition_spec_id: mle.partition_spec_id,
+            partition: partition.cloned(),
+            selected,
+        };
+        if data_files.insert(file.file_path.clone(), data).is_some() {
+            return Err(StorageError::Decode(
+                "duplicate live data file path in scoped v3 snapshot".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The live files of a snapshot after pruning, by what reads them.
+struct RoutedFiles {
+    tasks: Vec<ScanTask>,
+    delete_tasks: Vec<ScanTask>,
+    /// Data files that the predicate pruned and a delete may still name.
+    pruned_targets: Vec<ScanTask>,
+    total_rows: i64,
+    data_files: usize,
+    files_before_pruning: usize,
+    files_after_pruning: usize,
+    scoped_v3_data: Option<BTreeMap<String, ScopedDataFile>>,
+    relies_on_legacy_mask: bool,
+}
+
+impl RoutedFiles {
+    /// Check the deletion vectors against the files they name, and assemble
+    /// the plan of the walk.
+    fn into_plan(
+        self,
+        pinned: PinnedSnapshot<'_>,
+        partition_specs: BTreeMap<i32, PartitionSpec>,
+        deletes: LiveDeletes,
+    ) -> Result<ScanPlan, StorageError> {
+        let PinnedSnapshot {
+            md,
+            snapshot,
+            schema,
+        } = pinned;
+        let RoutedFiles {
+            tasks,
+            delete_tasks,
+            pruned_targets,
+            total_rows,
+            data_files,
+            files_before_pruning,
+            files_after_pruning,
+            scoped_v3_data,
+            relies_on_legacy_mask,
+        } = self;
+        if deletes.needs_legacy_inventory || deletes.has_position_rows || deletes.has_named_vectors
+        {
+            // This index exists only during planning. Never open pruned files.
+            check_deletion_vector_targets(&tasks, &pruned_targets, &delete_tasks)?;
+        }
+
+        let mut pruned_position_targets = BTreeMap::new();
+        if deletes.has_position_rows {
+            for task in pruned_targets {
+                let target = PositionTarget {
+                    sequence_number: task.sequence_number,
+                    record_count: task.entry.data_file.record_count,
+                    partition_spec_id: task.partition_spec_id,
+                    bound_partition: bound_partition(&task).cloned(),
+                };
+                pruned_position_targets.insert(task.entry.data_file.file_path, target);
+            }
+        }
+        Ok(ScanPlan {
+            table_uuid: md.table_uuid,
+            schema_id: schema.map_or(md.current_schema_id, |schema| schema.schema_id),
+            default_spec_id: md.default_partition_spec_id.unwrap_or(0),
+            snapshot_id: snapshot.snapshot_id,
+            tasks,
+            delete_tasks,
+            total_rows,
+            data_files,
+            files_before_pruning,
+            files_after_pruning,
+            scoped_v3_data,
+            pruned_position_targets,
+            partition_specs,
+            relies_on_legacy_mask,
+        })
+    }
+}
+
+/// Pass 2 of a walk: prune the live entries and route the survivors.
+fn route_live_entries(
+    inputs: &WalkInputs<'_>,
+    live: Vec<LiveEntry<'_>>,
+    legacy_tombstones: Option<&std::collections::HashMap<String, i64>>,
+    deletes: LiveDeletes,
+) -> Result<RoutedFiles, StorageError> {
+    let PinnedSnapshot { md, schema, .. } = inputs.pinned;
+    let predicate = inputs.predicate;
+    let LiveDeletes {
+        has_named_vectors,
+        needs_legacy_inventory,
+        has_position_rows,
+    } = deletes;
+    let mut tasks = Vec::new();
+    let mut delete_tasks = Vec::new();
+    let mut total_rows = 0i64;
+    let mut data_files = 0usize;
+    let mut files_before_pruning = 0usize;
+    let mut files_after_pruning = 0usize;
+    let mut scoped_v3_data = inputs.scoped_v3().then(BTreeMap::new);
+    let mut pruned_targets = Vec::new();
     let mut relies_on_legacy_mask = false;
     // Pass 2 prunes and routes surviving live entries.
     for (mle, spec, can_prune_by_partition, e) in live {
-        if let Some(removed) = legacy_tombstones
-            .as_ref()
-            .filter(|_| is_data(&e.data_file))
-            .and_then(|paths| paths.get(&e.data_file.file_path))
-        {
-            // Some historical ADDED entries used an ordinal as the
-            // file sequence. A file cannot postdate its own manifest.
-            let added = match e.status {
-                ManifestEntryStatus::Added => mle.sequence_number,
-                _ => e
-                    .file_sequence_number
-                    .filter(|&n| mle.sequence_number.is_some_and(|m| n <= m)),
-            };
-            if added.is_none_or(|seq| seq <= *removed) {
-                relies_on_legacy_mask = true;
-                continue;
-            }
+        if masked_by_legacy_tombstone(legacy_tombstones, mle, &e) {
+            relies_on_legacy_mask = true;
+            continue;
         }
         // A scoped v2 tuple can omit values that cannot drive pruning. The
         // manifest spec still determines if the file is partitioned.
@@ -1338,7 +1602,7 @@ pub(crate) fn walk_snapshot(
         }
         files_before_pruning += 1;
         // A data predicate is never a proof about a delete descriptor.
-        let is_delete = !is_data(&e.data_file);
+        let is_delete = !is_data_file(&e.data_file);
         let selected = is_delete
             || needs_legacy_inventory
             || predicate.is_none_or(|pred| {
@@ -1349,58 +1613,9 @@ pub(crate) fn walk_snapshot(
                     pred,
                 )
             });
-        let sequence_number = if md.format_version == FormatVersion::V3 {
-            // Inherited v1 data has sequence zero. A rewritten existing v2/v3
-            // file carries its own sequence even when the manifest is newer.
-            match (e.sequence_number, e.status, mle.sequence_number) {
-                (Some(sequence), _, _) | (None, ManifestEntryStatus::Added, Some(sequence))
-                    if sequence >= 0 =>
-                {
-                    sequence
-                }
-                (None, _, None | Some(0)) if !is_delete => 0,
-                _ => {
-                    return Err(StorageError::Decode(
-                        "missing or invalid file data sequence number".into(),
-                    ))
-                }
-            }
-        } else {
-            e.sequence_number.or(mle.sequence_number).unwrap_or(0)
-        };
+        let sequence_number = data_sequence_number(md, mle, &e, is_delete)?;
         if let Some(data_files) = &mut scoped_v3_data {
-            let file = &e.data_file;
-            if file.key_metadata.is_some() {
-                return Err(StorageError::Decode(
-                    "scoped v3 does not support encrypted files".into(),
-                ));
-            }
-            let partition = partition_tuple(file);
-            if !is_delete {
-                if file.content_offset.is_some()
-                    || file.content_size_in_bytes.is_some()
-                    || file.referenced_data_file.is_some()
-                {
-                    return Err(StorageError::Decode(
-                        "data file carries delete metadata".into(),
-                    ));
-                }
-                let record_count = u64::try_from(file.record_count)
-                    .map_err(|_| StorageError::Decode("negative data file record_count".into()))?;
-                let data = ScopedDataFile {
-                    file_format: file.file_format.clone(),
-                    record_count,
-                    sequence_number,
-                    partition_spec_id: mle.partition_spec_id,
-                    partition: partition.cloned(),
-                    selected,
-                };
-                if data_files.insert(file.file_path.clone(), data).is_some() {
-                    return Err(StorageError::Decode(
-                        "duplicate live data file path in scoped v3 snapshot".into(),
-                    ));
-                }
-            }
+            record_scoped_v3_file(data_files, mle, &e, is_delete, sequence_number, selected)?;
         }
         let task = ScanTask {
             sequence_number,
@@ -1425,76 +1640,165 @@ pub(crate) fn walk_snapshot(
         data_files += 1;
         tasks.push(task);
     }
-
-    if needs_legacy_inventory || has_position_rows || has_named_vectors {
-        // This index exists only during planning. Never open pruned files.
-        let mut targets = BTreeMap::new();
-        for data in tasks.iter().chain(&pruned_targets) {
-            let path = data.entry.data_file.file_path.as_str();
-            // The blob is the first place a historical target is named.
-            // No live path can safely overwrite an earlier candidate.
-            if targets.insert(path, data).is_some() {
-                return Err(StorageError::Decode(
-                    "duplicate live deletion vector target".into(),
-                ));
-            }
-        }
-        for delete in &delete_tasks {
-            let file = &delete.entry.data_file;
-            if !file.file_format.eq_ignore_ascii_case("puffin")
-                || file.referenced_data_file.is_none()
-            {
-                continue;
-            }
-            let dv = DeletionVectorDescriptor::read(file)?;
-            let data = targets.get(dv.target).ok_or_else(|| {
-                StorageError::Decode("live deletion vector references no live data file".into())
-            })?;
-            if conflicting_partition(data, delete) {
-                return Err(StorageError::Decode(
-                    "deletion vector partition differs from its referenced data file".into(),
-                ));
-            }
-            if delete.sequence_number >= data.sequence_number
-                && u64::try_from(data.entry.data_file.record_count)
-                    .ok()
-                    .is_none_or(|rows| dv.cardinality > rows)
-            {
-                return Err(StorageError::Decode(
-                    "deletion vector cardinality exceeds the referenced data file row count".into(),
-                ));
-            }
-        }
-    }
-
-    let mut pruned_position_targets = BTreeMap::new();
-    if has_position_rows {
-        for task in pruned_targets {
-            let target = PositionTarget {
-                sequence_number: task.sequence_number,
-                record_count: task.entry.data_file.record_count,
-                partition_spec_id: task.partition_spec_id,
-                bound_partition: bound_partition(&task).cloned(),
-            };
-            pruned_position_targets.insert(task.entry.data_file.file_path, target);
-        }
-    }
-    let plan = ScanPlan {
-        table_uuid: md.table_uuid,
-        schema_id: schema.map_or(md.current_schema_id, |schema| schema.schema_id),
-        default_spec_id: md.default_partition_spec_id.unwrap_or(0),
-        snapshot_id: snapshot.snapshot_id,
+    Ok(RoutedFiles {
         tasks,
         delete_tasks,
+        pruned_targets,
         total_rows,
         data_files,
         files_before_pruning,
         files_after_pruning,
         scoped_v3_data,
-        pruned_position_targets,
-        partition_specs,
         relies_on_legacy_mask,
+    })
+}
+
+/// Check every live deletion vector that names its data file against that
+/// file: the file is live and named once, the partitions agree and the
+/// vector deletes no more rows than the file holds.
+fn check_deletion_vector_targets(
+    tasks: &[ScanTask],
+    pruned_targets: &[ScanTask],
+    delete_tasks: &[ScanTask],
+) -> Result<(), StorageError> {
+    let mut targets = BTreeMap::new();
+    for data in tasks.iter().chain(pruned_targets) {
+        let path = data.entry.data_file.file_path.as_str();
+        // The blob is the first place a historical target is named.
+        // No live path can safely overwrite an earlier candidate.
+        if targets.insert(path, data).is_some() {
+            return Err(StorageError::Decode(
+                "duplicate live deletion vector target".into(),
+            ));
+        }
+    }
+    for delete in delete_tasks {
+        let file = &delete.entry.data_file;
+        if !file.file_format.eq_ignore_ascii_case("puffin") || file.referenced_data_file.is_none() {
+            continue;
+        }
+        let dv = DeletionVectorDescriptor::read(file)?;
+        let data = targets.get(dv.target).ok_or_else(|| {
+            StorageError::Decode("live deletion vector references no live data file".into())
+        })?;
+        if conflicting_partition(data, delete) {
+            return Err(StorageError::Decode(
+                "deletion vector partition differs from its referenced data file".into(),
+            ));
+        }
+        if delete.sequence_number >= data.sequence_number
+            && u64::try_from(data.entry.data_file.record_count)
+                .ok()
+                .is_none_or(|rows| dv.cardinality > rows)
+        {
+            return Err(StorageError::Decode(
+                "deletion vector cardinality exceeds the referenced data file row count".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Keep the commit witness out of ScanPlan and all exported worker state.
+pub(crate) fn walk_snapshot(
+    pinned: PinnedSnapshot<'_>,
+    s3: Option<&S3Options>,
+    predicate: Option<&ScanPredicate>,
+    scope: SnapshotScope<'_>,
+    authority: &crate::reuse::authority::ReadAuthority,
+    #[cfg(feature = "host-integration")] mut overwrite: Option<
+        &mut crate::snapshot_write::Overwrite<'_>,
+    >,
+) -> Result<ScanPlan, StorageError> {
+    let PinnedSnapshot { md, schema, .. } = pinned;
+    let _profile = crate::read_profile::Timer::new(|p| &mut p.manifest_plan_ns);
+    let (bound_root, manifest_sha256, inventory) = scope.bound_parts(predicate);
+    #[cfg(feature = "host-integration")]
+    let writing = overwrite.is_some();
+    #[cfg(not(feature = "host-integration"))]
+    let writing = false;
+    let inputs = WalkInputs {
+        pinned,
+        s3,
+        predicate,
+        #[cfg(feature = "host-integration")]
+        scope,
+        authority,
+        bound_root,
     };
+    let (list_io, list_bytes) = read_manifest_list(&inputs, manifest_sha256, writing)?;
+    let manifests = match scope {
+        #[cfg(feature = "host-integration")]
+        SnapshotScope::Replacement => ManifestReadProfile::replacement(md.format_version),
+        _ => ManifestReadProfile::new(md.format_version, bound_root.is_some()),
+    };
+    // The exact list bytes were authenticated above. The inventory domain
+    // includes that witness and the complete metadata publication. Always
+    // check the child paths under the current root, even on a warm open.
+    if let Some(attempt) = inventory {
+        if let Some(plan) = attempt.lookup(&list_io, |path| inputs.open_child(path))? {
+            return Ok(plan);
+        }
+    }
+    let mut list_entries = manifests.list(&list_bytes)?;
+    let mut capture = inventory.map(crate::reuse::inventory::Attempt::collect);
+    #[cfg(feature = "host-integration")]
+    if matches!(scope, SnapshotScope::Replacement) {
+        check_manifest_history(md, &list_entries)?;
+    }
+
+    // 13-review #4: with a predicate and no current schema (corrupt
+    // metadata), planning errors loudly — a per-file `continue` here would
+    // silently discard EVERY file and produce a plausible empty result.
+    if predicate.is_some() && schema.is_none() {
+        return Err(StorageError::Decode(
+            "table metadata has no current schema; cannot apply scan predicates".into(),
+        ));
+    }
+    let mut spec_index = index_partition_specs(&md.partition_specs, scope)?;
+    let implicit_spec = crate::catalog::metadata::PartitionSpec {
+        spec_id: 0,
+        fields: Vec::new(),
+    };
+
+    // Use the same admissible IDs for demand reads and lookahead. Older
+    // writers can omit the specs of an unpartitioned table (spec 06).
+    if spec_index.is_empty() {
+        spec_index.insert(implicit_spec.spec_id, &implicit_spec);
+    }
+
+    #[cfg(feature = "host-integration")]
+    let mut window = (matches!(scope, SnapshotScope::Ordinary)
+        && authority.owns_statement_handle(&list_io)
+        && list_io.read_interrupt().is_some()
+        && crate::reuse::validate::window::enabled())
+    .then(|| crate::reuse::validate::window::Window::new(crate::cache::global()));
+    #[cfg(feature = "host-integration")]
+    let mut required = writing.then(crate::snapshot_write::RequiredWindow::default);
+    let kept = collect_live_entries(
+        &inputs,
+        &manifests,
+        &mut ManifestReads {
+            recorded: manifest_sha256.is_some(),
+            inventory,
+            capture: &mut capture,
+            #[cfg(feature = "host-integration")]
+            required: &mut required,
+            #[cfg(feature = "host-integration")]
+            window: &mut window,
+        },
+        &mut list_entries,
+        &spec_index,
+        #[cfg(feature = "host-integration")]
+        &mut overwrite,
+    )?;
+    let plan = route_live_entries(
+        &inputs,
+        kept.live,
+        kept.legacy_tombstones.as_ref(),
+        kept.deletes,
+    )?
+    .into_plan(pinned, kept.partition_specs, kept.deletes)?;
     if let Some(walk) = capture {
         walk.stage(&plan);
     }
