@@ -1086,6 +1086,13 @@ Only the existing read control proceeds to load deletes and
 read its assigned tile. This exercises the Rust fixture host
 without changing the recorded Reader or activating an executor.
 
+**2026-12-31 · Inventory key validity.** Include nulls in the
+key sequence when comparing an assigned tile, both files or the
+shared Puffin example. The recorded fixture also requires a
+non-null key on every row including retries. Otherwise an extra
+null row could disappear before the comparison. These checks
+concern the fixture's known keys only.
+
 **2026-12-31 · F2 pruned plan.** The recorded walk checks the
 manifest list witness and schema pin. Bind the matching evidence
 from the host fixture to that schema. On a second walk over the

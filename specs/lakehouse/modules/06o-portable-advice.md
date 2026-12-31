@@ -1169,6 +1169,10 @@ paths and verifies one receipt after the last slice drops.
 the approved inventory and boundary on a metadata preview. One
 recorded plan supplies both that preview and the ordinary read.
 
+**2026-12-31 · Exact key lists.** The [Reader checks][hold06o] compare
+the validity and order of inventory keys and reject unexpected
+nulls during recorded retries.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

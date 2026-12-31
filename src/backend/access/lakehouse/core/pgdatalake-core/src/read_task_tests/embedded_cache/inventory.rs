@@ -95,7 +95,11 @@ impl Fixture {
         let mut values = Vec::new();
         self.with_stream(self.key, &self.token, &meter, grant, |stream| {
             while let Some(batch) = stream.next_batch()? {
-                values.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
+                values.extend(
+                    long_column(batch.record_batch(), 0)
+                        .iter()
+                        .map(|key| key.expect("null recorded key")),
+                );
             }
             Ok(())
         })?;

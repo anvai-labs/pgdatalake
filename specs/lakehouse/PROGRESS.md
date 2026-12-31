@@ -544,6 +544,10 @@ the last release and reacquires the entire helper grant.
 and tile end before reading from the same witness-checked plan.
 It keeps the delete and returns both surviving candidate rows.
 
+2026-12-31 UTC · [Reader fixture comparisons][ftile06p] preserve nulls in
+ordinary and assigned rows and reject a null key on recorded
+retries.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

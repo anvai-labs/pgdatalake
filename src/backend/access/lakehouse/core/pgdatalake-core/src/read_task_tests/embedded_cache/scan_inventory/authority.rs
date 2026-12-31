@@ -386,9 +386,9 @@ fn read_assignment(
     let mut stream = tile.open(token).unwrap();
     let mut keys = Vec::new();
     while let Some(batch) = stream.next_batch().unwrap() {
-        keys.extend(long_column(batch.record_batch(), 0).into_iter().flatten());
+        keys.extend(long_column(batch.record_batch(), 0).iter());
     }
-    assert_eq!(keys, expected_keys);
+    assert_eq!(keys, expected_keys.map(Some));
     let calls = fixture.requests();
     for name in [DELETE, FIRST] {
         assert!(calls
