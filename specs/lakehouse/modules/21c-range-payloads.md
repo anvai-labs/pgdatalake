@@ -932,6 +932,41 @@ Invalid work still fails its authority or revision check. A recorded
 contradiction survives cancellation. The test driver owns the optional
 signal. Live host interrupt handling remains open.
 
+### Requests per issued handle
+
+**2026-12-31 · C2i.** The [scripted provider](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/requests.rs)
+reads three disjoint four-byte ranges in order. Issue the host grant
+once. A lease tracks first demand, pinned use and terminal refusal.
+A fresh lease in this experiment can reuse an existing registration.
+Only its own resident file can trigger validation.
+
+```text
+  1  issue for a whole file -> open a lease -> demand [12,16)
+                                |
+  2  own registered file? ------+--- no --> fetch and check response pin
+                                +--- yes -> validate exact pin, try local
+  3  verified pin -> [0,4) -> [6,10) -> deliver hits or fetch pinned gaps
+  4  refusal anywhere on first demand -> stop this lease
+```
+
+| Same three demands | Validation events | Data requests | Data bytes |
+|---|---:|---:|---:|
+| Cold, including a warm peer only | 0 | 3 | 12 |
+| Repeat within the pinned lease | 0 | 0 | 0 |
+| Fresh lease over own complete trace | 1 | 0 | 0 |
+| Fresh lease after retiring the last range | 1 | 1 | 4 |
+| Replacement registration with warm peer | 0 | 3 | 12 |
+
+Check exact intervals and pin arguments with independent allocations
+and with at most two references. The second scope saves twelve
+physical body bytes only in the linked case. Its requests stay the
+same. Reissuing invalidates the old handle before any provider call.
+On denial or a changed generation, retry on the failed lease must
+neither issue a request nor use cached bytes. These events model
+whole-range hits and misses. Validation has no simulated byte cost.
+They establish no HTTP count, partial-gap strategy, timing result,
+live catalog permission or adapter behavior.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition
