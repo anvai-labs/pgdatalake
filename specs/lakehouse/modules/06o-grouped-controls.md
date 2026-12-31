@@ -154,8 +154,8 @@ the test build without running the reducer in a PostgreSQL process.
 ## Manual Arrow membership comparison
 
 The [ignored Rust test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/manual.rs)
-compares the reference caller with the same caller preceded by the
-shared reduction. Use a [reserved window](../RULES.md#102-reserving-shared-machines-owner-2026-12-27).
+compares the full caller with the same caller preceded by either
+the original hash or the adaptive reduction. Use a [reserved window](../RULES.md#102-reserving-shared-machines-owner-2026-12-27).
 From the core workspace run the release test on one thread.
 
 ```sh
@@ -168,13 +168,18 @@ Each case supplies 96 visible batches of 8,192 non-null Int64 pairs.
 The dense case has 32 keys, the unique case has no repetitions and
 the skewed case directs about nine rows in ten to eight keys. The
 clustered and shuffled cases have identical rows with twelve copies
-of each key and differ only in order. Materialize, sort and group
-the pairs in Rust in both arms. Include the reducer in the second
-arm's clock. Compare exact qualifying keys against a separate map of
-minima and maxima outside the measured interval.
+of each key and differ only in order. Three additional shapes exercise
+23 shuffled keys at the signed minimum, descending runs of lengths 5,
+13 and 19 near the signed maximum, and batches with a narrow 256-row
+prefix followed by unique keys near both endpoints.
 
-Use one warm-up per arm and three pairs, alternating which arm starts.
-Each line records the case, zero-based round, reduction flag, input and
+Each timed arm materializes, sorts and groups the resulting pairs in
+Rust. Include any reducer work. Check exact qualifying keys against a
+separate map of minima and maxima outside the measured interval.
+
+Use one warm-up per arm and three rounds per case. Rotate the arm
+order so each arm runs first, second and third once per case.
+Each line records the case, zero-based round, arm, input and
 submitted row counts, batches reduced, number of qualifying keys and
 elapsed nanoseconds. Keep the wall interval for the whole process,
 including construction and warm-ups, for the single-launch cost model.
@@ -225,6 +230,13 @@ $0.00779 Spot and $0.02224 On-Demand. Synthetic in-memory data incurred
 zero object GET, HEAD or LIST requests and no network or object storage.
 Compilation and provisioning outside the process are unpriced. No
 provider price or per-arm cost advantage follows.
+
+## Superseded
+
+2026-12-31 · The first comparison in #905 used three alternating pairs
+and a Boolean reduction flag. Keep its five inputs and results above as
+historical evidence. Adding a third arm requires an explicit arm name
+and rotation to balance order within each case.
 
 ## Pinned membership in shadow
 

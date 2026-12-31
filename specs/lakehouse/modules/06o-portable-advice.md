@@ -1,5 +1,10 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [three-arm comparison](06o-grouped-controls.md#manual-arrow-membership-comparison)
+rotates the full caller, the original hash and the adaptive reducer.
+Three additional inputs check narrow keys, descending runs and late
+outliers. Timing needs an explicit reservation.
+
 2026-12-31 · The [adapter check](06o-grouped-controls.md#adapter-batch-check)
 compares the post-delete Arrow input with the PostgreSQL batch view
 in a Rust test. Live executor shadow remains open.

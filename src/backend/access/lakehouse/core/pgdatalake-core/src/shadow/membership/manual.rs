@@ -1,7 +1,7 @@
 //! Manual, single-threaded comparison. Use only in a reserved window.
 //! Input is already visible. The same Rust caller materializes integer pairs,
-//! sorts them and finishes the membership test in both arms.
-use super::reduce;
+//! sorts them and finishes the membership test in every arm.
+use super::{adaptive, reduce};
 use crate::memory::read::ReadBudget;
 use crate::storage::ReadCancellation;
 use arrow::array::{ArrayRef, AsArray, Int64Array};
@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const BATCH: usize = 8192;
-const ROWS: usize = 96 * BATCH;
+const BATCHES: usize = 96;
+const ROWS: usize = BATCHES * BATCH;
 const CREDIT: u64 = 160 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -22,14 +23,63 @@ enum Shape {
     Clustered,
     Shuffled,
     Skewed,
+    Narrow,
+    Descending,
+    LateWide,
 }
 
-fn input(shape: Shape) -> (Vec<RecordBatch>, Vec<i64>) {
-    let mut order = (0..ROWS).collect::<Vec<_>>();
-    if !matches!(shape, Shape::Clustered) {
+const CASES: [Shape; 8] = [
+    Shape::Dense,
+    Shape::Unique,
+    Shape::Clustered,
+    Shape::Shuffled,
+    Shape::Skewed,
+    Shape::Narrow,
+    Shape::Descending,
+    Shape::LateWide,
+];
+
+#[derive(Clone, Copy, Debug)]
+enum Arm {
+    Full,
+    Hash,
+    Adaptive,
+}
+const ARMS: [Arm; 3] = [Arm::Full, Arm::Hash, Arm::Adaptive];
+
+fn key(shape: Shape, row: usize) -> i64 {
+    let i = i64::try_from(row).unwrap();
+    match shape {
+        Shape::Dense => i % 32,
+        Shape::Clustered | Shape::Shuffled => i / 12,
+        Shape::Skewed if row % 10 < 9 => i % 8,
+        Shape::Unique | Shape::Skewed => i,
+        // Held-out shapes include signed endpoints and a misleading prefix.
+        Shape::Narrow => i64::MIN + i % 23,
+        Shape::Descending => {
+            // Repeat runs of 5, 13 and 19, including runs across batches.
+            let run = match row % 37 {
+                0..=4 => 0,
+                5..=17 => 1,
+                _ => 2,
+            };
+            i64::MAX - (3 * (i / 37) + run)
+        }
+        Shape::LateWide if row % BATCH < 256 => i % 4,
+        Shape::LateWide if row.is_multiple_of(2) => i64::MIN + i,
+        Shape::LateWide => i64::MAX - i,
+    }
+}
+
+fn input(shape: Shape, batch_count: usize) -> (Vec<RecordBatch>, Vec<i64>) {
+    let mut order = (0..batch_count * BATCH).collect::<Vec<_>>();
+    if !matches!(
+        shape,
+        Shape::Clustered | Shape::Descending | Shape::LateWide
+    ) {
         // Fixed permutation. The clustered and shuffled cases differ only in order.
         let mut state = 17_u64;
-        for i in (1..ROWS).rev() {
+        for i in (1..order.len()).rev() {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -42,14 +92,8 @@ fn input(shape: Shape) -> (Vec<RecordBatch>, Vec<i64>) {
         let mut keys = Vec::with_capacity(BATCH);
         let mut values = Vec::with_capacity(BATCH);
         for &row in block {
-            let key = match shape {
-                Shape::Dense => row % 32,
-                Shape::Clustered | Shape::Shuffled => row / 12,
-                Shape::Skewed if row % 10 < 9 => row % 8,
-                Shape::Unique | Shape::Skewed => row,
-            };
-            let k = i64::try_from(key).unwrap();
-            let v = if key % 4 == 0 {
+            let k = key(shape, row);
+            let v = if k % 4 == 0 {
                 0
             } else {
                 i64::try_from(row % 7).unwrap()
@@ -75,7 +119,7 @@ fn input(shape: Shape) -> (Vec<RecordBatch>, Vec<i64>) {
     (batches, answer)
 }
 
-fn evaluate(batches: &[RecordBatch], enabled: bool) -> (Vec<i64>, usize, usize) {
+fn evaluate(batches: &[RecordBatch], arm: Arm) -> (Vec<i64>, usize, usize) {
     let budget = ReadBudget::for_test(CREDIT);
     let cancel = ReadCancellation::default();
     let mut pairs = Vec::new();
@@ -83,10 +127,10 @@ fn evaluate(batches: &[RecordBatch], enabled: bool) -> (Vec<i64>, usize, usize) 
     for batch in batches {
         let keys = batch.column(0).as_primitive::<Int64Type>();
         let values = batch.column(1).as_primitive::<Int64Type>();
-        let selection = if enabled {
-            reduce(batch, 0, 1, None, &budget, &cancel).unwrap()
-        } else {
-            None
+        let selection = match arm {
+            Arm::Full => None,
+            Arm::Hash => reduce(batch, 0, 1, None, &budget, &cancel).unwrap(),
+            Arm::Adaptive => adaptive::reduce(batch, 0, 1, None, &budget, &cancel).unwrap(),
         };
         let pair = |i| (keys.value(i), values.value(i));
         if let Some(rows) = selection {
@@ -109,31 +153,36 @@ fn evaluate(batches: &[RecordBatch], enabled: bool) -> (Vec<i64>, usize, usize) 
 }
 
 #[test]
+fn check_comparison_inputs_without_timing() {
+    for shape in CASES {
+        let (batches, answer) = input(shape, 1);
+        for arm in ARMS {
+            let (members, submitted, changed) = evaluate(&batches, arm);
+            assert_eq!(members, answer, "{shape:?} {arm:?}");
+            assert_eq!(changed, usize::from(submitted < BATCH));
+        }
+    }
+}
+
+#[test]
 #[ignore = "manual Arrow timing, requires a reservation under RULES section 10.2"]
 fn compare_membership() {
-    for (case, shape) in [
-        Shape::Dense,
-        Shape::Unique,
-        Shape::Clustered,
-        Shape::Shuffled,
-        Shape::Skewed,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (batches, answer) = input(shape);
-        for enabled in [false, true] {
-            assert_eq!(evaluate(&batches, enabled).0, answer);
+    for (case, shape) in CASES.into_iter().enumerate() {
+        let (batches, answer) = input(shape, BATCHES);
+        for arm in ARMS {
+            assert_eq!(evaluate(&batches, arm).0, answer);
         }
         for round in 0..3 {
-            let first = (case + round) % 2 == 1;
-            for enabled in [first, !first] {
+            // Every arm runs first, second and third once per shape.
+            let mut arms = ARMS;
+            arms.rotate_left((case + round) % ARMS.len());
+            for arm in arms {
                 let start = Instant::now();
-                let (members, submitted, changed) = evaluate(&batches, enabled);
+                let (members, submitted, changed) = evaluate(&batches, arm);
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(members, answer);
                 println!(
-                    "MEMBERSHIP {shape:?} {round} {enabled} {ROWS} {submitted} {changed} {} {ns}",
+                    "MEMBERSHIP {shape:?} {round} {arm:?} {ROWS} {submitted} {changed} {} {ns}",
                     members.len()
                 );
             }
