@@ -953,6 +953,34 @@ fn a_later_owner_exit_does_not_reap_an_unconfirmed_earlier_owner() {
     assert_eq!(owner.usage().retention, 0);
 }
 
+/// What `attach_with` refuses before it reads a record: a table of another
+/// size, one without the magic (which it then fences), and a fenced one.
+#[test]
+fn a_misshapen_or_fenced_table_is_refused_before_its_records() {
+    let refuse = |bytes: &mut [u8], epoch| {
+        Host::attach_with(
+            bytes,
+            epoch,
+            limits(100 * MIB, 25 * MIB),
+            NonZeroUsize::new(SLOTS).unwrap(),
+            plain,
+            |_| Liveness::Alive,
+        )
+        .err()
+    };
+    let mut long = vec![0; table_bytes(SLOTS).unwrap() + 8];
+    assert_eq!(refuse(&mut long, 7), Some(Fenced::Layout));
+    assert!(long.iter().all(|&byte| byte == 0), "nothing was written");
+
+    let mut bytes = table();
+    drop(attach(&mut bytes, 7));
+    bytes[0] ^= 0xff;
+    assert_eq!(refuse(&mut bytes, 7), Some(Fenced::Layout));
+    bytes[0] ^= 0xff;
+    assert_eq!(refuse(&mut bytes, 7), Some(Fenced::Marked));
+    assert_eq!(refuse(&mut bytes, 8), Some(Fenced::Marked));
+}
+
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
 #[path = "recovery_cost.rs"]
 mod recovery_cost;
