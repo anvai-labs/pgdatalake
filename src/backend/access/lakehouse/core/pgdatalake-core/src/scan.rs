@@ -2157,7 +2157,7 @@ impl RowDeleteLoad<'_> {
             ))
         })?;
         while rows.advance()? {
-            let fp = match rows.value(fp_i) {
+            let fp = match rows.checked_value(fp_i)? {
                 CellValue::Str(s) => s,
                 v => {
                     return Err(StorageError::Decode(format!(
@@ -2166,7 +2166,7 @@ impl RowDeleteLoad<'_> {
                     )))
                 }
             };
-            let pos = match rows.value(pos_i) {
+            let pos = match rows.checked_value(pos_i)? {
                 CellValue::Int64(p) if p >= 0 => p.cast_unsigned(),
                 v => {
                     return Err(StorageError::Decode(format!(
@@ -2306,7 +2306,10 @@ impl RowDeleteLoad<'_> {
             None => names.iter().cloned().enumerate().collect(),
         };
         while rows.advance()? {
-            let values: Vec<CellValue> = key_cols.iter().map(|(i, _)| rows.value(*i)).collect();
+            let values = key_cols
+                .iter()
+                .map(|(i, _)| rows.checked_value(*i))
+                .collect::<Result<Vec<CellValue>, StorageError>>()?;
             loaded.equality.push(EqDeleteMatch {
                 columns: key_cols.iter().map(|(_, n)| n.clone()).collect(),
                 values,
@@ -7567,6 +7570,111 @@ mod eq_delete_binding_tests {
         assert!(
             err.to_string().contains("incompatible physical type"),
             "{err}"
+        );
+    }
+
+    /// A delete file can hold its key in milliseconds, and so a count that
+    /// microseconds cannot hold. A load that is bound to no schema reads the
+    /// key through the row path, and fails on that count: it never becomes a
+    /// NULL key, which would delete every row whose key is NULL. A scoped
+    /// load refuses the file for its unit before it reads a key.
+    #[test]
+    fn an_equality_delete_key_beyond_microseconds_fails_the_load() {
+        use arrow::array::{ArrayRef, TimestampMillisecondArray};
+        use arrow::record_batch::RecordBatch;
+        crate::storage::test_allow_local_stores();
+        let dir = tempfile::tempdir().unwrap();
+        let location = format!("file://{}", dir.path().display());
+        let mut schema = id_and_region_schema();
+        schema.fields[0].r#type = IcebergType::Timestamp;
+        write_data_with_a_reused_name(&dir);
+        let md = metadata_with_one_snapshot(&location, &schema);
+        write_data_and_equality_manifest(&dir, &location);
+        write_manifest_list(&dir, &location);
+        let plan = plan_scan(&md, None, None, None).unwrap();
+        assert_eq!(plan.delete_tasks.len(), 1);
+        // Two key rows of `(id, region)`: `stored` is the `id` of the second,
+        // and `region` holds `other` in both.
+        let write_keys = |stored: i64, other: i64, zone: Option<&str>| {
+            let column = |values: Vec<i64>| -> ArrayRef {
+                let key = TimestampMillisecondArray::from(values);
+                std::sync::Arc::new(match zone {
+                    Some(zone) => key.with_timezone(zone),
+                    None => key,
+                })
+            };
+            let columns = [
+                ("id", column(vec![7, stored])),
+                ("region", column(vec![other; 2])),
+            ];
+            let batch = RecordBatch::try_from_iter(columns).unwrap();
+            let file = std::fs::File::create(dir.path().join("data").join("eq.parquet")).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        };
+
+        let last = i64::MAX / 1_000;
+        let write_key = |stored: i64, zone: Option<&str>| write_keys(stored, 0, zone);
+        write_key(last, None);
+        let loaded = load_row_deletes(&plan, None, &schema).unwrap();
+        let keys: Vec<_> = loaded.equality.iter().map(|key| &key.values[..]).collect();
+        let moment = CellValue::TimestampMicros;
+        assert_eq!(keys, [[moment(7_000)], [moment(last * 1_000)]]);
+
+        // Such a count in a second key column fails the load as well.
+        let mut both = plan.clone();
+        both.delete_tasks[0].entry.data_file.equality_ids = Some(vec![1, 2]);
+        write_keys(last, last + 1, None);
+        assert_eq!(
+            load_row_deletes(&plan, None, &schema)
+                .unwrap()
+                .equality
+                .len(),
+            2
+        );
+        let error = load_row_deletes(&both, None, &schema).unwrap_err();
+        let second = format!(
+            "column \"region\" value {} ms: timestamp out of range",
+            last + 1
+        );
+        assert!(
+            matches!(&error, StorageError::Decode(text) if *text == second),
+            "{error:?}"
+        );
+
+        write_key(last + 1, None);
+        let error = load_row_deletes(&plan, None, &schema).unwrap_err();
+        let refusal = format!(
+            "column \"id\" value {} ms: timestamp out of range",
+            last + 1
+        );
+        assert!(
+            matches!(&error, StorageError::Decode(text) if *text == refusal),
+            "{error:?}"
+        );
+        let error = scoped_load(&plan, &schema, ScopedFieldMode::Stable).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Decode(text)
+                if text.contains("incompatible physical type Timestamp(ms)")),
+            "{error:?}"
+        );
+
+        // A key with a zone is the same count: refused alike without a
+        // binding, and for its unit under one.
+        write_key(last + 1, Some("UTC"));
+        schema.fields[0].r#type = IcebergType::Timestamptz;
+        let error = load_row_deletes(&plan, None, &schema).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Decode(text) if *text == refusal),
+            "{error:?}"
+        );
+        let error = scoped_load(&plan, &schema, ScopedFieldMode::Stable).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Decode(text)
+                if text.contains("incompatible physical type Timestamp(ms, \"UTC\")")),
+            "{error:?}"
         );
     }
 

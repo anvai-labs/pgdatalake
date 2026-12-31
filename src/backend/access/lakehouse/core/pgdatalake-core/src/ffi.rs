@@ -42,6 +42,8 @@ mod physical_row_tests;
 pub(crate) mod scan_helpers_tests;
 #[cfg(test)]
 mod stat_tests;
+#[cfg(all(test, feature = "host-integration"))]
+mod timestamp_range_tests;
 #[cfg(test)]
 mod write_panic_tests;
 pub use managed_read::*;
@@ -2644,7 +2646,7 @@ fn render_row(rows: &mut crate::parquet::ParquetRows) -> Result<(Vec<CString>, V
     let mut vals = Vec::with_capacity(rows.column_names().len());
     let mut nulls = Vec::with_capacity(rows.column_names().len());
     for i in 0..rows.column_names().len() {
-        let c = match rows.value(i) {
+        let c = match rows.checked_value(i).map_err(|error| error.to_string())? {
             crate::parquet::CellValue::Null => {
                 vals.push(CString::new("").unwrap_or_default());
                 nulls.push(true);
