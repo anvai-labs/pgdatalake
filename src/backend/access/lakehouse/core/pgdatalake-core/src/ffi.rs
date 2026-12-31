@@ -1244,7 +1244,8 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
 /// A file whose manifest entry may describe another column is kept by the task
 /// checks, and its open applies the range once the footer proves the field.
 /// Returns false (leaving the session unchanged) when `field` does not match,
-/// the schema uses its name or ID twice, or `lo > hi`.
+/// the schema uses its name or ID twice, `lo > hi`, or a row was offered to the
+/// pass of `pg_datalake_top_start`.
 ///
 /// # Safety
 /// The session is exclusive and the name is a valid NUL-terminated string.
@@ -1287,9 +1288,9 @@ pub enum PgDatalakeTopCutoff {
     TopCutoffDeclined = 2,
 }
 
-/// Start a pass of `ORDER BY field LIMIT bound`, in place of every late range,
-/// key and cutoff of the scan. Close the files of an earlier pass first, and
-/// clear key pairs with `pg_datalake_join_clear`. The field rules are those of
+/// Start a pass of `ORDER BY field LIMIT bound`, in place of an earlier pass and
+/// its cutoff. Close the files of that pass first. Late ranges and keys stay,
+/// and none can be added once a row was offered. The field rules are those of
 /// `pg_datalake_join_add_range`. Returns false when the pass can have no
 /// cutoff: the field is declined, `bound` is 0 or above
 /// `PG_DATALAKE_TOP_KEYS_MAX`, or there is no memory for the keys.

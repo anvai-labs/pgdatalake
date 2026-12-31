@@ -1,6 +1,6 @@
 //! Decode Iceberg Avro manifest lists and manifests into scan-planning records.
 
-#[cfg(feature = "host-integration")]
+#[cfg(any(test, feature = "host-integration"))]
 pub mod encode;
 mod read_profile;
 use read_profile::AvroManifestVersion;

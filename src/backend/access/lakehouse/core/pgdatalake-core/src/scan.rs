@@ -426,7 +426,6 @@ fn without_fields(pred: &ScanPredicate, names: &BTreeSet<&str>) -> Option<ScanPr
 }
 
 /// Whether `holds` for every field that `pred` names.
-#[cfg(feature = "host-integration")]
 pub(crate) fn fields_all(pred: &ScanPredicate, holds: &dyn Fn(&str) -> bool) -> bool {
     use ScanPredicate::{And, Eq, Ge, Gt, IntegerIn, IsNull, Le, Lt, NotNull, Or, PruningOnly};
     match pred {
