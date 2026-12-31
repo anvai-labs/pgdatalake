@@ -65,14 +65,29 @@ refusal code or `ok` and the number of live checks after opening.
 Use the loopback recorder and compare `first_keys` on two fresh
 plans. The test host supplies these decisions only for the fixture.
 
-For `reader-f5-output-v1.json`, run the sort and copy cases in
-[retained output funding](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21).
-Use the original capacities before slicing and charge the host
-copy before allocating it. Compare the keys and Reader peaks
-independently of host reservations. For `reader-f6-nested-v1.json`,
-use the [F6 publication](06h-lake-io-frame.md#port-fixtures-in-the-workspace)
-and repeat the specified pulls inside and then outside Tokio
-on each binding. Reopen to check the original retry keys.
+For `reader-f5-output-v1.json`, run the two cases separately.
+
+- **Sort.** Make one batch per key with the indicated original
+  capacity. Retain all 16 batches and reserve the same capacities
+  again for the host sort without copying. Compare the ascending
+  keys. Expect a Reader peak of 4,352 bytes and host charges of
+  8,704 bytes. Refuse one more byte. Release all charges and check
+  the saved Reader peak again.
+- **Copy.** Keep the indicated one-key slice of the first 16-byte
+  input and release its wrapper. A second input fills the 32-byte
+  host pool. Refuse both a third input and a copy reservation.
+  Drop the second input and reserve 16 bytes before copying the
+  key. Release the slice on another thread. Check that key 42
+  survives with only the copy reservation charged. Drop the copy
+  and release the reservation. The Reader peak stays at 32 bytes.
+
+For `reader-f6-nested-v1.json`, use the direct and REST bindings,
+pin and projection from `reader-f6-v1.json`. Refuse a nested open
+before requesting a grant. Open outside Tokio, pull twice inside
+Tokio and once after leaving. Expect the same unsupported error
+on each pull, no completion observation, no additional grants
+or requests and no outstanding stream, range or output charges.
+Reopen outside Tokio and compare all five `retry_keys`.
 
 ## Prepare one source candidate
 
@@ -243,10 +258,11 @@ The kit contains no PostgreSQL server, cloud credentials, wheel or Rust binaries
 
 ## Superseded
 
-2026-12-16 · The [single-crate packaging rehearsal](fixtures/reader-conformance/README.md)
-applies only to the recorded revision. [06f](06f-portable-planning.md#superseded)
-replaces it with detached workspace checks because the planner has no
-registry release. Keep the original result for historical comparisons.
+2026-12-16 · The single-crate packaging rehearsal in the repository's
+`fixtures/reader-conformance/README.md` applies only to the recorded
+revision. Module 06f replaces it with detached workspace checks
+because the planner has no registry release. Keep the original
+result for historical comparisons.
 
 2026-12-14 · Cargo now selects the Reader without editing source.
 The old probe below describes the earlier receipt at #335 only.

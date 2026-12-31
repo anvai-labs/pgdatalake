@@ -1045,6 +1045,9 @@ existing plan API. This adds no execution profile or planning fact.
 adds record checks, dispatch, local authority, output funding
 and nested pulls. No new 06l input, preference or 08d qualification.
 
+**2026-12-31 · Detached checks.** Include the [replay steps](reader-conformance.md)
+in each archive. Fixture expectations and host policy stay unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
