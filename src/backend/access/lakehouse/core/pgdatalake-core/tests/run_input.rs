@@ -45,6 +45,20 @@ fn duplicate_wire_cases_cannot_replace_a_control() {
     replay_wire_cases(&cases);
 }
 
+#[test]
+#[should_panic(expected = "incomplete wire replay")]
+fn swapping_targets_cannot_preserve_coverage_by_count() {
+    let mut cases = wire_cases();
+    for case in &mut cases {
+        match case["name"].as_str().unwrap() {
+            "valid pin null" => case["target"] = json!("record"),
+            "duplicate witness value" => case["target"] = json!("both"),
+            _ => {}
+        }
+    }
+    replay_wire_cases(&cases);
+}
+
 fn replay_wire_cases(cases: &[Value]) {
     let mut names = BTreeSet::new();
     let mut replays = BTreeMap::new();
@@ -57,6 +71,17 @@ fn replay_wire_cases(cases: &[Value]) {
             matches!(target, "both" | "request" | "record"),
             "unknown wire target: {c}"
         );
+        // Only these six v1 cases are specific to one decoder.
+        let expected = match id {
+            "extra record-only field in request" => "request",
+            "release without immutable revision"
+            | "schema zero"
+            | "duplicate witness value"
+            | "explicit null schema"
+            | "negative zero integer" => "record",
+            _ => "both",
+        };
+        assert_eq!(target, expected, "incomplete wire replay: {id}");
         for (name, base) in [("request", REQUEST), ("record", RECORD)] {
             if target != "both" && target != name {
                 continue;

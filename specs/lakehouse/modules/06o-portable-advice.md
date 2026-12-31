@@ -1226,6 +1226,10 @@ still needs the inventory check before preparation.
 [statement inputs][tiles06o] and instructions for the ID repair
 and invalid cut.
 
+**2026-12-31 · Run input targets.** Pin the six single-decoder
+exceptions by name in both [test suites](01d-run-input-foundation.md#implementation-order-and-promotion).
+Every other case must reach both decoders.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

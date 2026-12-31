@@ -606,6 +606,10 @@ prevents payload reads.
 2026-12-31 UTC · The [kit][sequence06p] carries nineteen portable crate
 JSON inputs. Replay the same two scans from each archive.
 
+2026-12-31 UTC · The [run input tests](modules/01d-run-input-foundation.md#implementation-order-and-promotion)
+reject a swapped target even when the request and record totals
+are unchanged.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

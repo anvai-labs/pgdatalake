@@ -46,9 +46,27 @@ class RunInputTests(unittest.TestCase):
             with self.subTest(defect=defect), self.assertRaisesRegex(AssertionError, defect):
                 self.replay_wire_cases(invalid)
 
+    def test_swapping_targets_cannot_preserve_coverage_by_count(self):
+        cases = wire_cases()
+        for case in cases:
+            if case["name"] == "valid pin null":
+                case["target"] = "record"
+            elif case["name"] == "duplicate witness value":
+                case["target"] = "both"
+        with self.assertRaisesRegex(AssertionError, "incomplete wire replay"):
+            self.replay_wire_cases(cases)
+
     def replay_wire_cases(self, cases):
         names = set()
         replays = Counter()
+        single_decoder = {
+            "extra record-only field in request": "request",
+            "release without immutable revision": "record",
+            "schema zero": "record",
+            "duplicate witness value": "record",
+            "explicit null schema": "record",
+            "negative zero integer": "record",
+        }
         for case in cases:
             name = case["name"]
             self.assertIsInstance(name, str)
@@ -56,6 +74,7 @@ class RunInputTests(unittest.TestCase):
             self.assertNotIn(name, names, f"duplicate wire case: {name}")
             names.add(name)
             self.assertIn(case["target"], ("both", "request", "record"), f"unknown wire target: {case}")
+            self.assertEqual(case["target"], single_decoder.get(name, "both"), f"incomplete wire replay: {name}")
             self.assertIsInstance(case["accept"], bool)
             for target, filename, decoder in (("request", "run-request-v1.json", decode_request),
                                               ("record", "run-input-v1.json", decode_record)):

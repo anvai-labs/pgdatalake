@@ -113,6 +113,13 @@ case. Update the expected counts in both tests when adding cases.
 The file SHA-256 remains
 `151757f12c2396ea7d7ceef5847e7ad943e6ab706670f1964aac0452e71a519e`.
 
+**2026-12-31 · Target identity.** Require both decoders for
+each case except the six named single-decoder examples. Keep
+these exceptions in the two test hosts, independent of the fixture
+under test. Moving `valid pin null` to record only and extending
+`duplicate witness value` to both preserves every total above.
+Reject that swap in either suite.
+
 The PostgreSQL baseline includes PR 259's managed Iceberg v3 pruning receipts at SF1 and SF10. They establish the physical file coverage for three date-band filters on the certified managed cut. Keep them as reader regression controls. A new catalog, embedded host or marketplace profile must still prove its own exact-pin results and grant behavior. Likewise, the reader reuse measurements in spec 23 inform request budgets only for the measured configurations. [Managed-cut scale receipts](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10) · [Reader reuse measurements](../23-reader-reuse.md)
 
 | Slice and dependency | First implementation and red case | Exit to the next consumer |
