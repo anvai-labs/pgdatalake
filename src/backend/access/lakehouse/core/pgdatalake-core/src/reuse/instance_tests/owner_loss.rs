@@ -149,3 +149,26 @@ fn successor_retains_peer_credit_but_no_owner_bytes_or_positive_checks() {
     assert_eq!(next.release(fresh.id), Some(ReleaseOutcome::Released));
     assert_eq!(second.memory()["retention_bytes"], RETAINED);
 }
+
+#[test]
+fn status_and_prefix_capacity_reflect_owner_retention() {
+    let table = Table::new();
+    let server = Server::start(1, 8192, 2048, table.bytes(), &table);
+    let client = server.client();
+    assert_eq!(client.register(), Some(Budget::On));
+    for retained in [0, RETAINED] {
+        if retained != 0 {
+            client.publish(ID, 4, TAG, 0, b"data");
+        }
+        let status = server.status();
+        let json = crate::memory::global_json(Some(&status.to_string()));
+        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(doc["owner"], status);
+        assert_eq!(status["memory"]["retention_bytes"], retained);
+        let (bytes, grant) = client.reserve_prefix(1, 8192).unwrap();
+        assert_eq!(bytes, 6144 - retained);
+        assert_eq!(server.memory()["retention_bytes"], 6144);
+        assert_eq!(client.release(grant.id), Some(ReleaseOutcome::Released));
+        assert_eq!(server.memory()["retention_bytes"], retained);
+    }
+}

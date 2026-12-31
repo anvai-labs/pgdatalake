@@ -1271,6 +1271,47 @@ them. No identity, path, tag, credential, allocation ID or per-user
 residency in diagnostics. Review existing grants on backend and global
 statistics for leakage through differences.
 
+### Status and remaining capacity
+
+**2026-12-31 · C2t, Linux test build.** A four-byte physical saving
+can change two independent observations. The
+[paired host tables](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding.rs)
+supply real `Host::document` and `Limits::retention_available` results.
+Compare two authorized four-byte fills at the same load, changing the
+second path and the linking limit independently. Total is 16,384 bytes
+with 4,096 reserved for execution.
+
+```text
+                               records    retained    available
+  Logical, all four cases            6       4,104        8,184
+  Physical, no match or off          6       4,104        8,184
+  Physical, linked match             5       4,100        8,188
+```
+
+The complete logical documents agree. Physical accounting would
+distinguish a match even without an explicit hit counter. Derive
+ordinary offers, refusals and occupancy from logical demand. Keep
+physical diagnostics inside the trusted operator boundary. Exposing
+only a physical slot count would still disclose the difference.
+
+Separately, the [partitioned socket test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/owner_loss.rs)
+passes the actual status through `global_json`. With 8,192 total and
+2,048 reserved, a prefix request for 8,192 can obtain 6,144 bytes
+before a fill and 4,092 afterwards. The four-byte file costs 2,052
+including metadata. A smaller offer books nothing until the client
+obtains a grant. This internal interface observes load even without
+linking. The experiment does not attach a linked book to that socket.
+
+[Host status](../../../src/backend/access/lakehouse/instance_cache.c)
+can include holder PIDs, starts, counts, debt and drain availability.
+[SQL](../../../src/backend/access/lakehouse/lakehouse--0.1.sql)
+revokes PUBLIC access to `lakehouse.cache_memory_stats()`. Review
+explicit and inherited grants and any downstream exposure of prefix
+choices in C3. No SQL role, timing or spill conclusion follows here.
+Run `cargo test -p pgdatalake-core --lib status_and_prefix_capacity`.
+
+### Approval before linking
+
 **No domain is approved.** Require explicit owner decisions on the
 allowlist and trust source, acceptable timing and contention bounds,
 revocation latency and cursor policy, spendable capacity, compatibility
