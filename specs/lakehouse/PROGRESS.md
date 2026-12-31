@@ -603,6 +603,9 @@ in a target can no longer silently drop a case.
 for a new epoch. Changing even the unassigned file's sequence
 prevents payload reads.
 
+2026-12-31 UTC · The [kit][sequence06p] carries nineteen portable crate
+JSON inputs. Replay the same two scans from each archive.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

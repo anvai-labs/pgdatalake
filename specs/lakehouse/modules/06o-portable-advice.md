@@ -1222,6 +1222,10 @@ unknown targets fail before qualification.
 approved bytes and live epoch before observation. A fresh approval
 still needs the inventory check before preparation.
 
+**2026-12-31 · Two-scan example.** All three archives carry the same
+[statement inputs][tiles06o] and instructions for the ID repair
+and invalid cut.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

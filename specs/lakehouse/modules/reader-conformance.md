@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries eighteen JSON examples under `specs/lakehouse/modules/fixtures`.
+carries nineteen JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -64,6 +64,22 @@ seed. Reject nulls, signs and redundant leading zeros. Compare `coverage`
 without tile checks, then `tiled` with the 14-file inventory and
 its planner ends. Check how many ends the latter reads against
 `ends_read`.
+
+For `scan-unit-statement-v1.json`, use the same assignment format
+and `tiles.unit` for both scans of a self-join. Keep field IDs
+[7, 3] for `first` and reverse them to [3, 7] for `second`. Use
+the same epoch and inventory. Check tile coverage separately for
+each scan. A single check on their first units together must give
+`mixed_units`. In the synthetic host require distinct partition IDs
+across the statement and finish all checks before sending any unit.
+
+1. Both scans cover the inventory. Expect `duplicate_partition`
+   across scans and no sends.
+2. Replace only the final partition ID of `second` with
+   `repaired_partition`. Expect four sends in listed order,
+   with IDs 18446744073709551615, 0, 7 and 18446744073709551614.
+3. Keep the repair. Set the first end and last start in `second`
+   to `invalid_cut`. Expect `misaligned_interval` and no sends.
 
 For `scan-unit-host-v1.json`, use the workspace test
 `replay_assignment_before_delete_loading`. It mints the first
@@ -241,7 +257,7 @@ python3 kit/src/test/lakehouse/fixtures/embedded-reader-physical-check.py
 The governed-read replay uses only the standard library. It compares
 18 synthetic attempts against `governed-read-v1.json` in the Reader
 ZIP and checks that the CLI rejects ambiguous observations. This
-fixture is separate from the eighteen portable crate inputs. It
+fixture is separate from the nineteen portable JSON inputs. It
 cannot establish provider authorization or qualify a live deployment.
 
 The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and

@@ -1055,6 +1055,12 @@ inventory that changes the other file's sequence, require planning
 but no tile iteration or payload reads. This remains one test
 host with synthetic approval.
 
+**2026-12-31 · Portable statement replay.** Use the
+[kit instructions](reader-conformance.md) and
+`scan-unit-statement-v1.json` to replay both scans above. The
+assignments reuse the dispatch example's unsigned decimal strings.
+Check byte equality with both source archives.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal
