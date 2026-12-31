@@ -104,6 +104,15 @@ python specs/lakehouse/modules/fixtures/test_embedded_resolution.py
 
 ## Implementation order and promotion
 
+**2026-12-31 · Wire case coverage.** For the current v1 file,
+require 47 distinct nonempty names in both suites. Apply 41 cases
+to both decoders, one to the request alone and five to the record
+alone. Count completed checks per decoder. Reject unknown targets,
+a duplicate name, an empty list and a missing side of a shared
+case. Update the expected counts in both tests when adding cases.
+The file SHA-256 remains
+`151757f12c2396ea7d7ceef5847e7ad943e6ab706670f1964aac0452e71a519e`.
+
 The PostgreSQL baseline includes PR 259's managed Iceberg v3 pruning receipts at SF1 and SF10. They establish the physical file coverage for three date-band filters on the certified managed cut. Keep them as reader regression controls. A new catalog, embedded host or marketplace profile must still prove its own exact-pin results and grant behavior. Likewise, the reader reuse measurements in spec 23 inform request budgets only for the measured configurations. [Managed-cut scale receipts](02f-file-reader-dispatch.md#managed-cut-pruning-at-sf1-and-sf10) · [Reader reuse measurements](../23-reader-reuse.md)
 
 | Slice and dependency | First implementation and red case | Exit to the next consumer |

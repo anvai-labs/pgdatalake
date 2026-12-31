@@ -595,6 +595,10 @@ seed, including both signed snapshot limits, without the Rust workspace.
 self-join before sending a unit. Either a repeated ID or a bad
 second cut leaves the dispatch list empty.
 
+2026-12-31 UTC · The [run wire suites](modules/01d-run-input-foundation.md#implementation-order-and-promotion)
+require 47 unique cases and count the actual decoder checks. A typo
+in a target can no longer silently drop a case.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

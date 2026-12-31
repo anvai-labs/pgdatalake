@@ -1214,6 +1214,10 @@ missing dependency features.
 checks tile boundaries per scan and partition IDs across the two
 scans. An ID repair alone lets it send all four units.
 
+**2026-12-31 · Run input coverage.** Both [wire replays](01d-run-input-foundation.md#implementation-order-and-promotion)
+exercise 42 requests and 46 records. Empty lists, duplicate names and
+unknown targets fail before qualification.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

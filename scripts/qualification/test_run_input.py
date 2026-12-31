@@ -1,5 +1,6 @@
 """Contract TDD for the proposed catalog/embedded run-selection seam."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
@@ -26,15 +27,41 @@ def request():
     return (FIXTURES / "run-request-v1.json").read_bytes()
 
 
+def wire_cases():
+    return json.loads((FIXTURES / "run-wire-cases-v1.json").read_bytes())
+
+
 class RunInputTests(unittest.TestCase):
     def test_shared_wire_controls(self):
-        cases = json.loads((FIXTURES / "run-wire-cases-v1.json").read_bytes())
+        self.replay_wire_cases(wire_cases())
+
+    def test_wire_controls_cannot_be_skipped(self):
+        cases = wire_cases()
+        for defect, invalid in (
+            ("unknown wire target", [cases[0] | {"target": "requests"}, *cases[1:]]),
+            ("incomplete wire replay", []),
+            ("incomplete wire replay", [cases[0] | {"target": "request"}, *cases[1:]]),
+            ("duplicate wire case", [cases[0], cases[0], *cases[2:]]),
+        ):
+            with self.subTest(defect=defect), self.assertRaisesRegex(AssertionError, defect):
+                self.replay_wire_cases(invalid)
+
+    def replay_wire_cases(self, cases):
+        names = set()
+        replays = Counter()
         for case in cases:
+            name = case["name"]
+            self.assertIsInstance(name, str)
+            self.assertTrue(name.strip(), "missing wire case name")
+            self.assertNotIn(name, names, f"duplicate wire case: {name}")
+            names.add(name)
+            self.assertIn(case["target"], ("both", "request", "record"), f"unknown wire target: {case}")
+            self.assertIsInstance(case["accept"], bool)
             for target, filename, decoder in (("request", "run-request-v1.json", decode_request),
                                               ("record", "run-input-v1.json", decode_record)):
                 if case["target"] not in (target, "both"):
                     continue
-                with self.subTest(case=case["name"], target=target):
+                with self.subTest(case=name, target=target):
                     base = (FIXTURES / filename).read_text(encoding="utf-8")
                     self.assertEqual(base.count(case["before"]), 1)
                     raw = base.replace(case["before"], case["after"]).encode()
@@ -43,6 +70,10 @@ class RunInputTests(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             decoder(raw)
+                    replays[target] += 1
+        # The 47 v1 cases include 41 that must exercise both decoders.
+        self.assertEqual(len(names), 47, "incomplete wire replay")
+        self.assertEqual(replays, {"request": 42, "record": 46}, "incomplete wire replay")
 
     def test_discovery_definitions_and_execution_records_are_distinct(self):
         for name in ("catalog-table-definition-v1", "run-input-v1"):
