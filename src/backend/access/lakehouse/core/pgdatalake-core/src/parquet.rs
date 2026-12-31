@@ -6719,11 +6719,11 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn visible_batches_compact_shared_delete_mask() {
-        use arrow::array::{Array, BooleanArray, Int32Array, LargeStringArray};
+    /// Eight rows under a shared delete mask: text, a number and a flag with
+    /// NULLs, and a hidden column for the equality delete.
+    fn shared_delete_mask_batch() -> RecordBatch {
+        use arrow::array::{BooleanArray, Int32Array, LargeStringArray};
         use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
-
         let mut values = Vec::new();
         let mut offsets = vec![0];
         for value in [
@@ -6739,7 +6739,7 @@ mod tests {
             values.extend_from_slice(value.as_bytes());
             offsets.push(i64::try_from(values.len()).unwrap());
         }
-        let batch = RecordBatch::try_from_iter([
+        RecordBatch::try_from_iter([
             (
                 "physical_s",
                 Arc::new(LargeStringArray::new(
@@ -6773,7 +6773,14 @@ mod tests {
                 )) as ArrayRef,
             ),
         ])
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn visible_batches_compact_shared_delete_mask() {
+        use arrow::array::{Array, BooleanArray, Int32Array};
+
+        let batch = shared_delete_mask_batch();
         let names = ["n", "s", "s", "b"];
         let rows = || {
             let mut rows = ParquetRows::from_test_batches(
@@ -7785,6 +7792,30 @@ mod tests {
         .unwrap();
     }
 
+    /// `groups.parquet`: twenty rows of `id` and `val`, one row to a group.
+    #[cfg(feature = "host-integration")]
+    fn write_one_row_groups(dir: &std::path::Path) {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(1..=20)) as ArrayRef,
+            ),
+            (
+                "val",
+                Arc::new(Int64Array::from_iter_values(21..=40)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let file = std::fs::File::create(dir.join("groups.parquet")).unwrap();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
     #[cfg(feature = "host-integration")]
     #[test]
     fn helper_group_indices_overlap_the_run_list_and_outlive_build() {
@@ -7793,25 +7824,7 @@ mod tests {
         assert!(helper_group_indices(0, usize::MAX).is_ok());
         std::thread::spawn(|| {
             let dir = tempfile::tempdir().unwrap();
-            let batch = RecordBatch::try_from_iter([
-                (
-                    "id",
-                    Arc::new(Int64Array::from_iter_values(1..=20)) as ArrayRef,
-                ),
-                (
-                    "val",
-                    Arc::new(Int64Array::from_iter_values(21..=40)) as ArrayRef,
-                ),
-            ])
-            .unwrap();
-            let file = std::fs::File::create(dir.path().join("groups.parquet")).unwrap();
-            let props = parquet::file::properties::WriterProperties::builder()
-                .set_max_row_group_row_count(Some(1))
-                .build();
-            let mut writer =
-                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
-            writer.write(&batch).unwrap();
-            writer.close().unwrap();
+            write_one_row_groups(dir.path());
             let io = evolution_io(dir.path());
             let pred = ScanPredicate::Ge {
                 field: "id".into(),
@@ -7965,6 +7978,95 @@ mod tests {
         assert_eq!(output.schema().field(0).metadata()["PARQUET:field_id"], "2");
     }
 
+    /// Five columns no file carries: one reads a default, four read NULL.
+    #[cfg(feature = "host-integration")]
+    fn five_absent_columns() -> BTreeMap<String, SchemaColumn> {
+        let mut columns = BTreeMap::new();
+        for (name, id) in [("a", 3), ("b", 4), ("c", 5), ("privé", 6), ("秘", 7)] {
+            let value = if id == 3 {
+                Absence::Default(DataType::Utf8, CellValue::Str("été".into()))
+            } else {
+                Absence::Null(DataType::Int64)
+            };
+            columns.insert(
+                name.to_owned(),
+                SchemaColumn {
+                    id,
+                    absent: Some(value),
+                },
+            );
+        }
+        columns
+    }
+
+    #[cfg(feature = "host-integration")]
+    fn eight_private_keys() -> RowDeletes {
+        let mut deletes = RowDeletes::default();
+        // Eight keys share one index layout. The private field is
+        // NULL in this file, so none of the keys removes a row.
+        for key in 0..8 {
+            deletes.equality.push(EqDeleteMatch {
+                columns: vec!["privé".into()],
+                values: vec![CellValue::Int64(key)],
+                sequence_number: 1,
+            });
+        }
+        deletes
+    }
+
+    /// `private` and `first` are the bytes of the private key's layout and of
+    /// its field in the augmented schema.
+    #[cfg(feature = "host-integration")]
+    fn private_layout_alone_is_charged_per_tuple(
+        io: &StorageIo,
+        deletes: &RowDeletes,
+        columns: &BTreeMap<String, SchemaColumn>,
+        credit: &ReadBudget,
+        total: u64,
+        private: usize,
+        first: usize,
+    ) {
+        // With no outputs the one private layout needs just one
+        // read-set slot, even though the file has two roots.
+        let field = size_of::<arrow::datatypes::FieldRef>();
+        let scratch = (2 * size_of::<&str>() + size_of::<usize>() + field) as u64;
+        let retained = (private + size_of::<Absence>() + field + first) as u64;
+        let available = front::MINIMUM_WINDOW + scratch + retained;
+        let held = ExecutionPermit::take(total - available).unwrap();
+        let empty = || {
+            ParquetRows::open_with_field_ids(
+                io,
+                "old.parquet",
+                &[],
+                deletes.clone(),
+                None,
+                None,
+                Some(columns),
+            )
+        };
+        let byte = ExecutionPermit::take(1).unwrap();
+        assert!(matches!(
+            empty(),
+            Err(StorageError::MemoryBudgetExhausted(_))
+        ));
+        drop(byte);
+        assert_eq!(credit.free(), available);
+        let rows = empty().expect("private layout charged per tuple");
+        assert_eq!(credit.free(), scratch);
+        assert_eq!(rows.null_columns, 1);
+        assert_eq!(rows.column_indices, [] as [usize; 0]);
+        let hidden = Arc::downgrade(&rows.null_schema.as_ref().unwrap().fields()[0]);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _cursor = rows;
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(unwind.is_err());
+        assert!(hidden.upgrade().is_none());
+        assert_eq!(credit.free(), available);
+        drop(held);
+        assert_eq!(credit.free(), total);
+    }
+
     #[cfg(feature = "host-integration")]
     #[test]
     fn helper_missing_fields_outnumber_roots_and_keep_their_defaults() {
@@ -7972,31 +8074,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             write_evolution_file(dir.path(), "old.parquet", Some([1, 2]), None);
             let io = evolution_io(dir.path());
-            let mut columns = BTreeMap::new();
-            for (name, id) in [("a", 3), ("b", 4), ("c", 5), ("privé", 6), ("秘", 7)] {
-                let value = if id == 3 {
-                    Absence::Default(DataType::Utf8, CellValue::Str("été".into()))
-                } else {
-                    Absence::Null(DataType::Int64)
-                };
-                columns.insert(
-                    name.to_owned(),
-                    SchemaColumn {
-                        id,
-                        absent: Some(value),
-                    },
-                );
-            }
-            let mut deletes = RowDeletes::default();
-            // Eight keys share one index layout. The private field is
-            // NULL in this file, so none of the keys removes a row.
-            for key in 0..8 {
-                deletes.equality.push(EqDeleteMatch {
-                    columns: vec!["privé".into()],
-                    values: vec![CellValue::Int64(key)],
-                    sequence_number: 1,
-                });
-            }
+            let columns = five_absent_columns();
+            let deletes = eight_private_keys();
             let open = || {
                 // One repeated private name, a second private name and
                 // a key that also appears in the projection.
@@ -8060,45 +8139,9 @@ mod tests {
             assert!(hidden.iter().all(|field| field.upgrade().is_none()));
             assert_eq!(credit.free(), total);
 
-            // With no outputs the one private layout needs just one
-            // read-set slot, even though the file has two roots.
-            let field = size_of::<arrow::datatypes::FieldRef>();
-            let scratch = (2 * size_of::<&str>() + size_of::<usize>() + field) as u64;
-            let retained = (private + size_of::<Absence>() + field + first) as u64;
-            let available = front::MINIMUM_WINDOW + scratch + retained;
-            let held = ExecutionPermit::take(total - available).unwrap();
-            let empty = || {
-                ParquetRows::open_with_field_ids(
-                    &io,
-                    "old.parquet",
-                    &[],
-                    deletes.clone(),
-                    None,
-                    None,
-                    Some(&columns),
-                )
-            };
-            let byte = ExecutionPermit::take(1).unwrap();
-            assert!(matches!(
-                empty(),
-                Err(StorageError::MemoryBudgetExhausted(_))
-            ));
-            drop(byte);
-            assert_eq!(credit.free(), available);
-            let rows = empty().expect("private layout charged per tuple");
-            assert_eq!(credit.free(), scratch);
-            assert_eq!(rows.null_columns, 1);
-            assert_eq!(rows.column_indices, [] as [usize; 0]);
-            let hidden = Arc::downgrade(&rows.null_schema.as_ref().unwrap().fields()[0]);
-            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let _cursor = rows;
-                std::panic::resume_unwind(Box::new(()));
-            }));
-            assert!(unwind.is_err());
-            assert!(hidden.upgrade().is_none());
-            assert_eq!(credit.free(), available);
-            drop(held);
-            assert_eq!(credit.free(), total);
+            private_layout_alone_is_charged_per_tuple(
+                &io, &deletes, &columns, &credit, total, private, first,
+            );
         })
         .join()
         .unwrap();
@@ -8138,6 +8181,27 @@ mod tests {
         }).join().unwrap();
     }
 
+    /// `extra`, absent from the file, reads the default 9.
+    #[cfg(feature = "host-integration")]
+    fn extra_reads_nine() -> BTreeMap<String, SchemaColumn> {
+        BTreeMap::from([(
+            "extra".to_string(),
+            SchemaColumn {
+                id: 4,
+                absent: Some(Absence::Default(DataType::Int64, CellValue::Int64(9))),
+            },
+        )])
+    }
+
+    #[cfg(feature = "host-integration")]
+    fn id_val_extra_fields() -> IcebergFields {
+        IcebergFields::from([
+            ("id".into(), (1, IcebergType::Long)),
+            ("val".into(), (2, IcebergType::String)),
+            ("extra".into(), (4, IcebergType::Long)),
+        ])
+    }
+
     #[cfg(feature = "host-integration")]
     #[test]
     fn helper_roots_reuse_file_order_and_copy_only_reordered_matches() {
@@ -8150,18 +8214,8 @@ mod tests {
                 Some(("other", Some(3))),
             );
             let io = evolution_io(dir.path());
-            let columns = BTreeMap::from([(
-                "extra".to_string(),
-                SchemaColumn {
-                    id: 4,
-                    absent: Some(Absence::Default(DataType::Int64, CellValue::Int64(9))),
-                },
-            )]);
-            let fields = IcebergFields::from([
-                ("id".into(), (1, IcebergType::Long)),
-                ("val".into(), (2, IcebergType::String)),
-                ("extra".into(), (4, IcebergType::Long)),
-            ]);
+            let columns = extra_reads_nine();
+            let fields = id_val_extra_fields();
             let absent = BTreeSet::from([4]);
             let scope = ScopedFields {
                 fields: &fields,
@@ -8513,56 +8567,9 @@ mod tests {
         .unwrap()
     }
 
-    /// Module 06b, a scoped read of a table that dropped a column (spec 05
-    /// §4). The plan carries the dropped field in the expected set and among
-    /// the IDs a file may lack: an equality delete keyed on it resolves, by
-    /// ID, in files that carry it and reads NULL where it is missing.
-    /// Without it in the expected
-    /// set the delete's key cannot be resolved at all.
-    #[test]
-    fn a_scoped_read_resolves_a_delete_key_on_a_dropped_field() {
-        let dir = tempfile::tempdir().unwrap();
-        let field = |name: &str, ty: DataType, id: i64| {
-            Field::new(name, ty, true).with_metadata(std::collections::HashMap::from([(
-                "PARQUET:field_id".to_string(),
-                id.to_string(),
-            )]))
-        };
-        let write = |key: &str, with_grade: bool| {
-            let mut fields = vec![
-                field("id", DataType::Int64, 1),
-                field("val", DataType::Utf8, 2),
-            ];
-            let mut columns: Vec<Arc<dyn arrow::array::Array>> = vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(StringArray::from(vec!["a", "b", "c"])),
-            ];
-            if with_grade {
-                fields.push(field("grade", DataType::Int64, 3));
-                columns.push(Arc::new(Int64Array::from(vec![9, 7, 9])));
-            }
-            let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
-            let file = std::fs::File::create(dir.path().join(key)).unwrap();
-            let mut writer =
-                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
-            writer.write(&batch).unwrap();
-            writer.close().unwrap();
-        };
-        write("before_drop.parquet", true);
-        write("after_drop.parquet", false);
-        let io = evolution_io(dir.path());
-        let with_dropped: IcebergFields = BTreeMap::from([
-            ("id".to_owned(), (1, IcebergType::Long)),
-            ("val".to_owned(), (2, IcebergType::String)),
-            ("grade".to_owned(), (3, IcebergType::Long)),
-        ]);
-        let snapshot_only: IcebergFields = BTreeMap::from([
-            ("id".to_owned(), (1, IcebergType::Long)),
-            ("val".to_owned(), (2, IcebergType::String)),
-        ]);
-        let dropped_absent = BTreeSet::from([3]);
-        let nothing_absent = BTreeSet::new();
-        let columns: BTreeMap<String, SchemaColumn> = BTreeMap::from([
+    /// The columns `id` and `val`, and a third that a file may lack.
+    fn id_val_and(name: &str, absent: Absence) -> BTreeMap<String, SchemaColumn> {
+        BTreeMap::from([
             (
                 "id".to_owned(),
                 SchemaColumn {
@@ -8578,45 +8585,111 @@ mod tests {
                 },
             ),
             (
-                "grade".to_owned(),
+                name.to_owned(),
                 SchemaColumn {
                     id: 3,
-                    absent: Some(Absence::Null(DataType::Int64)),
+                    absent: Some(absent),
                 },
             ),
+        ])
+    }
+
+    /// Three rows of `id` and `val` under field IDs 1 and 2, with or without
+    /// `grade` under 3.
+    fn write_with_grade(dir: &std::path::Path, key: &str, with_grade: bool) {
+        let field = |name: &str, ty: DataType, id: i64| {
+            Field::new(name, ty, true).with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                id.to_string(),
+            )]))
+        };
+        let mut fields = vec![
+            field("id", DataType::Int64, 1),
+            field("val", DataType::Utf8, 2),
+        ];
+        let mut columns: Vec<Arc<dyn arrow::array::Array>> = vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec!["a", "b", "c"])),
+        ];
+        if with_grade {
+            fields.push(field("grade", DataType::Int64, 3));
+            columns.push(Arc::new(Int64Array::from(vec![9, 7, 9])));
+        }
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        let file = std::fs::File::create(dir.join(key)).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    /// The `id`s that survive an equality delete on `grade`.
+    fn survivors_of_a_grade_delete(
+        io: &StorageIo,
+        key: &str,
+        value: CellValue,
+        fields: &IcebergFields,
+        absent: &BTreeSet<i64>,
+        columns: Option<&BTreeMap<String, SchemaColumn>>,
+    ) -> Result<Vec<i64>, StorageError> {
+        let mut deletes = RowDeletes::default();
+        deletes.equality.push(EqDeleteMatch {
+            columns: vec!["grade".into()],
+            values: vec![value],
+            sequence_number: 0,
+        });
+        let mut rows = ParquetRows::open_with_field_ids(
+            io,
+            key,
+            &["id", "val"],
+            deletes,
+            None,
+            Some(ScopedFields {
+                fields,
+                mode: ScopedFieldMode::Evolved,
+                absent,
+            }),
+            columns,
+        )?;
+        let mut seen = Vec::new();
+        while rows.advance().unwrap() {
+            let CellValue::Int64(id) = rows.value(0) else {
+                panic!("id");
+            };
+            seen.push(id);
+        }
+        Ok(seen)
+    }
+
+    /// Module 06b, a scoped read of a table that dropped a column (spec 05
+    /// §4). The plan carries the dropped field in the expected set and among
+    /// the IDs a file may lack: an equality delete keyed on it resolves, by
+    /// ID, in files that carry it and reads NULL where it is missing.
+    /// Without it in the expected
+    /// set the delete's key cannot be resolved at all.
+    #[test]
+    fn a_scoped_read_resolves_a_delete_key_on_a_dropped_field() {
+        let dir = tempfile::tempdir().unwrap();
+        write_with_grade(dir.path(), "before_drop.parquet", true);
+        write_with_grade(dir.path(), "after_drop.parquet", false);
+        let io = evolution_io(dir.path());
+        let with_dropped: IcebergFields = BTreeMap::from([
+            ("id".to_owned(), (1, IcebergType::Long)),
+            ("val".to_owned(), (2, IcebergType::String)),
+            ("grade".to_owned(), (3, IcebergType::Long)),
         ]);
+        let snapshot_only: IcebergFields = BTreeMap::from([
+            ("id".to_owned(), (1, IcebergType::Long)),
+            ("val".to_owned(), (2, IcebergType::String)),
+        ]);
+        let dropped_absent = BTreeSet::from([3]);
+        let nothing_absent = BTreeSet::new();
+        let columns = id_val_and("grade", Absence::Null(DataType::Int64));
         let survivors = |key: &str,
                          value: CellValue,
                          fields: &IcebergFields,
                          absent: &BTreeSet<i64>,
                          columns: Option<&BTreeMap<String, SchemaColumn>>| {
-            let mut deletes = RowDeletes::default();
-            deletes.equality.push(EqDeleteMatch {
-                columns: vec!["grade".into()],
-                values: vec![value],
-                sequence_number: 0,
-            });
-            let mut rows = ParquetRows::open_with_field_ids(
-                &io,
-                key,
-                &["id", "val"],
-                deletes,
-                None,
-                Some(ScopedFields {
-                    fields,
-                    mode: ScopedFieldMode::Evolved,
-                    absent,
-                }),
-                columns,
-            )?;
-            let mut seen = Vec::new();
-            while rows.advance().unwrap() {
-                let CellValue::Int64(id) = rows.value(0) else {
-                    panic!("id");
-                };
-                seen.push(id);
-            }
-            Ok::<_, StorageError>(seen)
+            survivors_of_a_grade_delete(&io, key, value, fields, absent, columns)
         };
 
         // the file written before the drop carries the key: the delete applies
@@ -8682,6 +8755,31 @@ mod tests {
         }
     }
 
+    /// Opens `key` under the evolved binding of `fields`, without deletes or
+    /// conditions.
+    fn open_evolved(
+        io: &StorageIo,
+        key: &str,
+        projection: &[&str],
+        fields: &IcebergFields,
+        absent: &AbsentFields,
+        columns: Option<&BTreeMap<String, SchemaColumn>>,
+    ) -> Result<ParquetRows, StorageError> {
+        ParquetRows::open_with_field_ids(
+            io,
+            key,
+            projection,
+            RowDeletes::default(),
+            None,
+            Some(ScopedFields {
+                fields,
+                mode: ScopedFieldMode::Evolved,
+                absent,
+            }),
+            columns,
+        )
+    }
+
     /// Module 06b, a scoped read of a table that evolved by adding fields.
     /// The admission names the IDs a file may lack (`ScopedFields::absent`),
     /// and only those read NULL where a file lacks them; any other missing
@@ -8702,44 +8800,17 @@ mod tests {
             ("val".to_owned(), (2, IcebergType::String)),
             ("extra".to_owned(), (3, IcebergType::String)),
         ]);
-        let columns: BTreeMap<String, SchemaColumn> = BTreeMap::from([
-            (
-                "id".to_owned(),
-                SchemaColumn {
-                    id: 1,
-                    absent: None,
-                },
-            ),
-            (
-                "val".to_owned(),
-                SchemaColumn {
-                    id: 2,
-                    absent: None,
-                },
-            ),
-            (
-                "extra".to_owned(),
-                SchemaColumn {
-                    id: 3,
-                    absent: Some(Absence::Null(DataType::Utf8)),
-                },
-            ),
-        ]);
+        let columns = id_val_and("extra", Absence::Null(DataType::Utf8));
         let absent = BTreeSet::from([3]);
         let projection = ["id", "val", "extra"];
 
         // a file written before the field was added: its rows read NULL for it
-        let mut rows = ParquetRows::open_with_field_ids(
+        let mut rows = open_evolved(
             &io,
             "before.parquet",
             &projection,
-            RowDeletes::default(),
-            None,
-            Some(ScopedFields {
-                fields: &fields,
-                mode: ScopedFieldMode::Evolved,
-                absent: &absent,
-            }),
+            &fields,
+            &absent,
             Some(&columns),
         )
         .unwrap();
@@ -8752,17 +8823,12 @@ mod tests {
         assert!(!rows.advance().unwrap(), "exhausted");
 
         // a file written after the field was added carries it
-        let mut rows = ParquetRows::open_with_field_ids(
+        let mut rows = open_evolved(
             &io,
             "after.parquet",
             &projection,
-            RowDeletes::default(),
-            None,
-            Some(ScopedFields {
-                fields: &fields,
-                mode: ScopedFieldMode::Evolved,
-                absent: &absent,
-            }),
+            &fields,
+            &absent,
             Some(&columns),
         )
         .unwrap();
@@ -8770,35 +8836,17 @@ mod tests {
         assert_eq!(rows.value(2), CellValue::Str("x".into()));
 
         // COUNT over the old file is admitted
-        ParquetRows::open_with_field_ids(
-            &io,
-            "before.parquet",
-            &[],
-            RowDeletes::default(),
-            None,
-            Some(ScopedFields {
-                fields: &fields,
-                mode: ScopedFieldMode::Evolved,
-                absent: &absent,
-            }),
-            Some(&columns),
-        )
-        .unwrap();
+        open_evolved(&io, "before.parquet", &[], &fields, &absent, Some(&columns)).unwrap();
 
         // without the admission's word the same file is refused, projection
         // and COUNT alike
         for projection in [&projection[..], &[][..]] {
-            let Err(error) = ParquetRows::open_with_field_ids(
+            let Err(error) = open_evolved(
                 &io,
                 "before.parquet",
                 projection,
-                RowDeletes::default(),
-                None,
-                Some(ScopedFields {
-                    fields: &fields,
-                    mode: ScopedFieldMode::Evolved,
-                    absent: &NO_ABSENT_FIELDS,
-                }),
+                &fields,
+                &NO_ABSENT_FIELDS,
                 Some(&columns),
             ) else {
                 panic!("a file lacking a field the admission did not name was accepted");
@@ -8815,17 +8863,12 @@ mod tests {
             ("extra".to_owned(), (3, IcebergType::String)),
             ("gone".to_owned(), (9, IcebergType::String)),
         ]);
-        let Err(error) = ParquetRows::open_with_field_ids(
+        let Err(error) = open_evolved(
             &io,
             "before.parquet",
             &["id", "extra", "gone"],
-            RowDeletes::default(),
-            None,
-            Some(ScopedFields {
-                fields: &gone,
-                mode: ScopedFieldMode::Evolved,
-                absent: &absent,
-            }),
+            &gone,
+            &absent,
             None,
         ) else {
             panic!("a missing field outside the admission's word was accepted");
@@ -10425,17 +10468,11 @@ mod tests {
         );
     }
 
-    /// A host may declare another type than the file's: `text` over a decimal,
-    /// binary or uuid field reads the rendered value, whose order is not the
-    /// order of the stored bytes. Only text statistics speak for text, and a
-    /// decimal's only for a decimal constant.
-    #[test]
-    fn statistics_speak_only_for_values_the_host_compares() {
+    /// One row group of two rows in every type a constant is compared with.
+    fn a_group_of_each_compared_type() -> RecordBatch {
         use arrow::array::{
             ArrayRef, BinaryArray, Decimal128Array, FixedSizeBinaryArray, Int64Array, StringArray,
         };
-        use parquet::arrow::ArrowWriter;
-        use parquet::file::reader::FileReader;
 
         let decimal = |precision| {
             Arc::new(
@@ -10444,7 +10481,7 @@ mod tests {
                     .unwrap(),
             ) as ArrayRef
         };
-        let batch = RecordBatch::try_from_iter([
+        RecordBatch::try_from_iter([
             (
                 "text",
                 Arc::new(StringArray::from(vec!["b", "c"])) as ArrayRef,
@@ -10498,7 +10535,57 @@ mod tests {
                 ])) as ArrayRef,
             ),
         ])
-        .unwrap();
+        .unwrap()
+    }
+
+    /// `truth` answers for the group of [`a_group_of_each_compared_type`].
+    fn decimal_constants_speak_to_decimal_columns(
+        truth: &impl Fn(&str, &'static str, serde_json::Value) -> RgTruth,
+    ) {
+        let (yes, no) = (RgTruth::Match, RgTruth::NoMatch);
+        // A decimal constant speaks to a decimal column in any of the three
+        // shapes it is stored in, counted on the column's scale. The group
+        // holds 2.50 and 10.00.
+        let decimal = |text: &str| serde_json::json!({ "decimal": text });
+        for field in ["short", "long", "wide"] {
+            assert_eq!(truth(field, "eq", decimal("2.50")), yes, "{field}");
+            assert_eq!(truth(field, "eq", decimal("2.5")), yes, "{field}");
+            assert_eq!(truth(field, "eq", decimal("2.5000")), yes, "{field}");
+            assert_eq!(truth(field, "lt", decimal("2.5")), no, "{field}");
+            assert_eq!(truth(field, "le", decimal("2.5")), yes, "{field}");
+            assert_eq!(truth(field, "gt", decimal("9.99")), yes, "{field}");
+            assert_eq!(truth(field, "ge", decimal("10.01")), no, "{field}");
+            assert_eq!(truth(field, "eq", decimal("-1")), no, "{field}");
+            // Finer than the column counts, or declared at another scale.
+            assert_eq!(
+                truth(field, "eq", decimal("2.501")),
+                RgTruth::Unknown,
+                "{field}"
+            );
+            let declared = serde_json::json!({ "decimal": "2.50", "column_scale": 2 });
+            assert_eq!(truth(field, "eq", declared), yes, "{field}");
+            let elsewhere = serde_json::json!({ "decimal": "2.50", "column_scale": 4 });
+            assert_eq!(truth(field, "eq", elsewhere), RgTruth::Unknown, "{field}");
+        }
+        for field in ["number", "plain", "clock", "day", "text", "milli", "micro"] {
+            assert_eq!(
+                truth(field, "eq", decimal("5")),
+                RgTruth::Unknown,
+                "{field}"
+            );
+        }
+    }
+
+    /// A host may declare another type than the file's: `text` over a decimal,
+    /// binary or uuid field reads the rendered value, whose order is not the
+    /// order of the stored bytes. Only text statistics speak for text, and a
+    /// decimal's only for a decimal constant.
+    #[test]
+    fn statistics_speak_only_for_values_the_host_compares() {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::reader::FileReader;
+
+        let batch = a_group_of_each_compared_type();
         let mut file = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
@@ -10564,37 +10651,7 @@ mod tests {
         // the bounds of a file.
         assert_eq!(truth("milli", "eq", serde_json::json!(250_000)), yes);
         assert_eq!(truth("milli", "eq", serde_json::json!(250)), no);
-        // A decimal constant speaks to a decimal column in any of the three
-        // shapes it is stored in, counted on the column's scale. The group
-        // holds 2.50 and 10.00.
-        let decimal = |text: &str| serde_json::json!({ "decimal": text });
-        for field in ["short", "long", "wide"] {
-            assert_eq!(truth(field, "eq", decimal("2.50")), yes, "{field}");
-            assert_eq!(truth(field, "eq", decimal("2.5")), yes, "{field}");
-            assert_eq!(truth(field, "eq", decimal("2.5000")), yes, "{field}");
-            assert_eq!(truth(field, "lt", decimal("2.5")), no, "{field}");
-            assert_eq!(truth(field, "le", decimal("2.5")), yes, "{field}");
-            assert_eq!(truth(field, "gt", decimal("9.99")), yes, "{field}");
-            assert_eq!(truth(field, "ge", decimal("10.01")), no, "{field}");
-            assert_eq!(truth(field, "eq", decimal("-1")), no, "{field}");
-            // Finer than the column counts, or declared at another scale.
-            assert_eq!(
-                truth(field, "eq", decimal("2.501")),
-                RgTruth::Unknown,
-                "{field}"
-            );
-            let declared = serde_json::json!({ "decimal": "2.50", "column_scale": 2 });
-            assert_eq!(truth(field, "eq", declared), yes, "{field}");
-            let elsewhere = serde_json::json!({ "decimal": "2.50", "column_scale": 4 });
-            assert_eq!(truth(field, "eq", elsewhere), RgTruth::Unknown, "{field}");
-        }
-        for field in ["number", "plain", "clock", "day", "text", "milli", "micro"] {
-            assert_eq!(
-                truth(field, "eq", decimal("5")),
-                RgTruth::Unknown,
-                "{field}"
-            );
-        }
+        decimal_constants_speak_to_decimal_columns(&truth);
         // The types they do speak for still exclude the group.
         assert_eq!(
             truth("text", "lt", serde_json::json!("b")),
@@ -11375,9 +11432,108 @@ mod pos_delete_applicability_tests {
                 .swap(false, std::sync::atomic::Ordering::Relaxed)
         }
 
-        pub(super) fn new(payload: Vec<u8>) -> Self {
+        /// Answers the requests of one fixture until its server is unblocked.
+        fn serve(
+            listener: &tiny_http::Server,
+            payload: &[u8],
+            requests: &Mutex<Vec<std::ops::Range<usize>>>,
+            fail: &std::sync::atomic::AtomicBool,
+            deny_head: &std::sync::atomic::AtomicBool,
+            held_queue: &Mutex<VecDeque<HeldRange>>,
+        ) {
             use std::io::Write;
-            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::atomic::Ordering;
+
+            let mut held_responses = Vec::new();
+            let etag = tiny_http::Header::from_bytes("ETag", "\"fixture\"").unwrap();
+            let last_modified =
+                tiny_http::Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT")
+                    .unwrap();
+            for req in listener.incoming_requests() {
+                assert_eq!(req.url(), "/fixture/data");
+                assert!(req.headers().iter().any(|header| {
+                    header.field.equiv("Authorization")
+                        && header.value.as_str().contains("Credential=test-key/")
+                }));
+                let reply = if req.method() == &tiny_http::Method::Head {
+                    if deny_head.swap(false, Ordering::Relaxed) {
+                        tiny_http::Response::from_data(Vec::new()).with_status_code(401)
+                    } else {
+                        tiny_http::Response::from_data(payload.to_vec())
+                    }
+                } else {
+                    assert_eq!(req.method(), &tiny_http::Method::Get);
+                    let (start, end) = req
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("Range"))
+                        .unwrap()
+                        .value
+                        .as_str()
+                        .strip_prefix("bytes=")
+                        .unwrap()
+                        .split_once('-')
+                        .unwrap();
+                    let start: usize = start.parse().unwrap();
+                    let end = end.parse::<usize>().unwrap() + 1;
+                    requests.lock().unwrap().push(start..end);
+                    assert!(start < end && end <= payload.len());
+                    let hold = held_queue.lock().unwrap().pop_front();
+                    if let Some(hold) = hold {
+                        assert!(end - start > 1);
+                        let mut connection = req.into_writer();
+                        write!(
+                        connection,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"fixture\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n\r\n",
+                        end - start,
+                        end - 1,
+                        payload.len()
+                    )
+                    .unwrap();
+                        connection.write_all(&[payload[start]]).unwrap();
+                        connection.flush().unwrap();
+                        hold.started.store(true, Ordering::Release);
+                        let tail = hold.complete.then(|| payload[start + 1..end].to_vec());
+                        held_responses.push(std::thread::spawn(move || {
+                            let _ = hold.release.recv_timeout(HELD_RESPONSE);
+                            if let Some(tail) = tail {
+                                let _ = connection.write_all(&tail);
+                                let _ = connection.flush();
+                            }
+                            drop(connection);
+                        }));
+                        continue;
+                    }
+                    if fail.swap(false, Ordering::Relaxed) {
+                        tiny_http::Response::from_data(b"fixture private provider body".to_vec())
+                            .with_status_code(403)
+                    } else {
+                        tiny_http::Response::from_data(payload[start..end].to_vec())
+                            .with_status_code(206)
+                            .with_header(
+                                tiny_http::Header::from_bytes(
+                                    "Content-Range",
+                                    format!("bytes {start}-{}/{}", end - 1, payload.len()),
+                                )
+                                .unwrap(),
+                            )
+                    }
+                };
+                req.respond(
+                    reply
+                        .with_chunked_threshold(usize::MAX)
+                        .with_header(etag.clone())
+                        .with_header(last_modified.clone()),
+                )
+                .unwrap();
+            }
+            for response in held_responses {
+                response.join().unwrap();
+            }
+        }
+
+        pub(super) fn new(payload: Vec<u8>) -> Self {
+            use std::sync::atomic::AtomicBool;
 
             let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
             let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -11390,94 +11546,14 @@ mod pos_delete_applicability_tests {
             let deny_head = deny_next_head.clone();
             let held_queue = held_ranges.clone();
             let worker = std::thread::spawn(move || {
-                let mut held_responses = Vec::new();
-                let etag = tiny_http::Header::from_bytes("ETag", "\"fixture\"").unwrap();
-                let last_modified =
-                    tiny_http::Header::from_bytes("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT")
-                        .unwrap();
-                for req in listener.incoming_requests() {
-                    assert_eq!(req.url(), "/fixture/data");
-                    assert!(req.headers().iter().any(|header| {
-                        header.field.equiv("Authorization")
-                            && header.value.as_str().contains("Credential=test-key/")
-                    }));
-                    let reply = if req.method() == &tiny_http::Method::Head {
-                        if deny_head.swap(false, Ordering::Relaxed) {
-                            tiny_http::Response::from_data(Vec::new()).with_status_code(401)
-                        } else {
-                            tiny_http::Response::from_data(payload.clone())
-                        }
-                    } else {
-                        assert_eq!(req.method(), &tiny_http::Method::Get);
-                        let (start, end) = req
-                            .headers()
-                            .iter()
-                            .find(|h| h.field.equiv("Range"))
-                            .unwrap()
-                            .value
-                            .as_str()
-                            .strip_prefix("bytes=")
-                            .unwrap()
-                            .split_once('-')
-                            .unwrap();
-                        let start: usize = start.parse().unwrap();
-                        let end = end.parse::<usize>().unwrap() + 1;
-                        requests.lock().unwrap().push(start..end);
-                        assert!(start < end && end <= payload.len());
-                        let hold = held_queue.lock().unwrap().pop_front();
-                        if let Some(hold) = hold {
-                            assert!(end - start > 1);
-                            let mut connection = req.into_writer();
-                            write!(
-                            connection,
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"fixture\"\r\nLast-Modified: Sat, 21 Nov 2026 14:00:00 GMT\r\n\r\n",
-                            end - start,
-                            end - 1,
-                            payload.len()
-                        )
-                        .unwrap();
-                            connection.write_all(&[payload[start]]).unwrap();
-                            connection.flush().unwrap();
-                            hold.started.store(true, Ordering::Release);
-                            let tail = hold.complete.then(|| payload[start + 1..end].to_vec());
-                            held_responses.push(std::thread::spawn(move || {
-                                let _ = hold.release.recv_timeout(HELD_RESPONSE);
-                                if let Some(tail) = tail {
-                                    let _ = connection.write_all(&tail);
-                                    let _ = connection.flush();
-                                }
-                                drop(connection);
-                            }));
-                            continue;
-                        }
-                        if fail.swap(false, Ordering::Relaxed) {
-                            tiny_http::Response::from_data(
-                                b"fixture private provider body".to_vec(),
-                            )
-                            .with_status_code(403)
-                        } else {
-                            tiny_http::Response::from_data(payload[start..end].to_vec())
-                                .with_status_code(206)
-                                .with_header(
-                                    tiny_http::Header::from_bytes(
-                                        "Content-Range",
-                                        format!("bytes {start}-{}/{}", end - 1, payload.len()),
-                                    )
-                                    .unwrap(),
-                                )
-                        }
-                    };
-                    req.respond(
-                        reply
-                            .with_chunked_threshold(usize::MAX)
-                            .with_header(etag.clone())
-                            .with_header(last_modified.clone()),
-                    )
-                    .unwrap();
-                }
-                for response in held_responses {
-                    response.join().unwrap();
-                }
+                Self::serve(
+                    &listener,
+                    &payload,
+                    &requests,
+                    &fail,
+                    &deny_head,
+                    &held_queue,
+                );
             });
             let io = StorageIo::open_bound_s3(
                 &crate::storage::Location::S3 {
@@ -12502,31 +12578,77 @@ mod pos_delete_applicability_tests {
 
     // Compare demand exposed up front by the locked Arrow push decoder
     // with bytes actually consumed by the current synchronous reader.
-    #[test]
-    fn push_decoder_range_demand_for_first_batch() {
-        use arrow::array::Int64Array;
-        use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
-        use parquet::file::metadata::PageIndexPolicy;
-        use parquet::file::properties::WriterProperties;
-        use parquet::DecodeResult;
-
-        let adjacent_runs = |mut ranges: Vec<Range<u64>>| {
-            ranges.sort_unstable_by_key(|range| range.start);
-            let mut runs: Vec<Range<u64>> = Vec::new();
-            for range in ranges {
-                if let Some(previous) = runs.last_mut() {
-                    assert!(previous.end <= range.start);
-                    if previous.end == range.start {
-                        previous.end = range.end;
-                        continue;
-                    }
+    /// Joins ranges that touch. They must not overlap.
+    fn adjacent_runs(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut runs: Vec<Range<u64>> = Vec::new();
+        for range in ranges {
+            if let Some(previous) = runs.last_mut() {
+                assert!(previous.end <= range.start);
+                if previous.end == range.start {
+                    previous.end = range.end;
+                    continue;
                 }
-                runs.push(range);
             }
-            runs
-        };
+            runs.push(range);
+        }
+        runs
+    }
 
-        for group_rows in [1024, 4096] {
+    fn build_push(
+        metadata: &Arc<ParquetMetaData>,
+        mask: &ProjectionMask,
+        limit: Option<usize>,
+    ) -> parquet::arrow::push_decoder::ParquetPushDecoder {
+        let builder = parquet::arrow::push_decoder::ParquetPushDecoderBuilder::try_new_decoder(
+            metadata.clone(),
+        )
+        .unwrap()
+        .with_projection(mask.clone())
+        .with_batch_size(1024);
+        match limit {
+            Some(limit) => builder.with_limit(limit),
+            None => builder,
+        }
+        .build()
+        .unwrap()
+    }
+
+    /// Three row groups of three integer columns in pages of 128 rows, behind
+    /// a server that records the ranges asked of it.
+    struct DemandCase {
+        group_rows: usize,
+        batch: arrow::record_batch::RecordBatch,
+        data: Bytes,
+        reader: ParquetRecordBatchReaderBuilder<Bytes>,
+        metadata: Arc<ParquetMetaData>,
+        indexed: Arc<ParquetMetaData>,
+        fixture: RangeFixture,
+        cache: &'static BlockCache,
+    }
+
+    /// What the synchronous reader and the push decoder asked for the first
+    /// batch of two columns.
+    struct FirstDemand<'a> {
+        columns: [usize; 2],
+        names: &'a [String; 2],
+        offset: i64,
+        mask: ProjectionMask,
+        wire: &'a [Range<usize>],
+        baseline_start: usize,
+        first_batch_reads: &'a [Range<usize>],
+        due: &'a [Range<u64>],
+        first: &'a arrow::record_batch::RecordBatch,
+        actual: usize,
+        proposed: u64,
+    }
+
+    impl DemandCase {
+        fn new(group_rows: usize) -> Self {
+            use arrow::array::Int64Array;
+            use parquet::file::metadata::PageIndexPolicy;
+            use parquet::file::properties::WriterProperties;
+
             let n = group_rows * 3;
             let values = 0..i64::try_from(n).unwrap();
             let column = |offset| -> arrow::array::ArrayRef {
@@ -12561,188 +12683,238 @@ mod pos_delete_applicability_tests {
             .metadata()
             .clone();
             assert_eq!(metadata.num_row_groups(), 3);
-            let first_group = metadata.row_group(0);
-            let ranges_for = |columns: [usize; 2]| {
-                columns.map(|i| {
-                    let (start, len) = first_group.column(i).byte_range();
-                    start..start + len
-                })
-            };
             let fixture = RangeFixture::new(data.to_vec());
             let cache = Box::leak(Box::new(BlockCache::new(0)));
-            for columns in [[0, 1], [0, 2]] {
-                let names = columns.map(|i| batch.schema().field(i).name().clone());
-                let baseline_start = fixture.ranges().len();
-                let mut current = ParquetRows::open_internal(
-                    &fixture.io,
-                    "data",
-                    &[&names[0], &names[1]],
-                    RowDeletes::default(),
-                    None,
-                    cache,
-                    None,
-                )
-                .unwrap();
-                let after_footer = fixture.ranges().len();
-                let offset = if columns[1] == 1 { 10 } else { 20 };
-                for row in 0..1024 {
-                    assert!(current.advance().unwrap());
-                    assert_eq!(current.value(0), CellValue::Int64(row));
-                    assert_eq!(current.value(1), CellValue::Int64(row + offset));
-                }
-                drop(current);
-                let wire = fixture.ranges();
-                let first_batch_reads = &wire[after_footer..];
+            Self {
+                group_rows,
+                batch,
+                data,
+                reader,
+                metadata,
+                indexed,
+                fixture,
+                cache,
+            }
+        }
 
-                // The adapter receives already-parsed footer metadata. Count
-                // data ranges separately from opening the file in both paths.
-                let mask = ProjectionMask::roots(reader.parquet_schema(), columns);
-                let build_push = |metadata: &Arc<ParquetMetaData>, limit| {
-                    let builder = ParquetPushDecoderBuilder::try_new_decoder(metadata.clone())
-                        .unwrap()
-                        .with_projection(mask.clone())
-                        .with_batch_size(1024);
-                    match limit {
-                        Some(limit) => builder.with_limit(limit),
-                        None => builder,
-                    }
-                    .build()
-                    .unwrap()
-                };
-                let mut push = build_push(&metadata, None);
-                let DecodeResult::NeedsData(due) = push.try_decode().unwrap() else {
-                    panic!("expected a demand set before the first batch");
-                };
-                let expected = ranges_for(columns);
-                assert_eq!(due, expected);
-                let adjacent = due[0].end == due[1].start;
-                assert_eq!(adjacent, columns[1] == 1);
-                assert!(first_batch_reads.iter().all(|r| expected
-                    .iter()
-                    .any(|span| span.start <= r.start as u64 && r.end as u64 <= span.end)));
-                let candidate = RangedReader::new(&fixture.io, cache, "data", data.len() as u64);
-                let bytes = due
-                    .iter()
-                    .map(|range| {
-                        Bytes::from(
-                            candidate
-                                .fetch(range.clone(), ParquetRangePath::Exact)
-                                .unwrap(),
-                        )
-                    })
-                    .collect();
-                push.push_ranges(due.clone(), bytes).unwrap();
-                let DecodeResult::Data(first) = push.try_decode().unwrap() else {
-                    panic!("expected the first batch after supplying the demand set");
-                };
-                assert_eq!(first.num_rows(), 1024);
-                for (index, source) in columns.into_iter().enumerate() {
-                    let actual = first
-                        .column(index)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .unwrap();
-                    let want = batch
-                        .column(source)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .unwrap();
-                    assert_eq!(actual.values().as_ref(), &want.values()[..1024]);
-                }
-                let actual: usize = first_batch_reads.iter().map(std::ops::Range::len).sum();
-                let proposed: u64 = due.iter().map(|r| r.end - r.start).sum();
-                if group_rows == 1024 {
-                    assert_eq!(proposed, u64::try_from(actual).unwrap());
-                    assert!(first_batch_reads.len() > due.len());
-                } else {
-                    assert!(proposed > u64::try_from(actual).unwrap());
-                    let page_index = indexed.page_index_for_row_group(0);
-                    for col in columns {
-                        assert_eq!(page_index.page_locations(col).unwrap().len(), 32);
-                    }
+        fn ranges_for(&self, columns: [usize; 2]) -> [Range<u64>; 2] {
+            let first_group = self.metadata.row_group(0);
+            columns.map(|i| {
+                let (start, len) = first_group.column(i).byte_range();
+                start..start + len
+            })
+        }
 
-                    // Neither a loaded offset index alone nor a limit without
-                    // one narrows a full-chunk demand for this decoder.
-                    for (metadata, limit) in [(&indexed, None), (&metadata, Some(1024))] {
-                        let DecodeResult::NeedsData(ranges) =
-                            build_push(metadata, limit).try_decode().unwrap()
-                        else {
-                            panic!("expected full-chunk demand");
-                        };
-                        assert_eq!(ranges, due);
-                    }
+        /// Reads the first 1024 rows through the cursor. Returns how many
+        /// ranges the open itself asked for.
+        fn read_first_rows(&self, names: &[String; 2], offset: i64) -> usize {
+            let case = self;
+            let mut current = ParquetRows::open_internal(
+                &case.fixture.io,
+                "data",
+                &[&names[0], &names[1]],
+                RowDeletes::default(),
+                None,
+                case.cache,
+                None,
+            )
+            .unwrap();
+            let after_footer = case.fixture.ranges().len();
+            for row in 0..1024 {
+                assert!(current.advance().unwrap());
+                assert_eq!(current.value(0), CellValue::Int64(row));
+                assert_eq!(current.value(1), CellValue::Int64(row + offset));
+            }
+            drop(current);
+            after_footer
+        }
 
-                    // An explicit row limit with a loaded index exposes the
-                    // first eight pages per column. The remaining pages of
-                    // each chunk separate the two runs even for neighbors.
-                    let mut limited = build_push(&indexed, Some(1024));
-                    let DecodeResult::NeedsData(pages) = limited.try_decode().unwrap() else {
-                        panic!("expected first-batch page demand");
-                    };
-                    assert_eq!(pages.len(), 16);
-                    let runs = adjacent_runs(pages.clone());
-                    assert_eq!(runs.len(), 2);
-                    assert_eq!(
-                        runs,
-                        adjacent_runs(
-                            first_batch_reads
-                                .iter()
-                                .map(|range| range.start as u64..range.end as u64)
-                                .collect()
-                        )
-                    );
-                    let parts = pages
-                        .iter()
-                        .map(|range| {
-                            data.slice(
-                                usize::try_from(range.start).unwrap()
-                                    ..usize::try_from(range.end).unwrap(),
-                            )
-                        })
-                        .collect();
-                    limited.push_ranges(pages, parts).unwrap();
-                    let DecodeResult::Data(batch) = limited.try_decode().unwrap() else {
-                        panic!("expected the selected pages to decode the first batch");
-                    };
-                    assert_eq!(batch, first);
-                    assert!(matches!(
-                        limited.try_decode().unwrap(),
-                        DecodeResult::Finished
-                    ));
+        fn first_batch_demand(&self, columns: [usize; 2]) {
+            use arrow::array::Int64Array;
+            use parquet::DecodeResult;
 
-                    // The FDW consumer can stop after its first row without
-                    // telling this reader an output limit. Its enabled path
-                    // must preserve the original wire demand on these groups.
-                    let mut io = fixture.io.clone();
-                    io.read_coalescing = true;
-                    let enabled_start = fixture.ranges().len();
-                    let mut enabled = ParquetRows::open_internal(
-                        &io,
-                        "data",
-                        &[&names[0], &names[1]],
-                        RowDeletes::default(),
-                        None,
-                        cache,
-                        None,
+            let case = self;
+            let names = columns.map(|i| case.batch.schema().field(i).name().clone());
+            let baseline_start = case.fixture.ranges().len();
+            let offset = if columns[1] == 1 { 10 } else { 20 };
+            let after_footer = case.read_first_rows(&names, offset);
+            let wire = case.fixture.ranges();
+            let first_batch_reads = &wire[after_footer..];
+
+            // The adapter receives already-parsed footer metadata. Count
+            // data ranges separately from opening the file in both paths.
+            let mask = ProjectionMask::roots(case.reader.parquet_schema(), columns);
+            let mut push = build_push(&case.metadata, &mask, None);
+            let DecodeResult::NeedsData(due) = push.try_decode().unwrap() else {
+                panic!("expected a demand set before the first batch");
+            };
+            let expected = case.ranges_for(columns);
+            assert_eq!(due, expected);
+            let adjacent = due[0].end == due[1].start;
+            assert_eq!(adjacent, columns[1] == 1);
+            assert!(first_batch_reads.iter().all(|r| expected
+                .iter()
+                .any(|span| span.start <= r.start as u64 && r.end as u64 <= span.end)));
+            let candidate =
+                RangedReader::new(&case.fixture.io, case.cache, "data", case.data.len() as u64);
+            let bytes = due
+                .iter()
+                .map(|range| {
+                    Bytes::from(
+                        candidate
+                            .fetch(range.clone(), ParquetRangePath::Exact)
+                            .unwrap(),
                     )
+                })
+                .collect();
+            push.push_ranges(due.clone(), bytes).unwrap();
+            let DecodeResult::Data(first) = push.try_decode().unwrap() else {
+                panic!("expected the first batch after supplying the demand set");
+            };
+            assert_eq!(first.num_rows(), 1024);
+            for (index, source) in columns.into_iter().enumerate() {
+                let actual = first
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
                     .unwrap();
-                    assert!(enabled.advance().unwrap());
-                    assert_eq!(enabled.value(0), CellValue::Int64(0));
-                    assert_eq!(enabled.value(1), CellValue::Int64(offset));
-                    drop(enabled);
-                    assert_eq!(&fixture.ranges()[enabled_start..], &wire[baseline_start..]);
+                let want = case
+                    .batch
+                    .column(source)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                assert_eq!(actual.values().as_ref(), &want.values()[..1024]);
+            }
+            let actual: usize = first_batch_reads.iter().map(std::ops::Range::len).sum();
+            let proposed: u64 = due.iter().map(|r| r.end - r.start).sum();
+            if case.group_rows == 1024 {
+                assert_eq!(proposed, u64::try_from(actual).unwrap());
+                assert!(first_batch_reads.len() > due.len());
+            } else {
+                case.indexed_first_batch_demand(&FirstDemand {
+                    columns,
+                    names: &names,
+                    offset,
+                    mask,
+                    wire: &wire,
+                    baseline_start,
+                    first_batch_reads,
+                    due: &due,
+                    first: &first,
+                    actual,
+                    proposed,
+                });
+            }
+            eprintln!(
+            "C.2 trace group_rows={} columns={columns:?} sync_ranges={} sync_bytes={actual} push_ranges={} push_bytes={proposed} exact_union_ranges={}",
+            case.group_rows,
+            first_batch_reads.len(),
+            due.len(),
+            if adjacent { 1 } else { due.len() },
+        );
+        }
 
-                    eprintln!(
-                        "C.2 indexed first-batch trace columns={columns:?} page_runs={} page_bytes={actual}",
-                        runs.len()
-                    );
-                }
-                eprintln!(
-                    "C.2 trace group_rows={group_rows} columns={columns:?} sync_ranges={} sync_bytes={actual} push_ranges={} push_bytes={proposed} exact_union_ranges={}",
-                    first_batch_reads.len(),
-                    due.len(),
-                    if adjacent { 1 } else { due.len() },
-                );
+        /// With small pages the reader asks for less than whole chunks.
+        fn indexed_first_batch_demand(&self, seen: &FirstDemand<'_>) {
+            use parquet::DecodeResult;
+
+            let case = self;
+            assert!(seen.proposed > u64::try_from(seen.actual).unwrap());
+            let page_index = case.indexed.page_index_for_row_group(0);
+            for col in seen.columns {
+                assert_eq!(page_index.page_locations(col).unwrap().len(), 32);
+            }
+
+            // Neither a loaded offset index alone nor a limit without
+            // one narrows a full-chunk demand for this decoder.
+            for (metadata, limit) in [(&case.indexed, None), (&case.metadata, Some(1024))] {
+                let DecodeResult::NeedsData(ranges) = build_push(metadata, &seen.mask, limit)
+                    .try_decode()
+                    .unwrap()
+                else {
+                    panic!("expected full-chunk demand");
+                };
+                assert_eq!(ranges, seen.due);
+            }
+
+            // An explicit row limit with a loaded index exposes the
+            // first eight pages per column. The remaining pages of
+            // each chunk separate the two runs even for neighbors.
+            let mut limited = build_push(&case.indexed, &seen.mask, Some(1024));
+            let DecodeResult::NeedsData(pages) = limited.try_decode().unwrap() else {
+                panic!("expected first-batch page demand");
+            };
+            assert_eq!(pages.len(), 16);
+            let runs = adjacent_runs(pages.clone());
+            assert_eq!(runs.len(), 2);
+            assert_eq!(
+                runs,
+                adjacent_runs(
+                    seen.first_batch_reads
+                        .iter()
+                        .map(|range| range.start as u64..range.end as u64)
+                        .collect()
+                )
+            );
+            let parts = pages
+                .iter()
+                .map(|range| {
+                    case.data.slice(
+                        usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap(),
+                    )
+                })
+                .collect();
+            limited.push_ranges(pages, parts).unwrap();
+            let DecodeResult::Data(batch) = limited.try_decode().unwrap() else {
+                panic!("expected the selected pages to decode the first batch");
+            };
+            assert_eq!(&batch, seen.first);
+            assert!(matches!(
+                limited.try_decode().unwrap(),
+                DecodeResult::Finished
+            ));
+
+            // The FDW consumer can stop after its first row without
+            // telling this reader an output limit. Its enabled path
+            // must preserve the original wire demand on these groups.
+            let mut io = case.fixture.io.clone();
+            io.read_coalescing = true;
+            let enabled_start = case.fixture.ranges().len();
+            let mut enabled = ParquetRows::open_internal(
+                &io,
+                "data",
+                &[&seen.names[0], &seen.names[1]],
+                RowDeletes::default(),
+                None,
+                case.cache,
+                None,
+            )
+            .unwrap();
+            assert!(enabled.advance().unwrap());
+            assert_eq!(enabled.value(0), CellValue::Int64(0));
+            assert_eq!(enabled.value(1), CellValue::Int64(seen.offset));
+            drop(enabled);
+            assert_eq!(
+                &case.fixture.ranges()[enabled_start..],
+                &seen.wire[seen.baseline_start..]
+            );
+
+            eprintln!(
+                "C.2 indexed first-batch trace columns={:?} page_runs={} page_bytes={}",
+                seen.columns,
+                runs.len(),
+                seen.actual
+            );
+        }
+    }
+
+    #[test]
+    fn push_decoder_range_demand_for_first_batch() {
+        for group_rows in [1024, 4096] {
+            let case = DemandCase::new(group_rows);
+            for columns in [[0, 1], [0, 2]] {
+                case.first_batch_demand(columns);
             }
         }
     }
