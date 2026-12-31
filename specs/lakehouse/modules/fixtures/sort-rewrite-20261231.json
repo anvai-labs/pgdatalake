@@ -6,7 +6,7 @@
   "one scope, tenth of its sequence": "scope = 500 AND seq < 120000",
   "ten scopes": "scope BETWEEN 500 AND 509"
  },
- "repeats": 5,
+ "repeats": 3,
  "shapes": {
   "overlapping": {
    "binpack": {
@@ -24,13 +24,11 @@
     },
     "reads": {
      "all rows": {
-      "median_ms": 776.68,
+      "median_ms": 811.8,
       "ms": [
-       769.45,
-       772.39,
-       776.68,
-       778.36,
-       778.64
+       800.46,
+       811.8,
+       830.88
       ],
       "origin": {
        "head_gets": 0,
@@ -38,7 +36,7 @@
        "range_gets": 87,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 46941,
+       "whole_bytes": 46928,
        "whole_gets": 15
       },
       "rows": 1200000.0,
@@ -55,13 +53,11 @@
       }
      },
      "one scope": {
-      "median_ms": 135.12,
+      "median_ms": 130.52,
       "ms": [
-       133.56,
-       135.07,
-       135.12,
-       135.4,
-       136.32
+       128.44,
+       130.52,
+       131.59
       ],
       "origin": {
        "head_gets": 0,
@@ -69,7 +65,7 @@
        "range_gets": 42,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 46941,
+       "whole_bytes": 46928,
        "whole_gets": 15
       },
       "rows": 1176.0,
@@ -89,13 +85,11 @@
       }
      },
      "one scope, tenth of its sequence": {
-      "median_ms": 47.92,
+      "median_ms": 41.12,
       "ms": [
-       46.65,
-       47.49,
-       47.92,
-       49.24,
-       58.47
+       40.78,
+       41.12,
+       43.91
       ],
       "origin": {
        "head_gets": 0,
@@ -103,7 +97,7 @@
        "range_gets": 28,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 46941,
+       "whole_bytes": 46928,
        "whole_gets": 15
       },
       "rows": 124.0,
@@ -124,13 +118,11 @@
       }
      },
      "ten scopes": {
-      "median_ms": 138.96,
+      "median_ms": 131.17,
       "ms": [
-       137.94,
-       138.9,
-       138.96,
-       141.92,
-       144.42
+       129.37,
+       131.17,
+       131.2
       ],
       "origin": {
        "head_gets": 0,
@@ -138,7 +130,7 @@
        "range_gets": 42,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 46941,
+       "whole_bytes": 46928,
        "whole_gets": 15
       },
       "rows": 11668.0,
@@ -159,19 +151,19 @@
      }
     },
     "rewrite": {
-     "backend_rss_first": 40779776,
-     "backend_rss_peak": 58327040,
+     "backend_rss_first": 42369024,
+     "backend_rss_peak": 53788672,
      "bytes_in": 48277440,
      "bytes_out": 48270872,
-     "bytes_retained_after": 96676852,
-     "bytes_retained_before": 48359039,
+     "bytes_retained_after": 96676841,
+     "bytes_retained_before": 48359041,
      "data_bytes_written": 48270872,
      "files_in": 12,
      "files_out": 2,
      "maintenance_work_mem": "64MB",
-     "metadata_bytes_written": 46941,
+     "metadata_bytes_written": 46928,
      "metadata_objects_written": 15,
-     "seconds": 2.34,
+     "seconds": 1.94,
      "temporary_bytes_peak": 33789687
     }
    },
@@ -191,13 +183,11 @@
     },
     "reads": {
      "all rows": {
-      "median_ms": 779.79,
+      "median_ms": 1016.77,
       "ms": [
-       769.04,
-       778.41,
-       779.79,
-       782.05,
-       783.19
+       984.41,
+       1016.77,
+       1027.72
       ],
       "origin": {
        "head_gets": 0,
@@ -205,7 +195,7 @@
        "range_gets": 87,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 47213,
+       "whole_bytes": 47219,
        "whole_gets": 15
       },
       "rows": 1200000.0,
@@ -222,13 +212,11 @@
       }
      },
      "one scope": {
-      "median_ms": 36.09,
+      "median_ms": 39.09,
       "ms": [
-       35.19,
-       35.45,
-       36.09,
-       37.39,
-       38.99
+       38.29,
+       39.09,
+       39.48
       ],
       "origin": {
        "head_gets": 0,
@@ -236,7 +224,7 @@
        "range_gets": 27,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 47213,
+       "whole_bytes": 47219,
        "whole_gets": 15
       },
       "rows": 1176.0,
@@ -257,13 +245,11 @@
       }
      },
      "one scope, tenth of its sequence": {
-      "median_ms": 35.85,
+      "median_ms": 36.91,
       "ms": [
-       35.33,
-       35.85,
-       35.85,
-       36.33,
-       36.58
+       36.02,
+       36.91,
+       41.57
       ],
       "origin": {
        "head_gets": 0,
@@ -271,7 +257,7 @@
        "range_gets": 27,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 47213,
+       "whole_bytes": 47219,
        "whole_gets": 15
       },
       "rows": 124.0,
@@ -292,13 +278,11 @@
       }
      },
      "ten scopes": {
-      "median_ms": 41.2,
+      "median_ms": 45.27,
       "ms": [
-       39.22,
-       41.03,
-       41.2,
-       41.43,
-       43.15
+       44.98,
+       45.27,
+       47.88
       ],
       "origin": {
        "head_gets": 0,
@@ -306,7 +290,7 @@
        "range_gets": 28,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 47213,
+       "whole_bytes": 47219,
        "whole_gets": 15
       },
       "rows": 11668.0,
@@ -328,19 +312,19 @@
      }
     },
     "rewrite": {
-     "backend_rss_first": 40353792,
-     "backend_rss_peak": 120274944,
+     "backend_rss_first": 35323904,
+     "backend_rss_peak": 116621312,
      "bytes_in": 48277440,
      "bytes_out": 48695609,
-     "bytes_retained_after": 145421802,
-     "bytes_retained_before": 96678980,
+     "bytes_retained_after": 145421791,
+     "bytes_retained_before": 96678963,
      "data_bytes_written": 48695609,
      "files_in": 12,
      "files_out": 2,
      "maintenance_work_mem": "64MB",
-     "metadata_bytes_written": 47213,
+     "metadata_bytes_written": 47219,
      "metadata_objects_written": 15,
-     "seconds": 2.42,
+     "seconds": 3.14,
      "temporary_bytes_peak": 129356709
     }
    },
@@ -353,13 +337,11 @@
     },
     "reads": {
      "all rows": {
-      "median_ms": 752.84,
+      "median_ms": 721.81,
       "ms": [
-       747.79,
-       749.24,
-       752.84,
-       753.01,
-       773.04
+       721.06,
+       721.81,
+       726.06
       ],
       "origin": {
        "head_gets": 0,
@@ -367,7 +349,7 @@
        "range_gets": 106,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 44002,
+       "whole_bytes": 43990,
        "whole_gets": 14
       },
       "rows": 1200000.0,
@@ -384,13 +366,11 @@
       }
      },
      "one scope": {
-      "median_ms": 148.23,
+      "median_ms": 128.44,
       "ms": [
-       142.19,
-       146.31,
-       148.23,
-       148.97,
-       149.55
+       128.23,
+       128.44,
+       130.46
       ],
       "origin": {
        "head_gets": 0,
@@ -398,7 +378,7 @@
        "range_gets": 70,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 44002,
+       "whole_bytes": 43990,
        "whole_gets": 14
       },
       "rows": 1176.0,
@@ -418,13 +398,11 @@
       }
      },
      "one scope, tenth of its sequence": {
-      "median_ms": 46.48,
+      "median_ms": 40.12,
       "ms": [
-       45.16,
-       46.13,
-       46.48,
-       46.93,
-       47.24
+       39.9,
+       40.12,
+       40.18
       ],
       "origin": {
        "head_gets": 0,
@@ -432,7 +410,7 @@
        "range_gets": 30,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 44002,
+       "whole_bytes": 43990,
        "whole_gets": 14
       },
       "rows": 124.0,
@@ -453,13 +431,11 @@
       }
      },
      "ten scopes": {
-      "median_ms": 147.62,
+      "median_ms": 134.54,
       "ms": [
-       144.66,
-       147.37,
-       147.62,
-       149.85,
-       151.11
+       132.93,
+       134.54,
+       135.67
       ],
       "origin": {
        "head_gets": 0,
@@ -467,7 +443,7 @@
        "range_gets": 70,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 44002,
+       "whole_bytes": 43990,
        "whole_gets": 14
       },
       "rows": 11668.0,
@@ -494,13 +470,11 @@
     "concentrated": {
      "reads_after": {
       "one scope": {
-       "median_ms": 40.93,
+       "median_ms": 39.38,
        "ms": [
-        40.5,
-        40.75,
-        40.93,
-        40.99,
-        41.12
+        37.58,
+        39.38,
+        41.55
        ],
        "origin": {
         "head_gets": 0,
@@ -508,7 +482,7 @@
         "range_gets": 19,
         "stream_bytes": 0,
         "stream_gets": 0,
-        "whole_bytes": 14588,
+        "whole_bytes": 14598,
         "whole_gets": 5
        },
        "rows": 21176.0,
@@ -530,13 +504,11 @@
      },
      "reads_before": {
       "one scope": {
-       "median_ms": 38.16,
+       "median_ms": 34.93,
        "ms": [
-        36.17,
-        36.78,
-        38.16,
-        38.35,
-        39.66
+        34.38,
+        34.93,
+        35.48
        ],
        "origin": {
         "head_gets": 0,
@@ -544,7 +516,7 @@
         "range_gets": 18,
         "stream_bytes": 0,
         "stream_gets": 0,
-        "whole_bytes": 10955,
+        "whole_bytes": 10967,
         "whole_gets": 4
        },
        "rows": 21176.0,
@@ -566,19 +538,19 @@
       }
      },
      "rewrite": {
-      "backend_rss_first": 41304064,
-      "backend_rss_peak": 140967936,
+      "backend_rss_first": 43778048,
+      "backend_rss_peak": 132071424,
       "bytes_in": 49493588,
       "bytes_out": 49499953,
-      "bytes_retained_after": 198847562,
-      "bytes_retained_before": 149333021,
+      "bytes_retained_after": 198847620,
+      "bytes_retained_before": 149333069,
       "data_bytes_written": 49499953,
       "files_in": 3,
       "files_out": 2,
       "maintenance_work_mem": "64MB",
-      "metadata_bytes_written": 14588,
+      "metadata_bytes_written": 14598,
       "metadata_objects_written": 5,
-      "seconds": 2.53,
+      "seconds": 2.26,
       "temporary_bytes_peak": 130949842
      },
      "rows": 20000
@@ -586,13 +558,11 @@
     "dispersed": {
      "reads_after": {
       "one scope": {
-       "median_ms": 39.79,
+       "median_ms": 36.91,
        "ms": [
-        38.47,
-        39.52,
-        39.79,
-        40.2,
-        41.24
+        36.66,
+        36.91,
+        37.15
        ],
        "origin": {
         "head_gets": 0,
@@ -600,7 +570,7 @@
         "range_gets": 19,
         "stream_bytes": 0,
         "stream_gets": 0,
-        "whole_bytes": 14958,
+        "whole_bytes": 14961,
         "whole_gets": 5
        },
        "rows": 21196.0,
@@ -622,13 +592,11 @@
      },
      "reads_before": {
       "one scope": {
-       "median_ms": 46.85,
+       "median_ms": 45.6,
        "ms": [
-        46.01,
-        46.84,
-        46.85,
-        47.55,
-        47.93
+        45.11,
+        45.6,
+        46.85
        ],
        "origin": {
         "head_gets": 0,
@@ -636,7 +604,7 @@
         "range_gets": 20,
         "stream_bytes": 0,
         "stream_gets": 0,
-        "whole_bytes": 11292,
+        "whole_bytes": 11307,
         "whole_gets": 4
        },
        "rows": 21196.0,
@@ -658,19 +626,19 @@
       }
      },
      "rewrite": {
-      "backend_rss_first": 42729472,
-      "backend_rss_peak": 137363456,
+      "backend_rss_first": 44744704,
+      "backend_rss_peak": 134725632,
       "bytes_in": 50300903,
       "bytes_out": 50261941,
-      "bytes_retained_after": 249933083,
-      "bytes_retained_before": 199656184,
+      "bytes_retained_after": 249933159,
+      "bytes_retained_before": 199656257,
       "data_bytes_written": 50261941,
       "files_in": 3,
       "files_out": 2,
       "maintenance_work_mem": "64MB",
-      "metadata_bytes_written": 14958,
+      "metadata_bytes_written": 14961,
       "metadata_objects_written": 5,
-      "seconds": 2.48,
+      "seconds": 2.24,
       "temporary_bytes_peak": 132540840
      },
      "rows": 20000
@@ -691,13 +659,11 @@
     },
     "reads": {
      "all rows": {
-      "median_ms": 744.19,
+      "median_ms": 723.76,
       "ms": [
-       741.87,
-       742.88,
-       744.19,
-       749.44,
-       749.64
+       714.55,
+       723.76,
+       724.39
       ],
       "origin": {
        "head_gets": 0,
@@ -705,7 +671,7 @@
        "range_gets": 87,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 46962,
+       "whole_bytes": 46972,
        "whole_gets": 15
       },
       "rows": 1200000.0,
@@ -722,13 +688,11 @@
       }
      },
      "one scope": {
-      "median_ms": 525.76,
+      "median_ms": 502.24,
       "ms": [
-       524.07,
-       525.39,
-       525.76,
-       527.9,
-       530.92
+       501.34,
+       502.24,
+       506.3
       ],
       "origin": {
        "head_gets": 0,
@@ -736,7 +700,7 @@
        "range_gets": 92,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 46962,
+       "whole_bytes": 46972,
        "whole_gets": 15
       },
       "rows": 1176.0,
@@ -756,13 +720,11 @@
       }
      },
      "one scope, tenth of its sequence": {
-      "median_ms": 111.21,
+      "median_ms": 104.24,
       "ms": [
-       109.78,
-       110.17,
-       111.21,
-       111.89,
-       115.0
+       103.57,
+       104.24,
+       104.94
       ],
       "origin": {
        "head_gets": 0,
@@ -770,7 +732,7 @@
        "range_gets": 38,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 46962,
+       "whole_bytes": 46972,
        "whole_gets": 15
       },
       "rows": 124.0,
@@ -790,13 +752,11 @@
       }
      },
      "ten scopes": {
-      "median_ms": 534.3,
+      "median_ms": 510.18,
       "ms": [
-       530.12,
-       532.87,
-       534.3,
-       535.83,
-       536.47
+       509.25,
+       510.18,
+       523.17
       ],
       "origin": {
        "head_gets": 0,
@@ -804,7 +764,7 @@
        "range_gets": 92,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 46962,
+       "whole_bytes": 46972,
        "whole_gets": 15
       },
       "rows": 11668.0,
@@ -824,19 +784,19 @@
      }
     },
     "rewrite": {
-     "backend_rss_first": 41631744,
-     "backend_rss_peak": 55328768,
+     "backend_rss_first": 42762240,
+     "backend_rss_peak": 55312384,
      "bytes_in": 49830424,
      "bytes_out": 49823846,
-     "bytes_retained_after": 99782753,
-     "bytes_retained_before": 49911945,
+     "bytes_retained_after": 99782780,
+     "bytes_retained_before": 49911962,
      "data_bytes_written": 49823846,
      "files_in": 12,
      "files_out": 2,
      "maintenance_work_mem": "64MB",
-     "metadata_bytes_written": 46962,
+     "metadata_bytes_written": 46972,
      "metadata_objects_written": 15,
-     "seconds": 2.19,
+     "seconds": 2.05,
      "temporary_bytes_peak": 33210953
     }
    },
@@ -856,13 +816,11 @@
     },
     "reads": {
      "all rows": {
-      "median_ms": 751.82,
+      "median_ms": 716.67,
       "ms": [
-       748.46,
-       748.97,
-       751.82,
-       753.41,
-       755.83
+       715.65,
+       716.67,
+       720.93
       ],
       "origin": {
        "head_gets": 0,
@@ -870,7 +828,7 @@
        "range_gets": 87,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 47238,
+       "whole_bytes": 47239,
        "whole_gets": 15
       },
       "rows": 1200000.0,
@@ -887,13 +845,11 @@
       }
      },
      "one scope": {
-      "median_ms": 32.93,
+      "median_ms": 32.7,
       "ms": [
-       32.18,
-       32.4,
-       32.93,
-       33.52,
-       35.19
+       31.07,
+       32.7,
+       32.75
       ],
       "origin": {
        "head_gets": 0,
@@ -901,7 +857,7 @@
        "range_gets": 27,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 47238,
+       "whole_bytes": 47239,
        "whole_gets": 15
       },
       "rows": 1176.0,
@@ -922,13 +878,11 @@
       }
      },
      "one scope, tenth of its sequence": {
-      "median_ms": 33.12,
+      "median_ms": 31.38,
       "ms": [
-       32.25,
-       32.53,
-       33.12,
-       33.13,
-       34.07
+       31.17,
+       31.38,
+       31.98
       ],
       "origin": {
        "head_gets": 0,
@@ -936,7 +890,7 @@
        "range_gets": 27,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 47238,
+       "whole_bytes": 47239,
        "whole_gets": 15
       },
       "rows": 124.0,
@@ -957,13 +911,11 @@
       }
      },
      "ten scopes": {
-      "median_ms": 37.99,
+      "median_ms": 36.11,
       "ms": [
-       37.54,
-       37.58,
-       37.99,
-       38.05,
-       38.59
+       35.84,
+       36.11,
+       38.23
       ],
       "origin": {
        "head_gets": 0,
@@ -971,7 +923,7 @@
        "range_gets": 28,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 47238,
+       "whole_bytes": 47239,
        "whole_gets": 15
       },
       "rows": 11668.0,
@@ -993,19 +945,19 @@
      }
     },
     "rewrite": {
-     "backend_rss_first": 38846464,
-     "backend_rss_peak": 123322368,
+     "backend_rss_first": 39387136,
+     "backend_rss_peak": 118882304,
      "bytes_in": 49830424,
      "bytes_out": 48695609,
-     "bytes_retained_after": 148527707,
-     "bytes_retained_before": 99784860,
+     "bytes_retained_after": 148527743,
+     "bytes_retained_before": 99784895,
      "data_bytes_written": 48695609,
      "files_in": 12,
      "files_out": 2,
      "maintenance_work_mem": "64MB",
-     "metadata_bytes_written": 47238,
+     "metadata_bytes_written": 47239,
      "metadata_objects_written": 15,
-     "seconds": 2.62,
+     "seconds": 2.58,
      "temporary_bytes_peak": 129356709
     }
    },
@@ -1018,13 +970,11 @@
     },
     "reads": {
      "all rows": {
-      "median_ms": 765.97,
+      "median_ms": 725.96,
       "ms": [
-       752.88,
-       759.01,
-       765.97,
-       766.23,
-       766.36
+       724.18,
+       725.96,
+       731.45
       ],
       "origin": {
        "head_gets": 0,
@@ -1032,7 +982,7 @@
        "range_gets": 106,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 43982,
+       "whole_bytes": 43994,
        "whole_gets": 14
       },
       "rows": 1200000.0,
@@ -1049,13 +999,11 @@
       }
      },
      "one scope": {
-      "median_ms": 541.81,
+      "median_ms": 518.6,
       "ms": [
-       526.61,
-       537.7,
-       541.81,
-       554.43,
-       557.44
+       516.77,
+       518.6,
+       521.9
       ],
       "origin": {
        "head_gets": 0,
@@ -1063,7 +1011,7 @@
        "range_gets": 120,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 43982,
+       "whole_bytes": 43994,
        "whole_gets": 14
       },
       "rows": 1176.0,
@@ -1083,13 +1031,11 @@
       }
      },
      "one scope, tenth of its sequence": {
-      "median_ms": 118.4,
+      "median_ms": 108.82,
       "ms": [
-       115.83,
-       116.8,
-       118.4,
-       192.72,
-       260.41
+       106.6,
+       108.82,
+       110.16
       ],
       "origin": {
        "head_gets": 0,
@@ -1097,7 +1043,7 @@
        "range_gets": 40,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 43982,
+       "whole_bytes": 43994,
        "whole_gets": 14
       },
       "rows": 124.0,
@@ -1118,13 +1064,11 @@
       }
      },
      "ten scopes": {
-      "median_ms": 559.64,
+      "median_ms": 536.35,
       "ms": [
-       557.65,
-       558.84,
-       559.64,
-       559.92,
-       561.04
+       534.6,
+       536.35,
+       536.47
       ],
       "origin": {
        "head_gets": 0,
@@ -1132,7 +1076,7 @@
        "range_gets": 120,
        "stream_bytes": 0,
        "stream_gets": 0,
-       "whole_bytes": 43982,
+       "whole_bytes": 43994,
        "whole_gets": 14
       },
       "rows": 11668.0,
