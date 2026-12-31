@@ -713,8 +713,9 @@ authority or PostgreSQL takeover is implied.
 uses a live child, a real accounting connection and two auxiliary
 Unix sockets. A trusted test host issues a grant. Only the kernel and
 the owner's process observation supply the peer PID and start time.
-Compare them with the ledger. Registration there accounts for four
-bytes and gives no file authority.
+Compare them with the ledger. Client registration reports budget
+state and the owner epoch. A separate execution reservation charges
+four bytes. Neither operation grants file access.
 
 ```text
   epoch 1  one slot, serial 1 -> pause -> observe EOF -> revoke
