@@ -596,6 +596,20 @@ def main(db, root):
                     query = query.replace(" ORDER", " WHERE i >= 0 ORDER")
                     got = sql(db, settings + query)
                     assert got == str(SMALL), (settings, t, switch, "filtered", got)
+                # With NULL first, null counts decide too.
+                for way in ("ASC", "DESC"):
+                    query = f"SELECT i, l FROM {t} ORDER BY i {way} NULLS FIRST, l LIMIT "
+                    for limit in (1, 3, 5):
+                        off, on = (sql(db, settings + f"SET lakehouse.top_n_pruning = {switch}; {query}{limit}") for switch in ("off", "on"))
+                        assert off == on, (settings, t, way, limit, off, on)
+                # A schema that uses the name or ID twice takes no cutoff, and
+                # EXPLAIN says so.
+                for nulls in ("FIRST", "LAST"):
+                    query = f"SELECT i FROM {t} ORDER BY i NULLS {nulls} LIMIT 1"
+                    plan = json.loads(sql(db, MODES["serial"] + "SET lakehouse.top_n_pruning = on; "
+                                              "EXPLAIN (ANALYZE, FORMAT JSON) " + query))[0]["Plan"]
+                    cutoff, = (node["Iceberg top N cutoff"] for node in pruning.iter_plans(plan) if "Iceberg top N cutoff" in node)
+                    assert cutoff is (t not in ("names_twice", "ids_twice", "twice_marked", "ids_marked")), (t, nulls, plan)
                 # The same for a filter, by bounds and by counts, and for a join.
                 for where in (f"i = {SMALL}", "i > 1000", f"i IN ({SMALL}, {SMALL - 1})", "i < -1000", "i IS NULL",
                               "i IS NOT NULL", f"i = {SMALL} OR l = 0", f"i > 1000 AND l = {BIG}"):

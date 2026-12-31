@@ -602,14 +602,15 @@ such a value. Managed tables keep their own aggregates.
 A bounded Sort directly above a scan keeps the best n rows. The scan keeps the
 n best keys among the rows it passed up, after its own filter. Once it holds n,
 the worst of them is the cutoff. A file or row group whose bounds lie strictly
-beyond it holds no row of the result, since n rows at least that good are in the
-Sort already. A file that touches the cutoff is read: a later sort column may
+beyond it holds, NULLs aside, no row of the result, since n rows at least that
+good are in the Sort already. A file that touches the cutoff is read: a later sort column may
 prefer its row.
 
 | Case | Rule |
 | --- | --- |
 | Key | The first sort column, a plain `smallint`, `integer`, `bigint` or `date` column in its type's own order |
-| NULLs | `NULLS LAST` only. A NULL never counts. `NULLS FIRST`, the default of `DESC`, reads every file |
+| `NULLS LAST` | A NULL never counts, and no file is kept for one. A file of NULLs alone has no bounds, so it is read |
+| `NULLS FIRST`, the default of `DESC` | A NULL is better than every key and takes one of the n places. A file or row group is left out only if its metadata also proves that it holds no NULL. Once NULLs hold all n places, that proof alone leaves it out, whatever its bounds. A file's proof is a null count of zero and a value count equal to its rows. Without the proof it is read |
 | Bound | The Sort's own, `OFFSET` included, read again in each pass. More than 10,000 rows, or `WITH TIES`, take no cutoff |
 | Scan | The rules of a join's probe: no expression or filter that can fail, no row security, no other role |
 | Identity | Bind the key to the same field the reader converts. Decline a name or ID that the schema uses twice, even when the physical type matches |
@@ -619,7 +620,8 @@ prefer its row.
 The cutoff changes between files, as a range that replaces the last one. A file
 already open keeps the range it opened with. The PostgreSQL adapter owns the
 keys, for they come from rows PostgreSQL has filtered. The core's range over file
-and row group bounds is the one a join build installs. No scan has both.
+and row group bounds is the one a join build installs. With `NULLS FIRST` it is
+"NULL, or in the range", for pruning alone. No scan has both a cutoff and a join's range.
 For a scan that can resolve a missing file ID by name, check the retained
 schemas before admitting a dynamic range. A dropped column's name may now
 refer to another field. The old file can still supply the original column
@@ -654,8 +656,8 @@ error that only a skipped file would raise, such as a date outside PostgreSQL's
 range, does not appear. Join pruning has the same effect.
 
 Files are read in plan order. Where the worst keys come first, every file
-tightens the cutoff and none is skipped. Open: `NULLS FIRST`, reading the file
-with the best bounds first, and a cutoff shared by workers.
+tightens the cutoff and none is skipped. Open: reading the file with the best
+bounds first, and a cutoff shared by workers.
 [Checks](../../../src/test/lakehouse/fixtures/top-n-pruning-check.py).
 
 ## Adapter boundaries

@@ -269,7 +269,7 @@ name the candidates that lack the fix.
 | M5 · `count` from metadata | R1, landed. |
 | M5 · Metadata cache tuning | After R2. Pull requests open on 2026-12-22 land under their own gates. |
 | M5 · `min` and `max` from statistics | R1, off by default. *(2026-12-30: the owner moved the opt-in path from "After R2" that day. It gates no train. The default stays off until [a receipt against other writers](modules/06r-scan-predicates.md#aggregates-from-file-statistics).)* *(2026-12-31: [the receipt](modules/06r-scan-predicates.md#aggregates-from-file-statistics) is in. Files imported with another writer’s footer keep the default off.)* |
-| No milestone item · Files beyond a top N cutoff (`lakehouse.top_n_pruning`) | R1, off by default. *(2026-12-31, recorded on the owner's instruction of that day: #871 landed the opt-in path without a row here and named no train. The R1 packages hold it from `v0.1.0-rc.2` on; `v0.1.0-rc.1` does not. It gates no train. [Rules](modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff). On a build without #884, keep it off.)* |
+| No milestone item · Files beyond a top N cutoff (`lakehouse.top_n_pruning`) | R1, off by default. *(2026-12-31, recorded on the owner's instruction of that day: #871 landed the opt-in path without a row here and named no train. The R1 packages hold it from `v0.1.0-rc.2` on; `v0.1.0-rc.1` does not. It gates no train. [Rules](modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff). On a build without #884, keep it off.)* *(2026-12-31: the same setting now serves `NULLS FIRST`, the default of `DESC`, as well. Still off by default.)* |
 | M5 · Variant, `map` and `struct` types | Frozen |
 | M5 · Logical decoding from the commit journal | Frozen |
 | M5 · `lakehouse.migrate_table` | R3 |

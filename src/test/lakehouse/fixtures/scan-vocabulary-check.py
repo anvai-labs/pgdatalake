@@ -193,6 +193,15 @@ def check_record_facts(db, serial):
                 seen[face] = record["policy"]
             assert seen["managed"] == seen["foreign"], (name, first, seen)
 
+    # The cutoff of a top N as well.
+    for first, then in (("on", "off"), ("off", "on")):
+        for face in ("fact", "f_fact"):
+            event = recorded(db, serial + f"SET lakehouse.top_n_pruning = {first}; BEGIN; DECLARE c CURSOR FOR "
+                             f"SELECT d_date_sk FROM {face} ORDER BY d_date_sk LIMIT 1; SET lakehouse.top_n_pruning = {then}; "
+                             "FETCH ALL FROM c; CLOSE c; COMMIT")
+            record = event["scans"][0]
+            assert record["policy"]["top_n_pruning"] == (first == "on") == (record["files"]["top_n_skipped"] > 0), (face, record)
+
     # A scan that opened no published files has no record: a staged table with
     # nothing published yet, and a managed scan that was never read. A foreign
     # one opens at executor start.

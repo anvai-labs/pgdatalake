@@ -140,7 +140,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `telemetry_max_rows` | 100000 | 0 to 2147483647 | superuser | Row target for periodic pruning of lakehouse.query_stats (0 disables pruning). |
 | `telemetry_plan_rows` | off | on, off | superuser | Include estimated and actual rows and loops for joins and foreign scans. |
 | `telemetry_storage_attempts` | off | on, off | superuser | Include scoped S3 HTTP attempts in lakehouse query telemetry. |
-| `top_n_pruning` | off | on, off | user | Skip files and row groups that cannot reach the result of ORDER BY key LIMIT n over one table. The key is an integer or date column sorted with NULLS LAST. |
+| `top_n_pruning` | off | on, off | user | Skip files and row groups that cannot reach the result of ORDER BY key LIMIT n over one table. The key is an integer or date column in its own order, up or down. |
 | `transport_pool` | off | on, off | user | Reuse direct S3 connections for scoped object reads. |
 | `validation_age_shadow` | off | on, off | superuser | Observe fixed 300- and 600-second Parquet validation windows in this backend. |
 | `validation_age_stats` | (empty) | text | internal | Backend-local counters for the active validation age study. |

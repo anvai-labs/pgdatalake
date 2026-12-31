@@ -888,6 +888,34 @@ fn join_domain_hint(
     domain.pruning_predicate(field)
 }
 
+/// The hint of a sort that puts NULL first: rows whose `field` is NULL or lies
+/// in `lo..=hi`. NULL alone remains when `lo > hi`. The field rules are those
+/// of [`narrow_join_hint`]. The whole condition only prunes: no row filter may
+/// come of it.
+#[cfg(any(test, feature = "host-integration"))]
+pub(crate) fn null_or_range_hint(
+    schema: &Schema,
+    field: &str,
+    lo: i64,
+    hi: i64,
+    is_date: bool,
+) -> Option<ScanPredicate> {
+    use anvai_io_contracts::predicate::IntegerBuildDomain;
+
+    // An empty range names a column too, which has to pass the same checks.
+    let span = IntegerBuildDomain::range(lo.min(hi), hi.max(lo));
+    let range = join_domain_hint(schema, field, &span, is_date)?;
+    let mut parts = vec![ScanPredicate::IsNull {
+        field: field.to_owned(),
+    }];
+    if lo <= hi {
+        parts.push(range);
+    }
+    Some(ScanPredicate::PruningOnly(Box::new(ScanPredicate::Or(
+        parts,
+    ))))
+}
+
 /// The JSON contract for translated C-side quals (slice 15):
 /// `{"op":"eq|lt|le|gt|ge|in","field":name,"value":any}` and
 /// `{"and":[...]}`, a non-empty `{"or":[...]}`, and
@@ -6964,6 +6992,68 @@ mod prune_i64_tests {
         ] {
             assert_eq!(bounds_keep(&data_file(key, key), schema, narrowed), keep);
         }
+    }
+
+    #[test]
+    fn a_cutoff_with_null_first_keeps_files_that_may_hold_null() {
+        use crate::catalog::metadata::IcebergType as IT;
+
+        let mut metadata = md();
+        for (id, name, r#type) in [(2, "sale_date", IT::Date), (3, "label", IT::String)] {
+            metadata.schemas[0].fields.push(Field {
+                id,
+                name: name.into(),
+                required: false,
+                r#type,
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            });
+        }
+        let schema = metadata.current_schema().unwrap();
+        let file = |nulls: Option<i64>| {
+            let mut file = data_file(10, 19);
+            file.record_count = 10;
+            for (id, bound) in [
+                (1, 10_i64.to_le_bytes().to_vec()),
+                (2, 10_i32.to_le_bytes().to_vec()),
+            ] {
+                file.lower_bounds.insert(id, bound.clone());
+                file.upper_bounds.insert(id, bound);
+                file.value_counts.insert(id, 10);
+                file.null_value_counts.extend(nulls.map(|n| (id, n)));
+            }
+            file
+        };
+        for (field, is_date) in [("id", false), ("sale_date", true)] {
+            for (lo, hi, inside) in [
+                (0, 9, false),
+                (0, 10, true),
+                (11, 90, false),
+                (10, 90, true),
+                // NULL alone is left.
+                (1, 0, false),
+                (90, 0, false),
+            ] {
+                let hint = null_or_range_hint(schema, field, lo, hi, is_date).unwrap();
+                assert!(hint.is_pruning_only());
+                for (nulls, may_be_null) in [(Some(0), false), (Some(3), true), (None, true)] {
+                    assert_eq!(
+                        bounds_keep(&file(nulls), schema, &hint),
+                        inside || may_be_null,
+                        "{field} {lo}..={hi} {nulls:?}"
+                    );
+                }
+            }
+            // The wrong unit, another type or an unknown field, NULL alone too.
+            for (lo, hi) in [(0, 9), (1, 0)] {
+                for (field, is_date) in [(field, !is_date), ("label", false), ("missing", is_date)]
+                {
+                    assert!(null_or_range_hint(schema, field, lo, hi, is_date).is_none());
+                }
+            }
+        }
+        assert!(null_or_range_hint(schema, "sale_date", 0, i64::MAX, true).is_none());
     }
 
     #[test]

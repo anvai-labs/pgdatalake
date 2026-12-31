@@ -11,13 +11,16 @@ Pins:
      OFFSET, filters, a position delete, and a file without bounds. Serial, in
      parallel, with scan helpers and with files opened ahead.
   2. Files strictly beyond the cutoff are not read. A file that touches it is.
-  3. NULLS FIRST, WITH TIES, no LIMIT, a bound above the limit of kept keys,
-     an expression key and an expression or filter that can fail read every file.
+  3. WITH TIES, no LIMIT, a bound above the limit of kept keys, an expression
+     key and an expression or filter that can fail read every file.
   4. A rescan begins again: with another bound, another OFFSET or another filter.
   5. A worker takes a cutoff of its own, and none where the leader has none.
   6. Managed tables of the fork: a scan that projects or filters takes the
      cutoff, one with a row this transaction staged does not.
   7. A cursor and a cached plan keep their answers; the setting is off by default.
+  8. NULLS FIRST: a NULL takes one of the n places, and a file or row group that
+     may hold one is read. Once NULLs fill the places, only those are. A file
+     without the column is one of them.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -56,6 +59,7 @@ SERIAL = "SET max_parallel_workers_per_gather = 0; "
 MODES = {"serial": SERIAL + ALONE, "ahead": SERIAL + "SET lakehouse.file_open_concurrency = 4; ",
          "helpers": "SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; ", "parallel": PARALLEL}
 SAYS = "Iceberg files skipped by top N"
+BARE = {"up": "unbounded", "holes": "unbounded_holes"}
 
 
 def rising():
@@ -90,6 +94,14 @@ def scattered():
 
 
 TABLES["scattered"] = scattered()
+# Some files hold a few NULLs, some none, one nothing else.
+TABLES["holes"] = [[(None, None, None, row[3]) if part == 9 or part % 3 == 1 and n % 6 == 0 else row
+                    for n, row in enumerate(rows)] for part, rows in enumerate(TABLES["scattered"])]
+# Two files are from before `i` was added. Those of `renewed` hold a dropped
+# column of that name, whose statistics say nothing about the new one.
+WITHOUT = (1, 4)
+TABLES["added"] = TABLES["renewed"] = [[(None, *row[1:]) if part in WITHOUT else row for row in rows]
+                                       for part, rows in enumerate(UP)]
 GONE = [0, 1, 2, 3, 4, 5]
 
 
@@ -104,11 +116,27 @@ def bounds_of(rows):
     return lower, upper, values, nulls
 
 
-def live(table):
+def older(name, write_table, table, path, **options):
+    """Write the files of WITHOUT as their time left them."""
+    if int(Path(path).stem.split("-")[1]) in WITHOUT:
+        if name == "added":
+            table = table.drop_columns(["i"])
+        else:
+            dropped = pa.field("i", pa.int32(), metadata={"PARQUET:field_id": "9"})
+            table = table.set_column(0, dropped, pa.array(range(500, 500 + len(table)), pa.int32()))
+    write_table(table, path, **dict(options, row_group_size=10))
+
+
+def left(table):
+    """Each file's rows but the deleted ones."""
     files = [list(rows) for rows in TABLES[table]]
     if table == "deleted":
         files[0] = [row for n, row in enumerate(files[0]) if n not in GONE]
-    return [row for rows in files for row in rows]
+    return files
+
+
+def live(table):
+    return [row for rows in left(table) for row in rows]
 
 
 def ordered(rows, key, descending, nulls_first=False):
@@ -120,15 +148,22 @@ def ordered(rows, key, descending, nulls_first=False):
     return empty + known if nulls_first else known + empty
 
 
-def needed(files, limit, descending):
-    """The files a serial scan has to read: each but those beyond the keys before it."""
-    sign, held, read = -1 if descending else 1, [], []
-    for part, rows in enumerate(files):
-        keys = sorted(sign * row[0] for row in rows)
-        if len(held) == limit and keys[0] > held[-1]:
+def needed(table, limit, key, descending, nulls_first=False):
+    """The files a serial scan has to read: each but those beyond the keys before it.
+    The metrics speak of every row in a file, the keys held only of those not deleted."""
+    at, sign, held, read = NAMES.index(key), -1 if descending else 1, [], []
+
+    def ranks(rows):
+        known = [(1, sign * row[at]) for row in rows if row[at] is not None]
+        return sorted(known + [(0, 0)] * (nulls_first * (len(rows) - len(known))))
+
+    for part, (rows, kept) in enumerate(zip(TABLES[table], left(table), strict=True)):
+        stored = ranks(rows)
+        # Without bounds, or of NULLs alone, there is nothing to compare.
+        if stored and (table, part) != ("blind", 5) and len(held) == limit and stored[0] > held[-1]:
             continue
         read.append(part)
-        held = sorted(held + keys)[:limit]
+        held = sorted(held + ranks(kept))[:limit]
     return read
 
 
@@ -146,14 +181,21 @@ def main(db, root):
         written = []
         for part, rows in enumerate(files):
             bounds = ({}, {}, {}, {}) if name == "blind" and part == 5 else bounds_of(rows)
+            if name in ("added", "renewed") and part in WITHOUT:
+                for metric in bounds:
+                    metric.pop(1, None)
             written.append((f"part-{part}.parquet", [pa.array([row[n] for row in rows], field.type)
                                                      for n, field in enumerate(FIELDS)], bounds))
-        write(root, db, objects, name, FIELDS, ICE, written)
-        if name == "up":
+        if name in ("added", "renewed"):
+            with patch.object(pruning.pq, "write_table", partial(older, name, pruning.pq.write_table)):
+                write(root, db, objects, name, FIELDS, ICE, written)
+        else:
+            write(root, db, objects, name, FIELDS, ICE, written)
+        if name in BARE:
             # No file bounds. Only Parquet row groups can be pruned.
             groups = [(file, arrays, None) for file, arrays, _ in written]
             with patch.object(pruning, "write_iceberg_table", partial(pruning.write_iceberg_table, row_group_size=10)):
-                write(root, db, objects, "unbounded", FIELDS, ICE, groups)
+                write(root, db, objects, BARE[name], FIELDS, ICE, groups)
     # More rows than the most keys kept.
     long = [[(part * 6000 + n, 0, 0, part * 6000 + n) for n in range(6000)] for part in range(3)]
     write(root, db, objects, "long", FIELDS, ICE, [
@@ -178,7 +220,7 @@ def main(db, root):
                 (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", "unbounded"))}""")
+            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", *BARE.values()))}""")
 
         fork = sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
         # A build may lack scan helpers.
@@ -209,8 +251,9 @@ def main(db, root):
                                     continue
                                 got, read = run(settings + ON, query, table)
                                 assert got == want[offset:offset + limit], (query, mode, got)
-                                if nulls == "FIRST":
-                                    assert read == every, (query, mode, read)
+                                if mode == "serial":
+                                    files = needed(table, limit + offset, key, way == "DESC", nulls == "FIRST")
+                                    assert read == files, (query, read, files)
                                 checked += 1
                             # The reference is Python's: with the setting off, one limit is enough.
                             if limit in (3, 7) and offset == 0:
@@ -254,11 +297,10 @@ def main(db, root):
 
         for limit in (1, 2, 3, 7, 10, 24, 25, 26, 60, 110):
             for way in ("ASC", "DESC"):
-                files = TABLES["scattered"]
                 got, read = run(MODES["serial"] + ON, f"SELECT i, u FROM scattered ORDER BY i {way} NULLS LAST, u LIMIT {limit}",
                                 "scattered")
                 assert got == text(ordered(live("scattered"), "i", way == "DESC"), "i")[:limit], (limit, way, got)
-                assert read == needed(files, limit, way == "DESC"), (limit, way, read)
+                assert read == needed("scattered", limit, "i", way == "DESC"), (limit, way, read)
         for limit, want in ((10000, [0, 1]), (10001, [0, 1, 2])):
             got, read = run(MODES["serial"] + ON, f"SELECT i, u FROM long ORDER BY i, u LIMIT {limit}", "long")
             assert len(got) == limit and got[-1] == f"{limit - 1}|{limit - 1}" and read == want, (limit, len(got), read)
@@ -298,6 +340,47 @@ def main(db, root):
         got, read = run(MODES["serial"] + ON + "SET lakehouse.rowgroup_pruning = off; ",
                         "SELECT i, u FROM up ORDER BY i, u LIMIT 5", "up")
         assert got == text(ordered(live("up"), "i", False), "i")[:5] and read == list(range(PARTS)), (got, read)
+
+        # Pin 8. The limits lie on both sides of the number of NULLs.
+        holes = [part for part, rows in enumerate(TABLES["holes"]) if any(row[0] is None for row in rows)]
+        nothing = sum(row[0] is None for row in live("holes"))
+        for limit in (1, 2, 4, 5, 6, 24, 25, nothing - 1, nothing, nothing + 1, 100, 200):
+            for way in ("ASC", "DESC"):
+                query = f"SELECT i, u FROM {{}} ORDER BY i {way} NULLS FIRST, u LIMIT {limit}"
+                want = text(ordered(live("holes"), "i", way == "DESC", True), "i")[:limit]
+                for mode, settings in MODES.items():
+                    got, read = run(settings + ON, query.format("holes"), "holes")
+                    assert got == want, (query, mode, got)
+                    assert set(holes) <= set(read), (query, mode, read)
+                    if mode == "serial":
+                        assert read == needed("holes", limit, "i", way == "DESC", True), (query, read)
+                    got, _ = run(settings + ON, query.format("unbounded_holes"), "unbounded_holes")
+                    assert got == want, (query, mode, "row groups", got)
+        assert needed("holes", 5, "i", False, True) == [0, *holes], holes
+        # Rows that tie on NULL in a file read late come first by `u DESC`.
+        for name, table in (("holes", "holes"), ("holes", "unbounded_holes"), ("added", "added"), ("renewed", "renewed")):
+            rows = sorted(live(name), key=lambda row: (row[0] is not None, row[0] or 0, -row[3]))
+            for limit in (1, 5, 30, 79, 85):
+                got, _ = run(MODES["serial"] + ON, f"SELECT i, u FROM {table} ORDER BY i NULLS FIRST, u DESC LIMIT {limit}", table)
+                assert got == text(rows[:limit], "i"), (table, limit, got)
+        # Which key a NULL puts out shows in the files read alone.
+        for limit in range(26, 110, 3):
+            for way in ("ASC", "DESC"):
+                _, read = run(MODES["serial"] + ON, f"SELECT i, u FROM holes ORDER BY i {way} NULLS FIRST, u LIMIT {limit}", "holes")
+                assert read == needed("holes", limit, "i", way == "DESC", True), (limit, way, read)
+        for column, query in (("Iceberg row groups pruned", "unbounded_holes"), (SAYS, "holes")):
+            plan = json.loads(sql(db, COLD + MODES["serial"] + ON + "EXPLAIN (ANALYZE, FORMAT JSON) SELECT d, u FROM "
+                                  f"{query} ORDER BY d DESC, u LIMIT 5"))[0]["Plan"]
+            scan, = (node for node in pruning.iter_plans(plan) if SAYS in node)
+            assert scan["Iceberg top N cutoff"] and scan[column] > 0, plan
+        # DESC says NULLS FIRST by itself. No NULL: the same files as NULLS LAST.
+        assert run(MODES["serial"] + ON, "SELECT i, u FROM down ORDER BY i DESC, u LIMIT 5", "down")[1] == [0]
+        # A pass starts without the NULLs of the last one.
+        passes = (9, nothing + 10, nothing + 10, 9)
+        got, _ = run(MODES["serial"] + ON, f"SELECT n, q.* FROM unnest(ARRAY{list(passes)}) n, LATERAL "
+                     "(SELECT i, u FROM holes ORDER BY i DESC, u LIMIT n) q", "holes")
+        want = text(ordered(live("holes"), "i", True, True), "i")
+        assert got == [f"{n}|{row}" for n in passes for row in want[:n]], got
 
         # Pin 4.
         want = text(ordered(live("up"), "i", False), "i")
@@ -371,17 +454,19 @@ def main(db, root):
             for name in ("up", "down", "nulls", "deleted"):
                 sql(db, f"CREATE TABLE m_{name} ({declared}) USING lakehouse WITH (write_mode='cow'); "
                         f"SELECT lakehouse.attach_table('m_{name}', '{db}.{name}', 'catalog')")
-            for name, way in (("up", "ASC"), ("down", "DESC"), ("nulls", "ASC"), ("nulls", "DESC"), ("deleted", "ASC")):
+            for name, way, nulls in (("up", "ASC", "LAST"), ("down", "DESC", "LAST"), ("nulls", "ASC", "LAST"), ("nulls", "DESC", "LAST"),
+                                     ("deleted", "ASC", "LAST"), ("nulls", "ASC", "FIRST"), ("nulls", "DESC", "FIRST"), ("down", "DESC", "FIRST")):
                 for key in ("i", "d"):
-                    rows = text(ordered(live(name), key, way == "DESC"), key)
+                    rows = text(ordered(live(name), key, way == "DESC", nulls == "FIRST"), key)
                     for limit, offset in ((5, 0), (30, 45), (400, 0)):
-                        query = f"SELECT {key}, u FROM m_{name} ORDER BY {key} {way} NULLS LAST, u LIMIT {limit} OFFSET {offset}"
+                        query = f"SELECT {key}, u FROM m_{name} ORDER BY {key} {way} NULLS {nulls}, u LIMIT {limit} OFFSET {offset}"
                         for mode, settings in MODES.items():
                             got, read = run(settings + ON, query, name)
                             assert got == rows[offset:offset + limit], (query, mode, got)
                             checked += 1
             for query, table in (("SELECT i, u FROM m_up ORDER BY i, u LIMIT 5", "up"),
-                                 ("SELECT i, u FROM m_down ORDER BY i DESC NULLS LAST, u LIMIT 5", "down")):
+                                 ("SELECT i, u FROM m_down ORDER BY i DESC NULLS LAST, u LIMIT 5", "down"),
+                                 ("SELECT i, u FROM m_down ORDER BY i DESC, u LIMIT 5", "down")):
                 assert run(MODES["serial"] + ON, query, table)[1] == [0], query
                 assert run(MODES["serial"], query, table)[1] == list(range(PARTS)), query
             got, read = run(MODES["serial"] + ON, "BEGIN; INSERT INTO m_down VALUES (-7000, 0, '2000-01-01', 9001), (7000, 0, '2000-01-01', 9002); "

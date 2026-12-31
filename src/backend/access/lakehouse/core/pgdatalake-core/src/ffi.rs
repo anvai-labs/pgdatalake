@@ -1269,6 +1269,44 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
     })
 }
 
+/// Replace the installed ranges with the cutoff of a sort that puts NULL
+/// first: only rows whose `field` is NULL or lies in `lo..=hi` still matter.
+/// `lo > hi` leaves NULL alone. The rules for `field` are those of
+/// `pg_datalake_join_add_range`, and so is what removes the cutoff.
+/// Returns false, leaving the session unchanged, when it declines the field.
+///
+/// # Safety
+/// The session is exclusive and the name is a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_top_set_nulls_first(
+    session: *mut ScanSession,
+    field: *const c_char,
+    lo: i64,
+    hi: i64,
+    is_date: bool,
+) -> bool {
+    contained("top set nulls first", false, || {
+        let Some(s) = (unsafe { session.as_mut() }) else {
+            return false;
+        };
+        if field.is_null() {
+            return false;
+        }
+        let Ok(name) = (unsafe { CStr::from_ptr(field) }).to_str() else {
+            return false;
+        };
+        if !s.read.permits_join_coverage(name) {
+            return false;
+        }
+        let Some(hint) = crate::scan::null_or_range_hint(s.read.schema(), name, lo, hi, is_date)
+        else {
+            return false;
+        };
+        s.join_hint = Some(Arc::new(hint));
+        true
+    })
+}
+
 /// Add one complete serial integer build, preserving other installed hints.
 /// A rejected offer leaves the scan unchanged.
 ///
