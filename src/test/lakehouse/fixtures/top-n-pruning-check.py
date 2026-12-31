@@ -13,7 +13,8 @@ Pins:
   2. Files strictly beyond the cutoff are not read. A file that touches it is.
   3. WITH TIES, no LIMIT, a bound above the limit of kept keys, an expression
      key and an expression or filter that can fail read every file.
-  4. A rescan begins again: with another bound, another OFFSET or another filter.
+  4. A rescan begins again: with another bound, another OFFSET or another filter,
+     and, in a build with assertions, with no key left over from a parallel pass.
   5. A worker takes a cutoff of its own, and none where the leader has none.
   6. Managed tables of the fork: a scan that projects or filters takes the
      cutoff, one with a row this transaction staged does not.
@@ -103,6 +104,20 @@ WITHOUT = (1, 4)
 TABLES["added"] = TABLES["renewed"] = [[(None, *row[1:]) if part in WITHOUT else row for row in rows]
                                        for part, rows in enumerate(UP)]
 GONE = [0, 1, 2, 3, 4, 5]
+
+
+def wide():
+    """Files of more rows than are handed over at once, over overlapping stretches of keys."""
+    rng, files = random.Random(5), []
+    for part in range(12):
+        low = rng.randrange(3000)
+        files.append([(None,) * 3 + (part * 300 + n,) if part in (1, 5, 9, 10, 11) and n % 9 == 0 else
+                      (key, key * 2**40, key, part * 300 + n)
+                      for n, key in enumerate(rng.randrange(low, low + 900) for _ in range(300))])
+    return files
+
+
+TABLES["wide"] = wide()
 
 
 def bounds_of(rows):
@@ -301,6 +316,31 @@ def main(db, root):
                                 "scattered")
                 assert got == text(ordered(live("scattered"), "i", way == "DESC"), "i")[:limit], (limit, way, got)
                 assert read == needed("scattered", limit, "i", way == "DESC"), (limit, way, read)
+
+        # Keys reach the reader 128 at a time. One lost moves the cutoff by a rank, which
+        # shows only at the limits where another file is needed.
+        def handed_over(way, nulls):
+            rows = text(ordered(live("wide"), "i", way == "DESC", nulls == "FIRST"), "i")
+            files = {limit: needed("wide", limit, "i", way == "DESC", nulls == "FIRST") for limit in range(129, 1101)}
+            turns = [limit for limit in range(130, 1101) if files[limit] != files[limit - 1]]
+            assert turns, (way, nulls)
+            for limit in (127, 128, *sorted({n for turn in turns for n in (turn - 1, turn)})):
+                query = f"SELECT i, u FROM wide ORDER BY i {way} NULLS {nulls}, u LIMIT {limit}"
+                got, read = run(MODES["serial"] + ON, query, "wide")
+                assert got == rows[:limit], query
+                assert read == needed("wide", limit, "i", way == "DESC", nulls == "FIRST"), (query, read)
+
+        for way in ("ASC", "DESC"):
+            for nulls in ("LAST", "FIRST"):
+                handed_over(way, nulls)
+                # A parallel pass can end with keys not handed over, most of all when it reads
+                # every file. The next one must not count them: the filter asserts it has none.
+                if fork:
+                    passes = (300, 5000, 90, 5000, 700, 5000, 60, 5000, 420)
+                    got, _ = run(MODES["parallel"] + ON, f"SELECT o, q.* FROM unnest(ARRAY{list(passes)}) WITH ORDINALITY x (n, o), LATERAL "
+                                 f"(SELECT i, u FROM wide ORDER BY i {way} NULLS {nulls}, u LIMIT n) q ORDER BY o, i {way} NULLS {nulls}, u", "wide")
+                    rows = text(ordered(live("wide"), "i", way == "DESC", nulls == "FIRST"), "i")
+                    assert got == [f"{o}|{row}" for o, n in enumerate(passes, 1) for row in rows[:n]], (way, nulls)
         for limit, want in ((10000, [0, 1]), (10001, [0, 1, 2])):
             got, read = run(MODES["serial"] + ON, f"SELECT i, u FROM long ORDER BY i, u LIMIT {limit}", "long")
             assert len(got) == limit and got[-1] == f"{limit - 1}|{limit - 1}" and read == want, (limit, len(got), read)

@@ -5,6 +5,7 @@
 pub mod aggregate;
 pub mod direct;
 pub mod parquet;
+pub mod top_n;
 pub mod work;
 
 use std::{num::NonZeroUsize, ops::Range};

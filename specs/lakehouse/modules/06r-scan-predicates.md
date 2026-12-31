@@ -603,8 +603,8 @@ A bounded Sort directly above a scan keeps the best n rows. The scan keeps the
 n best keys among the rows it passed up, after its own filter. Once it holds n,
 the worst of them is the cutoff. A file or row group whose bounds lie strictly
 beyond it holds, NULLs aside, no row of the result, since n rows at least that
-good are in the Sort already. A file that touches the cutoff is read: a later sort column may
-prefer its row.
+good are in the Sort already. A file that touches the cutoff is read: a later
+sort column may prefer its row.
 
 | Case | Rule |
 | --- | --- |
@@ -618,8 +618,7 @@ prefer its row.
 | Rescan | Starts without keys and without a cutoff |
 
 The cutoff changes between files, as a range that replaces the last one. A file
-already open keeps the range it opened with. The PostgreSQL adapter owns the
-keys, for they come from rows PostgreSQL has filtered. The core's range over file
+already open keeps the range it opened with. The core's range over file
 and row group bounds is the one a join build installs. With `NULLS FIRST` it is
 "NULL, or in the range", for pruning alone. No scan has both a cutoff and a join's range.
 For a scan that can resolve a missing file ID by name, check the retained
@@ -628,6 +627,27 @@ refer to another field. The old file can still supply the original column
 while the manifest bounds describe its replacement. A worker must inherit
 the same decision. [Which reads need this](#column-identity-in-manifests)
 includes a bound read of a single schema.
+
+The work is split so that another host can build on it:
+
+| Part | Owner |
+| --- | --- |
+| Which reads qualify, n, the order, and which rows count | The host. PostgreSQL offers a key only after its own filter kept the row, in batches |
+| The n best keys, the places NULL takes, the cutoff | [`anvai-io-plan`](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/top_n.rs), which knows no storage and no host. Keys are 64-bit integers |
+| The cutoff as a condition on files, row groups and pages, beside the ranges and keys of a join | [`LateCoverage`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/late_coverage.rs) in the core, in builds with and without the PostgreSQL parts |
+| The result | The host's own sort |
+
+Only the PostgreSQL adapters use it so far. Text, timestamps, decimals and
+floating point keys take no cutoff and read every file.
+
+A build without the PostgreSQL parts can form the condition and give it to the
+open of a single Parquet file. It cannot use it in a planned read yet, where the
+option is private to the core. These pieces are still tied to those parts:
+
+- the step that leaves out a whole file between two opens
+- the check that refuses a name or ID used twice, and the one that keeps a file
+  whose column is not proved
+- the key pairs of a semi join
 
 At admission, the reader compares current IDs and names against retained
 schemas. A scan with a static predicate takes the result from planning.

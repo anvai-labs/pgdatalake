@@ -231,9 +231,8 @@ pub fn compose_column_stat<'a>(
 /// What the manifests prove about the integer values of one field, over
 /// files without deletes. Unlike [`ComposedColumnStat`], nothing here is an
 /// estimate.
-#[cfg(any(test, feature = "host-integration"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExactRange {
+pub enum ExactRange {
     /// Some file leaves its smallest or largest value open.
     Unknown,
     /// No file holds a value: every row is NULL, or there is no row.
@@ -241,9 +240,8 @@ pub(crate) enum ExactRange {
     Between(i64, i64),
 }
 
-#[cfg(any(test, feature = "host-integration"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExactColumn {
+pub struct ExactColumn {
     pub rows: i64,
     pub nonnull: i64,
     pub range: ExactRange,
@@ -341,15 +339,15 @@ pub(crate) fn field_conflicts(current: &Schema, retained: &[Schema]) -> Option<F
 }
 
 /// Prove the row count, the non-NULL count and the integer range of a field.
-/// `None` when any file leaves its counts out or contradicts itself.
+/// `None` when any file leaves its counts out or contradicts itself. The caller
+/// has made sure that no delete applies to the files.
 ///
 /// The Iceberg specification only asks a bound to enclose the values. Its own
 /// engines answer MIN and MAX of integers from it, since a writer has no
 /// reason to widen a fixed-width value; the host decides whether to rely on
 /// that. A file without its counts, a missing or undecodable bound and an
 /// inverted pair are never repaired here.
-#[cfg(any(test, feature = "host-integration"))]
-pub(crate) fn exact_column<'a>(
+pub fn exact_column<'a>(
     files: impl IntoIterator<Item = &'a DataFile>,
     field_id: i64,
     ty: &IcebergType,
