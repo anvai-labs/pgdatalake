@@ -31,7 +31,7 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | C0 Scope | 21a, 21b, 23, 06e | Separate access from immutable retention and quantify the limits of the churn example | Design only. No approved domain |
 | C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | [Offline fixture](fixtures/range-payloads/README.md) covers synthetic single-interval cases. Eighteen tests include three-grant removal orders, pressure and a changing reference limit, and retirement with live copies. Five more [sizing cases](fixtures/range-payloads/sizing.rs) check arithmetic only. [Drain replay](21e-cache-sizing.md#where-headroom-stops-today) remains a host concern. See C1b below for multi-extent checks. Real provider and host controls remain open |
 | C2a Scoped publication | C1 cases and 21a | [One charge calculation](21c-range-payloads.md#c2a--pricing-a-scoped-fill) for estimate and commit. Preserve independent file ownership and provider behavior | [Rust owner cases](21d-payload-tests.md#c2a-partitioned-owner-cases) cover maximum offset, competing fills, every interval in a small byte map and malformed input |
-| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e, C2f, C2g, C2h, C2i, C2j, C2k, C2l, C2m, C2n, C2o | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
+| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e, C2f, C2g, C2h, C2i, C2j, C2k, C2l, C2m, C2n, C2o, C2p | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
 | C3 PostgreSQL shadow | C2, 03b, 03c, 06b, 06c, 06e | Establish trusted scope and private protocol, qualify owner service limits and compare fork and stock adapters with observation off. A1–A9, R1–R6 and H1–H4 | Open, requires approved observation scope |
 | C4 RAM decision | C3, 06a | Require explicit domain, privacy and revocation decisions, provider proof, measured net benefit, rollback and independent authorization for any serving trial | Blocked |
 | Disk | C4, R7–R8 | Qualify scoped spill first, then any new durable format and crash recovery separately | Deferred |
@@ -64,6 +64,8 @@ ProximaDB behind separate restarts and pins.
                         -> C2m booked balances and liveness in those buffers
                         -> C2n admission, recovery freezes and publication edges
                         -> C2o host retry, drain and interrupted transfer
+                        -> C2p key separation, process loss and lease refusal
+                        -> C2 exit checks below
                         -> C3 PostgreSQL shadow -> C4 RAM decision
                                                    |
                                                    +--> disk decision
@@ -95,6 +97,7 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 | C2m · Isolated | After C2l, [reuse indexed rows](21e-cache-sizing.md#balances-and-liveness-within-the-lookup-grant) for booked balances. Test [takeover and interrupted probes](21d-payload-tests.md#takeover-balances-and-probe-failure) under overlapping grants | The host still admits new reservations and publishes changes. No production ledger or takeover bound |
 | C2n · Isolated | After C2m, compare [fresh admissions and freezes](21d-payload-tests.md#admission-and-recovery-freezes) with the ledger. Reopen at [four publication edges](21d-payload-tests.md#publication-interruptions-and-the-next-identifier) | [Confirmation flags](21e-cache-sizing.md#confirmation-flags-in-spare-slots) reuse queue space. The production host still owns admission and publication |
 | C2o · Isolated | After C2n compare [retry and drain limits](21e-cache-sizing.md#host-retry-and-drain-capacity). Combine C2e receiver credits and C2i leases in an [interrupted transfer](21d-payload-tests.md#interrupted-transfer-with-a-paused-receiver) | [Resume under a new grant](21c-range-payloads.md#resuming-a-pinned-scan-after-owner-loss). Reserved-key separation, live registration and IPC remain open |
+| C2p · Isolated | After C2o [separate keys in the model](21e-cache-sizing.md#ordinary-keys-and-drain-replay-after-restart). Continue C2h with [four owner processes](21d-payload-tests.md#paused-reply-across-four-linux-owners) and C2i with [resume and cancellation](21c-range-payloads.md#refusal-during-resume-and-handoff) | Keep ambiguous records charged. Ledger registration grants no file access. Optional retention failure preserves verified demand |
 | C3 · Open | Shadow only after approval. Compare with observation disabled and verify [each adapter](21c-range-payloads.md#one-implementation-in-anvai-lake-io) separately, including negative controls. Exercise ledger loss, peer authentication, revocation and cancellation | Preserve the current owner protocol for unsupported peers. No serving from shadow results |
 
 **2026-12-31 · Next C2 checks.** Keep the experiment test-only.
@@ -125,13 +128,10 @@ identifier exhaustion with the real ledger. It stops an in-process
 writer before and after publication. C2o compares host retry and
 drain decisions with the bounded book. An isolated R5 and R6 trace
 holds a receiver across lost replies and reissues a grant after
-owner replacement. Next verify separation of ordinary and drain keys
-at the admission boundary. Exercise interrupted receiver reconciliation
-across real owner processes. Verify live host registration and
-cancellation. Qualify PostgreSQL takeover
-and observable privacy including status, traffic and timing. Require the
-[remaining A and R controls](21d-payload-tests.md#authority-and-equality)
-before requesting C3. A synthetic binding cannot authorize a registration.
+owner replacement. C2p adds a stricter admission alternative, a held
+socket response across two interrupted requests, and separate scripted
+provider and cancellation tests. The socket still serves partitioned
+bytes. A synthetic binding cannot authorize a registration.
 
 The [sizing proposal](21e-cache-sizing.md#delivery-gates) and local
 metadata experiment can use independent files. Hold each change to
@@ -142,6 +142,40 @@ A new sharing policy cannot spend deduplication savings on extra
 admissions in the initial comparison. A transfer-saving profile must
 repeat applicable owner, privacy and adapter gates even if C4 passes.
 
+
+### C2 exit checks
+
+**2026-12-31 · Open after C2p.** Run independent Reader checks in
+parallel. Join the evidence against the [acceptance matrix](21d-payload-tests.md#authority-and-equality)
+before requesting C3. A result from the partitioned baseline cannot
+qualify linked retention on its own.
+
+```text
+  C2p
+    +-- A1-A3, A6   peer registration -----+--> R5-R6  live interruption
+    |                                       |             |
+    +-- A4-A5, A7   file proof -------------+-------------+
+    |                                                     |
+    +-- R1-R4       concurrency and pressure --------------+
+                                                          v
+                                  A9  compare observable behavior
+                                                          |
+                                     audit evidence and remaining gaps
+                                                          |
+                                          request C3 scope if ready
+```
+
+| Controls | Evidence so far | Remaining Reader checks |
+|---|---|---|
+| A1–A3, A6, A8 | Issued handles, reissue, deadlines, cancelled and revoked handoffs | Bind a bounded test registration to the real peer generation and owner epoch. Verify reuse of a slot, disconnect and cancellation while paused. Exclude unsupported routes including policy-dependent results |
+| A4–A5, A7 | Exact coordinates and body checks, scripted conditional failures, separate age tests | Replay local provider failures and exact intervals across disabled, partitioned and linked modes. Verify that positive-age paths stay outside the proposed profile |
+| R1–R4 | Fanout, pins, delayed refunds, interrupted comparisons and optional allocation refusal | Compare first-demand and validation bytes for equal and unique fills. Race first publishers. Bound the victim sweep when every candidate is pinned, no body is freed or only slots are scarce. Account for simultaneous indexes, copies and recovery |
+| R5–R6 | Linux process loss and ledger replay, isolated key separation | Combine a live test registration with interrupted transfer and cancellation. Preserve the route and pin. Resolve ambiguous drain recovery and client exhaustion before relying on the new admission model |
+| A9 | Denied requests, eviction decisions and internal receipts under matched load | Compare requester-visible status, traffic, refusals and free-space exposure in both modes. Assess timing separately in an authorized quiet window. Block sharing on unapproved differences |
+
+Keep PostgreSQL worker, role, mapping, cursor, RLS, status privilege
+and shared-memory takeover checks in C3. Require approval for that
+shadow. Keep disk R7–R8 and transfer savings separate from RAM C2.
 
 ### Local Iceberg metadata
 
