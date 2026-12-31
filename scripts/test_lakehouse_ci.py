@@ -418,7 +418,7 @@ run_fixture_pair true predicate_checks "$VERSION"
             self.assertEqual("shared_preload_libraries=lakehouse" in result.stdout, version == "fork")
             self.assertEqual(result.stdout.count("--require-icu"), 2 if version == "fork" else 0)
             checks = ["text-order-pushdown", "condition-pushdown", "start-value-pushdown",
-                      "bloom-pushdown", "page-skipping"]
+                      "bloom-pushdown", "page-skipping", "metadata-aggregates"]
             if version in ("fork", "pg19"):
                 checks.append("bloom-writer")
             pattern = r"/([\w-]+)-check\.py"
@@ -541,7 +541,7 @@ sh() {
         expected.extend("src/test/lakehouse/fixtures/" + name for name in (
             "publisher-scope-check.sh", "publisher-reload-check.sh", "publisher-deadline-check.sh",
             "publisher-standby-check.sh", "text-order-pushdown-check.py", "fixture_suite.py",
-            "condition-pushdown-check.py", "start-value-pushdown-check.py",
+            "condition-pushdown-check.py", "metadata-aggregates-check.py", "start-value-pushdown-check.py",
             "bloom-pushdown-check.py", "bloom-writer-check.py", "page-skipping-check.py",
         ))
         self.assertCountEqual(re.findall(pattern, "\n".join(observed)), expected)

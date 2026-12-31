@@ -299,6 +299,70 @@ inline and out-of-line text, embedded zero bytes and Unicode must agree
 with byte comparison. Unsupported types and pruning-only hints cannot
 discard rows. This adds no SQL regex or collation translation.
 
+## Aggregates from file statistics
+
+**2026-12-30 UTC.** A whole foreign table's `min` and `max` of an integer
+column and its `count(column)` need no data file when the manifests of the
+pinned snapshot prove them. The fork and the stock package share
+[one path](../../../src/backend/access/lakehouse/fdw_aggregate.c). The core
+[proves a column](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/stat_bounds.rs)
+without PostgreSQL.
+
+```text
+ Foreign Scan (one row)  -- asks -->  session of the scan below
+        |                                   |
+        |  every file proves every aggregate: answer, nothing below runs
+        |  anything open: run the plan below and return its row
+        v
+ PostgreSQL's own aggregate, with its workers -> foreign scan
+```
+
+| Fact | What every live file must show |
+| --- | --- |
+| No deletes | The snapshot has no delete file or deletion vector |
+| `count(column)` | A value count equal to the record count, and a NULL count within it |
+| `min`, `max` | The above and, unless the column is all NULL there, both bounds, decodable and in order |
+| Declared type | [Every value of the field converts](02d-embedded-published-reader.md) without an error or rounding, so a scan has no conversion error to report |
+| Column name | No schema kept in the metadata gives the field another name, or its name to another field. Metrics go by field ID and [the scan by name](../05-types.md), which refuses a renamed column |
+
+The planner offers the path for an unrestricted scan of one foreign table
+without grouping, `HAVING`, `DISTINCT`, `FILTER` or an aggregate `ORDER BY`.
+The target may compute with its aggregates. `count(*)` may stand beside
+them and alone keeps its own path. One aggregate outside the list leaves
+the whole statement to the scan.
+
+A writer may drop old schemas from the metadata. A rename known only to
+them goes unseen: the statistics then answer by field ID where the scan
+reports an error. In files without field IDs the scan reads by name alone,
+so there the two can give different numbers without an error. As with
+`count(*)`, a proved answer opens no data file, so it does not report one
+that is missing or damaged.
+
+The proof runs at every execution on the snapshot the scan below has
+pinned, so an answer never mixes two snapshots and a cached plan never
+serves an old one. Starting the plan below also leaves relation, column and
+aggregate privileges to PostgreSQL.
+
+**What a bound is.** The Iceberg specification asks a bound only to enclose
+the values. Iceberg's own engines answer `min` and `max` of fixed-width
+types from it, and so does this path: a writer has nothing to shorten in an
+integer. A writer that records wider bounds makes these answers wrong, and
+nothing in the manifest shows it.
+
+So `lakehouse.metadata_aggregates` is **off by default**. The
+[writer check for Bloom filters](02g-predicate-evidence.md) cannot stand in
+for it. That check reads the writer's name in the footer of each data file,
+which this path exists to leave unread, and
+[a name does not say who computed a bound](05e-parquet-auxiliary-data.md).
+Turning it on by default needs a receipt first: the bounds in manifests of
+Iceberg Java and PyIceberg compared with the values of their files.
+
+Left to a scan: floating point (NaN has no place in a bound), text and
+binary (bounds may be shortened), decimals, dates, timestamps and `sum`.
+`count` of a date, timestamp or text column is too, since a scan can refuse
+such a value. Managed tables keep their own aggregates.
+[Checks](../../../src/test/lakehouse/fixtures/metadata-aggregates-check.py).
+
 ## Adapter boundaries
 
 | Face | Allowed optimization after proof | Required control |

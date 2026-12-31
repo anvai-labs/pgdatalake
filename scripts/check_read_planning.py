@@ -223,6 +223,10 @@ FLAT_PATH_COSTS = {
 # add one only with the same care. A token is a cost setting's name, a core
 # coster's name, a core path constructor's name, or "path cost write".
 PRICES_OTHER_WORK = {
+    ("fdw_aggregate.c", "lakehouse_add_metadata_aggregate_path"): (
+        "half of core's own aggregate path, which it carries as its fallback: the read "
+        "below is priced with lakehouse_read_cost",
+        ("create_foreign_upper_path",)),
     ("grouped_membership.c", "lakehouse_estimate_group_paths"): (
         "a grouping path's projection cost over its estimated rows",
         ("path cost write",)),

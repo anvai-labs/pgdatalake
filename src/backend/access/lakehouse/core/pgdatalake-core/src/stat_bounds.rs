@@ -23,6 +23,8 @@
 use std::cmp::Ordering;
 
 use crate::catalog::metadata::IcebergType;
+#[cfg(any(test, feature = "host-integration"))]
+use crate::catalog::metadata::{Field, Schema};
 use crate::manifest::DataFile;
 
 const MICROS_PER_DAY: i128 = 86_400 * 1_000_000;
@@ -224,6 +226,91 @@ pub fn compose_column_stat<'a>(
     stat
 }
 
+/// What the manifests prove about the integer values of one field, over
+/// files without deletes. Unlike [`ComposedColumnStat`], nothing here is an
+/// estimate.
+#[cfg(any(test, feature = "host-integration"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExactRange {
+    /// Some file leaves its smallest or largest value open.
+    Unknown,
+    /// No file holds a value: every row is NULL, or there is no row.
+    Empty,
+    Between(i64, i64),
+}
+
+#[cfg(any(test, feature = "host-integration"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExactColumn {
+    pub rows: i64,
+    pub nonnull: i64,
+    pub range: ExactRange,
+}
+
+/// Whether every retained schema gives `field` this name, and the name to no
+/// other field.
+///
+/// Metrics are kept by field ID. The scan finds a column by its name and
+/// refuses a renamed one, or in a file without field IDs reads whatever had
+/// the name. Only for such a field do both speak of the same values.
+#[cfg(any(test, feature = "host-integration"))]
+pub(crate) fn never_renamed(field: &Field, retained: &[Schema]) -> bool {
+    retained
+        .iter()
+        .flat_map(|schema| &schema.fields)
+        .all(|other| (other.id == field.id) == (other.name == field.name))
+}
+
+/// Prove the row count, the non-NULL count and the integer range of a field.
+/// `None` when any file leaves its counts out or contradicts itself.
+///
+/// The Iceberg specification only asks a bound to enclose the values. Its own
+/// engines answer MIN and MAX of integers from it, since a writer has no
+/// reason to widen a fixed-width value; the host decides whether to rely on
+/// that. A file without its counts, a missing or undecodable bound and an
+/// inverted pair are never repaired here.
+#[cfg(any(test, feature = "host-integration"))]
+pub(crate) fn exact_column<'a>(
+    files: impl IntoIterator<Item = &'a DataFile>,
+    field_id: i64,
+    ty: &IcebergType,
+) -> Option<ExactColumn> {
+    let mut exact = ExactColumn {
+        rows: 0,
+        nonnull: 0,
+        range: ExactRange::Empty,
+    };
+    for file in files {
+        let values = *file.value_counts.get(&field_id)?;
+        let nulls = *file.null_value_counts.get(&field_id)?;
+        if values != file.record_count || nulls < 0 || nulls > values {
+            return None;
+        }
+        exact.rows = exact.rows.checked_add(values)?;
+        exact.nonnull = exact.nonnull.checked_add(values - nulls)?;
+        if values == nulls {
+            continue;
+        }
+        let bound = |bounds: &std::collections::BTreeMap<i64, Vec<u8>>| {
+            decode_integer_bound(bounds.get(&field_id)?, ty)
+        };
+        exact.range = match (
+            exact.range,
+            bound(&file.lower_bounds),
+            bound(&file.upper_bounds),
+        ) {
+            (ExactRange::Empty, Some(lower), Some(upper)) if lower <= upper => {
+                ExactRange::Between(lower, upper)
+            }
+            (ExactRange::Between(low, high), Some(lower), Some(upper)) if lower <= upper => {
+                ExactRange::Between(low.min(lower), high.max(upper))
+            }
+            _ => ExactRange::Unknown,
+        };
+    }
+    Some(exact)
+}
+
 /// Numeric type code reported to the C side.
 ///
 /// The variant names are `SCREAMING_SNAKE_CASE` because cbindgen exports
@@ -317,6 +404,109 @@ mod tests {
 
     fn le_i64(v: i64) -> Vec<u8> {
         v.to_le_bytes().to_vec()
+    }
+
+    #[test]
+    fn a_renamed_field_or_a_reused_name_is_not_proved() {
+        let schema = |id: i64, fields: &[(i64, &str)]| -> Schema {
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|(id, name)| {
+                    serde_json::json!({"id": id, "name": name, "type": "long", "required": false})
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "type": "struct", "schema-id": id, "fields": fields
+            }))
+            .unwrap()
+        };
+        let current = schema(1, &[(1, "a"), (2, "b"), (4, "d")]);
+        let proved = |old: Schema| {
+            let retained = [old, current.clone()];
+            let kept = current
+                .fields
+                .iter()
+                .filter(|f| never_renamed(f, &retained));
+            kept.map(|field| field.id).collect::<Vec<_>>()
+        };
+        // Added and dropped fields leave the others alone.
+        assert_eq!(proved(schema(0, &[(1, "a"), (3, "c")])), [1, 2, 4]);
+        assert_eq!(proved(schema(0, &[(1, "a"), (2, "z")])), [1, 4]);
+        assert_eq!(proved(schema(0, &[(1, "a"), (3, "b")])), [1, 4]);
+        // Two fields that changed names.
+        assert_eq!(proved(schema(0, &[(1, "b"), (2, "a")])), [4]);
+    }
+
+    #[test]
+    fn exact_columns_need_every_file_to_prove_them() {
+        let full = |rows, low: i64, high: i64| file(rows, Some(le_i64(low)), Some(le_i64(high)));
+        let exact = |files: &[DataFile]| exact_column(files, 7, &IcebergType::Long);
+        let known = |rows, nonnull, range| {
+            Some(ExactColumn {
+                rows,
+                nonnull,
+                range,
+            })
+        };
+        // Each file holds one NULL.
+        let first = full(4, -9, 5);
+        let second = full(3, 2, i64::MAX);
+        assert_eq!(exact(&[]), known(0, 0, ExactRange::Empty));
+        assert_eq!(
+            exact(&[first.clone(), second]),
+            known(7, 5, ExactRange::Between(-9, i64::MAX))
+        );
+        // A file of NULLs alone has no bounds and changes no range.
+        let nulls = file(1, None, None);
+        assert_eq!(
+            exact(std::slice::from_ref(&nulls)),
+            known(1, 0, ExactRange::Empty)
+        );
+        for files in [
+            [first.clone(), nulls.clone()],
+            [nulls.clone(), first.clone()],
+        ] {
+            assert_eq!(exact(&files), known(5, 3, ExactRange::Between(-9, 5)));
+        }
+        // A bound from before an int-to-long promotion keeps its value.
+        let promoted = file(2, Some(int_bound(-20)), Some(int_bound(1)));
+        assert_eq!(
+            exact(&[first.clone(), promoted]),
+            known(6, 4, ExactRange::Between(-20, 5))
+        );
+
+        // A missing, short or inverted bound leaves the counts proved, and no
+        // later file brings the range back.
+        for open in [
+            file(2, None, Some(le_i64(1))),
+            file(2, Some(le_i64(1)), None),
+            file(2, Some(vec![1]), Some(le_i64(1))),
+            full(2, 5, 4),
+        ] {
+            for files in [
+                [open.clone(), first.clone()],
+                [first.clone(), open.clone()],
+                [open.clone(), nulls.clone()],
+            ] {
+                let got = exact(&files).unwrap();
+                assert_eq!(got.range, ExactRange::Unknown, "{files:?}");
+            }
+        }
+
+        // Absent or contradictory counts prove nothing at all.
+        let broken: [fn(&mut DataFile); 5] = [
+            |f| f.value_counts.clear(),
+            |f| f.null_value_counts.clear(),
+            |f| f.record_count += 1,
+            |f| *f.null_value_counts.get_mut(&7).unwrap() = -1,
+            |f| *f.null_value_counts.get_mut(&7).unwrap() = 5,
+        ];
+        for (case, damage) in broken.into_iter().enumerate() {
+            let mut bad = first.clone();
+            damage(&mut bad);
+            assert_eq!(exact(&[first.clone(), bad]), None, "case {case}");
+        }
+        assert_eq!(exact(&[full(i64::MAX, 1, 2), full(2, 1, 2)]), None);
     }
 
     #[test]

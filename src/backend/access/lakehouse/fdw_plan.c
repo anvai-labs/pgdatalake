@@ -185,6 +185,27 @@ input_rel_is_unqualified(RelOptInfo *input_rel, Query *parse)
 }
 
 /*
+ * One row of aggregates over every row of one foreign table of ours. Core
+ * asks the upper hook of a base relation only when nothing else is in FROM.
+ */
+static bool
+fdw_ungrouped_aggregate_of(PlannerInfo *root, RelOptInfo *input_rel)
+{
+	Query	   *parse = root->parse;
+	RangeTblEntry *rte;
+
+	if (parse->commandType != CMD_SELECT || !parse->hasAggs ||
+		parse->groupClause || parse->groupingSets || parse->havingQual)
+		return false;
+	if (input_rel->reloptkind != RELOPT_BASEREL || input_rel->rtekind != RTE_RELATION ||
+		input_rel->relid == 0)
+		return false;
+	rte = root->simple_rte_array[input_rel->relid];
+	return rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_FOREIGN_TABLE &&
+		!rte->inh && input_rel_is_unqualified(input_rel, parse);
+}
+
+/*
  * Offer a descriptor-only path for the single COUNT result. Resolve the
  * authorized snapshot and compute the count on first tuple demand.
  */
@@ -207,7 +228,11 @@ lakehouse_GetForeignUpperPaths(PlannerInfo *root, UpperRelationKind stage,
 		lakehouse_estimate_group_paths(root, input_rel, output_rel);
 #endif
 	if (!fdw_count_wanted(root, input_rel, &rte))
+	{
+		if (fdw_ungrouped_aggregate_of(root, input_rel))
+			lakehouse_add_metadata_aggregate_path(root, input_rel, output_rel);
 		return;
+	}
 
 	/*
 	 * The descriptor-only count needs any ForeignPath of the relation.  The
@@ -368,6 +393,12 @@ static void
 assign_skip_file_head(bool enabled, void *extra)
 {
 	pg_datalake_core_skip_file_head_set_enabled(enabled);
+}
+
+static void
+assign_metadata_aggregates(bool enabled, void *extra)
+{
+	pg_datalake_core_metadata_aggregates_set_enabled(enabled);
 }
 
 static void
@@ -679,6 +710,13 @@ lakehouse_fdw_plan_guc_init(void)
 							 false,
 							 PGC_SUSET, 0,
 							 NULL, assign_read_profile, NULL);
+	DefineCustomBoolVariable("lakehouse.metadata_aggregates",
+							 "Answer min and max of integers and count(column) over a whole foreign table from its file statistics, where every file proves them.",
+							 NULL,
+							 &lakehouse_metadata_aggregates,
+							 false,
+							 PGC_USERSET, 0,
+							 NULL, assign_metadata_aggregates, NULL);
 	DefineCustomBoolVariable("lakehouse.rowgroup_pruning",
 							 "Enable predicate-based file and row-group pruning and eligible projection paths on certified managed cuts. Rows are rechecked locally.",
 							 NULL,
@@ -2309,16 +2347,19 @@ lakehouse_GetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	ListCell   *lc;
 
 	/*
-	 * Describe the aggregate emitted in the scan slot. setrefs matches the
-	 * plan's Aggref to this expression and substitutes an INDEX_VAR.
+	 * Describe the aggregates emitted in the scan slot. setrefs matches the
+	 * plan's Aggrefs to these expressions and substitutes INDEX_VARs. A plan
+	 * below emits the same ones.
 	 */
 	if (baserel->reloptkind == RELOPT_UPPER_REL)
 	{
-		List	   *scan_tlist = make_tlist_from_pathtarget(best_path->path.pathtarget);
+		List	   *scan_tlist = make_tlist_from_pathtarget(best_path->fdw_outerpath
+															? best_path->fdw_outerpath->pathtarget
+															: best_path->path.pathtarget);
 
 		Assert(list_length(best_path->fdw_private) == 3);
 		return make_foreignscan(tlist, NIL, 0, NIL, best_path->fdw_private,
-								scan_tlist, NIL, NULL);
+								scan_tlist, NIL, outer_plan);
 	}
 
 	/*

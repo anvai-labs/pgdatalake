@@ -37,6 +37,7 @@ predicate_checks() {
     python3 "$fixtures/text-order-pushdown-check.py" "${icu[@]}"
     python3 "$fixtures/fixture_suite.py" pushdown
     python3 "$fixtures/condition-pushdown-check.py"
+    python3 "$fixtures/metadata-aggregates-check.py"
     # On the two shorter stock jobs the main suite covers the remaining
     # predicates. Only PG19 and the fork exercise Bloom writes.
     if [[ "$1" == fork || "$1" == pg19 ]]; then

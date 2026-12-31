@@ -17,6 +17,16 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **`min`, `max` and `count(column)` of a whole foreign table can skip the
+  data files, if you ask.** Set `lakehouse.metadata_aggregates = on`. For
+  integer columns, and for `count` of the other types that always convert,
+  the file statistics then answer when every file proves them and the
+  snapshot has no deletes. Any other table is scanned as before, with its
+  workers. `EXPLAIN ANALYZE` says which under `Lakehouse aggregate from`.
+  It is off by default: the Iceberg specification lets a writer record
+  bounds wider than the values, and such a table would give wrong answers.
+  [What is proved](../../../../specs/lakehouse/modules/06r-scan-predicates.md#aggregates-from-file-statistics).
+
 - **Parquet dates use days in every scan.** A file can declare a Parquet
   `DATE` and also carry an Arrow `date64` hint. Ordinary scans previously
   compared milliseconds with statistics in days. This could drop rows
