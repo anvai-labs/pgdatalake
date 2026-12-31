@@ -204,3 +204,34 @@ mod recorded_tests {
         }
     }
 }
+
+/// The low 32 bits of `value`, the result of `value as i32`: where a wider
+/// number is cut on purpose, or where its range has no proof yet.
+pub(crate) fn low_32(value: i64) -> i32 {
+    let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+    i32::from_le_bytes([b0, b1, b2, b3])
+}
+
+#[cfg(test)]
+mod low_32_tests {
+    use super::low_32;
+
+    #[test]
+    fn a_number_within_32_bits_is_kept() {
+        for value in [0, 1, -1, 1000, -1000, i32::MAX, i32::MIN] {
+            assert_eq!(low_32(i64::from(value)), value);
+        }
+    }
+
+    #[test]
+    fn a_number_past_32_bits_keeps_its_low_bits() {
+        assert_eq!(low_32(i64::from(i32::MAX) + 1), i32::MIN);
+        assert_eq!(low_32(i64::from(i32::MIN) - 1), i32::MAX);
+        assert_eq!(low_32(1 << 32), 0);
+        assert_eq!(low_32((1 << 32) + 7), 7);
+        assert_eq!(low_32(-(1 << 32) - 7), -7);
+        assert_eq!(low_32(0x1234_5678_9abc_def0), 0x9abc_def0_u32.cast_signed());
+        assert_eq!(low_32(i64::MAX), -1);
+        assert_eq!(low_32(i64::MIN), 0);
+    }
+}

@@ -961,7 +961,7 @@ fn manifest_entry_from_value(
                 // single-int optional fields (sort_order_id): Trino writes
                 // Int inside the union; pyiceberg writes Array or Null
                 V::Int(i) => Ok(Some(vec![*i])),
-                V::Long(l) => Ok(Some(vec![*l as i32])),
+                V::Long(l) => Ok(Some(vec![crate::num::low_32(*l)])),
                 V::Array(items) => {
                     // spec says int; pyiceberg writes long — accept promotion
                     let mut out = Vec::with_capacity(items.len());
@@ -987,7 +987,7 @@ fn manifest_entry_from_value(
             // PLAIN int schema and plain Int values — no union (M1 interop
             // gate, Trino-written manifests)
             Some((_, V::Int(i))) => Ok(Some(vec![*i])),
-            Some((_, V::Long(l))) => Ok(Some(vec![*l as i32])),
+            Some((_, V::Long(l))) => Ok(Some(vec![crate::num::low_32(*l)])),
             o => Err(StorageError::Decode(format!("{k}: {o:?}"))),
         }
     };
@@ -1093,6 +1093,126 @@ fn avro_to_json(v: &apache_avro::types::Value) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One added entry whose `sort_order_id` has the Avro type `ty`.
+    fn manifest_with_sort_order(ty: &str, id: apache_avro::types::Value) -> Vec<u8> {
+        use apache_avro::types::{Record, Value};
+        const INT: &str = r#"{"name": "sort_order_id", "type": ["null", "int"], "default": null}"#;
+        let text = MANIFEST_ENTRY_SCHEMA_V2.replace(
+            INT,
+            &format!(r#"{{"name": "sort_order_id", "type": {ty}}}"#),
+        );
+        assert_ne!(text, MANIFEST_ENTRY_SCHEMA_V2);
+        let schema = apache_avro::Schema::parse_str(&text).unwrap();
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        let null = || Value::Union(0, Box::new(Value::Null));
+        let mut entry = Record::new(&schema).unwrap();
+        entry.put("status", Value::Int(1));
+        entry.put("snapshot_id", Value::Long(5));
+        entry.put("sequence_number", null());
+        entry.put("file_sequence_number", null());
+        entry.put(
+            "data_file",
+            Value::Record(vec![
+                ("content".into(), Value::Int(0)),
+                (
+                    "file_path".into(),
+                    Value::String("file:///t/a.parquet".into()),
+                ),
+                ("file_format".into(), Value::String("parquet".into())),
+                (
+                    "partition".into(),
+                    Value::Union(1, Box::new(Value::Record(vec![]))),
+                ),
+                ("record_count".into(), Value::Long(1)),
+                ("file_size_in_bytes".into(), Value::Long(64)),
+                ("column_sizes".into(), null()),
+                ("value_counts".into(), null()),
+                ("null_value_counts".into(), null()),
+                ("nan_value_counts".into(), null()),
+                ("lower_bounds".into(), null()),
+                ("upper_bounds".into(), null()),
+                ("key_metadata".into(), null()),
+                ("split_offsets".into(), null()),
+                ("equality_ids".into(), null()),
+                ("sort_order_id".into(), id),
+            ]),
+        );
+        writer.append(entry).unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    /// A `sort_order_id` that a writer declared as a long is not refused
+    /// when it is past an `int`: its low 32 bits are kept, alone or in a
+    /// union. (An item of a list of longs is refused instead.)
+    #[test]
+    fn a_long_sort_order_id_keeps_its_low_32_bits() {
+        use apache_avro::types::Value;
+        for (written, read) in [
+            (7_i64, 7_i32),
+            ((1 << 32) + 7, 7),
+            (i64::from(i32::MAX) + 1, i32::MIN),
+            (-1, -1),
+            (i64::MIN, 0),
+        ] {
+            let plain = manifest_with_sort_order(r#""long""#, Value::Long(written));
+            let union = manifest_with_sort_order(
+                r#"["null", "long"]"#,
+                Value::Union(1, Box::new(Value::Long(written))),
+            );
+            for bytes in [plain, union] {
+                let entries = parse_manifest(&bytes).unwrap();
+                assert_eq!(entries[0].data_file.sort_order_id, Some(read), "{written}");
+            }
+        }
+    }
+
+    /// The encoders write the low 32 bits of a number that is past the
+    /// `int` of the schema: a file count of a list, a key of a column map.
+    #[test]
+    fn an_encoded_int_past_32_bits_keeps_its_low_bits() {
+        use apache_avro::types::Value;
+        let entry = ManifestListEntry {
+            manifest_path: "file:///t/manifest.avro".into(),
+            manifest_length: 1,
+            partition_spec_id: 0,
+            content: Some(0),
+            added_snapshot_id: 11,
+            added_files_count: Some((1 << 32) + 5),
+            existing_files_count: Some(i64::from(i32::MAX) + 1),
+            deleted_files_count: Some(-1),
+            added_rows_count: Some(1),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(3),
+            min_sequence_number: Some(3),
+        };
+        let bytes = encode::build_manifest_list_bytes(&[entry]).unwrap();
+        let list = parse_manifest_list(&bytes).unwrap();
+        assert_eq!(list[0].added_files_count, Some(5));
+        assert_eq!(list[0].existing_files_count, Some(i64::from(i32::MIN)));
+        assert_eq!(list[0].deleted_files_count, Some(-1));
+
+        let plain = manifest_with_sort_order(r#""long""#, Value::Long(1));
+        let mut entry = parse_manifest(&plain).unwrap().remove(0);
+        entry.data_file.value_counts.insert((1 << 32) + 3, 9);
+        entry.data_file.value_counts.insert(-2, 8);
+        entry.data_file.lower_bounds.insert((1 << 32) + 4, vec![1]);
+        entry
+            .data_file
+            .lower_bounds
+            .insert(i64::from(i32::MAX) + 1, vec![2]);
+        let bytes = encode::build_manifest_bytes_entries(&[entry]).unwrap();
+        let read = parse_manifest(&bytes).unwrap().remove(0).data_file;
+        assert_eq!(
+            read.value_counts.into_iter().collect::<Vec<_>>(),
+            [(-2, 8), (3, 9)]
+        );
+        assert_eq!(
+            read.lower_bounds.into_iter().collect::<Vec<_>>(),
+            [(i64::from(i32::MIN), vec![2]), (4, vec![1])]
+        );
+    }
 
     /// A list that has a file count under both names: the current one is
     /// used. Under the older name alone, that one; a null current name
@@ -1250,7 +1370,7 @@ mod tests {
                 out.push((z & 0x7f) as u8 | 0x80);
                 z >>= 7;
             }
-            out.push(z as u8);
+            out.push(u8::try_from(z).unwrap());
             out
         }
         // Encode with the fixed undecorated, then put Iceberg's schema text in
@@ -1685,7 +1805,7 @@ mod tests {
         );
         let list_entry = ManifestListEntry {
             manifest_path: "file:///t/manifest.avro".into(),
-            manifest_length: avro_bytes.len() as i64,
+            manifest_length: i64::try_from(avro_bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: 11,

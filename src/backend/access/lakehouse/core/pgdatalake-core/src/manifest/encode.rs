@@ -119,13 +119,13 @@ fn avro_long_map(schema: &AvroSchema, map: &BTreeMap<i64, i64>) -> V {
         map.iter()
             .map(|(k, v)| {
                 V::Record(vec![
-                    ("key".into(), V::Int(*k as i32)),
+                    ("key".into(), V::Int(crate::num::low_32(*k))),
                     ("value".into(), V::Long(*v)),
                 ])
                 .resolve(&items)
                 .unwrap_or_else(|_| {
                     V::Record(vec![
-                        ("key".into(), V::Int(*k as i32)),
+                        ("key".into(), V::Int(crate::num::low_32(*k))),
                         ("value".into(), V::Long(*v)),
                     ])
                 })
@@ -143,13 +143,13 @@ fn avro_bytes_map(schema: &AvroSchema, map: &BTreeMap<i64, Vec<u8>>) -> V {
         map.iter()
             .map(|(k, v)| {
                 V::Record(vec![
-                    ("key".into(), V::Int(*k as i32)),
+                    ("key".into(), V::Int(crate::num::low_32(*k))),
                     ("value".into(), V::Bytes(v.clone())),
                 ])
                 .resolve(&items)
                 .unwrap_or_else(|_| {
                     V::Record(vec![
-                        ("key".into(), V::Int(*k as i32)),
+                        ("key".into(), V::Int(crate::num::low_32(*k))),
                         ("value".into(), V::Bytes(v.clone())),
                     ])
                 })
@@ -520,15 +520,15 @@ pub fn build_manifest_list_bytes(
             ("added_snapshot_id".into(), V::Long(e.added_snapshot_id)),
             (
                 "added_files_count".into(),
-                V::Int(e.added_files_count.unwrap_or(0) as i32),
+                V::Int(crate::num::low_32(e.added_files_count.unwrap_or(0))),
             ),
             (
                 "existing_files_count".into(),
-                V::Int(e.existing_files_count.unwrap_or(0) as i32),
+                V::Int(crate::num::low_32(e.existing_files_count.unwrap_or(0))),
             ),
             (
                 "deleted_files_count".into(),
-                V::Int(e.deleted_files_count.unwrap_or(0) as i32),
+                V::Int(crate::num::low_32(e.deleted_files_count.unwrap_or(0))),
             ),
             (
                 "added_rows_count".into(),
