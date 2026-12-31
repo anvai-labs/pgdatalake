@@ -14,6 +14,10 @@ const _: () =
 pub const PG_DATALAKE_JOIN_BUILD_MAX: usize = 256;
 const _: () = assert!(PG_DATALAKE_JOIN_BUILD_MAX == anvai_io_contracts::predicate::JOIN_BUILD_MAX);
 
+/// Maximum aligned observations in a single two-column build.
+pub const PG_DATALAKE_JOIN_PAIR_MAX: usize = 1000;
+const _: () = assert!(PG_DATALAKE_JOIN_PAIR_MAX == anvai_io_contracts::predicate::JOIN_PAIR_MAX);
+
 #[derive(Clone, Copy)]
 pub(crate) enum Coverage<'a> {
     Join(i64, &'a IntegerBuildDomain),

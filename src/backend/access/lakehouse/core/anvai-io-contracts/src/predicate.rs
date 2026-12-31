@@ -204,8 +204,11 @@ pub use ComparisonOperator as IntegerComparison;
 /// Limit before deduplication for one literal or serialized list.
 pub const INTEGER_SET_MAX: usize = 64;
 
-/// Maximum non-NULL observations retained per serial join key column.
+/// Maximum observations for each independent serial integer set.
 pub const JOIN_BUILD_MAX: usize = 256;
+
+/// Row-aligned observations for one exclusive two-key semi join, before deduplication.
+pub const JOIN_PAIR_MAX: usize = 1000;
 
 /// Sorted, bounded membership. Decode through the same constructor as a
 /// trusted host so a replay cannot present unsorted keys to binary search.
@@ -287,7 +290,7 @@ pub fn integer_pairs_may_match(
     let [Some((a, b)), Some((c, d))] = bounds else {
         return true;
     };
-    if a > b || c > d || left.len() != right.len() || !(1..=JOIN_BUILD_MAX).contains(&left.len()) {
+    if a > b || c > d || left.len() != right.len() || !(1..=JOIN_PAIR_MAX).contains(&left.len()) {
         return true;
     }
     left.iter()
@@ -727,11 +730,14 @@ mod tests {
         assert!(keeps(&[1, 3, 1], &[4, 2, 2], bounds));
         assert!(keeps(&[1, 3], &[4], bounds));
         assert!(keeps(&[], &[], bounds));
-        assert!(keeps(&[1; 257], &[4; 257], bounds));
-        let mut right = [4; 256];
-        assert!(!keeps(&[1; 256], &right, bounds));
-        right[255] = 2;
-        assert!(keeps(&[1; 256], &right, bounds));
+        for count in [256, 257, 999, 1000] {
+            let left = vec![1; count];
+            let mut right = vec![4; count];
+            assert!(!keeps(&left, &right, bounds));
+            right[count - 1] = 2;
+            assert!(keeps(&left, &right, bounds));
+        }
+        assert!(keeps(&[1; 1001], &[4; 1001], bounds));
         assert!(!keeps(&[1; 64], &[4; 64], bounds));
         assert!(keeps(&[1], &[4], [None, bounds[1]]));
         assert!(keeps(&[1], &[4], [Some((2, 1)), bounds[1]]));

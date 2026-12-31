@@ -40,7 +40,8 @@ extern bool lakehouse_type_matrix_exact(Form_pg_attribute attr, int32 type_code,
  * Does every one of `count` attributes of `desc`, at the zero-based positions
  * `attnos`, receive every value of its field in the schema of the open
  * `session`?  Asks the reader for each field's type; opens no file and reads
- * no catalog.  False for an empty list.
+ * no catalog.  Require total conversion over physical values, including
+ * values outside the declared logical domain. False for an empty list.
  */
 extern bool lakehouse_session_projection_exact(ScanSession *session, TupleDesc desc,
 											   const int *attnos, int count);

@@ -29,6 +29,12 @@ POSITION_FIELDS = [
 ]
 
 
+def physical_decimals(ty, values):
+    # Bypass the Python precision check to exercise malformed input.
+    raw = b"".join(v.to_bytes(16, "little", signed=True) for v in values)
+    return pa.Array.from_buffers(ty, len(values), [None, pa.py_buffer(raw)])
+
+
 # Only the required v2 fields and the optional fields used by the fixture.
 # See https://iceberg.apache.org/spec/#manifests and #manifest-lists.
 def avro_field(name, field_id, type_, optional=False):

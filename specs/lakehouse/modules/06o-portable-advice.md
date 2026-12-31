@@ -170,15 +170,16 @@ retain an enabled and disabled control.
 | SP2 | SP1 | Shared expression decoding and typed comparisons, malformed and incompatible input tests | Local, ordinary and pinned contracts |
 | SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
-| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
-| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe locally tested, 1,000 pairs and managed-cut proof open |
+| SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, including impossible page counts and reversed bounds. Protected masks disabled |
+| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe. Single-build FDW pairs through 1,000 in local I/O controls. Managed-cut proof open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
 | SP8 | SP2–SP5, 06l | [Shared Arrow evidence](06r-scan-predicates.md#shared-arrow-filtering-and-evidence), execution switch parity, delete and open-file controls | Fork and stock 19 controls passed |
 | SP9 | SP6, SP8 | Same-column integer OR membership under one Bloom cost gate, preserving disjunction semantics | Extractor and writer Bloom controls passed |
 | SP10a | SP8, 02d, 03c | [Published v2 masks](06r-scan-predicates.md#published-v2-masks) on integer schemas, SQL rechecks and cached plan fallback | Fork mask and fallback controls passed |
 | SP10b | SP10a, 03, 21b | [Mixed v2 masks](06r-scan-predicates.md#mixed-v2-masks) and Boolean fields. Preserve tasks and every staged row | Fork mixed and Boolean controls passed |
 | SP10b.2 | SP10b, 03c | [Scalar conversion parity](06r-scan-predicates.md#scalar-conversion-parity) for floating-point fields and malformed decimals | Fork ordinary, mixed and protected controls passed |
-| SP10b.3 | SP10b.2, 21b | [Shared validation before decimal omission](06r-scan-predicates.md#where-to-apply-a-predicate). Require stale, partial and wrong-field negative controls and measure avoided I/O | Open, no proof source enabled |
+| SP10b.3a | SP10b.2 | [Validate the current decimal batch](06r-scan-predicates.md#decimal-batch-validation) before a final mask. Preserve every input and host error | Ordinary and mixed masks passed with overflow and protected controls |
+| SP10b.3b | SP10b.3a, 21b | [Validation before storage exclusion](06r-scan-predicates.md#where-to-apply-a-predicate). Require generation, stale, partial and wrong-field controls and measure avoided I/O | Open, no proof for unread bytes |
 | SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
 | SP11 | SP2 | [Integer min and max and count(column) from manifests](06r-scan-predicates.md#aggregates-from-file-statistics), with the scan's own plan as the fallback. Damaged, partial and deleted controls, zero data requests when proved | Fork and stock 17, 18 and 19 controls passed. Off by default. [Iceberg Java and PyIceberg](06r-scan-predicates.md#aggregates-from-file-statistics) record exact integers for values they write, and copy the footers of files they import or join by row groups. Dates, timestamps and decimals open |
 | SP10d | SP8, 06q | Aggregate execution requires profiling, permission, hook and error parity | Open, shadow only |
@@ -214,7 +215,16 @@ retain an enabled and disabled control.
   22003 on published, mixed and protected controls. Ordinary float and
   double validity masks preserve SQL comparisons and both signs of zero.
   Protected masks remain disabled.
-- SP10b.3 evidence. The [reader range test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/pages.rs)
+- SP10b.3a. In the [managed projection fixture](../../../src/test/lakehouse/fixtures/managed-projection-check.py)
+  each of two published files contains two groups. Arrow examined all six
+  rows and rejected five for one ID, six for a staged-only ID and four for
+  a decimal NULL test. The overlay still reached PostgreSQL. With pruning
+  off or field IDs missing, no mask ran. A late negative overflow in a
+  second column preserved both LIMIT and the full scan error. Across nine
+  groups with precision 38, the mask rejected 4,096 of 4,097 valid rows.
+  Replacing only the last amount with an overflow still raised 22003
+  on exhaustion with pruning on and off.
+- SP10b.3b evidence. The [reader range test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/pages.rs)
   compares a signed decimal equality at -0.01 with page statistics
   and group statistics alone. Both keep physical row 11,999. This
   exercises the portable kernel independently of managed admission.
@@ -224,9 +234,26 @@ retain an enabled and disabled control.
   complete bounded union. Exercise a hit in the last chunk, all misses,
   mixed columns, unsupported alternatives and overflow.
 
-- SP6. The 16 KiB candidate initially fetched file 02 at 65 observations
+- SP5. [Index consistency](02g-predicate-evidence.md) controls now reject a
+  page with 11 NULLs in ten rows even if the group sum agrees. The prior
+  `IS NULL` check kept only ten of the 30 candidates. All 30 now remain.
+  Reversed Boolean and signed integer decimal intervals invalidate the
+  column index even if another page supplies the correct group extrema.
+  Consistent indexes still narrow candidates.
+- SP6. [Paired file checks](02d-embedded-published-reader.md#join-observation-cost-control)
+  on the fork now skip both crossed files at 257 and 999 observations.
+  Probe GETs fell from 15 to six there and to nine at the first late
+  match at 1,000. At 1,001 the range fallback still returns both matches
+  (four rows) with 15 GETs. Only a sole direct serial FDW build can use
+  the wider pair buffers. The independent scalar limits below still apply.
+  A separate gap control exposed a missing 22003 when projected numeric
+  matched its decimal declaration but the file exceeded that precision.
+  A time outside the day likewise hid 22008. Both scalar and paired
+  exclusions now require a conversion covering the full physical domain.
+  Unprojected decimals and times still permit the paired file check.
+- SP6 history. The original 16 KiB candidate initially fetched file 02 at 65 observations
   on the FDW and file 03 on a plain managed probe. On the fork and stock
-  19, both skip those files through 256 observations and reopen them at
+  19, both skipped those files through 256 observations and reopened them at
   257. The paired case keeps file 03 excluded by its second scalar range,
   even on overflow. Files 02 and 04 distinguish paired coverage from
   ranges. The fork cut controls retain all rows and install no join
@@ -287,10 +314,10 @@ retain an enabled and disabled control.
   an inner join with a uniqueness step. The bounded position interval now
   exercises a single hash semi join build on the fork and stock 19. Both
   observed two scalar keys per row and opened file 02 in each case.
-  This verifies range fallback. The [join cost control](02d-embedded-published-reader.md#join-observation-cost-control)
+  This verified the old range fallback. The [join cost control](02d-embedded-published-reader.md#join-observation-cost-control)
   records the 256-observation change against the 64-observation build.
-  Require new measured cost and separately accounted memory before
-  increasing the cap again.
+  The paired extension above adds a separate cost comparison and
+  accounts for memory at the new limit.
 - SP7. Keep the recovery, reserved performance comparison, release tests
   and review gates open. Do not infer a deployment decision from local I/O.
 

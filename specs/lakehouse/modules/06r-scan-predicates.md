@@ -83,7 +83,7 @@ bytes and decoded rows separately from mask rejections.
 Compare signed unscaled integers at the column scale. Never compare
 encoded bytes lexicographically or round a literal to force a match.
 The following are reader capabilities when the caller can admit the
-predicate. Managed PostgreSQL numeric cuts retain conversions under
+predicate. Managed PostgreSQL numeric cuts retain full storage coverage under
 [scalar conversion parity](#scalar-conversion-parity).
 
 | Layer | Evidence and action |
@@ -99,7 +99,7 @@ a minimum after decoding cannot avoid reading those bytes. SQL
 `MIN` and `MAX` results separately require exact snapshot, predicate,
 delete, NULL and policy semantics.
 
-**Future decimal admission.** A shared reader could consume trusted
+**Future storage admission.** A shared reader could consume trusted
 validation tied to immutable object identity, physical field ID, logical
 precision and scale, and the exact covered ranges. It must cover all
 values the host would have converted in each skipped range. Never infer
@@ -220,8 +220,9 @@ have total conversion. The following rules extend the published path.)*
 | Mixed | Same stable unpartitioned v2, full descriptor and field proof, complete selection and verified ledger | Attach the static predicate to published tasks without removing or renumbering files. Keep full projection and every local row |
 | Guarded | Separate protected entry point | Existing metadata guard only, even with the same descriptor |
 
-Allow row masks on ordinary scans only when **every** field is int,
+Ordinary scans can mask rows before conversion when every field is int,
 long, Boolean or an [exact floating type](#scalar-conversion-parity).
+Adding a decimal restricts the predicate to the [final batch](#decimal-batch-validation).
 Test true, false, negation, NULL and disjunction against
 the pruning-off control. Keep coverage-only lists out of masks. An
 unsupported mixed schema retains the original read. Decimal payloads
@@ -249,7 +250,7 @@ Preserve all existing visibility, file retention and recheck requirements.
 | Declared type | Allowed on an ordinary proven v2 cut | What must still reach PostgreSQL |
 | --- | --- | --- |
 | Exact float or double | Arrow validity masks and masks on other eligible fields | Every floating comparison, including NaN, infinities and signed zeros |
-| Numeric | Keep the numeric column in the projection. Withhold the host descriptor for v2 pruning | Conversion of every required numeric value, even on a rejected row |
+| Numeric | Read all numeric columns. Only a fully validated batch can apply an ordinary mask | Every candidate and the entire batch on validation failure |
 
 A disjunction or conjunction with an unsupported floating comparison
 cannot supply a partial cut predicate. Compare SQL results against
@@ -261,6 +262,48 @@ when the field tags agree. A projected-away column or a skipped region
 can then hide SQLSTATE `22003`. Check both failures independently with
 a value of 100.00 under decimal(4,2), plus valid boundary controls.
 Removing this restriction requires a payload-level proof before omission.
+
+### Decimal batch validation
+
+*(Superseded 2026-12-30: all numeric cuts previously disabled final
+masks because a descriptor alone could hide a conversion error. The
+reader can validate the actual decoded values before filtering.)*
+
+SP10b.3a admits an ordinary static v2 predicate after the complete
+descriptor check. It can reduce values sent for host conversion. It
+cannot save storage reads. Keep every task, row group, page and numeric
+column. Keep every overlay row. Exclude protected reads, deletes, absent
+fields, v3 and count shortcuts. A pruning-only root grants no mask.
+
+```text
+  scoped file, exact IDs and types, all decimal fields projected
+                         |
+                  decoded Arrow batch
+                         |
+       all non-null decimal values fit their precision?
+            | yes                         | no or uncertain
+       apply final mask                  pass whole batch
+            +--------------+--------------+
+                           |
+                host conversion and SQL
+```
+
+Validate the exact arrays being filtered, including other decimal
+columns outside the predicate. The check never raises a SQL error or
+survives the batch. Decline the mask on overflow so the host still
+controls when a row is reached, including under LIMIT. Recheck after
+a rescan or a change in file, batch or projection. Legacy files without
+IDs use ordinary conversion. The plan round trip carries a separate
+optional predicate and no validation result. Capture-bound PostgreSQL
+scans remain serial. Decline both range and key offers before a late
+join can narrow coverage. Keep the same SQL operator admission. An integer condition or
+a decimal NULL test can qualify on its own. A numeric comparison that
+the adapter cannot translate keeps the complete cut expression local,
+including any otherwise eligible sibling.
+
+SP10b.3b remains open for [earlier exclusions](#decimal-bounds-before-decoding).
+A batch check proves nothing about unread bytes. Measure requests and
+bytes separately from rejected rows before enabling earlier exclusions.
 
 ## Interface and alternatives
 
@@ -440,7 +483,7 @@ complete pair. For example, independent lists keep this disjoint file.
                    | no -> existing scalar coverage
                   yes
                    v
-       two intact arrays <= 256 observations, no NULLs?
+       two intact arrays <= 1,000 observations, no NULLs?
                    | no -> existing scalar coverage
                   yes
                    v
@@ -477,8 +520,9 @@ revocation and rescans. Never log policy literals or identity values.
 
 For positive strict semi joins retain key pairs together. Exercise 64/65 and 256/257
 non-NULL observations and 999/1000/1001 distinct tuples with duplicates,
-NULLs and independent-list false positives. A proposed 1,000-tuple ceiling
-also requires an accounted byte and work limit. On overflow discard the
+NULLs and independent-list false positives. A single eligible direct FDW
+build can use 1,000 paired observations under the [probe budget](02d-embedded-published-reader.md#finite-semi-join-keys).
+Duplicates count toward that limit. Scalar lists still stop at 256. On overflow discard the
 prefix and use complete bounds or the normal scan. Never rerun a correlated
 inner query to build the hint. Exclude anti joins from this optimization.
 

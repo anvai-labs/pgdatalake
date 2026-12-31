@@ -54,6 +54,8 @@ struct ReadInventory {
     deletes: LoadedDeletes,
     predicate: Option<ScanPredicate>,
     guarded_row_groups: Option<ScanPredicate>,
+    // Never enter manifest, row group, page or filter-first planning.
+    decimal_batch_mask: Option<Box<ScanPredicate>>,
 }
 
 impl ReadInventory {
@@ -121,6 +123,8 @@ pub(crate) struct PlanExport {
     predicate: Option<ScanPredicate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guarded_row_groups: Option<ScanPredicate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decimal_batch_mask: Option<Box<ScanPredicate>>,
     field_mode: Option<ScopedFieldMode>,
     root_uri: Option<String>,
     /// The scope's may-be-absent field IDs, empty without a scope.
@@ -377,6 +381,7 @@ impl PreparedReadPlan {
             s3: self.s3.clone(),
             predicate: self.inventory.predicate.clone(),
             guarded_row_groups: self.inventory.guarded_row_groups.clone(),
+            decimal_batch_mask: self.inventory.decimal_batch_mask.clone(),
             field_mode: self.scope.as_ref().map(|s| s.field_mode),
             root_uri: self.scope.as_ref().map(|s| s.root.uri().to_string()),
             absent: self.inventory.maps.absent.clone(),
@@ -484,6 +489,7 @@ impl PreparedReadPlan {
                 deletes: e.deletes,
                 predicate: e.predicate,
                 guarded_row_groups: e.guarded_row_groups,
+                decimal_batch_mask: e.decimal_batch_mask,
             }),
             scope,
             s3: e.s3,
@@ -530,6 +536,7 @@ impl PreparedReadPlan {
             deletes,
             predicate,
             guarded_row_groups: None,
+            decimal_batch_mask: None,
         };
         #[cfg(feature = "host-integration")]
         let inventory = Arc::new(inventory);
@@ -639,8 +646,25 @@ impl PreparedReadPlan {
         Ok(())
     }
 
+    /// The predicate can be applied only to the decoded batch that
+    /// established conversion safety. Leave the task inventory intact.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn set_decimal_batch_mask(
+        &mut self,
+        hint: ScanPredicate,
+    ) -> Result<(), StorageError> {
+        Self::exclusive_inventory(&mut self.inventory)?.decimal_batch_mask = Some(Box::new(hint));
+        Ok(())
+    }
+
     pub(crate) fn plan(&self) -> &ScanPlan {
         &self.inventory.plan
+    }
+
+    /// No scalar or paired join coverage before decimal validation.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn permits_join_coverage(&self) -> bool {
+        self.inventory.decimal_batch_mask.is_none()
     }
 
     /// Evaluate a late join hint without changing physical task indexes.
@@ -766,7 +790,8 @@ impl PreparedReadPlan {
         let predicate = FilePredicates::new(
             self.inventory.predicate.as_ref(),
             options.join_predicate.map(Arc::as_ref),
-        );
+        )
+        .with_decimal_batch_mask(self.inventory.decimal_batch_mask.as_deref());
         let open = |index: usize| {
             let file = &plan.tasks[index].entry.data_file;
             let root = scope.map(|scope| &scope.root);
@@ -1187,6 +1212,7 @@ mod v3_position_tests {
                 deletes,
                 predicate: None,
                 guarded_row_groups: None,
+                decimal_batch_mask: None,
             }),
             scope: None,
             s3: S3Options::default(),
@@ -1429,6 +1455,36 @@ mod v3_position_tests {
             Some(ScanPredicate::And(vec![base, hint]))
         );
         assert_eq!(read.plan(), &tasks);
+    }
+
+    #[test]
+    fn decimal_mask_never_becomes_a_storage_predicate() {
+        let mut read = scoped_plan(AbsentFields::default());
+        let inventory = Arc::get_mut(&mut read.inventory).unwrap();
+        inventory.deletes = LoadedDeletes::default();
+        inventory.schema = serde_json::from_value(serde_json::json!({
+            "type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "type": "long", "required": true},
+                {"id": 2, "name": "amount", "type": "decimal(4,2)", "required": false}
+            ]
+        }))
+        .unwrap();
+        let mut read = PreparedReadPlan::from_export(read.to_export()).unwrap();
+        assert!(read.enable_full_schema_projection());
+        let hint = ScanPredicate::NotNull {
+            field: "amount".into(),
+        };
+        let tasks = read.plan().clone();
+        read.set_decimal_batch_mask(hint.clone()).unwrap();
+        let wire = serde_json::to_value(read.to_export()).unwrap();
+        let worker = PreparedReadPlan::from_export(serde_json::from_value(wire).unwrap()).unwrap();
+        for plan in [&read, &worker] {
+            let inv = &plan.inventory;
+            assert_eq!(plan.plan(), &tasks);
+            assert!(inv.predicate.is_none() && inv.guarded_row_groups.is_none());
+            assert!(!plan.permits_join_coverage());
+            assert_eq!(inv.decimal_batch_mask.as_deref(), Some(&hint));
+        }
     }
 
     #[test]

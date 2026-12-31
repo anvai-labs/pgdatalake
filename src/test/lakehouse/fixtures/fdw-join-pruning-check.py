@@ -58,7 +58,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(__file__))
-from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, manifest_with_bounds, write_avro  # noqa: E402
+from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, manifest_with_bounds, physical_decimals, write_avro  # noqa: E402
 from publication_fixture import sql_recorded as sql  # noqa: E402
 
 UNIX_EPOCH = date(1970, 1, 1)
@@ -264,6 +264,25 @@ def build_tables(root: Path, db: str):
     ], None))
     tables["fact"] = (fields, ice, files)
 
+    # The declarations match, but part 02 contains 100.00 under
+    # decimal(4,2) and 25:00:00 under time. Both can fail conversion.
+    decimal = pa.decimal128(4, 2)
+    gaps = []
+    for name, arrays, bounds in files:
+        values = [1] * len(arrays[0])
+        times = [1] * len(values)
+        if name == "part-02.parquet":
+            values[50] = 10000
+            times[50] = 90_000_000_000
+        columns = [physical_decimals(decimal, values), pa.array(times, type=pa.time64("us"))]
+        gaps.append((name, arrays[:2] + columns,
+                     bounds and tuple({1: side[1], 2: side[2]} for side in bounds)))
+    tables["typed_gap"] = (
+        fields[:2] + [fid("amount", decimal, 4), fid("clock_time", pa.time64("us"), 5)],
+        ice[:2] + [{"id": 4, "name": "amount", "required": False, "type": "decimal(4, 2)"},
+                   {"id": 5, "name": "clock_time", "required": False, "type": "time"}],
+        gaps)
+
     # The only invalid inputs are in the gap between 250 and 450. Both
     # conversions must still fail if their respective column is projected.
     bad_files = []
@@ -326,6 +345,15 @@ def build_tables(root: Path, db: str):
             pa.array([250, 450] + misses + [250, 450], type=pa.int32()),
             pa.array([50, 2050] + misses + [2050, 50], type=pa.int64()),
             pa.array(range(1, 1002), type=pa.int32()),
+        ], None)])
+
+    # Independent omission of two staggered NULLs creates a false pair
+    # alignment after 257 complete misses, hiding the real late match.
+    tables["dim_staggered"] = (*tables["dim_pair"][:2], [
+        ("staggered.parquet", [
+            pa.array(misses[:257] + [450, 250, None], type=pa.int32()),
+            pa.array(misses[:257] + [None, 2050, 50], type=pa.int64()),
+            pa.array(range(1, 261), type=pa.int32()),
         ], None)])
 
     tables["dim_cap"] = (
@@ -448,12 +476,16 @@ def exercise(db, directory):
             CREATE FOREIGN TABLE dim_date (
                 d_date_sk int, d_date_sk_i8 bigint, d_date date, d_month int
             ) SERVER catalog OPTIONS (table '{db}.dim_date');
+            CREATE FOREIGN TABLE typed_gap (d_date_sk int, item_sk bigint, amount numeric(4,2), clock_time time)
+                SERVER catalog OPTIONS (table '{db}.typed_gap');
             CREATE FOREIGN TABLE conversions (d_date_sk int, amt smallint, pad text)
                 SERVER catalog OPTIONS (table '{db}.conversions');
             CREATE FOREIGN TABLE conversions_rg (d_date_sk int, amt smallint, pad text)
                 SERVER catalog OPTIONS (table '{db}.conversions_rg');
             CREATE FOREIGN TABLE dim_pair (k int, v bigint, pos int)
                 SERVER catalog OPTIONS (table '{db}.dim_pair');
+            CREATE FOREIGN TABLE dim_staggered (k int, v bigint, pos int)
+                SERVER catalog OPTIONS (table '{db}.dim_staggered');
             CREATE FOREIGN TABLE dim_wide (k int, v bigint, pos int)
                 SERVER catalog OPTIONS (table '{db}.dim_wide');
             CREATE FOREIGN TABLE dim_cap (k int, pos int) SERVER catalog OPTIONS (table '{db}.dim_cap');
@@ -676,13 +708,23 @@ def exercise(db, directory):
             assert ("GET", f"/warehouse/{db}/fact/part-03.parquet") not in calls
             for part in ("02", "04"):
                 fetched = ("GET", f"/warehouse/{db}/fact/part-{part}.parquet") in calls
-                assert fetched == (size > 256), (size, part, fetched)
+                # File 02 first matches at 1,000. File 04 first matches
+                # at 1,001, where paired coverage gives way to ranges.
+                assert fetched == (size >= (1000 if part == "02" else 1001)), (size, part, fetched)
             plan = json.loads(sql(db, direct + on + ex + q))[0]["Plan"]
             assert any(n.get("Join Type") == "Semi" and n["Node Type"] == "Hash Join"
                        for n in iter_plans(plan)), plan
             build = scan_node(plan, "dim_wide")
             assert build["Actual Loops"] == 1 and build["Actual Rows"] == size, build
             assert scan_node(plan, "fact").get("Iceberg observed join keys") == 2 * size, plan
+
+        staggered = ("SELECT count(*) FROM fact f WHERE EXISTS (SELECT 1 FROM dim_staggered d "
+                     "WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND d.pos BETWEEN 1 AND 260)")
+        assert sql(db, direct + off + staggered) == sql(db, direct + on + staggered) == "2"
+        plan = json.loads(sql(db, direct + on + ex + staggered))[0]["Plan"]
+        assert any(n.get("Join Type") == "Semi" and n["Node Type"] == "Hash Join"
+                   for n in iter_plans(plan)), plan
+        assert scan_node(plan, "fact").get("Iceberg observed join keys") == 518, plan
 
         # Matching pairs on rows 100 apart must both survive a semi join.
         for restriction, expected, expect_file in [
@@ -728,9 +770,31 @@ def exercise(db, directory):
         # A conversion-sensitive projection cannot narrow gaps between pairs.
         with_text = ("SELECT coalesce(sum(length(f.pad)),0) FROM fact f WHERE EXISTS "
                      "(SELECT 1 FROM dim_pair d WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND d.pos<=64)")
+        wide_text = with_text.replace("dim_pair", "dim_wide").replace("d.pos<=64", "d.pos BETWEEN 1 AND 999")
+        for query in (with_text, wide_text):
+            calls.clear()
+            assert sql(db, direct + on + query) == "0"
+            assert ("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls
+            plan = json.loads(sql(db, direct + on + ex + query))[0]["Plan"]
+            assert scan_node(plan, "fact").get("Iceberg sparse projection checks") == 1, plan
+
+        # Pair coverage would skip part 02 through 999. Sparse scalar
+        # coverage would also skip it for keys 150 and 450.
+        for expr, state in (("sum(f.amount)", "22003"), ("max(f.clock_time)", "22008")):
+            gap = f"SELECT {expr} FROM typed_gap f WHERE EXISTS "
+            for mode in (off, on):
+                for size in (256, 257, 999, 1000, 1001):
+                    query = gap + ("(SELECT 1 FROM dim_wide d WHERE f.d_date_sk=d.k AND f.item_sk=d.v "
+                                   f"AND d.pos BETWEEN 1 AND {size})")
+                    sql(db, direct + mode + query, error=state)
+                query = gap + "(SELECT 1 FROM dim_pair d WHERE f.d_date_sk=d.k AND d.pos IN (2,69))"
+                sql(db, direct + mode + query, error=state)
+        # Unprojected fields cannot raise and must not disable pairing.
+        query = ("SELECT count(*) FROM typed_gap f WHERE EXISTS (SELECT 1 FROM dim_wide d "
+                 "WHERE f.d_date_sk=d.k AND f.item_sk=d.v AND d.pos BETWEEN 1 AND 999)")
         calls.clear()
-        assert sql(db, direct + on + with_text) == "0"
-        assert ("GET", f"/warehouse/{db}/fact/part-02.parquet") in calls
+        assert sql(db, direct + on + query) == "0"
+        assert ("GET", f"/warehouse/{db}/typed_gap/part-02.parquet") not in calls
 
         # A parameterized build retires the first pass's paired coverage.
         paired_rescan = (

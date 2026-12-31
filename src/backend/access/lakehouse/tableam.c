@@ -3236,7 +3236,7 @@ static void install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc);
  * and dates and timestamps have narrower ranges). The descriptor check
  * fixes integer and float widths. Even when a decimal descriptor matches,
  * a physical value can exceed its declared precision. Keep its conversion
- * and decline v2 pruning. Skipping a file omits every
+ * and decline storage pruning. Skipping a file omits every
  * attribute, including those used in the SELECT or the residual.
  */
 static bool
@@ -3246,13 +3246,15 @@ lakehouse_cut_can_omit(Oid type)
 }
 
 static bool
-lakehouse_v2_can_prune(TupleDesc tupdesc)
+lakehouse_v2_can_hint(TupleDesc tupdesc, bool allow_batch_validation)
 {
 	for (int i = 0; i < tupdesc->natts; i++)
 	{
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
 
-		if (attr->attisdropped || !lakehouse_cut_can_omit(attr->atttypid))
+		if (attr->attisdropped ||
+			(!lakehouse_cut_can_omit(attr->atttypid) &&
+			 !(allow_batch_validation && attr->atttypid == NUMERICOID)))
 			return false;
 	}
 	return true;
@@ -3499,7 +3501,7 @@ lakehouse_protected_hints(LakehouseTableScanDesc scan, Plan *root, TupleDesc des
 	if (!tally)
 		pull_varattnos((Node *) plan->targetlist, 1, &used);
 	pull_varattnos((Node *) plan->qual, 1, &used);
-	if (!used && tally && lakehouse_v2_can_prune(desc))
+	if (!used && tally && lakehouse_v2_can_hint(desc, false))
 	{
 		/*
 		 * With a row-independent policy we still need a batch length. Use one
@@ -6025,11 +6027,13 @@ install_managed_cut(LakehouseTableScanDesc scan, TupleDesc tupdesc)
 
 	/*
 	 * All selected overlay payloads have now been verified and loaded. Mixed
-	 * and protected reads must retain the full task inventory.
+	 * and protected reads must retain the full task inventory. A numeric
+	 * descriptor permits only a final, validated batch mask on ordinary v2
+	 * cuts. Keep every numeric column in the projection.
 	 */
 	cut_hint = lakehouse_rowgroup_pruning ? scan->opts.predicate_json : NULL;
 	if (cut_hint && !v3_anchor && !scan->for_count &&
-		lakehouse_v2_can_prune(tupdesc))
+		lakehouse_v2_can_hint(tupdesc, !scan->protected_hints))
 		v2_descriptor = schema_json;
 	if (scan->protected_hints)
 		scan->session = pg_datalake_managed_read_plan_guarded(&scan->read_observation,

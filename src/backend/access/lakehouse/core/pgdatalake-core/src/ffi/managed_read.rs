@@ -146,7 +146,7 @@ impl ManagedReadObservation {
             } else {
                 V2PredicateScope::Mixed
             };
-            if let Some(filter) = scope.bind(read.schema(), hint) {
+            if let Some((scope, filter)) = scope.bind(read.schema(), hint) {
                 // Require the same full field proof as a projected cut. This
                 // also declines deletes, absent fields and name mappings.
                 if read.enable_full_schema_projection() {
@@ -159,6 +159,7 @@ impl ManagedReadObservation {
                             &crate::storage::ReadCancellation::default(),
                         )?,
                         V2PredicateScope::Mixed => read.add_task_predicate(filter)?,
+                        V2PredicateScope::DecimalBatch => read.set_decimal_batch_mask(filter)?,
                     }
                     applied = true;
                 }
@@ -175,6 +176,7 @@ enum V2PredicateScope {
     Guarded,
     BaseOnly,
     Mixed,
+    DecimalBatch,
 }
 
 impl V2PredicateScope {
@@ -182,31 +184,41 @@ impl V2PredicateScope {
         self,
         schema: &Schema,
         hint: &str,
-    ) -> Option<anvai_io_contracts::predicate::ScanPredicate> {
+    ) -> Option<(Self, anvai_io_contracts::predicate::ScanPredicate)> {
         use anvai_io_contracts::metadata::IcebergType;
         use anvai_io_contracts::predicate::{bind_typed_filter, bind_typed_pruning};
 
-        if matches!(self, Self::Guarded) {
-            return bind_typed_pruning(schema, hint);
-        }
-        // Exact floating transfers allow other predicates and validity
-        // tests. The typed binder still declines floating comparisons.
-        if schema.fields.iter().all(|field| {
-            matches!(
-                field.r#type,
+        let mut decimal = false;
+        for field in &schema.fields {
+            match field.r#type {
                 IcebergType::Int
-                    | IcebergType::Long
-                    | IcebergType::Boolean
-                    | IcebergType::Float
-                    | IcebergType::Double
-            )
-        }) {
-            return bind_typed_filter(schema, hint);
+                | IcebergType::Long
+                | IcebergType::Boolean
+                | IcebergType::Float
+                | IcebergType::Double => {}
+                IcebergType::Decimal { precision, scale }
+                    if (1..=38).contains(&precision) && scale <= precision =>
+                {
+                    decimal = true;
+                }
+                _ => return None,
+            }
         }
-        match self {
-            Self::BaseOnly => bind_typed_pruning(schema, hint),
-            Self::Mixed | Self::Guarded => None,
+        // A conversion error in a disjoint region is still observable.
+        // Never place a numeric cut predicate in any coverage visitor.
+        if decimal {
+            if matches!(self, Self::Guarded) {
+                return None;
+            }
+            let filter = bind_typed_filter(schema, hint)?;
+            return (!filter.is_pruning_only()).then_some((Self::DecimalBatch, filter));
         }
+        let filter = if matches!(self, Self::Guarded) {
+            bind_typed_pruning(schema, hint)?
+        } else {
+            bind_typed_filter(schema, hint)?
+        };
+        Some((self, filter))
     }
 }
 
@@ -381,9 +393,11 @@ pub unsafe extern "C" fn pg_datalake_managed_read_pin_at(
         .unwrap_or(0)
 }
 
-/// Plan a selected managed cut. For v2 only, the caller may attest that
-/// skipping nonmatching rows cannot hide a host conversion error by passing
-/// its entire row descriptor. For mixed cuts first verify and load every
+/// Plan a selected managed cut. For v2 only, an exact descriptor attests
+/// to total host conversion, except that decimals may require a precision
+/// check. In that case the caller must project every decimal, and the
+/// reader may mask rows only after validating those same decoded arrays.
+/// Keep all files and ranges. For mixed cuts first verify and load every
 /// selected overlay segment under the statement snapshot. Pass NULL
 /// whenever these conditions are not proven.
 ///
@@ -834,14 +848,17 @@ mod tests {
                 assert!(scope.bind(&schema, "{}").is_none());
                 let filter = scope.bind(&schema, comparison);
                 let list = scope.bind(&schema, membership);
-                if !safe && matches!(scope, V2PredicateScope::Mixed) {
-                    assert!(filter.is_none() && list.is_none());
-                } else {
+                if safe {
                     assert_eq!(
-                        filter.unwrap().is_pruning_only(),
-                        !safe || matches!(scope, V2PredicateScope::Guarded)
+                        filter.unwrap().1.is_pruning_only(),
+                        matches!(scope, V2PredicateScope::Guarded)
                     );
-                    assert!(list.unwrap().is_pruning_only());
+                    assert!(list.unwrap().1.is_pruning_only());
+                } else if ty.starts_with("decimal") && !matches!(scope, V2PredicateScope::Guarded) {
+                    assert!(matches!(filter, Some((V2PredicateScope::DecimalBatch, _))));
+                    assert!(list.is_none());
+                } else {
+                    assert!(filter.is_none() && list.is_none());
                 }
             }
         }
