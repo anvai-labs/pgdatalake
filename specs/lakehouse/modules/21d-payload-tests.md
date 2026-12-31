@@ -811,6 +811,42 @@ between Reader results and the experimental owner. It does not
 qualify live catalog access, provider timeouts, positive-age sharing,
 the serving path or any wrapper.
 
+### Nine independent HTTP readers
+
+**2026-12-31 · C2r, test only.** This extends the
+[conditional requests](#conditional-http-requests-with-independent-grants).
+The [fanout test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/fanout.rs)
+holds the ninth requester's file fixed. Give the first eight grants
+either that file or eight different objects. Use identical fixture
+credentials. Compare the returned bytes or denial message, recorded
+requests and Reader counters across separate and linked retention.
+
+| Step | GETs | Successful demand bytes | Successful validation bytes |
+|---|---:|---:|---:|
+| Eight readers, two openings each | 16 | 32 | 8 |
+| Ninth, cold denial then success at 18,471 bytes | 2 | 4 | 0 |
+| Ninth, repeat at 18,472 bytes | 1 | 4 | 0 |
+| Restore 32,768 bytes, probe denial then success | 2 | 0 | 1 |
+| Total | 21 | 40 | 9 |
+
+Nine logical fills need 9 × 2,052 plus four comparison bytes.
+One byte short, return the verified range but leave no entry. The
+next opening still needs data. At exact fit the ninth entry stays.
+Eight links per body save 28 payload bytes only in the equal-file
+case. No extra admission or request saving follows. Compare the
+ninth reader across both peer sets, including the two HTTP 403s.
+This checks indirect exposure through one capacity boundary. It
+does not test access to host status, raw free space or timing.
+
+The [interruption test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/restart.rs)
+holds a data or validation response while the synthetic owner
+restarts. Fill under another grant and reissue the original reader's
+grant. For a probe, repopulate its range too. Release the late
+response. A 206 cannot serve or install under the old grant. A 403
+preserves the provider error. A stale retry issues no GET. Check
+the replacement state and the next request in both modes.
+Run `cargo test -p pgdatalake-core --lib issued::origin`.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

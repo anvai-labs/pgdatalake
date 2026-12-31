@@ -4,7 +4,7 @@ use crate::reuse::test_origin::{self, Answer, Origin, DATA, METADATA};
 #[cfg(feature = "host-integration")]
 use crate::storage::Location;
 
-pub(super) const KEY: &str = "table/data/a1.parquet";
+const KEY: &str = "table/data/a1.parquet";
 
 #[cfg(feature = "host-integration")]
 fn source() -> Origin {
