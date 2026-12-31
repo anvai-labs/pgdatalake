@@ -1077,6 +1077,15 @@ require no delete or data request before these checks. The ordinary
 read of pinned field 17 still returns all five keys. This Rust host
 test exercises no ScanUnit executor.
 
+**2026-12-31 · F2 manifest identity.** Exchange the data and
+delete descriptors in a manifest list. Both encodings yield equal
+scan plans and ordered inventory digests. The recorded planner
+must reject a stale witness at the list before requesting either
+child. Against the live plan's witness, a unit for the other list
+must fail with `PinMismatch` before consuming a tile end. Check
+that the matching unit passes before the ordinary read loads the
+delete and returns five keys. This Rust host test runs no executor.
+
 **2026-12-30 · F5 and F6 local acquisition.** In both Linux Rust
 profiles cancel a recorded open inside the directory callback while
 it holds the only stream slot. Return an acquisition failure from

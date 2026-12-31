@@ -319,6 +319,10 @@ two comparisons in both profiles.
 tag buffers on receipt and after signing. The bytes passed to
 the host stay unchanged.
 
+2026-12-31 UTC · The [F2 host fixture][sequence06p] rejects the
+wrong manifest-list witness even with identical data and delete
+tasks. The matching record passes before the ordinary read.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

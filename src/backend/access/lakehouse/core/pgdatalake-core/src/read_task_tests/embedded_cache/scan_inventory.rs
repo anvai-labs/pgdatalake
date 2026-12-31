@@ -79,6 +79,106 @@ fn binding(fixture: &SignedFixture) -> ReadBinding {
     .unwrap()
 }
 
+fn trusted_inventory<'a>(
+    binding: &ReadBinding,
+    bound: &BoundSnapshotPlan,
+    plan: &crate::scan::ScanPlan,
+    identity: &'a MetadataIdentity,
+) -> TrustedInventory<'a> {
+    let (digest, facts) = crate::stats_head::compose(
+        plan,
+        bound.schema(),
+        format!("{ROOT}/metadata.json"),
+        binding.table_uuid(),
+        format!("{ROOT}/list.avro"),
+    )
+    .scan
+    .unwrap();
+    assert_eq!(facts, ScanFacts::from_inventory(6, 2));
+    TrustedInventory {
+        table_uuid: plan.table_uuid,
+        snapshot_id: plan.snapshot_id,
+        schema_id: plan.schema_id.try_into().unwrap(),
+        metadata_identity: identity,
+        sha256: digest,
+        tasks: plan.tasks.len() as u64,
+    }
+}
+
+#[test]
+fn equal_inventories_do_not_replace_the_manifest_list_witness() {
+    let objects = fixture_objects(Some(7));
+    let mut older = objects.clone();
+    // Reorder only the two manifests. The data and delete tasks keep
+    // their respective orders, but the list has different bytes.
+    let mut manifests = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
+    manifests.swap(0, 1);
+    older.insert("list.avro", build_manifest_list_bytes(&manifests).unwrap());
+    assert_ne!(older["list.avro"], objects["list.avro"]);
+    let old = hex_digest(sha256(&older["list.avro"]));
+    let current = hex_digest(sha256(&objects["list.avro"]));
+    assert_ne!(old, current);
+    let stale = expected(&older, &old, 2, None);
+    let fresh = expected(&objects, &current, 2, None);
+    let plan = |fixture: &SignedFixture, witness: &str| {
+        let reader = binding(fixture);
+        reader
+            .observe(&["ns"], "events", fixture.client(), None)
+            .unwrap()
+            .plan_recorded(PIN, 0, Some(witness), None)
+            .map(|bound| (reader, bound))
+    };
+
+    // A stale witness supplied to the planner must stop at the list.
+    let rejected = SignedFixture::new(objects.clone(), ProviderResponse::Available);
+    assert!(matches!(
+        plan(&rejected, &old),
+        Err(error) if error.0 == PgDatalakeReadStatus::ReadChangedBinding
+    ));
+    assert_eq!(
+        requested(&rejected),
+        [CATALOG, "metadata.json", "list.avro"]
+    );
+
+    let previous = SignedFixture::new(older, ProviderResponse::Available);
+    let (previous_binding, before) = plan(&previous, &old).unwrap();
+    let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+    let (live_binding, bound) = plan(&fixture, &current).unwrap();
+    assert_eq!(before.inventory(), bound.inventory());
+    let old_identity = MetadataIdentity::ManifestListSha256(old);
+    let current_identity = MetadataIdentity::ManifestListSha256(current);
+    let original = trusted_inventory(
+        &previous_binding,
+        &before,
+        before.inventory(),
+        &old_identity,
+    );
+    let trusted = trusted_inventory(&live_binding, &bound, bound.inventory(), &current_identity);
+    assert_eq!(original.sha256, trusted.sha256);
+    stale.check_inventory(&original, [2]).unwrap();
+
+    // Even a matching digest cannot substitute for an independently
+    // verified list. Refuse before consulting the first tile boundary.
+    let mut ends = [2].into_iter();
+    assert_eq!(
+        stale.check_inventory(&trusted, &mut ends),
+        Err(ScanUnitRefusal::PinMismatch)
+    );
+    assert_eq!(ends.len(), 1);
+    assert_eq!(
+        requested(&previous),
+        [
+            CATALOG,
+            "metadata.json",
+            "list.avro",
+            "deletes.avro",
+            "data.avro"
+        ]
+    );
+    fresh.check_inventory(&trusted, ends).unwrap();
+    check_ordinary_read(&fixture, bound, &[17]);
+}
+
 #[test]
 fn plan_matches_the_record_before_loading_deletes() {
     let objects = fixture_objects(Some(7));
@@ -102,24 +202,7 @@ fn plan_matches_the_record_before_loading_deletes() {
         .collect();
     crate::published_reader::transport_schema(bound.schema(), &fields).unwrap();
     let check = |plan: &crate::scan::ScanPlan| {
-        let (digest, facts) = crate::stats_head::compose(
-            plan,
-            bound.schema(),
-            format!("{ROOT}/metadata.json"),
-            binding.table_uuid(),
-            format!("{ROOT}/list.avro"),
-        )
-        .scan
-        .unwrap();
-        assert_eq!(facts, ScanFacts::from_inventory(6, 2));
-        let trusted = TrustedInventory {
-            table_uuid: plan.table_uuid,
-            snapshot_id: plan.snapshot_id,
-            schema_id: plan.schema_id.try_into().unwrap(),
-            metadata_identity: &identity,
-            sha256: digest,
-            tasks: plan.tasks.len() as u64,
-        };
+        let trusted = trusted_inventory(&binding, &bound, plan, &identity);
         let limits = ReadTileLimits {
             max_files: usize::try_from(unit.claims().max_files)
                 .unwrap()
@@ -303,13 +386,17 @@ fn a_new_schema_can_reuse_the_pinned_name_without_replacing_the_pin() {
     check_ordinary_read(&fixture, bound, &[17]);
 }
 
+fn requested(fixture: &SignedFixture) -> Vec<&'static str> {
+    fixture
+        .requests()
+        .iter()
+        .map(|request| request.name)
+        .collect()
+}
+
 fn check_ordinary_read(fixture: &SignedFixture, bound: BoundSnapshotPlan, fields: &[i64]) {
-    let requests = fixture.requests();
     assert_eq!(
-        requests
-            .iter()
-            .map(|request| request.name)
-            .collect::<Vec<_>>(),
+        requested(fixture),
         [
             CATALOG,
             "metadata.json",
