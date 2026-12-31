@@ -1664,6 +1664,21 @@ still reads as 12. Drop the slice, verify the last lease has
 gone and retry on the same owner with a fresh token for all five
 keys. This covers the embedded Rust fixture.
 
+**2026-12-31 · Validation grant on cancellation.** On warmed
+direct and REST reads, cancel while the second batch is funded.
+In that same delivery callback grant access, deny it or report a
+new generation. Expect interruption, denial or binding change
+respectively, including on repeated pulls. Require no completion,
+new grant callback or additional requests. Only the first slice
+may keep its charge.
+
+Attach the original validation grant to another view of that
+cache. With fresh read authorization and cancellation state,
+reopen twice. A successful delivery grant followed by interruption
+leaves probe skipping intact. Denial and generation change require
+one conditional byte per data file on each reopen. A successful
+probe cannot restore revoked permission.
+
 **2026-12-30 · Finite stage cancellation.** Stop a two-worker stage
 while the second tile waits for a range reply. Cancel the stage or
 drop it, both with and without a one-value text slice from the first

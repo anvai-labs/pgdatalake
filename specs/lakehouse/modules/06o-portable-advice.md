@@ -1194,6 +1194,10 @@ file still carries its original number on denial and recovery.
 host][hold06o] maps the remaining file to tile zero. An empty
 selection takes no assignment and rejects an invented end.
 
+**2026-12-31 · Validation after cancellation.** The [recorded
+test][hold06o] checks the original grant across two reopens.
+Only denial and generation change force renewed probes.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
