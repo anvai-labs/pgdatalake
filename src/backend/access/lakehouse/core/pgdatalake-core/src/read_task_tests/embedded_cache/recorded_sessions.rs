@@ -716,6 +716,14 @@ fn count_only_stream_and_batch_release_independently() {
 fn recorded_projection_keeps_nullable_scores_until_the_last_alias_drops() {
     use crate::published_reader::ReaderAdmission;
 
+    // The native producer must match both F1 batches before any C Stream handoff.
+    #[derive(serde::Deserialize)]
+    struct Projection {
+        batches: [Vec<[Option<i64>; 3]>; 2],
+    }
+    let json = include_str!("../../../tests/fixtures/reader-f1-v1.json");
+    let oracle: Projection = serde_json::from_str(json).unwrap();
+
     // The two files use different physical names and column orders.
     // Field 11 is needed for equality deletes but must stay hidden.
     let mut f = Fixture::from_objects(1 << 20, fixture_objects(Some(7)));
@@ -745,13 +753,21 @@ fn recorded_projection_keeps_nullable_scores_until_the_last_alias_drops() {
             &S3RequestMeter::default(),
             || grant(true),
             |stream| {
-                while let Some(batch) = stream.next_batch()? {
+                for expected_rows in &oracle.batches {
+                    let batch = stream.next_batch()?.expect("missing projected batch");
                     let view = batch.record_batch();
                     assert_eq!(view.schema().as_ref(), &expected);
                     assert!(Arc::ptr_eq(view.column(0), view.column(2)));
+                    assert_eq!(view.num_rows(), expected_rows.len());
+                    for column in 0..view.num_columns() {
+                        let actual = long_column(view, column).iter().collect::<Vec<_>>();
+                        let wanted: Vec<_> = expected_rows.iter().map(|row| row[column]).collect();
+                        assert_eq!(actual, wanted, "projected column {column}");
+                    }
                     rows.extend(long_column(view, 0).iter().zip(long_column(view, 1)));
                     held = Some((view.column(0).clone(), view.column(2).clone()));
                 }
+                assert!(stream.next_batch()?.is_none(), "extra projected batch");
                 assert!(stream.completed_observation().is_some());
                 Ok(())
             },

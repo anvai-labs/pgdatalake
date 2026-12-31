@@ -422,6 +422,7 @@ class Distribution(unittest.TestCase):
                     ("anvai-io-contracts", "scan-unit-versions-v1.json"),
                     ("pgdatalake-core", "scan-unit-host-v1.json"),
                     ("pgdatalake-core", "scan-unit-bindings-v1.json"),
+                    ("pgdatalake-core", "reader-f1-v1.json"),
                     ("pgdatalake-core", "reader-f5-ledger-v1.json"),
                     ("pgdatalake-core", "reader-f5-helper-v1.json"),
                     ("pgdatalake-core", "reader-f6-probe-v1.json"),

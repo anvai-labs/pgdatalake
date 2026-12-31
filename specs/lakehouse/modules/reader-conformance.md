@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries twenty JSON examples under `specs/lakehouse/modules/fixtures`.
+carries twenty-one JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -34,6 +34,26 @@ byte, including the decimal strings for both signed snapshot limits.
 ```sh
 python3 -I -B scan_unit_v1.py | cmp - scan-unit-v1.json
 ```
+
+For `reader-f1-v1.json`, start each trace with a fresh reader,
+two output slots and enough bytes for both batches. The projection
+repeats field 7 around field 17. Use the listed schema even for empty
+input. Only `empty_schema` requests zero columns. In that trace keep
+the two batch row counts without importing any values.
+
+Each step gives the expected state after the event. `active_streams`
+counts Reader permits. `retained_batches` lists the zero-based outputs
+that still hold credit. Pull N imports batch N, read N checks its rows
+again and release N drops the last array reference to that batch.
+Close releases the stream without invalidating outstanding arrays.
+Inject a denied grant or cancellation before publishing batch 1 in
+the two failure traces. A repeated terminal pull preserves the outcome
+without another request.
+
+The Rust tests check these expectations and compare the projected rows
+to two native recorded reads. Arrow majors 60 and 59 are illustrative
+producer and consumer identities. Actual cross-major C Stream transfer
+still requires a binding and qualification.
 
 For `scan-unit-refusals-v1.json`, start each case from the exact
 UTF-8 text in the top-level `unit` of `scan-unit-v1.json`. If
@@ -287,7 +307,7 @@ and six rows with no projected columns.
 The governed-read replay uses only the standard library. It compares
 18 synthetic attempts against `governed-read-v1.json` in the Reader
 ZIP and checks that the CLI rejects ambiguous observations. This
-fixture is separate from the twenty portable JSON inputs. It
+fixture is separate from the twenty-one portable JSON inputs. It
 cannot establish provider authorization or qualify a live deployment.
 
 The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and

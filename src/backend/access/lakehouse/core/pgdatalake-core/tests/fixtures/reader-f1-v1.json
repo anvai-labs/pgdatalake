@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "crossing": {
+    "producer": {"crate": "arrow", "major": 60},
+    "consumer": {"crate": "arrow", "major": 59},
+    "delivery": "arrow_c_stream"
+  },
+  "table_uuid": "2a830328-da37-4b0b-a867-78912e62c620",
+  "snapshot_id": "9007199254740993",
+  "schema": [
+    {"id": 7, "name": "score", "type": "int64", "nullable": true},
+    {"id": 17, "name": "prefix", "type": "int64", "nullable": true},
+    {"id": 7, "name": "score", "type": "int64", "nullable": true}
+  ],
+  "batches": [
+    [[20, 11, 20], [20, 12, 20]],
+    [[99, 20, 99], [20, 21, 20], [null, 22, null]]
+  ],
+  "zero_column_batch_rows": [2, 3],
+  "trace_columns": ["event", "active_streams", "retained_batches"],
+  "traces": {
+    "stream_first": [
+      ["schema", 1, []], ["pull0", 1, [0]], ["close", 0, [0]],
+      ["read0", 0, [0]], ["release0", 0, []]
+    ],
+    "array_first": [
+      ["schema", 1, []], ["pull0", 1, [0]], ["release0", 1, []], ["close", 0, []]
+    ],
+    "both_held": [
+      ["schema", 1, []], ["pull0", 1, [0]], ["pull1", 1, [0, 1]],
+      ["close", 0, [0, 1]], ["read0", 0, [0, 1]], ["read1", 0, [0, 1]],
+      ["release1", 0, [0]], ["read0", 0, [0]], ["release0", 0, []]
+    ],
+    "drain": [
+      ["schema", 1, []], ["pull0", 1, [0]], ["release0", 1, []],
+      ["pull1", 1, [1]], ["release1", 1, []],
+      ["eof", 0, []], ["eof", 0, []], ["close", 0, []]
+    ],
+    "empty": [
+      ["schema", 1, []], ["eof", 0, []], ["eof", 0, []], ["close", 0, []]
+    ],
+    "zero_columns": [
+      ["empty_schema", 1, []], ["pull0", 1, [0]], ["release0", 1, []],
+      ["pull1", 1, [1]], ["release1", 1, []], ["eof", 0, []], ["close", 0, []]
+    ],
+    "denied": [
+      ["schema", 1, []], ["pull0", 1, [0]],
+      ["permission_denied", 0, [0]], ["permission_denied", 0, [0]],
+      ["close", 0, [0]], ["read0", 0, [0]], ["release0", 0, []]
+    ],
+    "cancel": [
+      ["schema", 1, []], ["pull0", 1, [0]],
+      ["read_interrupted", 0, [0]], ["read_interrupted", 0, [0]],
+      ["close", 0, [0]], ["read0", 0, [0]], ["release0", 0, []]
+    ]
+  }
+}

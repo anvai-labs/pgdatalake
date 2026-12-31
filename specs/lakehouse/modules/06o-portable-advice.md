@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [F1 delivery input](06h-lake-io-frame.md#f1-portable-delivery-expectations)
+specifies cross-major expectations. Two native recorded routes
+check the projected batches. Binding work remains gated.
+
 2026-12-31 · The [ScanUnit version examples](06h-lake-io-frame.md#scanunit-execution-versions)
 replay crossed routes, missing support and generation mismatches
 before simulated dispatch. Announcement and runtime support remain open.

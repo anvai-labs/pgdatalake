@@ -1021,6 +1021,17 @@ spends credit that the backend thread reserved before it started.
 4. The files move to `anvai-io-reader`. `pgdatalake_core` keeps the old
    paths as re-exports. SQL and the C header do not change.
 
+### F1 portable delivery expectations
+
+2026-12-31 · The [F1 input](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/fixtures/reader-f1-v1.json)
+sets out a cross-major C Stream test. Its [fixture checks](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/reader_f1_contract.rs)
+use the recorded F6 identity, duplicate nullable fields, two batches
+and eight lifecycle traces. Stream permits and retained arrays have
+independent lifetimes. The [native replay](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+checks batch boundaries and all three projected columns through both
+recorded routes. No C Stream import, second Arrow major, binding
+or release is enabled. Actual cross-major execution remains open.
+
 ### Reader vectors
 
 **2026-12-28 · Groups 3–5 resumed.** The following checks extend
