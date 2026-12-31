@@ -785,6 +785,81 @@ mod tests {
         assert!(!rows.advance().unwrap());
     }
 
+    /// Every refusal of `push` names its value, and none of them leaves a
+    /// row behind.
+    #[test]
+    fn push_refuses_each_bad_value_with_its_message() {
+        let decimal = IcebergType::Decimal {
+            precision: 4,
+            scale: 2,
+        };
+        for (ty, value, message) in [
+            (
+                IcebergType::Int,
+                CellValue::Int64(i64::MAX),
+                "write path: column c value Int64(9223372036854775807) overflows int32",
+            ),
+            (
+                IcebergType::Date,
+                CellValue::Str("nope".into()),
+                "write path: bad date text \"nope\"",
+            ),
+            (
+                IcebergType::Time,
+                CellValue::Str("nope".into()),
+                "write path: bad time text \"nope\"",
+            ),
+            (
+                decimal.clone(),
+                CellValue::Str("x".into()),
+                "write path: bad decimal text \"x\"",
+            ),
+            (
+                decimal.clone(),
+                CellValue::Str("1.234".into()),
+                "write path: decimal \"1.234\" has 3 fractional digits, \
+                 column scale is 2 (losing digits is not allowed)",
+            ),
+            (
+                decimal,
+                CellValue::Str("123.45".into()),
+                "write path: decimal \"123.45\" exceeds precision 4",
+            ),
+            (
+                IcebergType::Uuid,
+                CellValue::Str("nope".into()),
+                "write path: bad uuid text \"nope\"",
+            ),
+            (
+                IcebergType::Boolean,
+                CellValue::Int64(1),
+                "write path: column c got mismatched value Int64(1) (builder ",
+            ),
+        ] {
+            let mut w = BatchWriter::new(vec![WriteColumn {
+                name: "c".into(),
+                ty,
+                field_id: None,
+            }])
+            .unwrap();
+            match w.push(&[value]) {
+                Err(StorageError::Config(said)) => {
+                    assert!(said.starts_with(message), "{said}");
+                    assert!(said == message || message.ends_with("(builder "), "{said}");
+                }
+                other => panic!("expected {message}, got {other:?}"),
+            }
+            assert_eq!(w.num_rows(), 0, "{message}");
+            match w.push(&[]) {
+                Err(StorageError::Config(said)) => {
+                    assert_eq!(said, "write path: row has 0 values, schema has 1 columns");
+                }
+                other => panic!("expected a refusal of the short row, got {other:?}"),
+            }
+            assert_eq!(w.num_rows(), 0);
+        }
+    }
+
     /// Perf ground truth (13-review robustness question: is row-JSON the
     /// write bottleneck, or is MessagePack/a binary format warranted?).
     /// #[ignore]d — timing is machine-relative; run explicitly:
