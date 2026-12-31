@@ -141,6 +141,16 @@ credit or allocation refusal. Propagate cancellation. The [tests](../../../src/b
 cover offset slices, misleading prefixes, budget refunds and interruptions.
 The host still combines all batches and retains all outer duplicates.
 
+### Adapter batch check
+
+The [Rust adapter test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/membership_shadow.rs)
+reads a local Parquet file through the PostgreSQL batch handle. It uses
+the projected column ordinals and live positions after a position delete
+and an equality delete on a hidden field. It checks the exposed buffers,
+the exact qualifying set across batches and every outer row identity.
+Only the producer copy can be reduced. This checks the interface in
+the test build without running the reducer in a PostgreSQL process.
+
 ## Manual Arrow membership comparison
 
 The [ignored Rust test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/manual.rs)

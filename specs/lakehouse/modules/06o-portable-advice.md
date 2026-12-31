@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [adapter check](06o-grouped-controls.md#adapter-batch-check)
+compares the post-delete Arrow input with the PostgreSQL batch view
+in a Rust test. Live executor shadow remains open.
+
 2026-12-31 · [Adaptive membership](06o-grouped-controls.md#adaptive-arrow-membership)
 tests ordered runs and small key ranges in the Reader. It can decline
 a whole visible batch. No planner input or public capability changes.
