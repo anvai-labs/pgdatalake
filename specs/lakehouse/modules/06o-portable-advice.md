@@ -1,5 +1,10 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [test producer](06o-grouped-controls.md#producer-selection-before-conversion)
+funds physical indexes through the last host borrow. Scratch refusal
+keeps every live row. [Host adoption](06o-grouped-controls.md#conditions-for-host-adoption)
+remains gated on visibility and consumer proofs.
+
 2026-12-31 · The [F2 retry cases](06h-lake-io-frame.md#reader-vectors)
 check callback counts, tile boundaries and the last permitted read
 on one synthetic host before and after renewal.
@@ -13,8 +18,8 @@ replay crossed routes, missing support and generation mismatches
 before simulated dispatch. Announcement and runtime support remain open.
 
 2026-12-31 · The [cursor budget](06o-grouped-controls.md#producer-selection-before-conversion)
-covers temporary witness selection. The ordinary live index vector has
-a separate lifetime.
+originally covered only temporary witness selection. The live index
+vector has a separate lifetime.
 
 2026-12-31 · [Pinned PostgreSQL controls](06o-grouped-controls.md#pinned-postgresql-controls)
 compare the original query and an explicit grouped producer through

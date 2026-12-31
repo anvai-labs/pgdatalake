@@ -13,16 +13,44 @@ the 16,392 pairs under its observation gate. Supplying the grouped SQL
 explicitly gives both adapters the same producer counts. None of these
 four checks enables Arrow selection in the server.
 
+## Conditions for host adoption
+
+Keep a producer proof on the exact planned scan. A self-join can
+read the same relation again with different multiplicity. Require
+every consumer to need only positive membership. Revalidate the
+binding, permissions, projection and snapshot on reuse. If a host
+can still hide an individual row after the Reader returns, decline
+selection before the first pull. The same condition applies when
+the host cannot carry the proof across a rescan or worker boundary.
+Combine witnesses across all batches and files before deciding a key.
+
+Count live input, emitted positions, batches that declined, scratch
+peak and remaining sort volume separately. An ordered prefix can be
+followed by shuffled keys. Return the full live batch if the order
+check fails. A packed comparison count alone cannot predict savings.
+The host must estimate both the rows entering its sort and the distinct
+keys surviving the final filter. A smaller input can still require an
+external sort. Retain the ordinary cost when either estimate lacks
+evidence. No planner feedback, serving switch or public interface
+is enabled by these tests.
+
 ## Producer selection before conversion
 
 The [test cursor](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/membership_batch.rs)
 translates the two projected ordinals into physical Arrow columns. It
 asks for witnesses after the final predicate and both delete masks.
-The reducer charges its temporary selection to the test budget. It
-copies the chosen positions into the cursor’s existing live index
-vector and releases the scratch credit before building the typed view.
-The cursor allocates that vector separately, just as it does for an
-ordinary batch. The test budget covers only the reducer’s scratch.
+The test cursor reserves one 32-bit index per physical row before
+filling the vector. Failure ends this cursor before selection. The
+reducer can use only the remaining local credit. It copies witnesses
+into the original index vector and drops the scratch before typed
+conversion. The host test holds the index permit while the batch is
+borrowed and returns it after the view is invalidated.
+
+For 259 physical rows and 256 live positions the index needs 1,036
+bytes. With another 1,024 bytes the ordered path returns four positions.
+One byte less for scratch preserves all 256. Both results keep the
+entire index reservation until release. These checks cover position
+buffers. Decoder, schema and typed column storage have separate costs.
 
 A refused reduction passes all live rows through. Invalid ordinals,
 unsupported columns and cancellation stop the cursor. Hidden equality
