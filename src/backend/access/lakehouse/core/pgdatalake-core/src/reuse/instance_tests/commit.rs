@@ -1,12 +1,13 @@
 //! Kill the owner while a real socket request is waiting for its reply.
 use super::super::super::{reply, Operation, Request};
-use super::{
-    freeze, serve, start, Budget, Child, Client, GrantClass, ReleaseOutcome, Server, Table,
-    DIRECTORY,
-};
+#[path = "mapped.rs"]
+mod mapped;
+use super::{Budget, Child, Client, GrantClass, ReleaseOutcome, ID, TAG};
 use crate::memory::host::commit_probe::{Edge, OBSERVER};
+use mapped::{start, Mapped};
 use std::{fs, path::Path};
 
+const DIRECTORY: &str = "PGDL_TEST_MAPPED_OWNER";
 const TEST: &str =
     "reuse::ranges::instance::instance_tests::owner_loss::commit::lost_reply_at_each_ledger_edge";
 
@@ -17,7 +18,7 @@ fn trigger(edge: Edge) -> &'static str {
     }
 }
 
-fn stop_at(edge: Edge, image: &[u8]) {
+fn stop_at(edge: Edge) {
     let dir = std::env::var_os(DIRECTORY).unwrap();
     let dir = Path::new(&dir);
     if dir.join(trigger(edge)).exists() {
@@ -26,7 +27,10 @@ fn stop_at(edge: Edge, image: &[u8]) {
             fs::remove_file(skip).unwrap();
             return;
         }
-        freeze(dir, image);
+        fs::write(dir.join("parked"), []).unwrap();
+        // Never resume the operation. The parent kills this process.
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        panic!("owner was not reaped");
     }
 }
 
@@ -34,7 +38,7 @@ fn stop_at(edge: Edge, image: &[u8]) {
 fn lost_reply_at_each_ledger_edge() {
     if let Some(dir) = std::env::var_os(DIRECTORY) {
         OBSERVER.set(Some(stop_at));
-        return serve(Path::new(&dir));
+        return mapped::serve(Path::new(&dir));
     }
     for edge in [Edge::Prepared, Edge::Published] {
         interrupted(false, edge);
@@ -45,33 +49,32 @@ fn lost_reply_at_each_ledger_edge() {
 
 fn replace_owner(
     dir: &Path,
-    mut owner: Child,
-    client: &Client,
+    mut owner: Mapped,
+    table: &fs::File,
     request: &Request,
     edge: Edge,
-) -> (Server, Table) {
-    fs::write(dir.join(trigger(edge)), []).unwrap();
+) -> Mapped {
+    let first = dir.join("1");
+    fs::write(first.join(trigger(edge)), []).unwrap();
     std::thread::scope(|scope| {
-        let pending = scope.spawn(|| client.exchange_raw(request));
-        owner.until(|| dir.join("parked").exists());
-        owner.terminate();
+        let pending = scope.spawn(|| owner.client.exchange_raw(request));
+        owner.child.until(|| first.join("parked").exists());
+        owner.child.terminate();
         assert_eq!(pending.join().unwrap(), None);
     });
 
-    // Reattach under a lower limit. A published reserve or an unpublished
-    // release must carry the extra five bytes as debt, even without a reply.
-    let back = Table::new();
-    let image = back.bytes().unwrap();
-    image.copy_from_slice(&fs::read(dir.join("image")).unwrap());
-    let successor = Server::start(2, 7, 0, Some(image), &back);
-    (successor, back)
+    Mapped::spawn(dir, table, 2)
 }
 
 fn interrupted(release: bool, edge: Edge) {
-    let (temp, owner, client) = start(TEST);
+    let (temp, table, owner) = start();
+    let client = &owner.client;
     let dir = temp.path();
     let class = GrantClass::Execution;
     assert_eq!(client.register(), Some(Budget::On));
+    client.publish(ID, 4, TAG, 0, b"data");
+    assert_eq!(client.lookup(ID, 4, TAG, 0, 4).unwrap().1, b"data");
+    assert_eq!(owner.memory()["retention_bytes"], super::RETAINED);
     let live = client.reserve_with_key(class, 3, 41).unwrap();
     let original = release.then(|| client.reserve_with_key(class, 5, 42).unwrap());
     let request = match original {
@@ -81,15 +84,18 @@ fn interrupted(release: bool, edge: Edge) {
             ..Request::ledger(Operation::Reserve, 42, 0, class)
         },
     };
-    let (successor, back) = replace_owner(dir, owner, &client, &request, edge);
+    let successor = replace_owner(dir, owner, &table, &request, edge);
     let published = edge == Edge::Published;
     let booked = release != published;
     let memory = successor.memory();
+    // Only client credit survives. Five plus three exceeds the new
+    // seven-byte limit when the middle grant remains booked.
     assert_eq!(memory["epoch"], 2);
+    assert_eq!(memory["retention_bytes"], 0);
     assert_eq!(memory["records"], 1 + u64::from(booked));
     assert_eq!(memory["execution_bytes"], if booked { 8 } else { 3 });
     assert_eq!(memory["debt_bytes"], u64::from(booked));
-    let next = successor.client();
+    let next = &successor.client;
     assert_eq!(next.reserve_with_key(class, 3, 41), Some(live));
     if let Some(grant) = original {
         let result = if published {
@@ -122,10 +128,10 @@ fn interrupted(release: bool, edge: Edge) {
     }
     // Reuse the room and reattach again to detect resurrected pending rows.
     let final_grant = next.reserve_with_key(class, 4, 43).unwrap();
-    drop(successor);
-    let third = Server::start(3, 7, 0, back.bytes(), &back);
+    successor.child.terminate();
+    let third = Mapped::spawn(dir, &table, 3);
     assert_eq!(third.memory()["execution_bytes"], 7);
-    let current = third.client();
+    let current = &third.client;
     for grant in [live, final_grant] {
         assert_eq!(current.release(grant.id), Some(ReleaseOutcome::Released));
     }
@@ -135,7 +141,8 @@ fn interrupted(release: bool, edge: Edge) {
 // Each receipt in one release message has its own commit point.
 // The first must be gone and the third still live at both stops.
 fn interrupted_batch(edge: Edge) {
-    let (temp, owner, client) = start(TEST);
+    let (temp, table, owner) = start();
+    let client = &owner.client;
     let dir = temp.path();
     let class = GrantClass::Execution;
     assert_eq!(client.register(), Some(Budget::On));
@@ -149,9 +156,9 @@ fn interrupted_batch(edge: Edge) {
         following: ids[1..].to_vec(),
         ..Request::ledger(Operation::Release, 0, ids[0], class)
     };
-    fs::write(dir.join("skip-first"), []).unwrap();
-    let (successor, _back) = replace_owner(dir, owner, &client, &request(), edge);
-    let next = successor.client();
+    fs::write(dir.join("1/skip-first"), []).unwrap();
+    let successor = replace_owner(dir, owner, &table, &request(), edge);
+    let next = &successor.client;
     assert_eq!(next.register(), Some(Budget::On));
     let (charged, middle) = match edge {
         Edge::Prepared => (6, reply::RELEASED),

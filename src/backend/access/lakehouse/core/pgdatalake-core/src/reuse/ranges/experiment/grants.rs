@@ -41,8 +41,13 @@ impl Grants {
         }
     }
 
+    pub(super) fn live_until(&self, deadline: u64) -> bool {
+        self.now < deadline
+    }
+
     pub(super) fn permits(&self, scope: u8) -> bool {
-        self.scoped[usize::from(scope)].map_or(!self.explicit, |grant| self.now < grant.deadline)
+        self.scoped[usize::from(scope)]
+            .map_or(!self.explicit, |grant| self.live_until(grant.deadline))
     }
 
     pub(super) fn generation(&self, scope: u8) -> u64 {

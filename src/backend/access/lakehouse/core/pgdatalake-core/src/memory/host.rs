@@ -308,8 +308,8 @@ pub struct Host<'a> {
     refused: u64,
 }
 
-// Only the Linux test child arms this probe. A snapshot must observe the
-// pending record before any simulated interruption rolls it back.
+// Only the Linux test child arms this probe. Stop on either side of
+// the marker without copying the table or rolling back pending data.
 #[cfg(all(test, feature = "host-integration", target_os = "linux"))]
 pub(crate) mod commit_probe {
     use std::cell::Cell;
@@ -320,15 +320,15 @@ pub(crate) mod commit_probe {
         Published,
     }
 
-    type Observer = fn(Edge, &[u8]);
+    type Observer = fn(Edge);
 
     thread_local! {
         pub(crate) static OBSERVER: Cell<Option<Observer>> = const { Cell::new(None) };
     }
 
-    pub(super) fn observe(edge: Edge, table: &[u8]) {
+    pub(super) fn observe(edge: Edge) {
         if let Some(observer) = OBSERVER.get() {
-            observer(edge, table);
+            observer(edge);
         }
     }
 }
@@ -977,7 +977,7 @@ impl<'a> Host<'a> {
     /// Publish every prepared image.
     fn publish(&mut self) {
         #[cfg(all(test, feature = "host-integration", target_os = "linux"))]
-        commit_probe::observe(commit_probe::Edge::Prepared, self.bytes);
+        commit_probe::observe(commit_probe::Edge::Prepared);
         store_marker(
             self.store,
             self.bytes,
@@ -985,7 +985,7 @@ impl<'a> Host<'a> {
             u64_at(self.bytes, O_COMMIT) + 1,
         );
         #[cfg(all(test, feature = "host-integration", target_os = "linux"))]
-        commit_probe::observe(commit_probe::Edge::Published, self.bytes);
+        commit_probe::observe(commit_probe::Edge::Published);
     }
 
     fn ids_of(&self, holder: Holder) -> Vec<ReservationId> {

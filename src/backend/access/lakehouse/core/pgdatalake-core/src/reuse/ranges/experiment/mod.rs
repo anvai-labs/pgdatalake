@@ -9,6 +9,9 @@ mod funding;
 mod grants;
 mod hosted;
 mod identity;
+mod index;
+mod index_cost;
+mod issued;
 mod links;
 mod oracle;
 mod peers;
@@ -23,6 +26,7 @@ use super::{gaps, OVERHEAD};
 use copies::{CopyBudget, CopyPin};
 use funding::{Book, Receipt};
 use identity::Binding;
+use index::RangeIndex;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Error {
@@ -75,17 +79,11 @@ impl File {
     // A clipped response may repeat bytes from several disjoint extents.
     // Validate all intersections before treating any part as a gap or hit.
     fn agrees(&self, start: u64, end: u64, data: &[u8]) -> bool {
-        let first = self
-            .extents
-            .range(..=start)
-            .next_back()
-            .map_or(start, |(&k, _)| k);
-        self.extents.range(first..end).all(|(&base, extent)| {
+        self.extents.overlaps(start, end).all(|(base, extent)| {
             let lo = base.max(start);
             let hi = (base + extent.len() as u64).min(end);
-            lo >= hi
-                || extent.payload.body.bytes[(lo - base) as usize..(hi - base) as usize]
-                    == data[(lo - start) as usize..(hi - start) as usize]
+            extent.payload.body.bytes[(lo - base) as usize..(hi - base) as usize]
+                == data[(lo - start) as usize..(hi - start) as usize]
         })
     }
 }
@@ -451,7 +449,7 @@ impl Owner {
                 }),
                 _metadata: metadata,
             };
-            extents.insert(range.start, extent);
+            extents.add_gap(range.start, extent)?;
         }
         if extents.is_empty() {
             return Err(Error::Covered);
@@ -485,7 +483,7 @@ impl Owner {
         if !Arc::ptr_eq(&plan.revision, &self.revision) {
             return Err(Error::Stale);
         }
-        if plan.cancellation.cancelled() {
+        if !plan.cancellation.try_commit() {
             return Err(Error::Cancelled);
         }
         self.touch(plan.scope);
@@ -524,7 +522,7 @@ impl Owner {
 
     fn retire(&mut self, scope: u8, start: u64) {
         if let Some(file) = self.files.get_mut(&scope) {
-            file.extents.remove(&start);
+            file.extents.retire_at(start);
             if file.extents.is_empty() {
                 self.discard(scope);
             }

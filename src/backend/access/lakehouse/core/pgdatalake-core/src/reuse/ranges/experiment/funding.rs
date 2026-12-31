@@ -146,7 +146,16 @@ impl Book {
     }
 
     pub(super) fn hosted_bytes(slots: usize) -> Option<usize> {
-        table::storage_bytes(slots)?.checked_mul(2)
+        let tables = table::storage_bytes(slots)?.checked_mul(2)?;
+        tables.checked_add(Self::trace_bytes(slots)?)
+    }
+
+    // Three distinct state allocations. The physical book's logical
+    // partner aliases the first, and receipts share these states. Budget
+    // key/value layouts even while delayed releases occupy every slot.
+    pub(super) fn trace_bytes(slots: usize) -> Option<usize> {
+        let rows = slots.checked_mul(size_of::<ReservationId>() + size_of::<Grant>())?;
+        size_of::<Mutex<State>>().checked_add(rows)?.checked_mul(3)
     }
 
     pub(super) fn hosted_pair(total: u64, slots: usize) -> Option<(Self, Self)> {
@@ -508,5 +517,34 @@ fn individual_replies_cannot_bypass_a_delayed_batch_or_lose_a_second_delay() {
         logical.delay_releases(false);
         assert_eq!(logical.retry_releases(), usize::from(delayed));
         assert!(logical.reserve(8).is_some());
+    }
+}
+
+#[test]
+fn trace_layout_counts_each_state_once_through_delayed_release() {
+    use std::mem::size_of_val;
+    let owner = super::Owner::hosted(16384, 8, 0).unwrap();
+    let books = [&owner.logical, &owner.physical, &owner.pins];
+    assert!(Arc::ptr_eq(
+        owner.physical.logical.as_ref().unwrap(),
+        &owner.logical.state
+    ));
+    let mut cost = 0;
+    for book in books {
+        book.delay_releases(true);
+        cost += size_of_val(book.state.as_ref());
+        let grant = book.execution(1).unwrap();
+        drop(grant);
+        let state = book.state.lock().unwrap();
+        let (id, row) = state.grants.first_key_value().unwrap();
+        assert!(row.settlement == Settlement::Pending);
+        cost += 8 * (size_of_val(id) + size_of_val(row));
+    }
+    assert_eq!(Book::trace_bytes(8), Some(cost));
+    assert_eq!(Book::trace_bytes(usize::MAX), None);
+    for book in [&owner.physical, &owner.logical, &owner.pins] {
+        book.delay_releases(false);
+        book.retry_releases();
+        assert_eq!(book.snapshot(), Vec::new());
     }
 }

@@ -20,7 +20,8 @@ fn check_controls(owner: &Owner) {
         + owner.conflict.lock().unwrap().objects.capacity() * size_of::<Binding>()
         + SLOTS * size_of::<CopyPin>()
         + SLOTS * (size_of::<Payload>() + size_of::<Body>())
-        + 2 * table;
+        + 2 * table
+        + Book::trace_bytes(SLOTS).unwrap();
     assert_eq!(Owner::hosted_control_bytes(SLOTS), Some(fixed));
 }
 

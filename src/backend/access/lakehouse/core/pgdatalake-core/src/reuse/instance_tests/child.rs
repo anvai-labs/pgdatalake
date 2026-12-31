@@ -9,11 +9,15 @@ pub(super) struct Child(std::process::Child);
 
 impl Child {
     pub(super) fn spawn(test: &str, paths: &[(&str, &Path)]) -> Self {
+        Self::with_input(test, paths, Stdio::piped())
+    }
+
+    pub(super) fn with_input(test: &str, paths: &[(&str, &Path)], input: Stdio) -> Self {
         Self(
             Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test, "--nocapture"])
                 .envs(paths.iter().copied())
-                .stdin(Stdio::piped())
+                .stdin(input)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),

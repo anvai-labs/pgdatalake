@@ -880,6 +880,58 @@ peer. Require unchanged receipts, directory revision and recency.
 These checks say nothing about timing, provider requests, status
 visibility or spill. Keep those privacy gates open.
 
+### Issued file handles and terminal decisions
+
+**2026-12-30 · C2h, isolated.** In the [host fixture](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/issued.rs)
+only the host chooses a scope and deadline. Two in-process execution
+contexts have whole-file permission for one fixed pin. Check the
+context against that list, reject a different pin and refuse expired,
+revoked or fenced registration before replacing anything. Issue an
+opaque handle bound to the owner's incarnation, slot generation and
+exact file. Each issue rotates that slot. Reuse the handle for blocks
+of one open. Reissuing per block would discard the useful history.
+
+```text
+   1  host resolves context + whole-file policy + snapshot pin
+                              |
+   2  issue once ------------> handle (epoch, scope, generation, pin)
+                              |
+   3  queued work -----------> still current? ---- no ----> refuse
+                              |
+                  +-----------+-----------------+
+                  |                             |
+   4  lookup exact resident pin         check supplied response pin
+      missing -> scoped demand          fund gaps and compare bytes
+      mismatch -> refuse                contradiction -> fence
+                  |                             |
+   5  assemble funded parts             prepared fill
+                  +--------------+--------------+
+                                 |
+   6  recheck authority, fences and applicable revision
+                                 |
+                 cancel <----- open -----> claim transition
+                    |                            |
+                 discard                  deliver or install
+```
+
+Reject an old queued handle before lookup even if its slot has a
+new registration for identical bytes. Treat a fenced file as a
+conflict even on a cold miss. Validation of the response cannot mint
+permission. The [catalog and direct-file dispatch](#one-dispatch-point-per-file)
+remains a host decision. The test uses pointer identity for trusted
+in-process contexts. It cannot authenticate IPC peers, catalog
+credentials, roles or column access. No new provider checks run.
+
+[Cancellation](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/cancel.rs)
+and the final claim compete for the same open state with one atomic
+compare-and-exchange. An armed copy can stop between fragments.
+Assembly and comparison are provisional. One side can win only once.
+A winning claim orders the transition against cancellation while the
+owner already controls directory access. It supplies no crash durability.
+Invalid work still fails its authority or revision check. A recorded
+contradiction survives cancellation. The test driver owns the optional
+signal. Live host interrupt handling remains open.
+
 ### Funding and fairness
 
 Today a file and each uncovered gap cost 1,024 bytes each in addition

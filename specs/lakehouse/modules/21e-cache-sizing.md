@@ -568,6 +568,79 @@ even if the final steady state fits. The synthetic cancellation signal
 and process checkpoint belong to the test driver. Neither estimate
 includes those allocations or sets a production default.
 
+### Choosing an extent index
+
+**2026-12-30 · C2h decision.** Keep `BTreeMap` as the ordered index.
+Its stable interface gives us the predecessor and ordered walk needed
+for partially covered reads. The standard library hides node capacity.
+Counting live entries gives a lower bound, insufficient evidence to
+lower the existing 1,024-byte charge or to choose a new setting.
+
+```text
+  1  permissions, immutable pin, scoped budget       owner
+  2  verify overlaps, find disjoint gaps             range logic
+                            |
+  3  floor / walk starts / add gap / retire exact start
+                     |                       |
+            BTreeMap (baseline)       sorted vector (control)
+                     |                       |
+  4  compare ordered bytes, holes and retired holders
+  5  measure capacity, movement, scratch and refunds separately
+```
+
+The [test-only range interface](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/index.rs)
+accepts verified disjoint gaps. Keep invalidation, equality, receipts
+and the existing gap iterator with the caller. The owner uses the
+standard tree. The control reserves a vector for a fixed number of
+`(offset, extent)` pairs before use. Compare the same funded layouts
+through out-of-order insertion, duplicates, retirement with an
+outstanding holder and reuse of a slot. Check every nonempty interval
+in a 16-byte file at each checkpoint against a flat byte array.
+Refuse a one-byte-short allocation budget, overflow and insertion
+past capacity. Dropping a refused extent returns its charges.
+
+| Choice | Known cost | Evidence still needed |
+|---|---|---|
+| Standard tree | Occupied key and value layouts, logarithmic search | Allocated nodes, free cells, split peaks and allocator overhead |
+| Fixed sorted vector | Reserved capacity times pair size, binary search, linear shifts | Sparse waste, mutation cost and safe growth under a shared limit |
+| Custom paged tree | An arena could charge whole pages before use | Funded splits, merges, failure rollback, reclamation, fragmentation and sustained benefit over both controls |
+
+The vector cap is local to the counterfactual. Do not make it a
+per-file operator knob. Consider a custom tree only if instrumented
+evidence shows that index cost or failure to bound allocation blocks
+the existing implementation. Require differential testing under
+mutation, cancellation and pressure before changing the serving path.
+
+### Accounting for occupied entries
+
+The [directory census](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/index_cost.rs)
+counts occupied keys and inline values once, including unpublished
+gaps. It excludes pointees and allocator slack. Compare the result
+with the metadata debit already in each book. Never add that debit
+twice or add logical and physical views together.
+
+```text
+                                      files   extents   retired   charged
+  1  existing directory                 16       23         0         39
+  2  stage eight gaps, then publish     16       31         0         47
+  3  unlink one file with a pin         15       15        17         47
+  4  remove all peers                    0        0        47         47
+  5  settle delayed metadata             0        0         0          0
+```
+
+Peak metadata is 47 × 1,024 = 48,128 bytes per view in this trace.
+Sixteen body bytes remain pinned after the metadata refunds.
+The [hosted test allowance](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/funding.rs)
+also counts three distinct mutex-protected states for logical,
+physical and pin tracking. For S record slots add
+`3 × (size_of(Mutex<State>) + S × (size_of(ReservationId) + size_of(Grant)))`.
+The physical book's logical partner aliases the first state. This
+fixture allowance prices trace records, including delayed refunds.
+It scales with slots independently of variable retained bytes.
+It excludes allocation headers, spare node capacity, transient
+recovery indexes and the host's real pin ledger. It cannot establish
+a process memory ceiling.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)

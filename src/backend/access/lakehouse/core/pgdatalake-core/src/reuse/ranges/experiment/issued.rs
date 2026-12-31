@@ -1,0 +1,296 @@
+//! Synthetic in-process host. An Arc identifies a single authenticated
+//! execution context in this test. It is never serialized or sent to a peer.
+use super::{Arc, Binding, CopyPin, Error, Owner, Pending};
+
+use dispatch::{Host, Opened};
+
+const DEADLINE: u64 = 10;
+
+// Keep issuance private. Neither an arbitrary scope number nor a successful
+// object validation is an input to the host's policy decision.
+mod dispatch {
+    use super::{Arc, Binding, CopyPin, Error, Owner, Pending, DEADLINE};
+
+    pub(super) struct Host {
+        pub(super) owner: Owner,
+        // The host lists only contexts with whole-file rights to this pin.
+        readers: [Arc<()>; 2],
+        file: Binding,
+    }
+
+    pub(super) struct Opened {
+        epoch: Arc<()>,
+        scope: u8,
+        generation: u64,
+        file: Binding,
+    }
+
+    impl Host {
+        pub(super) fn new(limit: usize) -> (Self, [Arc<()>; 2]) {
+            let mut owner = Owner::explicit_hosted(32_768, 32, 0).unwrap();
+            owner.set_limit(limit);
+            let readers = [Arc::new(()), Arc::new(())];
+            (
+                Self {
+                    owner,
+                    readers: readers.clone(),
+                    file: Binding::approved(),
+                },
+                readers,
+            )
+        }
+
+        // Issue a new registration, replacing even an identical predecessor.
+        pub(super) fn issue(
+            &mut self,
+            context: &Arc<()>,
+            requested: &Binding,
+        ) -> Result<Opened, Error> {
+            let index = self
+                .readers
+                .iter()
+                .position(|r| Arc::ptr_eq(r, context))
+                .ok_or(Error::Denied)?;
+            if requested != &self.file
+                || self.owner.revoked[index]
+                || !self.owner.grants.live_until(DEADLINE)
+            {
+                return Err(Error::Denied);
+            }
+            let scope = u8::try_from(index).map_err(|_| Error::Denied)?;
+            self.owner.check_fence(scope, requested)?;
+            self.owner.install_grant(scope, DEADLINE);
+            Ok(Opened {
+                epoch: self.owner.epoch.clone(),
+                scope,
+                generation: self.owner.grants.generation(scope),
+                file: self.file,
+            })
+        }
+    }
+
+    impl Opened {
+        fn current(&self, owner: &Owner) -> Result<(), Error> {
+            if !Arc::ptr_eq(&self.epoch, &owner.epoch)
+                || owner.grants.generation(self.scope) != self.generation
+            {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        }
+
+        pub(super) fn lookup(
+            &self,
+            owner: &mut Owner,
+            start: u64,
+            end: u64,
+        ) -> Result<Option<CopyPin>, Error> {
+            self.current(owner)?;
+            owner.access_bound(self.scope, &self.file, start, end)
+        }
+
+        pub(super) fn response(
+            &self,
+            owner: &Owner,
+            observed: &Binding,
+            start: u64,
+            bytes: &[u8],
+        ) -> Result<Pending, Error> {
+            self.current(owner)?;
+            // The response must independently attest the exact file pinned at issue.
+            if observed != &self.file {
+                return Err(Error::Denied);
+            }
+            // A mismatched resident binding is a refusal here, as is a
+            // response with invalid bounds. Neither permits a foreign fill.
+            owner
+                .stage(self.scope, &self.file, start, bytes)
+                .map_err(|err| match err {
+                    Error::Invalid => Error::Denied,
+                    other => other,
+                })
+        }
+    }
+}
+
+impl Opened {
+    fn acquire(&self, owner: &mut Owner) {
+        assert!(self.lookup(owner, 0, 4).unwrap().is_none());
+        let fill = self
+            .response(owner, &Binding::approved(), 0, b"abcd")
+            .unwrap();
+        owner.commit(fill.compare()).unwrap();
+    }
+}
+
+// Keep failed attempts observable even if a transient reservation is dropped.
+fn unchanged(host: &mut Host, attempt: impl FnOnce(&mut Host)) {
+    let receipts = |o: &Owner| {
+        [
+            o.logical.snapshot(),
+            o.physical.snapshot(),
+            o.pins.snapshot(),
+        ]
+    };
+    let before = receipts(&host.owner);
+    let revision = host.owner.revision.clone();
+    let order = host.owner.order.clone();
+    let delay = |o: &Owner, enabled| {
+        for book in [&o.logical, &o.physical, &o.pins] {
+            book.delay_releases(enabled);
+        }
+    };
+    delay(&host.owner, true);
+    attempt(host);
+    delay(&host.owner, false);
+    assert_eq!(receipts(&host.owner), before);
+    assert_eq!(host.owner.order, order);
+    assert!(Arc::ptr_eq(&host.owner.revision, &revision));
+}
+
+fn denied(host: &mut Host, old: &Opened) {
+    unchanged(host, |h| {
+        assert_eq!(old.lookup(&mut h.owner, 0, 4).err(), Some(Error::Denied));
+        assert_eq!(
+            old.response(&h.owner, &Binding::approved(), 4, b"ef").err(),
+            Some(Error::Denied)
+        );
+    });
+}
+
+#[test]
+fn issue_checks_the_host_context_and_the_resolved_file_before_rotating() {
+    let (mut host, [context, _]) = Host::new(2);
+    let file = Binding::approved();
+    let current = host.issue(&context, &file).unwrap();
+    current.acquire(&mut host.owner);
+    unchanged(&mut host, |h| {
+        assert_eq!(h.issue(&Arc::new(()), &file).err(), Some(Error::Denied));
+        let other = Binding { path: 2, ..file };
+        assert_eq!(h.issue(&context, &other).err(), Some(Error::Denied));
+    });
+    let pin = current.lookup(&mut host.owner, 0, 4).unwrap().unwrap();
+    assert_eq!(host.owner.deliver(pin).unwrap(), b"abcd");
+}
+
+#[test]
+fn each_mapping_requires_its_own_verified_response() {
+    for limit in [0, 2] {
+        let (mut host, [a, b]) = Host::new(limit);
+        let file = Binding::approved();
+        let first = host.issue(&a, &file).unwrap();
+        first.acquire(&mut host.owner);
+        let second = host.issue(&b, &file).unwrap();
+        unchanged(&mut host, |h| {
+            for observed in [
+                Binding {
+                    generation: 2,
+                    ..file
+                },
+                Binding { path: 2, ..file },
+                Binding {
+                    proof_current: false,
+                    ..file
+                },
+            ] {
+                assert_eq!(
+                    second.response(&h.owner, &observed, 0, b"abcd").err(),
+                    Some(Error::Denied)
+                );
+            }
+        });
+        second.acquire(&mut host.owner);
+        let saving = if limit == 0 { 0 } else { 4 };
+        assert_eq!(
+            host.owner.logical.stats().1.total() - host.owner.physical.stats().1.total(),
+            saving
+        );
+        for opened in [first, second] {
+            let pin = opened.lookup(&mut host.owner, 0, 4).unwrap().unwrap();
+            assert_eq!(host.owner.deliver(pin).unwrap(), b"abcd");
+        }
+    }
+}
+
+#[test]
+fn reusing_a_scope_cannot_retarget_a_queued_request() {
+    for restart in [false, true] {
+        let (mut host, [context, _]) = Host::new(2);
+        let file = Binding::approved();
+        let old = host.issue(&context, &file).unwrap();
+        old.acquire(&mut host.owner);
+        let pin = old.lookup(&mut host.owner, 0, 4).unwrap().unwrap();
+        let fill = old
+            .response(&host.owner, &file, 4, b"ef")
+            .unwrap()
+            .compare();
+        if restart {
+            host.owner.restart();
+        }
+        let current = host.issue(&context, &file).unwrap();
+        current.acquire(&mut host.owner);
+        denied(&mut host, &old);
+        assert_eq!(host.owner.commit(fill), Err(Error::Stale));
+        assert!(host.owner.deliver(pin).is_none());
+        let fresh = current.lookup(&mut host.owner, 0, 4).unwrap().unwrap();
+        assert_eq!(host.owner.deliver(fresh).unwrap(), b"abcd");
+        host.owner.revoke(0);
+        denied(&mut host, &current);
+        unchanged(&mut host, |h| {
+            assert_eq!(h.issue(&context, &file).err(), Some(Error::Denied));
+        });
+    }
+}
+
+#[test]
+fn identical_coordinates_on_another_owner_convey_no_access() {
+    let (mut host, [first, _]) = Host::new(2);
+    let (mut peer, [context, _]) = Host::new(2);
+    let file = Binding::approved();
+    let old = host.issue(&first, &file).unwrap();
+    let current = peer.issue(&context, &file).unwrap();
+    current.acquire(&mut peer.owner);
+    denied(&mut peer, &old);
+    peer.owner.advance_to(DEADLINE);
+    denied(&mut peer, &current);
+    unchanged(&mut peer, |h| {
+        assert_eq!(h.issue(&context, &file).err(), Some(Error::Denied));
+    });
+}
+
+#[test]
+fn a_different_resident_binding_cannot_satisfy_the_registration() {
+    let (mut host, [context, _]) = Host::new(2);
+    let file = Binding::approved();
+    let current = host.issue(&context, &file).unwrap();
+    // Inject an otherwise valid entry through the older scope-only fixture.
+    let other = Binding {
+        snapshot: 2,
+        ..file
+    };
+    let entry = host.owner.stage(0, &other, 0, b"wxyz").unwrap();
+    host.owner.commit(entry.compare()).unwrap();
+    denied(&mut host, &current);
+}
+
+#[test]
+fn a_fenced_file_cannot_be_mistaken_for_a_cold_miss() {
+    let (mut host, [reader, peer]) = Host::new(2);
+    let file = Binding::approved();
+    let live = host.issue(&reader, &file).unwrap();
+    live.acquire(&mut host.owner);
+    let other = host.issue(&peer, &file).unwrap();
+    let conflicting = other.response(&host.owner, &file, 0, b"abcX").unwrap();
+    assert_eq!(
+        host.owner.commit(conflicting.compare()),
+        Err(Error::Conflict)
+    );
+    unchanged(&mut host, |h| {
+        assert_eq!(live.lookup(&mut h.owner, 0, 4).err(), Some(Error::Conflict));
+        assert_eq!(
+            other.lookup(&mut h.owner, 0, 4).err(),
+            Some(Error::Conflict)
+        );
+        assert_eq!(h.issue(&reader, &file).err(), Some(Error::Conflict));
+    });
+}

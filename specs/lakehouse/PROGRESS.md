@@ -41,6 +41,14 @@ check partial uploads, lost replies and replay across a ledger commit.
 The existing socket still serves partitioned bytes. Live authorization,
 shared-memory recovery and PostgreSQL shadow work remain open.
 
+**C2h · 2026-12-30.** The isolated Reader checks
+[issued handles and cancellation races](modules/21c-range-payloads.md#issued-file-handles-and-terminal-decisions).
+[Linux owner processes](modules/21d-payload-tests.md#one-mapping-across-owner-processes)
+reuse a sealed memory file across interruption. Keep the standard
+tree after [comparing ordered operations](modules/21e-cache-sizing.md#choosing-an-extent-index)
+with a fixed vector. Occupied layouts are a lower bound. No change
+to serving, operator settings, SQL or adapter qualification.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
