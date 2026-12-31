@@ -287,6 +287,93 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).unwrap()
 }
 
+type Answer = Response<std::io::Cursor<Vec<u8>>>;
+
+fn redirect() -> Answer {
+    Response::from_data(Vec::new())
+        .with_status_code(307)
+        .with_header(header("Location", "/unexpected-route"))
+}
+
+fn empty() -> Answer {
+    Response::from_data(Vec::new())
+}
+
+/// The catalog takes a commit and loses its reply, unless it redirects.
+fn accept_post(state: &mut RemoteState, req: &mut tiny_http::Request) -> Answer {
+    let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+    if state.post_redirect {
+        state.posts.push(body);
+        redirect()
+    } else {
+        let proposed = body["updates"][0]["snapshot"].clone();
+        let snapshot = proposed["snapshot-id"].clone();
+        let md = &mut state.catalog["metadata"];
+        md["snapshots"].as_array_mut().unwrap().push(proposed);
+        md["current-snapshot-id"] = snapshot.clone();
+        md["refs"]["main"]["snapshot-id"] = snapshot;
+        state.posts.push(body);
+        empty().with_status_code(504)
+    }
+}
+
+/// The store creates an object for the send session, once.
+fn store_object(state: &mut RemoteState, req: &mut tiny_http::Request, path: String) -> Answer {
+    assert!(req
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("x-amz-security-token") && h.value.as_str() == "send-session"));
+    assert!(req
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("If-None-Match") && h.value.as_str() == "*"));
+    let mut body = Vec::new();
+    req.as_reader().read_to_end(&mut body).unwrap();
+    assert!(state.objects.insert(path.clone(), body).is_none());
+    state.object_writes.push(path);
+    if let Some(cancelled) = &state.cancel_after_three_puts {
+        if state.object_writes.len() == 3 {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+    empty().with_header(header("ETag", "\"created\""))
+}
+
+/// The store serves a range of an object to the session its path belongs to.
+fn serve_object(
+    state: &mut RemoteState,
+    req: &tiny_http::Request,
+    path: &str,
+    auth: &str,
+) -> Answer {
+    let (key, token) = if path == PARENT_PATH {
+        ("Credential=enrolled-key/", "send-session")
+    } else {
+        ("Credential=lookup-key/", "lookup-session")
+    };
+    assert!(auth.contains(key));
+    assert!(req
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("x-amz-security-token") && h.value.as_str() == token));
+    state.object_reads.push(path.to_string());
+    if state.object_redirect {
+        redirect()
+    } else {
+        assert!(req.headers().iter().any(|h| h.field.equiv("Range")));
+        let body = state.objects[path].clone();
+        let len = body.len();
+        Response::from_data(body)
+            .with_status_code(206)
+            .with_header(header(
+                "Content-Range",
+                &format!("bytes 0-{}/{len}", len - 1),
+            ))
+            .with_header(header("ETag", "\"stored\""))
+            .with_header(header("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"))
+    }
+}
+
 impl FakeProviders {
     fn start() -> Self {
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
@@ -310,12 +397,6 @@ impl FakeProviders {
                     .iter()
                     .find(|h| h.field.equiv("Authorization"))
                     .map_or_default(|h| h.value.as_str());
-                let redirect = || {
-                    Response::from_data(Vec::new())
-                        .with_status_code(307)
-                        .with_header(header("Location", "/unexpected-route"))
-                };
-                let empty = || Response::from_data(Vec::new());
                 let response = match (req.method(), path.as_str()) {
                     (&Method::Get, ROUTE) => {
                         assert!(matches!(
@@ -331,74 +412,14 @@ impl FakeProviders {
                     }
                     (&Method::Post, ROUTE) => {
                         assert_eq!(auth, "Bearer catalog-token");
-                        let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                        if state.post_redirect {
-                            state.posts.push(body);
-                            redirect()
-                        } else {
-                            let proposed = body["updates"][0]["snapshot"].clone();
-                            let snapshot = proposed["snapshot-id"].clone();
-                            let md = &mut state.catalog["metadata"];
-                            md["snapshots"].as_array_mut().unwrap().push(proposed);
-                            md["current-snapshot-id"] = snapshot.clone();
-                            md["refs"]["main"]["snapshot-id"] = snapshot;
-                            state.posts.push(body);
-                            empty().with_status_code(504)
-                        }
+                        accept_post(&mut state, &mut req)
                     }
                     (&Method::Put, _) if path.starts_with(OBJECT_PATH) => {
                         assert!(auth.contains("Credential=enrolled-key/"));
-                        assert!(req
-                            .headers()
-                            .iter()
-                            .any(|h| h.field.equiv("x-amz-security-token")
-                                && h.value.as_str() == "send-session"));
-                        assert!(req
-                            .headers()
-                            .iter()
-                            .any(|h| h.field.equiv("If-None-Match") && h.value.as_str() == "*"));
-                        let mut body = Vec::new();
-                        req.as_reader().read_to_end(&mut body).unwrap();
-                        assert!(state.objects.insert(path.clone(), body).is_none());
-                        state.object_writes.push(path);
-                        if let Some(cancelled) = &state.cancel_after_three_puts {
-                            if state.object_writes.len() == 3 {
-                                cancelled.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        empty().with_header(header("ETag", "\"created\""))
+                        store_object(&mut state, &mut req, path)
                     }
                     (&Method::Get, _) if path.starts_with(OBJECT_PATH) => {
-                        let (key, token) = if path == PARENT_PATH {
-                            ("Credential=enrolled-key/", "send-session")
-                        } else {
-                            ("Credential=lookup-key/", "lookup-session")
-                        };
-                        assert!(auth.contains(key));
-                        assert!(req
-                            .headers()
-                            .iter()
-                            .any(|h| h.field.equiv("x-amz-security-token")
-                                && h.value.as_str() == token));
-                        state.object_reads.push(path.clone());
-                        if state.object_redirect {
-                            redirect()
-                        } else {
-                            assert!(req.headers().iter().any(|h| h.field.equiv("Range")));
-                            let body = state.objects[&path].clone();
-                            let len = body.len();
-                            Response::from_data(body)
-                                .with_status_code(206)
-                                .with_header(header(
-                                    "Content-Range",
-                                    &format!("bytes 0-{}/{len}", len - 1),
-                                ))
-                                .with_header(header("ETag", "\"stored\""))
-                                .with_header(header(
-                                    "Last-Modified",
-                                    "Sat, 21 Nov 2026 14:00:00 GMT",
-                                ))
-                        }
+                        serve_object(&mut state, &req, &path, auth)
                     }
                     _ => {
                         state.reads.push(path);
