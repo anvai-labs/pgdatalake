@@ -32,6 +32,12 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 pub const HEADER_BYTES: usize = 128;
 pub const RECORD_BYTES: usize = 64;
+// The same two sizes as the table's header stores them. The public constants
+// stay literals: the generated C header carries them.
+const HEADER_FIELD: u32 = 128;
+const RECORD_FIELD: u32 = 64;
+const _: () =
+    assert!(HEADER_FIELD as usize == HEADER_BYTES && RECORD_FIELD as usize == RECORD_BYTES);
 const MAGIC: [u8; 4] = *b"PGDM";
 const VERSION: u32 = 1;
 
@@ -448,19 +454,15 @@ impl<'a> Host<'a> {
         Self::attach_with(bytes, epoch, limits, slots, store, probe_generation)
     }
 
-    /// Attach with an explicit liveness probe. The resolved limits are
-    /// applied and published before the owner serves.
-    ///
-    /// # Errors
-    /// The table is unreadable, already fenced, or held by a newer epoch.
-    pub fn attach_with(
-        bytes: &'a mut [u8],
+    /// Checks the layout of the table, initializing one that is all zero,
+    /// and refuses a version it does not know, a fenced table and a newer
+    /// epoch. Returns the epoch the table records.
+    fn open_table(
+        bytes: &mut [u8],
         epoch: u64,
         limits: Limits,
         slots: NonZeroUsize,
-        store: MarkerStore,
-        mut probe: impl FnMut(BackendGeneration) -> Liveness,
-    ) -> Result<Self, Fenced> {
+    ) -> Result<u64, Fenced> {
         if bytes.len() != table_bytes(slots.get()).ok_or(Fenced::Layout)?
             || !(bytes.as_ptr() as usize)
                 .is_multiple_of(std::mem::align_of::<std::sync::atomic::AtomicU64>())
@@ -493,6 +495,28 @@ impl<'a> Host<'a> {
         if epoch < table_epoch {
             return Err(Fenced::StaleEpoch);
         }
+        Ok(table_epoch)
+    }
+
+    /// Attach with an explicit liveness probe. The resolved limits are
+    /// applied and published before the owner serves.
+    ///
+    /// # Errors
+    /// The table is unreadable, already fenced, or held by a newer epoch.
+    ///
+    /// # Panics
+    /// Does not panic: a process ID is never zero, and a funded record always
+    /// has the generation of its backend and, once checked here, a size that
+    /// is not zero.
+    pub fn attach_with(
+        bytes: &'a mut [u8],
+        epoch: u64,
+        limits: Limits,
+        slots: NonZeroUsize,
+        store: MarkerStore,
+        mut probe: impl FnMut(BackendGeneration) -> Liveness,
+    ) -> Result<Self, Fenced> {
+        let table_epoch = Self::open_table(bytes, epoch, limits, slots)?;
         let own = BackendGeneration {
             pid: NonZeroU32::new(std::process::id()).unwrap(),
             started_at: own_start_ticks(),
@@ -611,6 +635,11 @@ impl<'a> Host<'a> {
         self.ledger.debt()
     }
 
+    /// The limits the table holds, or zero limits when the stored pair is
+    /// not a valid one.
+    ///
+    /// # Panics
+    /// Does not panic: zero limits are always valid.
     #[must_use]
     pub fn limits(&self) -> Limits {
         Limits::new(
@@ -884,6 +913,10 @@ impl<'a> Host<'a> {
     ///
     /// # Errors
     /// A stale epoch, a fenced table, a receipt from another holder, or the fault.
+    ///
+    /// # Panics
+    /// Does not panic: only funded records are indexed by ID, and each has the
+    /// generation of its backend.
     pub fn release_at_epoch(
         &mut self,
         epoch: u64,
@@ -1069,9 +1102,12 @@ impl<'a> Host<'a> {
 
 fn initialize(bytes: &mut [u8], epoch: u64, limits: Limits, slots: NonZeroUsize) {
     put_u32(bytes, O_VERSION, VERSION);
-    put_u32(bytes, O_HEADER_BYTES, HEADER_BYTES as u32);
-    put_u32(bytes, O_RECORD_BYTES, RECORD_BYTES as u32);
-    put_u32(bytes, O_SLOTS, slots.get() as u32);
+    put_u32(bytes, O_HEADER_BYTES, HEADER_FIELD);
+    put_u32(bytes, O_RECORD_BYTES, RECORD_FIELD);
+    // The low 32 bits: `attach_with` reads the field back against the whole
+    // count and refuses a table whose count does not fit it.
+    let [s0, s1, s2, s3, ..] = slots.get().to_le_bytes();
+    put_u32(bytes, O_SLOTS, u32::from_le_bytes([s0, s1, s2, s3]));
     put_u32(bytes, O_STATE, STATE_CLEAN);
     put_u64(bytes, O_EPOCH, epoch);
     put_u64(bytes, O_NEXT_ID, 0);

@@ -123,19 +123,22 @@ pub fn decode_stat_bound(bytes: &[u8], ty: &IcebergType) -> Option<StatVal> {
             _ => None,
         },
         IcebergType::Float => match bytes.len() {
-            4 => le_signed(bytes, 4)
-                .map(|bits| f32::from_bits(bits as u32))
+            4 => <[u8; 4]>::try_from(bytes)
+                .ok()
+                .map(f32::from_le_bytes)
                 .filter(|value| value.is_finite())
                 .map(StatVal::F32),
             _ => None,
         },
         IcebergType::Double => match bytes.len() {
-            8 => le_signed(bytes, 8)
-                .map(|bits| f64::from_bits(bits as u64))
+            8 => <[u8; 8]>::try_from(bytes)
+                .ok()
+                .map(f64::from_le_bytes)
                 .filter(|value| value.is_finite())
                 .map(StatVal::F64),
-            4 => le_signed(bytes, 4)
-                .map(|bits| f32::from_bits(bits as u32))
+            4 => <[u8; 4]>::try_from(bytes)
+                .ok()
+                .map(f32::from_le_bytes)
                 .filter(|value| value.is_finite())
                 .map(|value| StatVal::F64(f64::from(value))),
             _ => None,
@@ -372,6 +375,28 @@ pub fn stat_type(ty: &IcebergType) -> (PgDatalakeStatType, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_negative_float_bound_keeps_its_sign_and_bits() {
+        for value in [-1.5_f32, -0.0, f32::MIN, -f32::MIN_POSITIVE, f32::MAX, 0.1] {
+            let bytes = value.to_le_bytes();
+            let Some(StatVal::F32(found)) = decode_stat_bound(&bytes, &IcebergType::Float) else {
+                panic!("{value}");
+            };
+            assert_eq!(found.to_bits(), value.to_bits());
+            let Some(StatVal::F64(found)) = decode_stat_bound(&bytes, &IcebergType::Double) else {
+                panic!("{value}");
+            };
+            assert_eq!(found.to_bits(), f64::from(value).to_bits());
+        }
+        for value in [-2.25_f64, -0.0, f64::MIN, f64::MAX, 0.1] {
+            let bytes = value.to_le_bytes();
+            let Some(StatVal::F64(found)) = decode_stat_bound(&bytes, &IcebergType::Double) else {
+                panic!("{value}");
+            };
+            assert_eq!(found.to_bits(), value.to_bits());
+        }
+    }
     use std::collections::BTreeMap;
 
     fn file(record_count: i64, lower: Option<Vec<u8>>, upper: Option<Vec<u8>>) -> DataFile {

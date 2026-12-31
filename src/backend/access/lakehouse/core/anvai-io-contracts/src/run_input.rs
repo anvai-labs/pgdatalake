@@ -403,6 +403,16 @@ fn validate(
 }
 
 impl RequestWire {
+    /// Read a request and check its rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunInputError::InvalidWire`] when `raw` is not one JSON object
+    /// of this shape (unknown members and trailing bytes included), when a
+    /// release selection has a blank publisher, name or revision, or when the
+    /// inputs are empty or one of them has a blank alias or breaks the rules of
+    /// the selection. Returns [`RunInputError::UnsupportedVersion`] when the
+    /// version is not 1.
     pub fn decode(raw: &[u8]) -> Result<Self, RunInputError> {
         let wire: shape::RequestWire = decode(raw)?;
         validate(wire.version, &wire.selection, &wire.inputs, false)?;
@@ -419,6 +429,16 @@ impl RequestWire {
 }
 
 impl RecordWire {
+    /// Read a record and check its rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunInputError::InvalidWire`] when `raw` is not one JSON object
+    /// of this shape, when the installation or run ID is blank, when
+    /// `intent_sha256` is not a valid digest, when a release selection lacks a
+    /// revision or has a blank part, or when the inputs are empty or one of
+    /// them is not fully resolved. Returns
+    /// [`RunInputError::UnsupportedVersion`] when the version is not 1.
     pub fn decode(raw: &[u8]) -> Result<Self, RunInputError> {
         let wire: shape::RecordWire = decode(raw)?;
         validate(wire.version, &wire.selection, &wire.inputs, true)?;
@@ -441,6 +461,14 @@ impl RecordWire {
 
     /// Check every requested alias against one immutable publisher revision.
     /// The caller authenticates the manifest and grants access separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunInputError::ReleaseMismatch`] when this record does not
+    /// select a release with a revision, when publisher, name or revision
+    /// differ from the manifest, or when an alias is absent from the manifest
+    /// or its authority, table, reference, schema, snapshot or metadata
+    /// identity differs.
     pub fn verify_release(&self, manifest: &ReleaseManifest) -> Result<(), RunInputError> {
         let Selection::Release {
             publisher,
@@ -479,6 +507,15 @@ impl RecordWire {
     /// the SHA-256 of the exact request bytes, as 64 lowercase hex digits. The
     /// caller computes it from those bytes and never takes it from the record
     /// under test, because that would turn the check off.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunInputError::RunKeyMismatch`] when the installation or run
+    /// ID differs, [`RunInputError::IntentMismatch`] when the digest differs,
+    /// and [`RunInputError::SelectionMismatch`] when the selection differs from
+    /// the request (a request without a revision accepts any revision of the
+    /// same release) or the record's inputs are not exactly the requested
+    /// aliases, each matching its target.
     pub fn verify_assignment(
         &self,
         request: &RequestWire,

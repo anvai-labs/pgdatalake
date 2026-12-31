@@ -45,6 +45,12 @@ impl ManagedAncestry<'_> {
     /// The parent must already have complete cumulative membership. Object
     /// credentials and endpoint come from the independently scoped reader.
     /// A missing or unproved attempt leaves the head unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ManagedReadError::ScopeMismatch` when `parent` or `pending` is
+    /// of another scope than this ancestry. Every other failure, an unreadable
+    /// manifest list included, is `Ok(None)`.
     pub fn prove_pending_head(
         &self,
         parent: &ManagedPinCandidate<'_>,

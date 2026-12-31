@@ -46,6 +46,12 @@ fn checked_manifest_body<'a>(
 /// survivors to EXISTING. Returns the new manifest bytes plus
 /// (`live_entries`, `deleted_entries`) counts. Entries whose content is not
 /// DATA are never rewritten (delete files have no COW semantics).
+///
+/// # Errors
+///
+/// Returns the decoding error when `bytes` is not a manifest this reader
+/// accepts, and `StorageError::Config` when the rewritten entries cannot be
+/// encoded.
 pub fn rewrite_manifest_with_deletes(
     bytes: &[u8],
     deleted_paths: &[String],
@@ -224,6 +230,17 @@ pub struct WrittenSnapshot {
 /// struct for the `AddSnapshot` update. `parent_snapshot_id` is the base we
 /// planned against (doc 07 §2); `sequence` = `base.last_sequence` + 1.
 ///
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `new_files` and `params.deleted_files`
+/// are both empty (a commit that only deletes is accepted), when the sequence
+/// number overflows, when a deletion finds a carried manifest outside
+/// `location`, when an append cannot find, read or count a carried manifest
+/// that lacks its counts, when the snapshot totals cannot be computed, or when
+/// a manifest or the manifest list cannot be encoded. Returns the storage
+/// error unchanged when `location` does not parse, when a deletion cannot read
+/// or decode a carried manifest, or when a new object cannot be written.
 pub fn write_snapshot(
     io: &StorageIo,
     location: &str,
@@ -270,285 +287,345 @@ pub(crate) fn write_table_snapshot(
     )
 }
 
-fn write_snapshot_impl(
-    io: &StorageIo,
-    location: &str,
-    new_files: &[NewDataFile],
-    params: SnapshotParams,
-    manifest_list_max_bytes: Option<u64>,
-    table: Option<(ManifestHeader<'_>, MergePolicy)>,
-    overwrite: Option<Overwrite<'_>>,
-) -> Result<WrittenSnapshot, StorageError> {
-    use crate::catalog::metadata::{FormatVersion, PartitionSpec};
-    use crate::manifest::{ManifestEntryStatus as Status, ManifestReadProfile};
-    let header = table.map(|(header, _)| header);
+/// Where the objects of one snapshot go: the store, the table location and
+/// the key prefix under it, with the id and sequence that stamp them.
+struct Placement<'a> {
+    io: &'a StorageIo,
+    loc: &'a str,
+    key_prefix: &'a str,
+    snapshot_id: i64,
+    sequence: i64,
+}
 
-    let SnapshotParams {
-        snapshot_id,
-        timestamp_ms,
-        parent_snapshot_id,
-        last_sequence_number,
-        schema_id,
-        partition_spec_id,
-        carried_manifests,
-        deleted_files,
-    } = params;
-    if new_files.is_empty() && deleted_files.is_empty() {
-        return Err(StorageError::Config(
-            "write path: no data files in snapshot (empty commits are a no-op)".into(),
-        ));
+impl Placement<'_> {
+    /// The store key of a path relative to the table location.
+    fn keyed(&self, rel: String) -> String {
+        if self.key_prefix.is_empty() {
+            rel
+        } else {
+            format!("{}/{rel}", self.key_prefix)
+        }
     }
-    let sequence = last_sequence_number
+}
+
+/// What an overwrite deletes, and what its walk already knows of the
+/// carried manifests.
+struct Deletions<'a> {
+    paths: &'a HashSet<&'a str>,
+    unchanged: &'a [bool],
+    bodies: &'a overwrite::Bodies,
+}
+
+/// The counts a snapshot summary reports beside its files.
+struct Tally {
+    carried: usize,
+    total_files: i64,
+    total_records: i64,
+    rewritten: usize,
+    replaced: usize,
+}
+
+/// The sequence of the snapshot after the table's last one.
+fn next_sequence(last_sequence_number: Option<i64>) -> Result<i64, StorageError> {
+    last_sequence_number
         .unwrap_or(0)
         .checked_add(1)
-        .ok_or_else(|| StorageError::Config("Iceberg snapshot sequence overflow".into()))?;
-    let loc = location.trim_end_matches('/').to_string();
+        .ok_or_else(|| StorageError::Config("Iceberg snapshot sequence overflow".into()))
+}
 
+/// Shortens the carried list by one merged manifest when the table's own
+/// schema and spec are known: a merge needs them for the manifest it
+/// writes. The merged manifest is returned, not stored.
+fn merge_carried(
+    place: &Placement<'_>,
+    carried: &mut Vec<crate::manifest::ManifestListEntry>,
+    pending: usize,
+    table: Option<(ManifestHeader<'_>, MergePolicy)>,
+    bodies: &overwrite::Bodies,
+) -> Result<Option<merge::Merged>, StorageError> {
+    let Some((header, policy)) = table else {
+        return Ok(None);
+    };
+    let target = merge::Target {
+        bodies: Some(bodies),
+        location: place.loc,
+        key_prefix: place.key_prefix,
+        snapshot_id: place.snapshot_id,
+        sequence: place.sequence,
+        header,
+    };
+    merge::shorten(
+        place.io,
+        carried,
+        pending,
+        policy,
+        target,
+        merge::READ_BUDGET,
+    )
+}
+
+/// The manifest list, refused when it is longer than the caller allows.
+fn bounded_list_bytes(
+    list_entries: &[crate::manifest::ManifestListEntry],
+    manifest_list_max_bytes: Option<u64>,
+) -> Result<Vec<u8>, StorageError> {
+    let list_bytes = build_manifest_list_bytes(list_entries)?;
+    if manifest_list_max_bytes.is_some_and(|limit| list_bytes.len() as u64 > limit) {
+        return Err(StorageError::Config(
+            "prepared manifest list exceeds its byte limit".into(),
+        ));
+    }
+    Ok(list_bytes)
+}
+
+/// The prefix that turns a path under `location` into a store key.
+fn store_key_prefix(location: &str) -> Result<String, StorageError> {
     // StorageIo key semantics: S3 keys are relative to the BUCKET (the
     // location's path prefix must be re-appended), Local keys are
     // relative to the location root (no prefix).
-    let key_prefix = match crate::storage::parse_location(location)? {
+    Ok(match crate::storage::parse_location(location)? {
         crate::storage::Location::S3 { key, .. } => key.trim_matches('/').to_string(),
         // Local roots carry the prefix; Http locations aren't writable here
         _ => String::new(),
-    };
-    let keyed = |rel: String| -> String {
-        if key_prefix.is_empty() {
-            rel
-        } else {
-            format!("{key_prefix}/{rel}")
-        }
-    };
+    })
+}
 
-    // M2 slice 28 interop: deletion carries via MANIFEST REWRITE, not a
-    // separate DELETED-only manifest. Carried manifests touching a
-    // deleted path are re-serialized with the entry flipped to DELETED
-    // (identity preserved) and survivors to EXISTING — the Java/Trino
-    // convention. pyiceberg 0.12 plans with discard_deleted semantics and
-    // never applies cross-manifest deletions, so a DELETED entry in the
-    // NEW manifest would resurrect the overwritten file for independent
-    // readers (caught live in the slice-28 acceptance run).
-    let Overwrite {
-        deleted: del_paths,
-        unchanged,
-        list: mut carried,
-        bodies,
-    } = overwrite.unwrap_or_else(|| Overwrite {
-        list: carried_manifests,
-        ..Overwrite::new(&deleted_files)
-    });
+/// Rewrites every carried manifest that names a deleted file, flipping
+/// that entry to DELETED and its survivors to EXISTING, and stores it as a
+/// new object. Returns the list in its order and how many were rewritten.
+fn rewrite_for_deletions(
+    place: &Placement<'_>,
+    carried: Vec<crate::manifest::ManifestListEntry>,
+    deletions: &Deletions<'_>,
+    header: Option<ManifestHeader<'_>>,
+) -> Result<(Vec<crate::manifest::ManifestListEntry>, usize), StorageError> {
+    use crate::catalog::metadata::{FormatVersion, PartitionSpec};
+    use crate::manifest::ManifestReadProfile;
+    let &Placement {
+        io,
+        loc,
+        snapshot_id,
+        ..
+    } = place;
     let mut rewritten_manifests = 0usize;
-    if !deleted_files.is_empty() {
-        let loc_prefix = format!("{loc}/");
-        let mut rewritten = Vec::with_capacity(carried.len());
-        for (ordinal, mut mle) in carried.into_iter().enumerate() {
-            let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
-                StorageError::Config(format!(
-                    "overwrite commit: carried manifest {} is outside the table location",
-                    mle.manifest_path
-                ))
-            })?;
-            if unchanged.get(ordinal) == Some(&true) {
-                rewritten.push(mle);
-                continue;
-            }
-            let fetched;
-            let bytes = if let Some(bytes) = bodies.get(&mle.manifest_path) {
-                bytes
-            } else {
-                fetched = io.get_bytes(&keyed(rel.to_string()))?;
-                &fetched
-            };
-            let (mut entries, _) = ManifestReadProfile::new(FormatVersion::V2, true).entries(
-                checked_manifest_body(bytes, &mle)?,
-                &mle,
-                &PartitionSpec {
-                    spec_id: mle.partition_spec_id,
-                    fields: Vec::new(),
-                },
-            )?;
-            let [existing, added, deleted] = manifest_counts(&entries)?;
-            for e in &mut entries {
-                materialize_sequences(e, mle.sequence_number);
-            }
-            let deleted_count =
-                mark_manifest_deletions(&mut entries, &del_paths, Some(snapshot_id));
-            if deleted_count == 0 {
-                set_counts(&mut mle, [existing, added, deleted]);
-                rewritten.push(mle);
-                continue;
-            }
-            let new_bytes = build_manifest_bytes_entries_with_header(
-                &entries,
-                header.map(|h| ManifestHeader {
-                    spec_id: mle.partition_spec_id,
-                    ..h
-                }),
-            )?;
-            rewritten_manifests += 1;
-            let live_count = entries.len() - deleted_count;
-            let mut live_rows = 0;
-            let mut deleted_rows = 0;
-            let mut min_sequence = sequence;
-            for e in &entries {
-                if e.status == Status::Deleted {
-                    deleted_rows += e.data_file.record_count;
-                } else {
-                    live_rows += e.data_file.record_count;
-                    min_sequence = min_sequence.min(e.sequence_number.unwrap_or(0));
-                }
-            }
-            let new_rel = format!("metadata/{}-rn0.avro", Uuid::new_v4());
-            io.put_bytes_new(&keyed(new_rel.clone()), new_bytes.clone())?;
-            rewritten.push(crate::manifest::ManifestListEntry {
-                manifest_path: format!("{loc}/{new_rel}"),
-                manifest_length: new_bytes.len() as i64,
-                partition_spec_id: mle.partition_spec_id,
-                content: Some(0),
-                added_snapshot_id: snapshot_id,
-                added_files_count: Some(0),
-                existing_files_count: Some(live_count as i64),
-                deleted_files_count: Some(deleted_count as i64),
-                added_rows_count: Some(0),
-                existing_rows_count: Some(live_rows),
-                deleted_rows_count: Some(deleted_rows),
-                sequence_number: Some(sequence),
-                min_sequence_number: Some(min_sequence),
-            });
+    let loc_prefix = format!("{loc}/");
+    let mut rewritten = Vec::with_capacity(carried.len());
+    for (ordinal, mut mle) in carried.into_iter().enumerate() {
+        let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
+            StorageError::Config(format!(
+                "overwrite commit: carried manifest {} is outside the table location",
+                mle.manifest_path
+            ))
+        })?;
+        if deletions.unchanged.get(ordinal) == Some(&true) {
+            rewritten.push(mle);
+            continue;
         }
-        carried = rewritten;
-    }
-    if deleted_files.is_empty() {
-        // The overwrite above counts every manifest it keeps. An append
-        // must do it for the ones that need it.
-        // A v2 manifest list requires the six counts. One carried from a
-        // list that lacks them (v1, or a writer that omits them) is read
-        // here: written as zeros they would say the manifest holds no
-        // files, and a reader that trusts the list would skip it.
-        let loc_prefix = format!("{loc}/");
-        for mle in &mut carried {
-            let known = [
-                mle.added_files_count,
-                mle.existing_files_count,
-                mle.deleted_files_count,
-                mle.added_rows_count,
-                mle.existing_rows_count,
-                mle.deleted_rows_count,
-            ];
-            // Before the change that added this block (#618), this
-            // writer stored zero for a count it did not know. A manifest
-            // that holds entries cannot have three file counts of zero,
-            // and files of one status without rows are more likely that
-            // zero than the truth, so both are recounted as well. So is
-            // a negative count.
-            let files = [
-                mle.added_files_count,
-                mle.existing_files_count,
-                mle.deleted_files_count,
-            ];
-            let rows = [
-                mle.added_rows_count,
-                mle.existing_rows_count,
-                mle.deleted_rows_count,
-            ];
-            let rows_missing = files
-                .iter()
-                .zip(rows)
-                .any(|(f, r)| f.is_some_and(|f| f > 0) && r == Some(0));
-            let all_known = known.iter().all(|c| c.is_some_and(|c| c >= 0));
-            if all_known && files != [Some(0); 3] && !rows_missing {
-                continue;
-            }
-            let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
-                StorageError::Config(format!(
-                    "append commit: carried manifest {} needs a recount and is outside the table location",
-                    mle.manifest_path
-                ))
-            })?;
-            let counted = io
-                .get_bytes(&keyed(rel.to_string()))
-                .and_then(|bytes| count_manifest_bytes(checked_manifest_body(&bytes, mle)?))
-                .map_err(|e| {
-                    StorageError::Config(format!(
-                        "append commit: cannot count carried manifest {}: {e}",
-                        mle.manifest_path
-                    ))
-                })?;
-            set_counts(mle, counted);
-        }
-    }
-
-    // Both branches above have settled the counts these two steps rest on.
-    // A merge needs the table's own schema and spec for the new manifest.
-    let mut merged = None;
-    if let Some((header, policy)) = table {
-        let target = merge::Target {
-            bodies: Some(&bodies),
-            location: &loc,
-            key_prefix: &key_prefix,
-            snapshot_id,
-            sequence,
-            header,
+        let fetched;
+        let bytes = if let Some(bytes) = deletions.bodies.get(&mle.manifest_path) {
+            bytes
+        } else {
+            fetched = io.get_bytes(&place.keyed(rel.to_string()))?;
+            &fetched
         };
-        let pending = usize::from(!new_files.is_empty());
-        merged = merge::shorten(
-            io,
-            &mut carried,
-            pending,
-            policy,
-            target,
-            merge::READ_BUDGET,
+        let (mut entries, _) = ManifestReadProfile::new(FormatVersion::V2, true).entries(
+            checked_manifest_body(bytes, &mle)?,
+            &mle,
+            &PartitionSpec {
+                spec_id: mle.partition_spec_id,
+                fields: Vec::new(),
+            },
         )?;
+        let [existing, added, deleted] = manifest_counts(&entries)?;
+        for e in &mut entries {
+            materialize_sequences(e, mle.sequence_number);
+        }
+        let deleted_count =
+            mark_manifest_deletions(&mut entries, deletions.paths, Some(snapshot_id));
+        if deleted_count == 0 {
+            set_counts(&mut mle, [existing, added, deleted]);
+            rewritten.push(mle);
+            continue;
+        }
+        rewritten.push(put_rewritten(place, &entries, deleted_count, &mle, header)?);
+        rewritten_manifests += 1;
     }
-    let replaced_manifests = merged.as_ref().map_or(0, |m| m.replaced);
+    Ok((rewritten, rewritten_manifests))
+}
 
-    // manifest avro (the ADDED entries of this snapshot; deletions ride
-    // in the rewritten carried manifests). A deletion-only commit (every
-    // row of every touched file removed) writes no new manifest at all.
-    let mut list_entries = carried;
-    let carried_len = list_entries.len();
-    let new_manifest = if new_files.is_empty() {
-        None
-    } else {
-        let manifest_bytes =
-            build_manifest_bytes_with_header(new_files, &[], snapshot_id, sequence, header)?;
-        let manifest_key = keyed(format!(
-            "metadata/{}-{}-m0.avro",
-            snapshot_id,
-            Uuid::new_v4()
-        ));
-        let manifest_path = format!(
-            "{loc}/{}",
-            manifest_key
-                .strip_prefix(&format!("{key_prefix}/"))
-                .unwrap_or(&manifest_key)
-        );
-        let list_entry = crate::manifest::ManifestListEntry {
-            manifest_path,
-            manifest_length: manifest_bytes.len() as i64,
-            partition_spec_id,
-            content: Some(0),
-            added_snapshot_id: snapshot_id,
-            added_files_count: Some(new_files.len() as i64),
-            existing_files_count: Some(0),
-            deleted_files_count: Some(0),
-            added_rows_count: Some(new_files.iter().map(|f| f.record_count).sum()),
-            existing_rows_count: Some(0),
-            deleted_rows_count: Some(0),
-            sequence_number: Some(sequence),
-            min_sequence_number: Some(sequence),
-        };
-        list_entries.push(list_entry);
-        Some((manifest_key, manifest_bytes))
-    };
-    if list_entries.is_empty() {
-        return Err(StorageError::Config(
-            "write path: snapshot would reference no manifests (empty commit)".into(),
-        ));
+/// Stores the rewritten form of the manifest behind `mle` and returns its
+/// entry for the new list.
+fn put_rewritten(
+    place: &Placement<'_>,
+    entries: &[crate::manifest::ManifestEntry],
+    deleted_count: usize,
+    mle: &crate::manifest::ManifestListEntry,
+    header: Option<ManifestHeader<'_>>,
+) -> Result<crate::manifest::ManifestListEntry, StorageError> {
+    use crate::manifest::ManifestEntryStatus as Status;
+    let &Placement {
+        io,
+        loc,
+        snapshot_id,
+        sequence,
+        ..
+    } = place;
+    let new_bytes = build_manifest_bytes_entries_with_header(
+        entries,
+        header.map(|h| ManifestHeader {
+            spec_id: mle.partition_spec_id,
+            ..h
+        }),
+    )?;
+    let live_count = entries.len() - deleted_count;
+    let mut live_rows = 0;
+    let mut deleted_rows = 0;
+    let mut min_sequence = sequence;
+    for e in entries {
+        if e.status == Status::Deleted {
+            deleted_rows += e.data_file.record_count;
+        } else {
+            live_rows += e.data_file.record_count;
+            min_sequence = min_sequence.min(e.sequence_number.unwrap_or(0));
+        }
     }
-    // Totals of the table after this snapshot, from the data manifests'
-    // live entries. Every count is known here: new and rewritten entries
-    // set theirs, and the carried ones were filled above.
+    let new_rel = format!("metadata/{}-rn0.avro", Uuid::new_v4());
+    io.put_bytes_new(&place.keyed(new_rel.clone()), new_bytes.clone())?;
+    Ok(crate::manifest::ManifestListEntry {
+        manifest_path: format!("{loc}/{new_rel}"),
+        manifest_length: crate::num::recorded(new_bytes.len(), "manifest length")?,
+        partition_spec_id: mle.partition_spec_id,
+        content: Some(0),
+        added_snapshot_id: snapshot_id,
+        added_files_count: Some(0),
+        existing_files_count: Some(crate::num::recorded(live_count, "live file count")?),
+        deleted_files_count: Some(crate::num::recorded(deleted_count, "deleted file count")?),
+        added_rows_count: Some(0),
+        existing_rows_count: Some(live_rows),
+        deleted_rows_count: Some(deleted_rows),
+        sequence_number: Some(sequence),
+        min_sequence_number: Some(min_sequence),
+    })
+}
+
+/// Fills the counts an append needs of each carried manifest that lacks
+/// them, by reading the manifest.
+fn recount_carried(
+    place: &Placement<'_>,
+    carried: &mut [crate::manifest::ManifestListEntry],
+) -> Result<(), StorageError> {
+    let &Placement { io, loc, .. } = place;
+    // The overwrite above counts every manifest it keeps. An append
+    // must do it for the ones that need it.
+    // A v2 manifest list requires the six counts. One carried from a
+    // list that lacks them (v1, or a writer that omits them) is read
+    // here: written as zeros they would say the manifest holds no
+    // files, and a reader that trusts the list would skip it.
+    let loc_prefix = format!("{loc}/");
+    for mle in carried {
+        let known = [
+            mle.added_files_count,
+            mle.existing_files_count,
+            mle.deleted_files_count,
+            mle.added_rows_count,
+            mle.existing_rows_count,
+            mle.deleted_rows_count,
+        ];
+        // Before the change that added this block (#618), this
+        // writer stored zero for a count it did not know. A manifest
+        // that holds entries cannot have three file counts of zero,
+        // and files of one status without rows are more likely that
+        // zero than the truth, so both are recounted as well. So is
+        // a negative count.
+        let files = [
+            mle.added_files_count,
+            mle.existing_files_count,
+            mle.deleted_files_count,
+        ];
+        let rows = [
+            mle.added_rows_count,
+            mle.existing_rows_count,
+            mle.deleted_rows_count,
+        ];
+        let rows_missing = files
+            .iter()
+            .zip(rows)
+            .any(|(f, r)| f.is_some_and(|f| f > 0) && r == Some(0));
+        let all_known = known.iter().all(|c| c.is_some_and(|c| c >= 0));
+        if all_known && files != [Some(0); 3] && !rows_missing {
+            continue;
+        }
+        let rel = mle.manifest_path.strip_prefix(&loc_prefix).ok_or_else(|| {
+            StorageError::Config(format!(
+                "append commit: carried manifest {} needs a recount and is outside the table location",
+                mle.manifest_path
+            ))
+        })?;
+        let counted = io
+            .get_bytes(&place.keyed(rel.to_string()))
+            .and_then(|bytes| count_manifest_bytes(checked_manifest_body(&bytes, mle)?))
+            .map_err(|e| {
+                StorageError::Config(format!(
+                    "append commit: cannot count carried manifest {}: {e}",
+                    mle.manifest_path
+                ))
+            })?;
+        set_counts(mle, counted);
+    }
+    Ok(())
+}
+
+/// The manifest of the files this snapshot adds: its entry for the list,
+/// and its key and bytes, not stored yet.
+fn new_data_manifest(
+    place: &Placement<'_>,
+    new_files: &[NewDataFile],
+    partition_spec_id: i32,
+    header: Option<ManifestHeader<'_>>,
+) -> Result<(crate::manifest::ManifestListEntry, (String, Vec<u8>)), StorageError> {
+    let &Placement {
+        loc,
+        key_prefix,
+        snapshot_id,
+        sequence,
+        ..
+    } = place;
+    let manifest_bytes =
+        build_manifest_bytes_with_header(new_files, &[], snapshot_id, sequence, header)?;
+    let manifest_key = place.keyed(format!(
+        "metadata/{}-{}-m0.avro",
+        snapshot_id,
+        Uuid::new_v4()
+    ));
+    let manifest_path = format!(
+        "{loc}/{}",
+        manifest_key
+            .strip_prefix(&format!("{key_prefix}/"))
+            .unwrap_or(&manifest_key)
+    );
+    let list_entry = crate::manifest::ManifestListEntry {
+        manifest_path,
+        manifest_length: crate::num::recorded(manifest_bytes.len(), "manifest length")?,
+        partition_spec_id,
+        content: Some(0),
+        added_snapshot_id: snapshot_id,
+        added_files_count: Some(crate::num::recorded(new_files.len(), "added file count")?),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
+        added_rows_count: Some(new_files.iter().map(|f| f.record_count).sum()),
+        existing_rows_count: Some(0),
+        deleted_rows_count: Some(0),
+        sequence_number: Some(sequence),
+        min_sequence_number: Some(sequence),
+    };
+    Ok((list_entry, (manifest_key, manifest_bytes)))
+}
+
+/// Totals of the table after this snapshot, from the data manifests' live
+/// entries: files, then records.
+fn table_totals(
+    list_entries: &[crate::manifest::ManifestListEntry],
+) -> Result<(i64, i64), StorageError> {
     let mut total_files = 0_i64;
     let mut total_records = 0_i64;
     for e in list_entries.iter().filter(|e| e.content.unwrap_or(0) == 0) {
@@ -570,12 +647,16 @@ fn write_snapshot_impl(
                 .ok_or_else(|| StorageError::Config("snapshot total-records overflow".into()))?;
         }
     }
-    let list_bytes = build_manifest_list_bytes(&list_entries)?;
-    if manifest_list_max_bytes.is_some_and(|limit| list_bytes.len() as u64 > limit) {
-        return Err(StorageError::Config(
-            "prepared manifest list exceeds its byte limit".into(),
-        ));
-    }
+    Ok((total_files, total_records))
+}
+
+/// Stores the merged manifest, then the new one, each as a new object, and
+/// returns their keys in that order.
+fn put_data_manifests(
+    io: &StorageIo,
+    merged: Option<merge::Merged>,
+    new_manifest: Option<(String, Vec<u8>)>,
+) -> Result<Vec<String>, StorageError> {
     let mut data_manifest_keys: Vec<String> = Vec::new();
     for (key, bytes) in merged
         .map(|m| (m.key, m.bytes))
@@ -585,14 +666,15 @@ fn write_snapshot_impl(
         io.put_bytes_new(&key, bytes)?;
         data_manifest_keys.push(key);
     }
-    let list_rel = format!("metadata/snap-{}-0-{}.avro", snapshot_id, Uuid::new_v4());
-    let list_key = keyed(list_rel.clone());
-    let manifest_list_digest = crate::catalog::publication::sha256(&list_bytes);
-    io.put_bytes_new(&list_key, list_bytes)?;
+    Ok(data_manifest_keys)
+}
 
-    // summary per the spec's snapshot summary keys (writers may add more);
-    // any deletion flips the operation to overwrite (Iceberg convention:
-    // a snapshot that removes data files is an overwrite, not an append)
+/// The snapshot summary: the spec's keys, and this writer's own.
+fn snapshot_summary(
+    new_files: &[NewDataFile],
+    deleted_files: &[DeletedDataFile],
+    tally: &Tally,
+) -> BTreeMap<String, String> {
     let total_rows: i64 = new_files.iter().map(|f| f.record_count).sum();
     let total_bytes: i64 = new_files.iter().map(|f| f.file_size_in_bytes).sum();
     let deleted_rows: i64 = deleted_files.iter().map(|f| f.record_count).sum();
@@ -604,11 +686,14 @@ fn write_snapshot_impl(
     let mut summary = BTreeMap::from([
         ("operation".to_string(), operation.to_string()),
         ("added-data-files".to_string(), new_files.len().to_string()),
-        ("carried-manifests".to_string(), carried_len.to_string()),
+        ("carried-manifests".to_string(), tally.carried.to_string()),
         ("added-records".to_string(), total_rows.to_string()),
         ("added-files-size".to_string(), total_bytes.to_string()),
-        ("total-data-files".to_string(), total_files.to_string()),
-        ("total-records".to_string(), total_records.to_string()),
+        (
+            "total-data-files".to_string(),
+            tally.total_files.to_string(),
+        ),
+        ("total-records".to_string(), tally.total_records.to_string()),
     ]);
     if !deleted_files.is_empty() {
         summary.insert(
@@ -618,15 +703,131 @@ fn write_snapshot_impl(
         summary.insert("deleted-records".to_string(), deleted_rows.to_string());
         summary.insert(
             "rewritten-manifests".to_string(),
-            rewritten_manifests.to_string(),
+            tally.rewritten.to_string(),
         );
     }
-    if replaced_manifests > 0 {
-        summary.insert(
-            "manifests-replaced".to_string(),
-            replaced_manifests.to_string(),
-        );
+    if tally.replaced > 0 {
+        summary.insert("manifests-replaced".to_string(), tally.replaced.to_string());
     }
+    summary
+}
+
+fn write_snapshot_impl(
+    io: &StorageIo,
+    location: &str,
+    new_files: &[NewDataFile],
+    params: SnapshotParams,
+    manifest_list_max_bytes: Option<u64>,
+    table: Option<(ManifestHeader<'_>, MergePolicy)>,
+    overwrite: Option<Overwrite<'_>>,
+) -> Result<WrittenSnapshot, StorageError> {
+    let header = table.map(|(header, _)| header);
+
+    let SnapshotParams {
+        snapshot_id,
+        timestamp_ms,
+        parent_snapshot_id,
+        last_sequence_number,
+        schema_id,
+        partition_spec_id,
+        carried_manifests,
+        deleted_files,
+    } = params;
+    if new_files.is_empty() && deleted_files.is_empty() {
+        return Err(StorageError::Config(
+            "write path: no data files in snapshot (empty commits are a no-op)".into(),
+        ));
+    }
+    let sequence = next_sequence(last_sequence_number)?;
+    let loc = location.trim_end_matches('/').to_string();
+
+    let key_prefix = store_key_prefix(location)?;
+    let place = Placement {
+        io,
+        loc: &loc,
+        key_prefix: &key_prefix,
+        snapshot_id,
+        sequence,
+    };
+
+    // M2 slice 28 interop: deletion carries via MANIFEST REWRITE, not a
+    // separate DELETED-only manifest. Carried manifests touching a
+    // deleted path are re-serialized with the entry flipped to DELETED
+    // (identity preserved) and survivors to EXISTING — the Java/Trino
+    // convention. pyiceberg 0.12 plans with discard_deleted semantics and
+    // never applies cross-manifest deletions, so a DELETED entry in the
+    // NEW manifest would resurrect the overwritten file for independent
+    // readers (caught live in the slice-28 acceptance run).
+    let Overwrite {
+        deleted: del_paths,
+        unchanged,
+        list: mut carried,
+        bodies,
+    } = overwrite.unwrap_or_else(|| Overwrite {
+        list: carried_manifests,
+        ..Overwrite::new(&deleted_files)
+    });
+    let mut rewritten_manifests = 0usize;
+    if !deleted_files.is_empty() {
+        let deletions = Deletions {
+            paths: &del_paths,
+            unchanged: &unchanged,
+            bodies: &bodies,
+        };
+        (carried, rewritten_manifests) =
+            rewrite_for_deletions(&place, carried, &deletions, header)?;
+    }
+    if deleted_files.is_empty() {
+        // The overwrite above counts every manifest it keeps. An append
+        // must do it for the ones that need it.
+        recount_carried(&place, &mut carried)?;
+    }
+
+    // Both branches above have settled the counts these two steps rest on.
+    // A merge needs the table's own schema and spec for the new manifest.
+    let pending = usize::from(!new_files.is_empty());
+    let merged = merge_carried(&place, &mut carried, pending, table, &bodies)?;
+    let replaced_manifests = merged.as_ref().map_or(0, |m| m.replaced);
+
+    // manifest avro (the ADDED entries of this snapshot; deletions ride
+    // in the rewritten carried manifests). A deletion-only commit (every
+    // row of every touched file removed) writes no new manifest at all.
+    let mut list_entries = carried;
+    let carried_len = list_entries.len();
+    let new_manifest = if new_files.is_empty() {
+        None
+    } else {
+        let (list_entry, object) = new_data_manifest(&place, new_files, partition_spec_id, header)?;
+        list_entries.push(list_entry);
+        Some(object)
+    };
+    if list_entries.is_empty() {
+        return Err(StorageError::Config(
+            "write path: snapshot would reference no manifests (empty commit)".into(),
+        ));
+    }
+    // Totals of the table after this snapshot, from the data manifests'
+    // live entries. Every count is known here: new and rewritten entries
+    // set theirs, and the carried ones were filled above.
+    let (total_files, total_records) = table_totals(&list_entries)?;
+    let list_bytes = bounded_list_bytes(&list_entries, manifest_list_max_bytes)?;
+    let data_manifest_keys = put_data_manifests(io, merged, new_manifest)?;
+    let list_rel = format!("metadata/snap-{}-0-{}.avro", snapshot_id, Uuid::new_v4());
+    let list_key = place.keyed(list_rel.clone());
+    let manifest_list_digest = crate::catalog::publication::sha256(&list_bytes);
+    io.put_bytes_new(&list_key, list_bytes)?;
+
+    // summary per the spec's snapshot summary keys (writers may add more);
+    // any deletion flips the operation to overwrite (Iceberg convention:
+    // a snapshot that removes data files is an overwrite, not an append)
+    let tally = Tally {
+        carried: carried_len,
+        total_files,
+        total_records,
+        rewritten: rewritten_manifests,
+        replaced: replaced_manifests,
+    };
+    let summary = snapshot_summary(new_files, &deleted_files, &tally);
     let snapshot = Snapshot {
         snapshot_id,
         sequence_number: Some(sequence),
@@ -790,11 +991,11 @@ mod tests {
         let (rio, rkey) =
             crate::scan::open_for(&plan.tasks[0].entry.data_file.file_path, None).unwrap();
         let mut rows = crate::parquet::ParquetRows::open(&rio, &rkey, &["id"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(1));
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(2));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
     /// The written manifest parses back through OUR reader with the
@@ -853,7 +1054,7 @@ mod tests {
         .unwrap();
         let bytes = build_manifest_list_bytes(&[crate::manifest::ManifestListEntry {
             manifest_path: "file://w/t/metadata/m0.avro".into(),
-            manifest_length: manifest_bytes.len() as i64,
+            manifest_length: i64::try_from(manifest_bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: 42,
@@ -872,7 +1073,10 @@ mod tests {
         assert_eq!(list.len(), 1);
         let e = &list[0];
         assert_eq!(e.manifest_path, "file://w/t/metadata/m0.avro");
-        assert_eq!(e.manifest_length, manifest_bytes.len() as i64);
+        assert_eq!(
+            e.manifest_length,
+            i64::try_from(manifest_bytes.len()).unwrap()
+        );
         assert_eq!(e.partition_spec_id, 0);
         assert_eq!(e.added_snapshot_id, 42);
     }
@@ -917,6 +1121,71 @@ mod carry_tests {
         }
     }
 
+    /// A local store for one test, with its location.
+    fn local_store() -> (tempfile::TempDir, String, StorageIo) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().display());
+        let loc = parse_location(&location).unwrap();
+        let io = StorageIo::open(&loc, None).unwrap();
+        (dir, location, io)
+    }
+
+    /// Writes a data file of one `id` column holding `ids`, in a writer of
+    /// its own, and returns its key and its description for a manifest.
+    fn id_file(io: &StorageIo, location: &str, ids: &[i64], seq: usize) -> (String, NewDataFile) {
+        let mut w = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
+            name: "id".into(),
+            ty: IcebergType::Long,
+            field_id: Some(1),
+        }])
+        .unwrap();
+        for &id in ids {
+            w.push(&[crate::parquet::CellValue::Int64(id)]).unwrap();
+        }
+        let written = w.write_file(io, "data", seq).unwrap();
+        let file = NewDataFile {
+            file_path: format!("{location}/{}", written.key),
+            record_count: written.record_count,
+            file_size_in_bytes: written.file_size_in_bytes,
+            ..Default::default()
+        };
+        (written.key, file)
+    }
+
+    /// The manifests a snapshot's list names.
+    fn manifests_of(
+        io: &StorageIo,
+        location: &str,
+        snapshot: &Snapshot,
+    ) -> Vec<crate::manifest::ManifestListEntry> {
+        let list_key = snapshot
+            .manifest_list
+            .trim_start_matches(&format!("{location}/"))
+            .to_string();
+        crate::manifest::parse_manifest_list(&io.get_bytes(&list_key).unwrap()).unwrap()
+    }
+
+    /// The one-column table after each snapshot was added in turn and
+    /// `main` moved to it.
+    fn metadata_with_history(location: &str, history: &[(i64, &Snapshot)]) -> TableMetadata {
+        let mut md = one_col_metadata(location);
+        for &(sid, wsnap) in history {
+            md.snapshots.push(wsnap.clone());
+            md.current_snapshot_id = Some(sid);
+            md.refs.insert(
+                "main".into(),
+                SnapshotRef {
+                    snapshot_id: sid,
+                    kind: "branch".into(),
+                    min_snapshots_to_keep: None,
+                    max_snapshot_age_ms: None,
+                },
+            );
+        }
+        md
+    }
+
     /// ACCEPTANCE (13-implementation-review blocker #1): append A, then B
     /// (separate sessions/keys). The child snapshot B must CARRY A's
     /// manifest forward; A's data file must be intact and distinct from
@@ -925,26 +1194,9 @@ mod carry_tests {
     /// content preserved.
     #[test]
     fn append_a_then_b_preserves_history() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        let location = format!("file://{}", dir.path().display());
-        let loc = parse_location(&location).unwrap();
-        let io = StorageIo::open(&loc, None).unwrap();
+        let (_dir, location, io) = local_store();
 
-        let mut w = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
-            name: "id".into(),
-            ty: IcebergType::Long,
-            field_id: Some(1),
-        }])
-        .unwrap();
-        w.push(&[crate::parquet::CellValue::Int64(1)]).unwrap();
-        let wf_a = w.write_file(&io, "data", 0).unwrap();
-        let file_a = NewDataFile {
-            file_path: format!("{location}/{}", wf_a.key),
-            record_count: wf_a.record_count,
-            file_size_in_bytes: wf_a.file_size_in_bytes,
-            ..Default::default()
-        };
+        let (key_a, file_a) = id_file(&io, &location, &[1], 0);
 
         // snapshot A
         let written_a = write_snapshot(
@@ -965,30 +1217,11 @@ mod carry_tests {
         .unwrap();
 
         // append B in a FRESH session: the keys must differ from A's
-        let mut w2 = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
-            name: "id".into(),
-            ty: IcebergType::Long,
-            field_id: Some(1),
-        }])
-        .unwrap();
-        w2.push(&[crate::parquet::CellValue::Int64(2)]).unwrap();
-        let wf_b = w2.write_file(&io, "data", 0).unwrap();
-        assert_ne!(wf_a.key, wf_b.key, "equal-size batches MUST NOT collide");
-        let file_b = NewDataFile {
-            file_path: format!("{location}/{}", wf_b.key),
-            record_count: wf_b.record_count,
-            file_size_in_bytes: wf_b.file_size_in_bytes,
-            ..Default::default()
-        };
+        let (key_b, file_b) = id_file(&io, &location, &[2], 0);
+        assert_ne!(key_a, key_b, "equal-size batches MUST NOT collide");
 
         // B carries A's live manifests forward (parsed from A's list)
-        let list_a_key = written_a
-            .snapshot
-            .manifest_list
-            .trim_start_matches(&format!("{location}/"))
-            .to_string();
-        let carried =
-            crate::manifest::parse_manifest_list(&io.get_bytes(&list_a_key).unwrap()).unwrap();
+        let carried = manifests_of(&io, &location, &written_a.snapshot);
         assert_eq!(carried.len(), 1);
         let written_b = write_snapshot(
             &io,
@@ -1008,16 +1241,7 @@ mod carry_tests {
         .unwrap();
 
         // B's list = A's manifest + B's manifest; A's bytes intact
-        let list_b = crate::manifest::parse_manifest_list(
-            &io.get_bytes(
-                written_b
-                    .snapshot
-                    .manifest_list
-                    .trim_start_matches(&format!("{location}/")),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let list_b = manifests_of(&io, &location, &written_b.snapshot);
         assert_eq!(list_b.len(), 2, "A carried + B new");
         let paths: Vec<String> = list_b.iter().map(|e| e.manifest_path.clone()).collect();
         assert!(
@@ -1031,29 +1255,19 @@ mod carry_tests {
         // A's data file bytes: still row 1 (not overwritten by B)
         let a_key = file_a.file_path.trim_start_matches(&format!("{location}/"));
         let mut rows = crate::parquet::ParquetRows::open(&io, a_key, &["id"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(
             rows.value(0),
             crate::parquet::CellValue::Int64(1),
             "A's file intact"
         );
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
 
         // pinned read of A vs current: plan_scan per snapshot
-        let mut md = one_col_metadata(&location);
-        for (sid, wsnap) in [(100i64, &written_a.snapshot), (101, &written_b.snapshot)] {
-            md.snapshots.push(wsnap.clone());
-            md.current_snapshot_id = Some(sid);
-            md.refs.insert(
-                "main".into(),
-                SnapshotRef {
-                    snapshot_id: sid,
-                    kind: "branch".into(),
-                    min_snapshots_to_keep: None,
-                    max_snapshot_age_ms: None,
-                },
-            );
-        }
+        let md = metadata_with_history(
+            &location,
+            &[(100, &written_a.snapshot), (101, &written_b.snapshot)],
+        );
         let plan_cur = crate::scan::plan_scan(&md, None, None, None).unwrap();
         assert_eq!(plan_cur.data_files, 2, "current sees A+B");
         let plan_a = crate::scan::plan_scan(
@@ -1067,9 +1281,9 @@ mod carry_tests {
         let (io_a, key_a) =
             crate::scan::open_for(&plan_a.tasks[0].entry.data_file.file_path, None).unwrap();
         let mut rows = crate::parquet::ParquetRows::open(&io_a, &key_a, &["id"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(1));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
         let _ = written_b.written_keys;
     }
 
@@ -1297,32 +1511,15 @@ mod carry_tests {
     /// read-your-writes through our own pipeline, A's rows gone.
     #[test]
     fn overwrite_snapshot_deletes_and_replaces() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        let location = format!("file://{}", dir.path().display());
-        let loc = parse_location(&location).unwrap();
-        let io = StorageIo::open(&loc, None).unwrap();
+        let (_dir, location, io) = local_store();
 
         // A: one file, rows 1 and 2
-        let mut w = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
-            name: "id".into(),
-            ty: IcebergType::Long,
-            field_id: Some(1),
-        }])
-        .unwrap();
-        w.push(&[crate::parquet::CellValue::Int64(1)]).unwrap();
-        w.push(&[crate::parquet::CellValue::Int64(2)]).unwrap();
-        let wf_a = w.write_file(&io, "data", 0).unwrap();
-        let file_a_path = format!("{location}/{}", wf_a.key);
+        let (_, file_a) = id_file(&io, &location, &[1, 2], 0);
+        let file_a_path = file_a.file_path.clone();
         let written_a = write_snapshot(
             &io,
             &location,
-            &[NewDataFile {
-                file_path: file_a_path.clone(),
-                record_count: wf_a.record_count,
-                file_size_in_bytes: wf_a.file_size_in_bytes,
-                ..Default::default()
-            }],
+            std::slice::from_ref(&file_a),
             SnapshotParams {
                 snapshot_id: 200,
                 timestamp_ms: 1,
@@ -1337,37 +1534,18 @@ mod carry_tests {
         .unwrap();
 
         // B: rewrite file (row 2 only) + DELETE A's file
-        let mut w2 = crate::writer::BatchWriter::new(vec![crate::writer::WriteColumn {
-            name: "id".into(),
-            ty: IcebergType::Long,
-            field_id: Some(1),
-        }])
-        .unwrap();
-        w2.push(&[crate::parquet::CellValue::Int64(2)]).unwrap();
-        let wf_b = w2.write_file(&io, "data", 1).unwrap();
-        let file_b_path = format!("{location}/{}", wf_b.key);
+        let (_, file_b) = id_file(&io, &location, &[2], 1);
+        let file_b_path = file_b.file_path.clone();
         let deleted = vec![crate::snapshot_write::DeletedDataFile {
             file_path: file_a_path.clone(),
-            record_count: wf_a.record_count,
-            file_size_in_bytes: wf_a.file_size_in_bytes,
+            record_count: file_a.record_count,
+            file_size_in_bytes: file_a.file_size_in_bytes,
         }];
-        let carried = {
-            let list_a_key = written_a
-                .snapshot
-                .manifest_list
-                .trim_start_matches(&format!("{location}/"))
-                .to_string();
-            crate::manifest::parse_manifest_list(&io.get_bytes(&list_a_key).unwrap()).unwrap()
-        };
+        let carried = manifests_of(&io, &location, &written_a.snapshot);
         let written_b = write_snapshot(
             &io,
             &location,
-            &[NewDataFile {
-                file_path: file_b_path.clone(),
-                record_count: wf_b.record_count,
-                file_size_in_bytes: wf_b.file_size_in_bytes,
-                ..Default::default()
-            }],
+            std::slice::from_ref(&file_b),
             SnapshotParams {
                 snapshot_id: 201,
                 timestamp_ms: 2,
@@ -1408,20 +1586,10 @@ mod carry_tests {
         );
 
         // merged metadata: current view sees ONLY the rewrite
-        let mut md = one_col_metadata(&location);
-        for (sid, wsnap) in [(200i64, &written_a.snapshot), (201, &written_b.snapshot)] {
-            md.snapshots.push(wsnap.clone());
-            md.current_snapshot_id = Some(sid);
-            md.refs.insert(
-                "main".into(),
-                SnapshotRef {
-                    snapshot_id: sid,
-                    kind: "branch".into(),
-                    min_snapshots_to_keep: None,
-                    max_snapshot_age_ms: None,
-                },
-            );
-        }
+        let md = metadata_with_history(
+            &location,
+            &[(200, &written_a.snapshot), (201, &written_b.snapshot)],
+        );
         let plan = crate::scan::plan_scan(&md, None, None, None).unwrap();
         assert_eq!(plan.data_files, 1, "A deleted, only B's rewrite lives");
         assert_eq!(plan.tasks[0].entry.data_file.file_path, file_b_path);
@@ -1442,9 +1610,9 @@ mod carry_tests {
         // read the rewrite back
         let b_key = file_b_path.trim_start_matches(&format!("{location}/"));
         let mut rows = crate::parquet::ParquetRows::open(&io, b_key, &["id"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), crate::parquet::CellValue::Int64(2));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 }
 
@@ -1496,11 +1664,9 @@ mod carried_count_tests {
         }
     }
 
-    /// The table's default spec is unpartitioned (id 0); one carried manifest
-    /// was written under an earlier spec (id 1) with one identity field.
-    #[test]
-    fn an_append_counts_a_carried_manifest_of_an_earlier_partitioned_spec() {
-        let (_dir, location, io) = store();
+    /// A manifest of one added file, written under a spec with one
+    /// identity field `d`.
+    fn earlier_spec_manifest(location: &str) -> Vec<u8> {
         let schema = apache_avro::Schema::parse_str(PARTITIONED).unwrap();
         let mut w = apache_avro::Writer::new(&schema, Vec::new());
         for (key, value) in [
@@ -1534,14 +1700,22 @@ mod carried_count_tests {
             ),
         ]))
         .unwrap();
-        let bytes = w.into_inner().unwrap();
+        w.into_inner().unwrap()
+    }
+
+    /// The table's default spec is unpartitioned (id 0); one carried manifest
+    /// was written under an earlier spec (id 1) with one identity field.
+    #[test]
+    fn an_append_counts_a_carried_manifest_of_an_earlier_partitioned_spec() {
+        let (_dir, location, io) = store();
+        let bytes = earlier_spec_manifest(&location);
         // The bytes are a readable manifest: the plain reader counts its entry.
         assert_eq!(crate::manifest::parse_manifest(&bytes).unwrap().len(), 1);
         io.put_bytes_new("metadata/earlier-spec.avro", bytes.clone())
             .unwrap();
         let entry = |count: Option<i64>, rows: Option<i64>| ManifestListEntry {
             manifest_path: format!("{location}/metadata/earlier-spec.avro"),
-            manifest_length: bytes.len() as i64,
+            manifest_length: i64::try_from(bytes.len()).unwrap(),
             partition_spec_id: 1,
             content: Some(0),
             added_snapshot_id: 50,
@@ -1673,7 +1847,7 @@ mod carried_count_tests {
             .unwrap();
         let entry = |count: Option<i64>, rows: Option<i64>| ManifestListEntry {
             manifest_path: format!("{location}/metadata/inherit.avro"),
-            manifest_length: bytes.len() as i64,
+            manifest_length: i64::try_from(bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: 50,
@@ -1758,6 +1932,77 @@ mod carried_count_tests {
                 )),
                 "{error}"
             );
+        }
+    }
+
+    /// A snapshot that cannot be written says why and stores nothing: no
+    /// files, a sequence past the last one, a deletion with no manifest to
+    /// carry it, and a carried manifest outside the table that an overwrite
+    /// would rewrite or an append would recount.
+    #[test]
+    fn a_refused_snapshot_names_its_reason_and_stores_nothing() {
+        let (dir, location, io) = store();
+        let outside = |count: Option<i64>| ManifestListEntry {
+            manifest_path: "file:///another/metadata/m.avro".into(),
+            manifest_length: 5,
+            partition_spec_id: 0,
+            content: Some(0),
+            added_snapshot_id: 50,
+            added_files_count: count,
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(4),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            sequence_number: Some(1),
+            min_sequence_number: Some(1),
+        };
+        let deleting = |carried| SnapshotParams {
+            deleted_files: vec![DeletedDataFile {
+                file_path: format!("{location}/data/a.parquet"),
+                record_count: 3,
+                file_size_in_bytes: 100,
+            }],
+            ..params(102, carried)
+        };
+        let new = [file(&location, "b", 3)];
+        let cases: [(&[NewDataFile], SnapshotParams, &str); 5] = [
+            (
+                &[],
+                params(102, vec![]),
+                "write path: no data files in snapshot (empty commits are a no-op)",
+            ),
+            (
+                &new,
+                SnapshotParams {
+                    last_sequence_number: Some(i64::MAX),
+                    ..params(102, vec![])
+                },
+                "Iceberg snapshot sequence overflow",
+            ),
+            (
+                &[],
+                deleting(vec![]),
+                "write path: snapshot would reference no manifests (empty commit)",
+            ),
+            (
+                &new,
+                deleting(vec![outside(Some(2))]),
+                "overwrite commit: carried manifest file:///another/metadata/m.avro is outside the table location",
+            ),
+            (
+                &new,
+                params(102, vec![outside(None)]),
+                "append commit: carried manifest file:///another/metadata/m.avro needs a recount and is outside the table location",
+            ),
+        ];
+        for (files, params, reason) in cases {
+            match write_snapshot(&io, &location, files, params) {
+                Err(StorageError::Config(message)) => assert_eq!(message, reason),
+                Err(other) => panic!("expected {reason:?}, got {other:?}"),
+                Ok(_) => panic!("expected {reason:?}, and a snapshot was written"),
+            }
+            assert!(!dir.path().join("metadata").exists(), "{reason}");
         }
     }
 
@@ -1887,7 +2132,7 @@ mod uncountable_manifest_tests {
             out.push((z & 0x7f) as u8 | 0x80);
             z >>= 7;
         }
-        out.push(z as u8);
+        out.push(u8::try_from(z).unwrap());
         out
     }
 
@@ -1899,13 +2144,9 @@ mod uncountable_manifest_tests {
         uuid_case(0x20, 1935);
     }
 
-    fn uuid_case(first: u8, rows: i64) {
-        let dir = tempfile::tempdir().unwrap();
-        crate::storage::test_allow_local_stores();
-        let location = format!("file://{}", dir.path().display());
-        let io =
-            StorageIo::open(&crate::storage::parse_location(&location).unwrap(), None).unwrap();
-
+    /// A manifest with one entry whose partition value is a UUID that
+    /// starts with `first`, under the header Iceberg Java writes for it.
+    fn uuid_manifest(location: &str, first: u8, rows: i64) -> Vec<u8> {
         // Encode the entry with the fixed field undecorated, then put the
         // schema text another engine writes into the header: the entry
         // bytes are the same for both.
@@ -1965,6 +2206,17 @@ mod uncountable_manifest_tests {
         manifest.extend(long(new.len()));
         manifest.extend_from_slice(new.as_bytes());
         manifest.extend_from_slice(&bytes[at + needle.len()..]);
+        manifest
+    }
+
+    fn uuid_case(first: u8, rows: i64) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::test_allow_local_stores();
+        let location = format!("file://{}", dir.path().display());
+        let io =
+            StorageIo::open(&crate::storage::parse_location(&location).unwrap(), None).unwrap();
+
+        let manifest = uuid_manifest(&location, first, rows);
 
         io.put_bytes_new("metadata/uuid-spec.avro", manifest.clone())
             .unwrap();
@@ -1978,7 +2230,7 @@ mod uncountable_manifest_tests {
         );
         let entry = |count: Option<i64>| ManifestListEntry {
             manifest_path: format!("{location}/metadata/uuid-spec.avro"),
-            manifest_length: manifest.len() as i64,
+            manifest_length: i64::try_from(manifest.len()).unwrap(),
             partition_spec_id: 1,
             content: Some(0),
             added_snapshot_id: 50,
@@ -2079,7 +2331,10 @@ mod older_list_names_tests {
                 "manifest_path".into(),
                 V::String(format!("{location}/metadata/java.avro")),
             ),
-            ("manifest_length".into(), V::Long(manifest.len() as i64)),
+            (
+                "manifest_length".into(),
+                V::Long(i64::try_from(manifest.len()).unwrap()),
+            ),
             ("partition_spec_id".into(), V::Int(0)),
             ("content".into(), V::Int(0)),
             ("sequence_number".into(), V::Long(1)),

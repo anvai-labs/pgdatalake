@@ -19,8 +19,9 @@ use pgdatalake_core::{
         rest::{RestCatalog, RestError, StaticToken},
     },
     managed_visibility::{
-        ManagedAncestry, ManagedCatalogObservation, ManagedPinCandidate, ManagedReadError,
-        ManagedReadScope, PendingHeadAttempt, PinMembership, SealedPendingMember, VisibleSegment,
+        ManagedAncestry, ManagedCatalogObservation, ManagedPinCandidate, ManagedReadCut,
+        ManagedReadError, ManagedReadScope, PendingHeadAttempt, PinMembership, SealedPendingMember,
+        VisibleSegment,
     },
     parquet::CellValue,
     publication_credentials::{
@@ -35,7 +36,7 @@ use pgdatalake_core::{
         reconcile_publication, CapturedMember, CarrierAdopted, ClaimState, LedgerResult,
         PendingReason, PublicationBindingIdentity, PublicationCatalog, PublicationChain,
         PublicationClaim, PublicationDispatchHint, PublicationDispatchMode, PublicationLedger,
-        RetainedAttempt, SendPreparation, WorkerOutcome,
+        RetainedAttempt, SendPreparation, WorkerFailure, WorkerOutcome,
     },
     session::{CatalogClient, S3ClientOptions},
     snapshot_write::NewDataFile,
@@ -523,7 +524,7 @@ impl PublicationCatalog for FixtureCatalog<'_> {
         for member in members {
             let payload: Vec<[i64; 1]> = serde_json::from_slice(&member.payload)
                 .map_err(|error| StorageError::Decode(error.to_string()))?;
-            if payload.len() != member.row_count as usize {
+            if usize::try_from(member.row_count) != Ok(payload.len()) {
                 return Err(StorageError::Decode("fixture row count mismatch".into()));
             }
             rows.extend(payload);
@@ -724,6 +725,24 @@ fn exact_bigints<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<i64>,
         .collect()
 }
 
+/// The selected cut, or the name of the reason there is none, as the
+/// harness reads it.
+fn cut_output(cut: Result<ManagedReadCut, ManagedReadError>) -> serde_json::Value {
+    match cut {
+        Ok(cut) => serde_json::json!({
+            "pin": cut.pin.to_string(),
+            "overlay_segment_ids": cut.overlay_segment_ids.iter().map(i64::to_string).collect::<Vec<_>>(),
+        }),
+        Err(err) => serde_json::json!({ "error": match err {
+            ManagedReadError::ScopeMismatch => "binding_changed",
+            ManagedReadError::InvalidProof => "invalid_proof",
+            ManagedReadError::AncestryUnavailable => "ancestry_unavailable",
+            ManagedReadError::AncestryLimitExceeded => "ancestry_limit_exceeded",
+            ManagedReadError::NoCompatiblePin => "no_compatible_pin",
+        }}),
+    }
+}
+
 fn run_managed_cut() -> FixtureResult<()> {
     let fixture: ManagedCutFixture = serde_json::from_reader(io::stdin().lock())?;
     let candidates = fixture
@@ -813,33 +832,17 @@ fn run_managed_cut() -> FixtureResult<()> {
         ManagedAncestry::certify(&fixture.scope, catalog.anchor, observation)
             .and_then(|ancestry| ancestry.select(&candidates, &visible))
     };
-    let output = match cut {
-        Ok(cut) => serde_json::json!({
-            "pin": cut.pin.to_string(),
-            "overlay_segment_ids": cut.overlay_segment_ids.iter().map(i64::to_string).collect::<Vec<_>>(),
-        }),
-        Err(err) => serde_json::json!({ "error": match err {
-            ManagedReadError::ScopeMismatch => "binding_changed",
-            ManagedReadError::InvalidProof => "invalid_proof",
-            ManagedReadError::AncestryUnavailable => "ancestry_unavailable",
-            ManagedReadError::AncestryLimitExceeded => "ancestry_limit_exceeded",
-            ManagedReadError::NoCompatiblePin => "no_compatible_pin",
-        }}),
-    };
+    let output = cut_output(cut);
     println!("{output}");
     Ok(())
 }
 
-fn main() -> FixtureResult<()> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--select-managed-cut")
-    {
-        return run_managed_cut();
-    }
-    let mut fixture: Fixture = serde_json::from_reader(io::stdin().lock())?;
-    let s3 = s3_options();
-    let resolver = if fixture.admitted_transport {
+/// The credentials an admitted worker resolves for its approved target:
+/// one grant to send and one to look up, both short-lived.
+fn credential_resolver(
+    fixture: &mut Fixture,
+) -> FixtureResult<Option<PublicationCredentialResolver>> {
+    Ok(if fixture.admitted_transport {
         let target: PublicationTarget = fixture
             .approved_target
             .take()
@@ -865,7 +868,75 @@ fn main() -> FixtureResult<()> {
         )?)
     } else {
         None
+    })
+}
+
+/// Records in the ledger the members a carrier already holds, when that is
+/// why the send failed; any other failure is returned as it is.
+fn record_adoption(
+    fixture: &Fixture,
+    hint: PublicationDispatchHint,
+    failure: WorkerFailure,
+) -> FixtureResult<()> {
+    // 04b, "A lost tail on a bound table", stage 3: the
+    // library reports the members a carrier of this
+    // ledger already holds and sends nothing. The ledger
+    // adopts them there and releases the claim, so the
+    // remainder is claimed again. The failure carries
+    // the generation the dispatch acquired the claim at,
+    // the one the native dispatcher passes: the ledger
+    // declines a claim another owner advanced meanwhile.
+    let Some(adopted) = failure.source.downcast_ref::<CarrierAdopted>() else {
+        return Err(failure.into());
     };
+    // The adoption is recorded by the ledger, through the
+    // SQL the native dispatcher calls. A database below 0.4
+    // has no such function. The probe is its own statement:
+    // a call guarded inside one statement is still resolved
+    // at parse analysis, and would fail there.
+    if fixture.sql(
+        "SELECT to_regprocedure('lakehouse.adopt_carried_members(uuid,bigint,bigint,bigint[])') IS NOT NULL",
+    )? != "t"
+    {
+        return Err(
+            "managed publication adoption requires extension 0.4".into(),
+        );
+    }
+    let adopted_here = fixture.sql(&format!(
+        "SELECT lakehouse.adopt_carried_members('{}', {}, {}, ARRAY[{}]::bigint[])",
+        hint.operation_id,
+        adopted.generation,
+        adopted.snapshot,
+        adopted
+            .carried
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    ))? == "t";
+    if !adopted_here {
+        // The ledger declined: the operation moved on
+        // since the dispatch began, or the caller's
+        // grant no longer stands. Nothing was adopted,
+        // so the dispatch is a failure the scheduler
+        // retries.
+        let declined = "managed publication adoption was declined: nothing was adopted";
+        return Err(declined.into());
+    }
+    println!("adopted {} {}", adopted.snapshot, adopted.carried.len());
+    Ok(())
+}
+
+fn main() -> FixtureResult<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--select-managed-cut")
+    {
+        return run_managed_cut();
+    }
+    let mut fixture: Fixture = serde_json::from_reader(io::stdin().lock())?;
+    let s3 = s3_options();
+    let resolver = credential_resolver(&mut fixture)?;
     let catalog = FixtureCatalog {
         target: &fixture,
         resolver,
@@ -898,56 +969,7 @@ fn main() -> FixtureResult<()> {
             PublicationDispatchMode::Send => {
                 match dispatch_publication_send(&fixture, &catalog, hint) {
                     Ok(outcome) => outcome,
-                    Err(failure) => {
-                        // 04b, "A lost tail on a bound table", stage 3: the
-                        // library reports the members a carrier of this
-                        // ledger already holds and sends nothing. The ledger
-                        // adopts them there and releases the claim, so the
-                        // remainder is claimed again. The failure carries
-                        // the generation the dispatch acquired the claim at,
-                        // the one the native dispatcher passes: the ledger
-                        // declines a claim another owner advanced meanwhile.
-                        let Some(adopted) = failure.source.downcast_ref::<CarrierAdopted>() else {
-                            return Err(failure.into());
-                        };
-                        // The adoption is recorded by the ledger, through the
-                        // SQL the native dispatcher calls. A database below 0.4
-                        // has no such function. The probe is its own statement:
-                        // a call guarded inside one statement is still resolved
-                        // at parse analysis, and would fail there.
-                        if fixture.sql(
-                            "SELECT to_regprocedure('lakehouse.adopt_carried_members(uuid,bigint,bigint,bigint[])') IS NOT NULL",
-                        )? != "t"
-                        {
-                            return Err(
-                                "managed publication adoption requires extension 0.4".into(),
-                            );
-                        }
-                        let adopted_here = fixture.sql(&format!(
-                            "SELECT lakehouse.adopt_carried_members('{}', {}, {}, ARRAY[{}]::bigint[])",
-                            hint.operation_id,
-                            adopted.generation,
-                            adopted.snapshot,
-                            adopted
-                                .carried
-                                .iter()
-                                .map(i64::to_string)
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        ))? == "t";
-                        if !adopted_here {
-                            // The ledger declined: the operation moved on
-                            // since the dispatch began, or the caller's
-                            // grant no longer stands. Nothing was adopted,
-                            // so the dispatch is a failure the scheduler
-                            // retries.
-                            let declined =
-                                "managed publication adoption was declined: nothing was adopted";
-                            return Err(declined.into());
-                        }
-                        println!("adopted {} {}", adopted.snapshot, adopted.carried.len());
-                        return Ok(());
-                    }
+                    Err(failure) => return record_adoption(&fixture, hint, failure),
                 }
             }
             PublicationDispatchMode::Lookup => {

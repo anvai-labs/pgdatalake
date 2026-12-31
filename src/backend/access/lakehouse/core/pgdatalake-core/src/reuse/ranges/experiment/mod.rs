@@ -90,8 +90,9 @@ impl File {
         self.extents.overlaps(start, end).all(|(base, extent)| {
             let lo = base.max(start);
             let hi = (base + extent.len() as u64).min(end);
-            extent.payload.body.bytes[(lo - base) as usize..(hi - base) as usize]
-                == data[(lo - start) as usize..(hi - start) as usize]
+            extent.payload.body.bytes
+                [usize::try_from(lo - base).unwrap()..usize::try_from(hi - base).unwrap()]
+                == data[usize::try_from(lo - start).unwrap()..usize::try_from(hi - start).unwrap()]
         })
     }
 }
@@ -433,7 +434,8 @@ impl Owner {
             let metadata = self.metadata()?;
             let logical = self.logical.reserve(size).ok_or(Error::Full)?;
             let physical = self.physical.reserve(size).ok_or(Error::Full)?;
-            let part = (range.start - start) as usize..(range.end - start) as usize;
+            let part = usize::try_from(range.start - start).unwrap()
+                ..usize::try_from(range.end - start).unwrap();
             if !allow_allocation() {
                 return Err(Error::Full);
             }

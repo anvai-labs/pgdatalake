@@ -26,6 +26,7 @@ pub mod catalog;
 #[cfg(feature = "host-integration")]
 mod catalog_batch;
 pub mod ffi;
+mod float_conv;
 pub mod join_estimate;
 mod lock;
 #[cfg(feature = "host-integration")]
@@ -33,6 +34,7 @@ pub mod managed_delete;
 #[cfg(feature = "host-integration")]
 pub mod managed_visibility;
 pub mod manifest;
+mod num;
 pub mod parquet;
 mod physical_type;
 #[cfg(feature = "host-integration")]

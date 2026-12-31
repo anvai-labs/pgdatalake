@@ -41,6 +41,21 @@ impl<'a> ManagedAncestry<'a> {
     ///
     /// Callers must bound the catalog response before decoding it and
     /// protect the retained pins for the duration of a subsequent scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ManagedReadError::ScopeMismatch` when the observation is of
+    /// another authority, incarnation, ref, table or storage root than `scope`.
+    /// Returns `ManagedReadError::InvalidProof` when `scope` is not a valid
+    /// `main` scope, when `anchor` is not positive, when `main` is not a branch
+    /// at the current snapshot (for v3, at `anchor`), or when a snapshot on the
+    /// way has a bad or repeated ID, a sequence number that does not fall, a
+    /// manifest list outside the storage root, or an operation other than
+    /// append above the anchor. Returns `ManagedReadError::AncestryUnavailable`
+    /// when `main` or a snapshot of the chain is absent or the chain ends
+    /// before `anchor`, and `ManagedReadError::AncestryLimitExceeded` when the
+    /// metadata holds more snapshots, or the chain more pins, than the managed
+    /// limits.
     pub fn certify(
         scope: &'a ManagedReadScope,
         anchor: i64,
@@ -132,6 +147,16 @@ impl<'a> ManagedAncestry<'a> {
 
     /// Apply independently qualified membership to an ordered subset of the
     /// certified chain. Unlisted pins carry no usable membership evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ManagedReadError::NoCompatiblePin` when a v3 table has a
+    /// visible local segment or a candidate other than the anchor with empty
+    /// complete membership, or when no candidate is compatible with `visible`.
+    /// Returns `ManagedReadError::ScopeMismatch` when a candidate is of another
+    /// scope, and `ManagedReadError::InvalidProof` when the candidates are not
+    /// an ordered subset of the certified pins or the segments or memberships
+    /// are malformed.
     pub fn select(
         &self,
         candidates: &[ManagedPinCandidate<'_>],

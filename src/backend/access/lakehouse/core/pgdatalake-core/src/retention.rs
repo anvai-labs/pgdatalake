@@ -246,6 +246,18 @@ impl ManifestFacts {
 /// length and counts its list declares. Nothing in table metadata declares
 /// a manifest list's length, so the caller's `fetch` must itself refuse a
 /// body shorter than the length the provider reported for the object.
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when the metadata exceeds
+/// `limits.metadata_bytes` or names more than `limits.objects` objects, or when
+/// the table's location or a path the metadata names is not a location
+/// [`parse_location`] accepts. Returns `StorageError::Decode` when the metadata
+/// does not decode, when a path it names parses and is not a plainly spelled
+/// object under the table's location, when a manifest names a partition spec
+/// the metadata lacks, or when a manifest list or a manifest does not decode,
+/// or a manifest disagrees with the length and counts its list declares.
+/// Returns the error of `fetch` unchanged.
 pub fn reachable_objects(
     metadata_bytes: &[u8],
     metadata_location: &str,
@@ -341,6 +353,15 @@ pub fn reachable_objects(
 /// location that is a whole bucket or not plain, more than `limit` objects,
 /// and any key a manifest could spell differently. `interrupt` ends the
 /// listing between and during its requests.
+///
+/// # Errors
+///
+/// Returns `StorageError::Decode` when `location` is a whole bucket, is not
+/// plain or is an HTTP location, and when a listed key is one a manifest could
+/// spell differently. Returns `StorageError::Config` when the listing holds
+/// more than `limit` objects. Returns the storage error unchanged when
+/// `location` does not parse, the handle cannot be opened, or the listing fails
+/// or is interrupted.
 pub fn list_table_objects(
     location: &str,
     s3: Option<&S3Options>,
@@ -429,6 +450,15 @@ fn list_under(
 ///
 /// `metadata/version-hint.text`, which a file-system catalog keeps beside
 /// the metadata and no metadata references, is never a candidate.
+///
+/// # Errors
+///
+/// Returns `StorageError::Decode` when the location of `reachable` is a whole
+/// bucket, is not plain or is an HTTP location (it is brought to its canonical
+/// spelling, never compared with one), and when the URI of a listed object is
+/// not in the canonical spelling or is not an object under that location.
+/// Returns `StorageError::Config` when the location or such a URI is not a
+/// location [`parse_location`] accepts.
 pub fn orphan_candidates(
     reachable: &Reachable,
     listed: &[TableObject],
@@ -512,10 +542,12 @@ mod tests {
         entries: &[ManifestEntry],
     ) -> (ManifestListEntry, Vec<u8>) {
         let bytes = build_manifest_bytes_entries(entries).unwrap();
-        let count = |status| Some(entries.iter().filter(|e| e.status == status).count() as i64);
+        let count = |status| {
+            Some(i64::try_from(entries.iter().filter(|e| e.status == status).count()).unwrap())
+        };
         let declared = ManifestListEntry {
             manifest_path: uri(path),
-            manifest_length: bytes.len() as i64,
+            manifest_length: i64::try_from(bytes.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(content),
             added_snapshot_id: 2,
@@ -962,7 +994,7 @@ mod tests {
 
         let mut declared = manifests();
         declared[1].1 = bytes;
-        declared[1].0.manifest_length = declared[1].1.len() as i64;
+        declared[1].0.manifest_length = i64::try_from(declared[1].1.len()).unwrap();
         declared[1].0.added_files_count = Some(1);
         declared[1].0.existing_files_count = Some(0);
         declared[1].0.deleted_files_count = Some(0);

@@ -51,7 +51,9 @@ fn signed_put_uses_exact_length_create_only_and_never_follows_redirects() {
         Err(StorageError::Config(_))
     ));
     let io = StorageIo::open(&location, Some(&opts)).unwrap();
-    let bytes = (0..220_001).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let bytes = (0..220_001)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect::<Vec<_>>();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for (index, status) in [200, 412, 307, 500, 200].into_iter().enumerate() {

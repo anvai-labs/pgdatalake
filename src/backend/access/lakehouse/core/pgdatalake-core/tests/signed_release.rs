@@ -123,7 +123,7 @@ fn signed_wire_policy_and_independent_pin() {
         ..pin(&v)
     };
     let sign = |s: &[u8]| signer.sign(&[DOMAIN, s].concat());
-    let signed = |candidate: &str| {
+    let check_signed = |candidate: &str| {
         let data = candidate.as_bytes();
         let approved = ReleasePin {
             manifest_sha256: digest(data),
@@ -132,7 +132,7 @@ fn signed_wire_policy_and_independent_pin() {
         check(&v, &approved, data, sign(data).as_ref())
     };
     let other = format!("{body} ");
-    signed(&other).unwrap();
+    check_signed(&other).unwrap();
     assert!(check(&v, &pin, other.as_bytes(), sign(other.as_bytes()).as_ref()).is_err());
     assert!(check(
         &v,
@@ -154,28 +154,28 @@ fn signed_wire_policy_and_independent_pin() {
     ] {
         let altered = body.replace(from, to);
         assert_ne!(body, altered);
-        assert!(signed(&altered).is_err(), "{from}");
+        assert!(check_signed(&altered).is_err(), "{from}");
     }
     let mut extra: Value = serde_json::from_str(body).unwrap();
     extra["members"]["unrequested"] = extra["members"]["orders"].clone();
-    signed(&extra.to_string()).unwrap();
+    check_signed(&extra.to_string()).unwrap();
     let duplicated = extra
         .to_string()
         .replace(r#""unrequested":"#, r#""ord\u0065rs":"#);
-    assert!(signed(&duplicated).is_err());
+    assert!(check_signed(&duplicated).is_err());
     for bad_pin in [json!("01"), json!(1), json!(null)] {
         extra["members"]["unrequested"]["snapshot_id"] = bad_pin;
-        assert!(signed(&extra.to_string()).is_err());
+        assert!(check_signed(&extra.to_string()).is_err());
     }
     let spare = &mut extra["members"]["unrequested"];
     spare["metadata_identity"] = json!({"kind":"provider_revision","value":"empty-v1"});
-    signed(&extra.to_string()).unwrap();
+    check_signed(&extra.to_string()).unwrap();
     extra["members"]["unrequested"]
         .as_object_mut()
         .unwrap()
         .remove("snapshot_id");
-    assert!(signed(&extra.to_string()).is_err());
+    assert!(check_signed(&extra.to_string()).is_err());
     let at_limit = body.to_owned() + &" ".repeat((1 << 20) - body.len());
-    signed(&at_limit).unwrap();
-    assert!(signed(&format!("{at_limit} ")).is_err());
+    check_signed(&at_limit).unwrap();
+    assert!(check_signed(&format!("{at_limit} ")).is_err());
 }

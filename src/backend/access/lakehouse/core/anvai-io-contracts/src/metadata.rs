@@ -437,6 +437,12 @@ impl TableMetadata {
 
     /// Writers and ancestry lookups must agree on the identity of every
     /// snapshot, including a prior source during lost-reply recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed message when two snapshots share an ID, when the history
+    /// has snapshots but no head, when the head is not a positive ID found in
+    /// the history, or when the `main` ref is not a branch at that head.
     pub fn write_head(&self) -> Result<Option<i64>, &'static str> {
         let mut seen = std::collections::HashSet::with_capacity(self.snapshots.len());
         if self.snapshots.iter().any(|s| !seen.insert(s.snapshot_id)) {

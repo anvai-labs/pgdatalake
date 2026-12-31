@@ -14,7 +14,7 @@ const GROUP: usize = 60_000;
 const ROWS: usize = 3 * GROUP + 5_000;
 
 fn mixed(row: usize) -> i64 {
-    ((row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 24) as i64
+    i64::try_from((row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 24).unwrap()
 }
 
 /// Each value follows from the row. `far` has runs of 700 rows in no order,
@@ -23,8 +23,8 @@ fn value(column: &str, row: usize) -> Option<i64> {
     match column {
         "far" => Some(mixed(row / 700 + 1) % 100),
         "any" => Some(mixed(row) % 1_000),
-        "gaps" => (row / 9_000 % 3 != 1).then_some((row / 3_000) as i64),
-        "number" => Some(row as i64),
+        "gaps" => (row / 9_000 % 3 != 1).then_some(i64::try_from(row / 3_000).unwrap()),
+        "number" => Some(i64::try_from(row).unwrap()),
         _ => unreachable!(),
     }
 }
@@ -135,7 +135,7 @@ fn run(io: &StorageIo, predicate: &ScanPredicate, deletes: RowDeletes, off: bool
     while let Some(view) = rows.next_batch().unwrap() {
         for &index in &view.live_idx {
             let index = index as usize;
-            let row = view.start_abs as usize + index;
+            let row = usize::try_from(view.start_abs).unwrap() + index;
             for (place, name) in ALL.iter().enumerate().skip(1) {
                 let column = &view.cols[place];
                 let read = (column.nulls[index] == 0).then(|| column.i64s[index]);
@@ -144,7 +144,8 @@ fn run(io: &StorageIo, predicate: &ScanPredicate, deletes: RowDeletes, off: bool
             let span = &view.cols[0].spans[index];
             // SAFETY: the span borrows the batch the cursor still holds.
             #[allow(unsafe_code)]
-            let text = unsafe { std::slice::from_raw_parts(span.ptr, span.len as usize) };
+            let text =
+                unsafe { std::slice::from_raw_parts(span.ptr, usize::try_from(span.len).unwrap()) };
             assert_eq!(text, format!("{row:020}{:020}", mixed(row)).as_bytes());
             found.push(row);
         }
@@ -256,7 +257,9 @@ fn equality_deletes_take_their_columns_with_the_others() {
         let mut deletes = RowDeletes::default();
         deletes.equality.push(EqDeleteMatch {
             columns: vec!["number".into()],
-            values: vec![crate::parquet::CellValue::Int64(first as i64)],
+            values: vec![crate::parquet::CellValue::Int64(
+                i64::try_from(first).unwrap(),
+            )],
             sequence_number: 1,
         });
         OFF.set(off);
@@ -266,7 +269,7 @@ fn equality_deletes_take_their_columns_with_the_others() {
             found.extend(
                 view.live_idx
                     .iter()
-                    .map(|&row| view.start_abs as usize + row as usize),
+                    .map(|&row| usize::try_from(view.start_abs).unwrap() + row as usize),
             );
         }
         OFF.set(false);
@@ -325,8 +328,8 @@ fn compare_requests(mode: usize) {
             let state = format!("{mode} {predicate:?} {now:?} {before:?}");
             // Behind skipped rows a column takes a request for the header of
             // its next page and one for its dictionary.
-            let more = if mode == 3 { 6 } else { 1 };
-            assert!(now.0 <= before.0 + more, "{state}");
+            let allowance = if mode == 3 { 6 } else { 1 };
+            assert!(now.0 <= before.0 + allowance, "{state}");
             assert!(now.1 <= before.1 + 100_000, "{state}");
         }
     }

@@ -160,7 +160,9 @@ fn wide_file() -> SignedFixture {
         (
             "old_score",
             Some(7),
-            Arc::new(Int64Array::from_iter_values(0..count as i64)),
+            Arc::new(Int64Array::from_iter_values(
+                0..i64::try_from(count).unwrap(),
+            )),
         ),
         (
             "old_prefix",
@@ -172,12 +174,12 @@ fn wide_file() -> SignedFixture {
     ]);
     let mut objects = with_label_delete(first, Vec::new(), "long", "binary");
     let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
-    entries[0].data_file.record_count = count as i64;
+    entries[0].data_file.record_count = i64::try_from(count).unwrap();
     let bytes = build_manifest_bytes_entries(&entries[..1]).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[0].manifest_length = bytes.len() as i64;
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
     list[0].added_files_count = Some(1);
-    list[0].added_rows_count = Some(count as i64);
+    list[0].added_rows_count = Some(i64::try_from(count).unwrap());
     objects.insert("data.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     SignedFixture::new(objects, ProviderResponse::Available)
@@ -694,6 +696,25 @@ fn a_held_open_keeps_its_grant_until_the_caller_cancels_and_joins() {
     assert!(pool.next().unwrap().is_none());
 }
 
+/// Reads a pool to its end, opening whatever it asks for, and returns each
+/// batch's file and live row count in file order.
+fn drained_files(retry: &mut crate::scan_helpers::ScanPool) -> Vec<(u64, usize)> {
+    use crate::scan_helpers::Pull;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let expired = || std::time::Instant::now() > deadline;
+    let mut files = Vec::new();
+    loop {
+        match retry.next_interruptible(expired).unwrap() {
+            Pull::Open(ask) => retry.open(ask, expired).unwrap(),
+            Pull::Batch(batch) => files.push((batch.file, batch.live_idx.len())),
+            Pull::End => break,
+        }
+    }
+    files.sort_unstable();
+    files
+}
+
 #[test]
 fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens() {
     use crate::published_reader::RangeAdmission;
@@ -783,17 +804,7 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
     for file in [LOOKAHEAD, LAST] {
         assert_eq!(object_requests(&fixture, 0, file), []);
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let expired = || std::time::Instant::now() > deadline;
-    let mut files = Vec::new();
-    loop {
-        match retry.next_interruptible(expired).unwrap() {
-            Pull::Open(ask) => retry.open(ask, expired).unwrap(),
-            Pull::Batch(batch) => files.push((batch.file, batch.live_idx.len())),
-            Pull::End => break,
-        }
-    }
-    files.sort_unstable();
+    let files = drained_files(&mut retry);
     assert_eq!(files, [(0, 2), (1, 3), (2, 3), (3, 3)]);
     let after = owner.stats();
     assert!(after.admitted > stopped.admitted);

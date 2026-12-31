@@ -12,8 +12,9 @@ enum Layout {
     Denied,
 }
 
-fn probe(layout: Layout, test: IntegerCondition) -> (usize, usize, usize, usize) {
-    let mut objects = fixture_objects(Some(7));
+/// Four row groups of one `prefix` column, the third holding the one 777,
+/// with the Bloom filters the layout asks for.
+fn bloom_file(layout: Layout) -> Vec<u8> {
     let field = Field::new("prefix", DataType::Int64, true).with_metadata(
         std::collections::HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_owned(), "17".to_owned())]),
     );
@@ -49,7 +50,12 @@ fn probe(layout: Layout, test: IntegerCondition) -> (usize, usize, usize, usize)
             .unwrap();
         writer.flush().unwrap();
     }
-    let mut data = writer.into_inner().unwrap();
+    writer.into_inner().unwrap()
+}
+
+fn probe(layout: Layout, test: IntegerCondition) -> (usize, usize, usize, usize) {
+    let mut objects = fixture_objects(Some(7));
+    let mut data = bloom_file(layout);
     let builder =
         ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&data)).unwrap();
     let offset = builder
@@ -68,11 +74,11 @@ fn probe(layout: Layout, test: IntegerCondition) -> (usize, usize, usize, usize)
     }
     let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
     entries[1].data_file.record_count = 8192;
-    entries[1].data_file.file_size_in_bytes = data.len() as i64;
+    entries[1].data_file.file_size_in_bytes = i64::try_from(data.len()).unwrap();
     let manifest = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
     list[0].added_rows_count = Some(8195);
-    list[0].manifest_length = manifest.len() as i64;
+    list[0].manifest_length = i64::try_from(manifest.len()).unwrap();
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     objects.insert("data.avro", manifest);
     objects.insert(LATER, data);

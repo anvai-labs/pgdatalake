@@ -180,6 +180,19 @@ impl PreparedPublication {
 
     /// Submit after the durable send fence authorizes this exact digest.
     /// Consumes the proposal and sends without retries or redirect handling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Http`] when the catalog's route prefix changed
+    /// since preparation, when the request cannot be built, or when the
+    /// catalog refuses it with any status not named below. Returns the
+    /// authorizer's own error unchanged when it refuses the request; both
+    /// authorizers of this crate return [`RestError::Http`]. Returns
+    /// [`RestError::Conflict`] for a 409 whose type says that nothing was
+    /// applied. Returns [`RestError::CommitStateUnknown`] when the outcome is
+    /// not known: the request was sent without a reply, the reply is another
+    /// 409, a redirection, a 408 or a server error, or its body does not
+    /// decode.
     pub fn submit(self) -> Result<CommitTableResponse, RestError> {
         if self.catalog.current_prefix() != self.prefix {
             return Err(RestError::Http(
@@ -326,6 +339,20 @@ impl TableUpdate {
 pub trait CommitCatalog {
     /// Package the writer's immutable append snapshot for a bound v2 table
     /// on main. Preparation performs no network calls or catalog mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Conflict`] when `base` is not the table of
+    /// `identity`, when its write head does not resolve
+    /// ([`TableMetadata::write_head`]) or is not the snapshot of a `main`
+    /// branch, or when `base` is not the base `snapshot` was written for
+    /// (parent, schema, sequence number, a new positive ID, an append without
+    /// a first row ID). A table with no snapshot and no ref is accepted, with
+    /// no expected parent. Returns
+    /// [`RestError::Decode`] when `base` is not a v2 table with a known schema
+    /// and an unpartitioned default spec, when the manifest list lies outside
+    /// the table's metadata location, or when the request exceeds 64 KiB.
+    /// Returns [`RestError::Http`] when the request cannot be serialized.
     fn prepare_staged_append(
         &self,
         namespace: &[&str],
@@ -342,6 +369,19 @@ pub trait CommitCatalog {
     /// snapshot and the carrier's parent as the expected head. It is recorded
     /// like any proposal and never submitted: a lookup confirms it against
     /// the catalog and the carrier's manifest list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Conflict`] when `base` is not the table of
+    /// `identity`, when its write head does not resolve
+    /// ([`TableMetadata::write_head`]) or is not the snapshot of a `main`
+    /// branch (a table with no snapshot and no ref passes this check), or when
+    /// `carrier` is not an append of the current schema with a positive ID, a
+    /// sequence number, the claim's input digest and
+    /// a manifest list inside the table's metadata location. Returns
+    /// [`RestError::Decode`] when `base` is not a v2 table with a known schema
+    /// and an unpartitioned default spec, or when the request exceeds 64 KiB.
+    /// Returns [`RestError::Http`] when the request cannot be serialized.
     fn rebuild_staged_append(
         &self,
         namespace: &[&str],
@@ -353,6 +393,17 @@ pub trait CommitCatalog {
 
     /// Send one commit proposal. Only a 409 whose type says that nothing was
     /// applied permits replanning. Ambiguous outcomes require reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Conflict`] for a 409 whose type says that nothing
+    /// was applied. Returns [`RestError::CommitStateUnknown`] when the outcome
+    /// is not known: the request was sent without a reply, the reply is another
+    /// 409, a redirection, a 408 or a server error, or its body does not
+    /// decode. Returns [`RestError::Http`] when the request cannot be
+    /// serialized or built, or when the catalog refuses it with any other
+    /// status. Returns the authorizer's own error unchanged when it refuses the
+    /// request; both authorizers of this crate return [`RestError::Http`].
     fn commit_table(
         &self,
         namespace: &[&str],
@@ -371,6 +422,16 @@ pub trait CommitCatalog {
     /// the last one included, is followed by a look at the table: if it has a
     /// snapshot this call sent, that one landed and nothing more is sent.
     /// Returns the table's metadata location and the snapshot's id.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first table load, of `plan`, or of
+    /// [`Self::commit_table`] unchanged, except that a conflict is retried.
+    /// Returns the last [`RestError::Conflict`] once `max_retries` further
+    /// attempts were refused and the table shows none of the snapshots sent.
+    /// Returns [`RestError::CommitStateUnknown`] when the table cannot be
+    /// loaded with its metadata after a conflict, and [`RestError::Decode`]
+    /// when `plan` gives updates without a snapshot.
     fn commit_with_retry<F>(
         &self,
         namespace: &[&str],
@@ -1140,6 +1201,39 @@ mod tests {
         assert_eq!(wire["updates"][1]["snapshot-id"], 101);
     }
 
+    /// A catalog that accepts the one POST, lets a later commit land on top
+    /// of it and answers 504; every other request reads the table as it then
+    /// is. Joins to the counts of POSTs and reads.
+    fn accept_with_lost_reply(
+        listener: std::sync::Arc<tiny_http::Server>,
+        mut loaded: LoadTableResult,
+    ) -> std::thread::JoinHandle<(i32, i32)> {
+        std::thread::spawn(move || {
+            let mut posts = 0;
+            let mut reads = 0;
+            for mut req in listener.incoming_requests() {
+                let response = if req.method() == &tiny_http::Method::Post {
+                    let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
+                    let snapshot =
+                        serde_json::from_value(body["updates"][0]["snapshot"].clone()).unwrap();
+                    let md = loaded.metadata.as_mut().unwrap();
+                    let mut later = snap(102, Some(101));
+                    later.sequence_number = Some(3);
+                    md.snapshots.extend([snapshot, later]);
+                    md.refs.get_mut("main").unwrap().snapshot_id = 102;
+                    md.current_snapshot_id = Some(102);
+                    posts += 1;
+                    tiny_http::Response::from_string("").with_status_code(504)
+                } else {
+                    reads += 1;
+                    tiny_http::Response::from_string(serde_json::to_string(&loaded).unwrap())
+                };
+                req.respond(response).unwrap();
+            }
+            (posts, reads)
+        })
+    }
+
     #[test]
     fn staged_lookup_recovers_one_accepted_append_after_lost_reply() {
         use crate::catalog::publication::{
@@ -1184,31 +1278,7 @@ mod tests {
             request_body: &body,
         };
 
-        let listener = server.clone();
-        let worker = std::thread::spawn(move || {
-            let mut posts = 0;
-            let mut reads = 0;
-            for mut req in listener.incoming_requests() {
-                let response = if req.method() == &tiny_http::Method::Post {
-                    let body: serde_json::Value = serde_json::from_reader(req.as_reader()).unwrap();
-                    let snapshot =
-                        serde_json::from_value(body["updates"][0]["snapshot"].clone()).unwrap();
-                    let md = loaded.metadata.as_mut().unwrap();
-                    let mut later = snap(102, Some(101));
-                    later.sequence_number = Some(3);
-                    md.snapshots.extend([snapshot, later]);
-                    md.refs.get_mut("main").unwrap().snapshot_id = 102;
-                    md.current_snapshot_id = Some(102);
-                    posts += 1;
-                    tiny_http::Response::from_string("").with_status_code(504)
-                } else {
-                    reads += 1;
-                    tiny_http::Response::from_string(serde_json::to_string(&loaded).unwrap())
-                };
-                req.respond(response).unwrap();
-            }
-            (posts, reads)
-        });
+        let worker = accept_with_lost_reply(server.clone(), loaded);
 
         // The original request can still arrive after an inconclusive lookup.
         assert_eq!(
@@ -1278,10 +1348,10 @@ mod tests {
                 spec_id: 0,
                 fields: vec![],
             });
-        let members: Vec<(i64, i32, [u8; 32])> = (0..MAX_BOUND_MEMBERS as i64)
+        let members: Vec<(i64, i32, [u8; 32])> = (0..i64::try_from(MAX_BOUND_MEMBERS).unwrap())
             .map(|i| {
                 (
-                    i64::MAX - MAX_BOUND_MEMBERS as i64 + 1 + i,
+                    i64::MAX - i64::try_from(MAX_BOUND_MEMBERS).unwrap() + 1 + i,
                     i32::MAX,
                     [0xff; 32],
                 )

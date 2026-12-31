@@ -317,7 +317,7 @@ mod tests {
         const DAY: u64 = 86_400_000_000_000;
         let value = |day, nanos: u64| {
             let mut time = Int96::new();
-            time.set_data(nanos as u32, (nanos >> 32) as u32, day);
+            time.set_data((nanos & 0xffff_ffff) as u32, (nanos >> 32) as u32, day);
             micros(&time)
         };
         assert_eq!(value(2_440_587, DAY - 1).unwrap(), 0);

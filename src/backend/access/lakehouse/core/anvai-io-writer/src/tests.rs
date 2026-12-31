@@ -21,7 +21,7 @@ fn source(n: usize) -> RecordBatch {
     RecordBatch::try_new(
         Arc::new(Schema::new(fields)),
         vec![
-            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+            Arc::new(Int64Array::from_iter_values(0..i64::try_from(n).unwrap())),
             Arc::new(StringArray::from_iter(
                 (0..n).map(|i| (i % 3 != 0).then(|| format!("{i:04}"))),
             )),
@@ -185,7 +185,7 @@ fn transport_batches_must_not_change_page_geometry() {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+            Arc::new(Int64Array::from_iter_values(0..i64::try_from(n).unwrap())),
             Arc::new(StringArray::from_iter(
                 (0..n).map(|i| (i % 7 != 0).then(|| format!("{i:0130}"))),
             )),
@@ -304,7 +304,7 @@ fn direct_parquet_does_not_invent_or_relax_iceberg_ids() {
         {
             assert_eq!(field.get_basic_info().has_id(), ids);
             if ids {
-                assert_eq!(field.get_basic_info().id(), 7 + idx as i32);
+                assert_eq!(field.get_basic_info().id(), 7 + i32::try_from(idx).unwrap());
             }
         }
         let actual = reader.build().unwrap().next().unwrap().unwrap();

@@ -7,6 +7,7 @@ use super::{
     StorageError,
 };
 use crate::cache::descriptors::{Kind, Physical, Section};
+use crate::num::addressable;
 use crate::read_profile::{observe_metadata, ParquetRangePath};
 use anvai_io_contracts::predicate::ScanPredicate;
 use arrow::record_batch::RecordBatch;
@@ -16,7 +17,7 @@ use parquet::arrow::push_decoder::{ParquetPushDecoder, ParquetPushDecoderBuilder
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::page_index::PageIndexBuilder;
-use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::column_index::{ColumnIndexMetaData, PrimitiveColumnIndex};
 use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
@@ -439,7 +440,11 @@ impl<'a> Question<'a> {
                 Bytes::from(ranged.fetch(span, ParquetRangePath::Coalesced)?),
             ),
         };
-        let cut = |at: &Range<u64>| &bytes[(at.start - start) as usize..(at.end - start) as usize];
+        let cut = |at: &Range<u64>| {
+            let held =
+                usize::try_from(at.start - start).ok()?..usize::try_from(at.end - start).ok()?;
+            Some(&bytes[held])
+        };
         Ok(self.decide(ranged, options, &wanted, ceiling, cut))
     }
 
@@ -490,7 +495,7 @@ impl<'a> Question<'a> {
         options: ArrowReaderOptions,
         wanted: &Wanted,
         ceiling: u64,
-        cut: impl Fn(&Range<u64>) -> &'b [u8],
+        cut: impl Fn(&Range<u64>) -> Option<&'b [u8]>,
     ) -> Option<PageChoice> {
         let (md, leaves) = (self.md, &self.leaves);
         let mut decoder_index = None;
@@ -508,75 +513,8 @@ impl<'a> Question<'a> {
                 continue;
             }
             total += count;
-            let mut places = BTreeMap::new();
-            let mut pages = BTreeMap::new();
-            for (&(_, leaf), at) in wanted.places.range((number, 0)..(number + 1, 0)) {
-                if !declares_what_it_holds(cut(at)) {
-                    return None;
-                }
-                let section = |kind, start| Section {
-                    group: number,
-                    leaf,
-                    start,
-                    kind,
-                };
-                let column = group.column(leaf);
-                // The builder takes ownership. Keep the ordinary path
-                // move-only when optional retention is unavailable.
-                // A single page cannot narrow a group by subdividing it.
-                // Compact Thrift field 1 (list), one struct. Use the prefix
-                // only to decline retention. Always run the same decoder.
-                let retain = ranged.cache.retain_sections()
-                    && ranged.descriptor_scope()
-                    && !cut(at).starts_with(&[0x19, 0x1c]);
-                let (places_of, rows) = if retain {
-                    ranged.section(
-                        section(Kind::Offset, at.start),
-                        cut(at),
-                        |input| decode_offset_index(input).ok().map(Physical::Offset),
-                        |physical| {
-                            let Physical::Offset(places) = physical else {
-                                return None;
-                            };
-                            let rows = page_rows(places, column, count)?;
-                            observe_metadata(|work| {
-                                work.offset_locations_copied += rows.len() as u64;
-                            });
-                            Some((places.clone(), rows))
-                        },
-                    )?
-                } else {
-                    let places = decode_offset_index(cut(at)).ok()?;
-                    let rows = page_rows(&places, column, count)?;
-                    (places, rows)
-                };
-                if let Some(at) = wanted.bounds.get(&(number, leaf)) {
-                    let ty = column.column_type();
-                    let found = if retain && rows.len() > 1 {
-                        ranged.section(
-                            section(Kind::Column(ty), at.start),
-                            cut(at),
-                            |input| decode_column_index(input, ty).ok().map(Physical::Column),
-                            |physical| {
-                                let Physical::Column(index) = physical else {
-                                    return None;
-                                };
-                                column_pages(index, &rows, column)
-                            },
-                        )
-                    } else {
-                        decode_column_index(cut(at), ty)
-                            .ok()
-                            .and_then(|index| column_pages(&index, &rows, column))
-                    };
-                    if let Some(found) = found {
-                        observe_metadata(|work| work.page_columns_built += found.len() as u64);
-                        pages.insert(leaf, found);
-                    }
-                }
-                places.insert(leaf, (places_of, rows));
-            }
-            observe_metadata(|work| work.predicate_groups += 1);
+            let GroupIndexes { mut places, pages } =
+                group_indexes(ranged, wanted, number, group, count, &cut)?;
             let rows = conjunction(self.predicates.iter(), self.names, &pages, count);
             if rows.is_empty() {
                 continue;
@@ -592,10 +530,13 @@ impl<'a> Question<'a> {
             for rows in split(&columns, &rows, ceiling, &mut target)? {
                 let rows = rows
                     .into_iter()
-                    .map(|run| run.start as usize..run.end as usize);
+                    .map(|run| {
+                        Some(usize::try_from(run.start).ok()?..usize::try_from(run.end).ok()?)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
                 windows.push(Window {
                     group: number,
-                    selection: RowSelection::from_consecutive_ranges(rows, count_of),
+                    selection: RowSelection::from_consecutive_ranges(rows.into_iter(), count_of),
                 });
             }
             runs.extend(rows.iter().map(|run| first + run.start..first + run.end));
@@ -635,6 +576,96 @@ impl<'a> Question<'a> {
             runs: joined(runs),
         })
     }
+}
+
+/// What the page indexes of one row group say.
+struct GroupIndexes {
+    /// The offset index of each wanted column, with the rows of its pages.
+    places: BTreeMap<usize, (OffsetIndexMetaData, Rows)>,
+    /// The pages of each column a condition names, where its index serves.
+    pages: BTreeMap<usize, Vec<Page>>,
+}
+
+/// Decodes the wanted indexes of the group `number`, which has `count` rows.
+/// `None` when an index cannot be used.
+fn group_indexes<'b>(
+    ranged: &RangedReader,
+    wanted: &Wanted,
+    number: usize,
+    group: &RowGroupMetaData,
+    count: u64,
+    cut: &impl Fn(&Range<u64>) -> Option<&'b [u8]>,
+) -> Option<GroupIndexes> {
+    let mut places = BTreeMap::new();
+    let mut pages = BTreeMap::new();
+    for (&(_, leaf), at) in wanted.places.range((number, 0)..(number + 1, 0)) {
+        if !declares_what_it_holds(cut(at)?) {
+            return None;
+        }
+        let section = |kind, start| Section {
+            group: number,
+            leaf,
+            start,
+            kind,
+        };
+        let column = group.column(leaf);
+        // The builder takes ownership. Keep the ordinary path
+        // move-only when optional retention is unavailable.
+        // A single page cannot narrow a group by subdividing it.
+        // Compact Thrift field 1 (list), one struct. Use the prefix
+        // only to decline retention. Always run the same decoder.
+        let retain = ranged.cache.retain_sections()
+            && ranged.descriptor_scope()
+            && !cut(at)?.starts_with(&[0x19, 0x1c]);
+        let (places_of, rows) = if retain {
+            ranged.section(
+                section(Kind::Offset, at.start),
+                cut(at)?,
+                |input| decode_offset_index(input).ok().map(Physical::Offset),
+                |physical| {
+                    let Physical::Offset(places) = physical else {
+                        return None;
+                    };
+                    let rows = page_rows(places, column, count)?;
+                    observe_metadata(|work| {
+                        work.offset_locations_copied += rows.len() as u64;
+                    });
+                    Some((places.clone(), rows))
+                },
+            )?
+        } else {
+            let places = decode_offset_index(cut(at)?).ok()?;
+            let rows = page_rows(&places, column, count)?;
+            (places, rows)
+        };
+        if let Some(at) = wanted.bounds.get(&(number, leaf)) {
+            let ty = column.column_type();
+            let found = if retain && rows.len() > 1 {
+                ranged.section(
+                    section(Kind::Column(ty), at.start),
+                    cut(at)?,
+                    |input| decode_column_index(input, ty).ok().map(Physical::Column),
+                    |physical| {
+                        let Physical::Column(index) = physical else {
+                            return None;
+                        };
+                        column_pages(index, &rows, column)
+                    },
+                )
+            } else {
+                decode_column_index(cut(at)?, ty)
+                    .ok()
+                    .and_then(|index| column_pages(&index, &rows, column))
+            };
+            if let Some(found) = found {
+                observe_metadata(|work| work.page_columns_built += found.len() as u64);
+                pages.insert(leaf, found);
+            }
+        }
+        places.insert(leaf, (places_of, rows));
+    }
+    observe_metadata(|work| work.predicate_groups += 1);
+    Some(GroupIndexes { places, pages })
 }
 
 impl Places {
@@ -823,7 +854,9 @@ fn fetch(ranged: &RangedReader, due: &[Range<u64>]) -> Result<Vec<Bytes>, Storag
                 .and_then(|held| reads.get(held).zip(fetched.get(held)))
                 .filter(|(read, _)| range.end <= read.end)
                 .ok_or_else(|| StorageError::Decode("Parquet page outside its read".into()))?;
-            Ok(bytes.slice((range.start - read.start) as usize..(range.end - read.start) as usize))
+            let start = addressable(range.start - read.start, "Parquet read offset")?;
+            let end = addressable(range.end - read.start, "Parquet read offset")?;
+            Ok(bytes.slice(start..end))
         })
         .collect()
 }
@@ -968,15 +1001,17 @@ mod tests {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
-            (self.0 % end as u64) as usize
+            usize::try_from(self.0 % end as u64).unwrap()
         }
     }
 
     /// `up` ascends, `near` ascends roughly, `any` has no order, `gaps` has
     /// long runs of NULL. Each value follows from the row.
     fn value(column: &str, row: usize) -> Option<i64> {
-        let row = row as i64;
-        let mixed = row.wrapping_mul(7919).rem_euclid(ROWS as i64);
+        let row = i64::try_from(row).unwrap();
+        let mixed = row
+            .wrapping_mul(7919)
+            .rem_euclid(i64::try_from(ROWS).unwrap());
         match column {
             "up" | "day" | "moment" => Some(row / 3),
             "flag" => (row % 17 != 0).then_some(i64::from(row > 9_100)),
@@ -1022,8 +1057,9 @@ mod tests {
         let long = |name: &str| {
             Arc::new(Int64Array::from_iter((0..ROWS).map(|row| value(name, row)))) as ArrayRef
         };
-        let short =
-            |name: &'static str| (0..ROWS).map(move |row| value(name, row).map(|v| v as i32));
+        let short = |name: &'static str| {
+            (0..ROWS).map(move |row| value(name, row).map(|v| i32::try_from(v).unwrap()))
+        };
         let text = (0..ROWS).map(|row| Some(format!("{row:0100}")));
         RecordBatch::try_from_iter([
             ("up", long("up")),
@@ -1089,7 +1125,9 @@ mod tests {
         }
         let column = COLUMNS[dice.below(COLUMNS.len())];
         let field = column.to_owned();
-        let number = value(column, dice.below(ROWS)).unwrap_or(-1) + dice.below(3) as i64 - 1;
+        let number = value(column, dice.below(ROWS)).unwrap_or(-1)
+            + i64::try_from(dice.below(3)).unwrap()
+            - 1;
         let value = literal(column, number);
         match dice.below(9) {
             8 if column == "up" || column == "any" => P::IntegerIn {
@@ -1149,7 +1187,7 @@ mod tests {
         let mut found = Vec::new();
         while let Some(view) = rows.next_batch().unwrap() {
             for &index in &view.live_idx {
-                let row = view.start_abs as usize + index as usize;
+                let row = usize::try_from(view.start_abs).unwrap() + index as usize;
                 assert_eq!(view.cols[2].i64s[index as usize], value("up", row).unwrap());
                 assert_eq!(
                     view.cols[3].i64s[index as usize],
@@ -1282,15 +1320,16 @@ mod tests {
         while rows.next_batch().unwrap().is_some() {}
         let all = read(&fixture.ranges()[opened..]);
         assert!(
-            first <= FIRST_WINDOW as usize && first * 4 < all,
+            first <= usize::try_from(FIRST_WINDOW).unwrap() && first * 4 < all,
             "{first} of {all}"
         );
     }
 
     #[test]
-    #[allow(clippy::single_range_in_vec_init)]
     fn a_page_of_two_windows_is_read_once() {
-        let content: Vec<u8> = (0..400_000_u32).map(|at| (at / 7) as u8).collect();
+        let content: Vec<u8> = (0..400_000_u32)
+            .map(|at| (at / 7).to_le_bytes()[0])
+            .collect();
         let fixture = RangeFixture::new(content.clone());
         let cache = Box::leak(Box::new(BlockCache::new(0)));
         let ranged = RangedReader::new(&fixture.io, cache, "data", 400_000);
@@ -1298,16 +1337,21 @@ mod tests {
         let mut asked = 0;
         // Alive to the end, so that no address is used again.
         let mut all: Vec<Vec<Bytes>> = Vec::new();
+        let dictionary = 10..20;
         for (due, reads) in [
             (vec![10..20, 100_000..100_500, 300_000..300_100], 3),
             // The dictionary and the last page stay, the page between goes.
             (vec![10..20, 200_000..200_500, 300_000..300_100], 1),
             (vec![10..20, 100_000..100_500], 1),
-            (vec![10..20], 0),
+            (vec![dictionary.clone()], 0),
         ] {
             let parts = pages(&ranged, &mut held, &due).unwrap();
             for (range, part) in due.iter().zip(&parts) {
-                assert_eq!(part, &content[range.start as usize..range.end as usize]);
+                assert_eq!(
+                    part,
+                    &content[usize::try_from(range.start).unwrap()
+                        ..usize::try_from(range.end).unwrap()]
+                );
             }
             assert_eq!(parts.len(), due.len());
             assert_eq!(held.len(), due.len());
@@ -1541,7 +1585,13 @@ mod tests {
                 rows: n - 1..n,
                 column: column(
                     Type::INT64,
-                    Statistics::int64(Some(n as i64), Some(n as i64), None, Some(0), false),
+                    Statistics::int64(
+                        Some(i64::try_from(n).unwrap()),
+                        Some(i64::try_from(n).unwrap()),
+                        None,
+                        Some(0),
+                        false,
+                    ),
                 ),
                 empty: false,
             })
@@ -1676,9 +1726,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::single_range_in_vec_init)]
     fn a_window_keeps_its_limits() {
         const MIB: u64 = 1024 * 1024;
+        // One window, of all the rows that were wanted.
+        let whole = |rows: Range<u64>| Some(vec![rows]);
         let sized = |sizes: &[u64], dictionary: u64, wanted: Range<u64>, ceiling: u64| {
             let pages: Vec<_> = sizes.iter().map(|&size| (size, 10)).collect();
             let columns = laid_out(&[(dictionary, &pages)]);
@@ -1692,18 +1743,15 @@ mod tests {
             .map(|windows| windows.concat())
         };
         // A page or a dictionary beyond a read of the host, if it is wanted.
-        assert_eq!(sized(&[MIB; 3], 0, 10..30, MIB), Some(vec![10..30]));
+        assert_eq!(sized(&[MIB; 3], 0, 10..30, MIB), whole(10..30));
         assert_eq!(sized(&[1, MIB, MIB + 1], 0, 10..30, MIB), None);
-        assert_eq!(
-            sized(&[MIB + 1, MIB, MIB], 0, 10..30, MIB),
-            Some(vec![10..30])
-        );
-        assert_eq!(sized(&[MIB; 3], MIB, 10..30, MIB), Some(vec![10..30]));
+        assert_eq!(sized(&[MIB + 1, MIB, MIB], 0, 10..30, MIB), whole(10..30));
+        assert_eq!(sized(&[MIB; 3], MIB, 10..30, MIB), whole(10..30));
         assert_eq!(sized(&[MIB; 3], MIB + 1, 10..30, MIB), None);
         // More than the limit takes two windows, a page beyond it none.
         let halves = sized(&[MIB, 8 * MIB, 8 * MIB + 1], 0, 10..30, u64::MAX);
         assert_eq!(halves, Some(vec![10..20, 20..30]));
-        assert_eq!(sized(&[MAX_WINDOW], 0, 0..10, u64::MAX), Some(vec![0..10]));
+        assert_eq!(sized(&[MAX_WINDOW], 0, 0..10, u64::MAX), whole(0..10));
         assert_eq!(sized(&[MAX_WINDOW + 1], 0, 0..10, u64::MAX), None);
         // The dictionary is held with the page, and so are the bytes between.
         assert_eq!(sized(&[MAX_WINDOW - 5], 6, 0..10, u64::MAX), None);
@@ -1847,7 +1895,7 @@ mod tests {
                 file.len() as u64,
             )
             .unwrap();
-            let index = &file[at.start as usize..at.end as usize];
+            let index = &file[usize::try_from(at.start).unwrap()..usize::try_from(at.end).unwrap()];
             assert!(declares_what_it_holds(index));
             assert!(decode_offset_index(index).is_ok());
         }

@@ -59,6 +59,43 @@ fn authorize(
     Ok(unit)
 }
 
+/// What planning the recorded snapshot reads, in order.
+const PLANNED_READS: [&str; 5] = [
+    CATALOG,
+    "metadata.json",
+    "list.avro",
+    "data.avro",
+    "deletes.avro",
+];
+
+/// The cases of the replay fixture, in its order.
+const REPLAYED_CASES: [&str; 10] = [
+    "widened",
+    "changed_projection",
+    "changed_tag",
+    "other_enrollment",
+    "new_attempt",
+    "past_expiry",
+    "revoked",
+    "offline",
+    "rotated",
+    "current",
+];
+
+/// The two units of one file each that together cover `whole`.
+fn one_file_units(whole: &ScanUnitClaims) -> [ScanUnit; 2] {
+    [0, 1].map(|start| {
+        ScanUnit::new(ScanUnitClaims {
+            max_files: 1,
+            partition: start,
+            start,
+            end: start + 1,
+            ..whole.clone()
+        })
+        .unwrap()
+    })
+}
+
 #[test]
 fn replay_assignment_before_delete_loading() {
     let replay: Replay = serde_json::from_str(include_str!(
@@ -69,16 +106,7 @@ fn replay_assignment_before_delete_loading() {
     let objects = fixture_objects(Some(7));
     let witness = hex_digest(sha256(&objects["list.avro"]));
     let whole = expected(&objects, &witness, 2, None);
-    let pair = [0, 1].map(|start| {
-        ScanUnit::new(ScanUnitClaims {
-            max_files: 1,
-            partition: start,
-            start,
-            end: start + 1,
-            ..whole.claims().clone()
-        })
-        .unwrap()
-    });
+    let pair = one_file_units(whole.claims());
     let identity = MetadataIdentity::ManifestListSha256(witness.clone());
     anvai_io_contracts::scan_unit::check_coverage(2, &pair).unwrap();
     let mut approved = Vec::new();
@@ -106,16 +134,7 @@ fn replay_assignment_before_delete_loading() {
         let ends = || crate::read_tile::tiles(&plan.tasks, limits).map(|t| t.tasks.end as u64);
         check_tiled_coverage(&trusted, &pair, ends()).unwrap();
         let before = requested(&fixture);
-        assert_eq!(
-            before,
-            [
-                CATALOG,
-                "metadata.json",
-                "list.avro",
-                "data.avro",
-                "deletes.avro"
-            ]
-        );
+        assert_eq!(before, PLANNED_READS);
         let mut seen = Vec::new();
         let mut accepted = None;
         for case in &replay.cases {
@@ -166,21 +185,7 @@ fn replay_assignment_before_delete_loading() {
             assert_eq!(requested(&fixture), before, "{id}");
             seen.push(id);
         }
-        assert_eq!(
-            seen,
-            [
-                "widened",
-                "changed_projection",
-                "changed_tag",
-                "other_enrollment",
-                "new_attempt",
-                "past_expiry",
-                "revoked",
-                "offline",
-                "rotated",
-                "current"
-            ]
-        );
+        assert_eq!(seen, REPLAYED_CASES);
         read_assignment(
             &fixture,
             bound,

@@ -101,7 +101,9 @@ fn parse_date_days(s: &str) -> Option<i32> {
     if bc {
         y = 1 - y;
     }
-    Some(days_from_civil(y, m, d) as i32)
+    // The low 32 bits, whatever the year.
+    let [b0, b1, b2, b3, ..] = days_from_civil(y, m, d).to_le_bytes();
+    Some(i32::from_le_bytes([b0, b1, b2, b3]))
 }
 
 /// Canonical date text from days since epoch — the write-side inverse of
@@ -133,11 +135,11 @@ pub fn format_time_us(us: i64) -> String {
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64; // [0, 399]
+    let yoe = (y - era * 400).cast_unsigned(); // [0, 399]
     let mp = u64::from(if m > 2 { m - 3 } else { m + 9 }); // [3, 14]
     let doy = (153 * mp + 2) / 5 + u64::from(d) - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe as i64 - 719_468
+    era * 146_097 + doe.cast_signed() - 719_468
 }
 
 /// Microseconds from `HH:MM:SS(.ffffff)` (fraction optional).
@@ -182,7 +184,7 @@ fn parse_decimal_parts(s: &str) -> Option<(i128, u32)> {
         unscaled = unscaled.checked_mul(10)?;
         unscaled = unscaled.checked_add(i128::from(c.to_digit(10)?))?;
     }
-    Some((sign * unscaled, frac_part.len() as u32))
+    Some((sign * unscaled, u32::try_from(frac_part.len()).ok()?))
 }
 
 fn hex_uuid_bytes(s: &str) -> Option<Vec<u8>> {
@@ -196,6 +198,13 @@ fn hex_uuid_bytes(s: &str) -> Option<Vec<u8>> {
 }
 
 impl BatchWriter {
+    /// One builder per column of `columns`, with no rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when a column has a type this writer does
+    /// not emit (a nested type) or a decimal precision and scale that Arrow
+    /// refuses.
     pub fn new(columns: Vec<WriteColumn>) -> Result<Self, StorageError> {
         let builders = columns
             .iter()
@@ -261,6 +270,14 @@ impl BatchWriter {
 
     /// Push one row; column count must match the schema, `CellValue::Null`
     /// for NULLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when `row` does not have one value per
+    /// column, when a value is not of its column's type, when an integer
+    /// overflows `int32`, when a date, time, decimal or UUID text does not
+    /// parse, or when a decimal has more fractional digits than the column's
+    /// scale or exceeds its precision. No builder has changed when this fails.
     pub fn push(&mut self, row: &[CellValue]) -> Result<(), StorageError> {
         if row.len() != self.builders.len() {
             return Err(StorageError::Config(format!(
@@ -269,6 +286,16 @@ impl BatchWriter {
                 self.builders.len()
             )));
         }
+        self.validate_row(row)?;
+        self.append_row(row)?;
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Checks every value of a row against its column without touching a
+    /// builder.
+    #[inline]
+    fn validate_row(&self, row: &[CellValue]) -> Result<(), StorageError> {
         // PASS 1 — validate the ENTIRE row before mutating any builder
         // (13-review #8b): a bad cell mid-row used to leave earlier
         // builders advanced, misaligning every subsequent row in the
@@ -359,18 +386,26 @@ impl BatchWriter {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Appends a row that `validate_row` has accepted, one value per builder.
+    #[inline]
+    fn append_row(&mut self, row: &[CellValue]) -> Result<(), StorageError> {
         // PASS 2 — append; every possible failure was rejected above.
         for (i, v) in row.iter().enumerate() {
             match (&mut self.builders[i], v) {
                 (Builder::Bool(b), CellValue::Bool(x)) => b.append_value(*x),
                 (Builder::Bool(b), CellValue::Null) => b.append_null(),
-                (Builder::Int32(b), CellValue::Int64(x)) if i32::try_from(*x).is_ok() => {
-                    b.append_value(*x as i32);
+                (Builder::Int32(b), CellValue::Int64(x)) if let Ok(x) = i32::try_from(*x) => {
+                    b.append_value(x);
                 }
                 (Builder::Int32(b), CellValue::Null) => b.append_null(),
                 (Builder::Int64(b), CellValue::Int64(x)) => b.append_value(*x),
                 (Builder::Int64(b), CellValue::Null) => b.append_null(),
-                (Builder::Float32(b), CellValue::Float64(x)) => b.append_value(*x as f32),
+                (Builder::Float32(b), CellValue::Float64(x)) => {
+                    b.append_value(crate::num::f32_from_f64(*x));
+                }
                 (Builder::Float32(b), CellValue::Null) => b.append_null(),
                 (Builder::Float64(b), CellValue::Float64(x)) => b.append_value(*x),
                 (Builder::Float64(b), CellValue::Null) => b.append_null(),
@@ -426,7 +461,6 @@ impl BatchWriter {
                 }
             }
         }
-        self.rows += 1;
         Ok(())
     }
 
@@ -480,6 +514,12 @@ impl BatchWriter {
     /// counts and spec-serialized bounds from the finished arrays;
     /// `column_sizes` from the parquet footer (compressed bytes per
     /// column chunk, summed over row groups).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when the batch cannot be built, when a
+    /// column's field ID is not positive or is shared with another column, or
+    /// when the Parquet writer fails.
     pub fn flush_bytes_with_stats(&mut self) -> Result<(Vec<u8>, ColumnStats), StorageError> {
         let batch = self.take_batch(&std::collections::BTreeSet::new())?;
         let mut stats = ColumnStats::from_batch(&batch).map_err(StorageError::Config)?;
@@ -516,6 +556,12 @@ impl BatchWriter {
     /// PUT silently overwrites bytes the first snapshot still references
     /// (13-implementation-review blocker #1). The uuid is also the orphan
     /// GC identity (M4).
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::flush_bytes_with_stats`] does, and returns the storage
+    /// error unchanged when the object cannot be created, an object already at
+    /// that key included.
     pub fn write_file(
         &mut self,
         io: &StorageIo,
@@ -524,7 +570,7 @@ impl BatchWriter {
     ) -> Result<WrittenFile, StorageError> {
         let rows = self.rows;
         let (bytes, stats) = self.flush_bytes_with_stats()?;
-        let size = bytes.len() as i64;
+        let size = crate::num::recorded(bytes.len(), "data file size")?;
         let flush_id = uuid::Uuid::new_v4();
         let key = format!(
             "{}/{}-{}-{}.parquet",
@@ -536,7 +582,7 @@ impl BatchWriter {
         io.put_bytes_new(&key, bytes)?;
         Ok(WrittenFile {
             key,
-            record_count: rows as i64,
+            record_count: crate::num::recorded(rows, "data file row count")?,
             file_size_in_bytes: size,
             column_sizes: stats.column_sizes,
             value_counts: stats.value_counts,
@@ -567,6 +613,12 @@ impl BatchWriter {
 /// dropped — is still an error: positions past a dropped middle column would
 /// shift silently. Rows arriving from the executor keep the strict
 /// [`parse_row_json`].
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `row` is not a JSON array, when it has
+/// more cells than `columns`, or when a cell does not parse as its column's
+/// type.
 pub fn parse_row_json_padded(
     columns: &[WriteColumn],
     row: &serde_json::Value,
@@ -574,6 +626,13 @@ pub fn parse_row_json_padded(
     parse_cells(columns, crate::staged::stored_cells(row, columns.len())?)
 }
 
+/// Parse one row arriving from the executor against `columns`.
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `row` is not a JSON array, when its
+/// length is not that of `columns`, or when a cell does not parse as its
+/// column's type.
 pub fn parse_row_json(
     columns: &[WriteColumn],
     row: &serde_json::Value,
@@ -666,7 +725,7 @@ mod tests {
         w.push(&[CellValue::Str("123.45".into())]).unwrap();
         let wf = w.write_file(&io, "table/data", 0).unwrap();
         let mut rows = crate::parquet::ParquetRows::open(&io, &wf.key, &["amt"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         match rows.value(0) {
             CellValue::Str(txt) => {
                 assert_eq!(txt, "123.450", "value must land at scale 3");
@@ -718,12 +777,87 @@ mod tests {
         assert_eq!(wf.record_count, 2, "failed row contributes nothing");
         let mut rows =
             crate::parquet::ParquetRows::open(&io, &wf.key, &["id", "name", "at"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(1));
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(3));
         assert_eq!(rows.value(1), CellValue::Str("after".into()));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
+    }
+
+    /// Every refusal of `push` names its value, and none of them leaves a
+    /// row behind.
+    #[test]
+    fn push_refuses_each_bad_value_with_its_message() {
+        let decimal = IcebergType::Decimal {
+            precision: 4,
+            scale: 2,
+        };
+        for (ty, value, message) in [
+            (
+                IcebergType::Int,
+                CellValue::Int64(i64::MAX),
+                "write path: column c value Int64(9223372036854775807) overflows int32",
+            ),
+            (
+                IcebergType::Date,
+                CellValue::Str("nope".into()),
+                "write path: bad date text \"nope\"",
+            ),
+            (
+                IcebergType::Time,
+                CellValue::Str("nope".into()),
+                "write path: bad time text \"nope\"",
+            ),
+            (
+                decimal.clone(),
+                CellValue::Str("x".into()),
+                "write path: bad decimal text \"x\"",
+            ),
+            (
+                decimal.clone(),
+                CellValue::Str("1.234".into()),
+                "write path: decimal \"1.234\" has 3 fractional digits, \
+                 column scale is 2 (losing digits is not allowed)",
+            ),
+            (
+                decimal,
+                CellValue::Str("123.45".into()),
+                "write path: decimal \"123.45\" exceeds precision 4",
+            ),
+            (
+                IcebergType::Uuid,
+                CellValue::Str("nope".into()),
+                "write path: bad uuid text \"nope\"",
+            ),
+            (
+                IcebergType::Boolean,
+                CellValue::Int64(1),
+                "write path: column c got mismatched value Int64(1) (builder ",
+            ),
+        ] {
+            let mut w = BatchWriter::new(vec![WriteColumn {
+                name: "c".into(),
+                ty,
+                field_id: None,
+            }])
+            .unwrap();
+            match w.push(&[value]) {
+                Err(StorageError::Config(said)) => {
+                    assert!(said.starts_with(message), "{said}");
+                    assert!(said == message || message.ends_with("(builder "), "{said}");
+                }
+                other => panic!("expected {message}, got {other:?}"),
+            }
+            assert_eq!(w.num_rows(), 0, "{message}");
+            match w.push(&[]) {
+                Err(StorageError::Config(said)) => {
+                    assert_eq!(said, "write path: row has 0 values, schema has 1 columns");
+                }
+                other => panic!("expected a refusal of the short row, got {other:?}"),
+            }
+            assert_eq!(w.num_rows(), 0);
+        }
     }
 
     /// Perf ground truth (13-review robustness question: is row-JSON the
@@ -732,7 +866,6 @@ mod tests {
     ///   cargo test -p pgdatalake-core --lib -- --ignored bench --nocapture
     #[test]
     #[ignore = "manual throughput benchmark; run explicitly"]
-    #[expect(clippy::cast_precision_loss, reason = "test-only metrics formatting")]
     fn bench_write_push_json_throughput() {
         let cols = vec![
             WriteColumn {
@@ -790,7 +923,7 @@ mod tests {
         drop(w);
         let mut w2 = BatchWriter::new(cols.clone()).unwrap();
         let t1 = std::time::Instant::now();
-        for i in 0..nrows as i64 {
+        for i in 0..i64::try_from(nrows).unwrap() {
             w2.push(&[
                 CellValue::Int64(i),
                 CellValue::Str(format!("row-{i}")),
@@ -801,15 +934,16 @@ mod tests {
             .unwrap();
         }
         let builder_dt = t1.elapsed();
+        let rows = crate::float_conv::usize_to_f64(nrows);
         println!(
             "write staging JSON pipeline: {} rows in {:?} = {:.0} rows/s \
              ({:.2}M cells/s); arrow-append-only floor: {:?} = {:.0} rows/s",
             nrows,
             dt,
-            nrows as f64 / dt.as_secs_f64(),
-            nrows as f64 * 5.0 / dt.as_secs_f64() / 1e6,
+            rows / dt.as_secs_f64(),
+            rows * 5.0 / dt.as_secs_f64() / 1e6,
             builder_dt,
-            nrows as f64 / builder_dt.as_secs_f64(),
+            rows / builder_dt.as_secs_f64(),
         );
     }
 
@@ -846,34 +980,21 @@ mod tests {
 
         let mut rows =
             crate::parquet::ParquetRows::open(&io, &wf.key, &["id", "name", "at"]).unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Int64(1));
         assert_eq!(rows.value(1), CellValue::Str("alpha".into()));
         assert_eq!(
             rows.value(2),
             CellValue::TimestampMicros(1_700_000_000_000_000)
         );
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(1), CellValue::Null);
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
-    /// Type-matrix round trip: bool/int32/float/date/time/decimal/uuid/
-    /// binary all survive write->read as canonical reader forms.
-    #[test]
-    fn write_read_type_matrix_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        // file:// stores are refused unless the test allowlist is set; this
-        // is process-global, so every test that opens one must set it itself
-        // rather than inherit it from whichever sibling happened to run first.
-        crate::storage::test_allow_local_stores();
-        let io = StorageIo::open(
-            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
-            None,
-        )
-        .unwrap();
-
-        let mut w = BatchWriter::new(vec![
+    /// One column of each type the matrix round-trips.
+    fn type_matrix_columns() -> Vec<WriteColumn> {
+        vec![
             WriteColumn {
                 name: "b".into(),
                 ty: IcebergType::Boolean,
@@ -936,8 +1057,25 @@ mod tests {
                 ty: IcebergType::Timestamptz,
                 field_id: None,
             },
-        ])
+        ]
+    }
+
+    /// Type-matrix round trip: bool/int32/float/date/time/decimal/uuid/
+    /// binary all survive write->read as canonical reader forms.
+    #[test]
+    fn write_read_type_matrix_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        // file:// stores are refused unless the test allowlist is set; this
+        // is process-global, so every test that opens one must set it itself
+        // rather than inherit it from whichever sibling happened to run first.
+        crate::storage::test_allow_local_stores();
+        let io = StorageIo::open(
+            &parse_location(&format!("file://{}", dir.path().display())).unwrap(),
+            None,
+        )
         .unwrap();
+
+        let mut w = BatchWriter::new(type_matrix_columns()).unwrap();
         w.push(&[
             CellValue::Bool(true),
             CellValue::Int64(-42),
@@ -969,7 +1107,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Bool(true));
         assert_eq!(rows.value(1), CellValue::Int64(-42));
         assert_eq!(rows.value(3), CellValue::Float64(-2.25));
@@ -989,7 +1127,7 @@ mod tests {
             rows.value(10),
             CellValue::TimestampMicros(1_700_000_000_000_000)
         );
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
 
         // #183: a second row at the BC/AD boundary, read back through the
         // PER-ROW renderer (cell_from_arrow) — the path the UPDATE
@@ -1020,11 +1158,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(4), CellValue::Str("0100-01-01 BC".into()));
         assert_eq!(rows.value(9), CellValue::TimestampMicros(bc_instant));
         assert_eq!(rows.value(10), CellValue::TimestampMicros(bc_instant));
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 
     /// Regression (pilot, 2026-12): a `timestamptz` column could never
@@ -1228,8 +1366,19 @@ mod tests {
             let days = days_from_civil(y, m, d);
             let text = format_date_days(days);
             assert_eq!(text, format!("{y:04}-{m:02}-{d:02}"), "{y}-{m}-{d}");
-            assert_eq!(parse_date_days(&text), Some(days as i32));
+            assert_eq!(parse_date_days(&text), Some(i32::try_from(days).unwrap()));
         }
+    }
+
+    /// A day count past 32 bits is not refused: it keeps its low 32 bits.
+    /// PostgreSQL's own dates end before either limit.
+    #[test]
+    fn a_date_past_the_32_bit_day_count_wraps() {
+        assert_eq!(parse_date_days("5881580-07-11"), Some(i32::MAX));
+        assert_eq!(parse_date_days("5881580-07-12"), Some(i32::MIN));
+        assert_eq!(parse_date_days("5877642-06-23 BC"), Some(i32::MIN));
+        assert_eq!(parse_date_days("5877642-06-22 BC"), Some(i32::MAX));
+        assert_eq!(parse_date_days("11761191-01-21"), Some(0));
     }
 
     /// Years before 1 CE round-trip through PostgreSQL's spelling: the
@@ -1244,7 +1393,11 @@ mod tests {
         ] {
             let days = days_from_civil(astronomical, 1, 1);
             assert_eq!(format_date_days(days), spelled);
-            assert_eq!(parse_date_days(spelled), Some(days as i32), "{spelled}");
+            assert_eq!(
+                parse_date_days(spelled),
+                Some(i32::try_from(days).unwrap()),
+                "{spelled}"
+            );
         }
         assert_eq!(parse_date_days("0001-01-01"), Some(-719_162));
         // no year 0 in PostgreSQL's spelling, and nothing else trailing
@@ -1253,7 +1406,7 @@ mod tests {
         // the same digits without ` BC` are a different, AD day
         assert_eq!(
             parse_date_days("4713-01-01"),
-            Some(days_from_civil(4713, 1, 1) as i32)
+            Some(i32::try_from(days_from_civil(4713, 1, 1)).unwrap())
         );
         assert_ne!(parse_date_days("4713-01-01"), Some(-2_440_550));
     }
@@ -1280,7 +1433,7 @@ mod tests {
         assert_eq!(wf.record_count, 1000);
         let mut rows = crate::parquet::ParquetRows::open(&io, &wf.key, &["id"]).unwrap();
         let mut seen = 0;
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             seen += 1;
         }
         assert_eq!(seen, 1000);

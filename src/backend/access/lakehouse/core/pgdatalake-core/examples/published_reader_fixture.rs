@@ -102,6 +102,55 @@ impl ResultRows {
     }
 }
 
+/// The fields of the transport schema as the harness compares them.
+fn transport_fields(
+    schema: &arrow::datatypes::Schema,
+) -> Result<Vec<TransportField<'_>>, &'static str> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let id = field
+                .metadata()
+                .get("PARQUET:field_id")
+                .and_then(|id| id.parse().ok())
+                .ok_or("transport field ID is missing")?;
+            let data_type = match field.data_type() {
+                DataType::Int64 => "long",
+                DataType::Utf8 => "string",
+                _ => return Err("unexpected fixture transport type"),
+            };
+            Ok(TransportField {
+                id,
+                name: field.name(),
+                data_type,
+                required: !field.is_nullable(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+}
+
+/// The transport column of each projected field ID; a repeated ID takes the
+/// next column that carries it.
+fn projection_columns(
+    fields: &[TransportField<'_>],
+    projection: Vec<i64>,
+) -> Result<Vec<usize>, &'static str> {
+    let mut projected = vec![false; fields.len()];
+    projection
+        .into_iter()
+        .map(|id| -> Result<_, &'static str> {
+            let index = fields
+                .iter()
+                .enumerate()
+                .position(|(index, field)| field.id == id && !projected[index])
+                .ok_or("fixture projection occurrence absent from transport schema")?;
+            projected[index] = true;
+            Ok(index)
+        })
+        .collect::<Result<Vec<_>, _>>()
+}
+
 fn run_fixture(request: FixtureRequest) -> Result<(), &'static str> {
     let binding = PublishedTable::new(
         PublishedTableConfig {
@@ -139,48 +188,14 @@ fn run_fixture(request: FixtureRequest) -> Result<(), &'static str> {
         .map_err(|_| "could not open exact fixture pin")?;
     let format_version = stream.format_version();
     let schema = stream.schema().clone();
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            let id = field
-                .metadata()
-                .get("PARQUET:field_id")
-                .and_then(|id| id.parse().ok())
-                .ok_or("transport field ID is missing")?;
-            let data_type = match field.data_type() {
-                DataType::Int64 => "long",
-                DataType::Utf8 => "string",
-                _ => return Err("unexpected fixture transport type"),
-            };
-            Ok(TransportField {
-                id,
-                name: field.name(),
-                data_type,
-                required: !field.is_nullable(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let fields = transport_fields(&schema)?;
     let field_index = |id| {
         fields
             .iter()
             .position(|field| field.id == id)
             .ok_or("fixture field absent from transport schema")
     };
-    let mut projected = vec![false; fields.len()];
-    let projection = request
-        .projection
-        .into_iter()
-        .map(|id| -> Result<_, &'static str> {
-            let index = fields
-                .iter()
-                .enumerate()
-                .position(|(index, field)| field.id == id && !projected[index])
-                .ok_or("fixture projection occurrence absent from transport schema")?;
-            projected[index] = true;
-            Ok(index)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let projection = projection_columns(&fields, request.projection)?;
     let filter = request
         .residual
         .as_ref()

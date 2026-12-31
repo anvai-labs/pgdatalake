@@ -597,7 +597,8 @@ impl ScanPool {
                 stats.files_skipped += skipped;
             }
         }
-        self.requested = self.pending.len() as u32;
+        // The loop above keeps at most PG_DATALAKE_FILE_OPEN_MAX pending.
+        self.requested = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
         if self.next_file == self.files && self.pending.is_empty() {
             self.shared.lock().last = true;
             self.shared.changed.notify_all();
@@ -779,7 +780,9 @@ impl ScanPool {
                 let want = self.requested;
                 // Count these after the idle workers: a file that finished in
                 // between must not take a permit as well.
-                let opening = self.shared.lock().opening as u32;
+                // Files handed over by `dispatch`, a `u32` at a time, and not yet
+                // opened.
+                let opening = u32::try_from(self.shared.lock().opening).unwrap_or(u32::MAX);
                 let got = if want == 0 {
                     0
                 } else {
@@ -823,11 +826,11 @@ impl ScanPool {
         if state.failure.is_some() || self.shared.token.is_cancelled() {
             return None;
         }
-        let mut stats = state.pruning?;
+        let mut pruning = state.pruning?;
         if let Some(plan) = &self.plan {
-            stats.decode_rows_skipped = plan.decode_rows_skipped();
+            pruning.decode_rows_skipped = plan.decode_rows_skipped();
         }
-        Some(stats)
+        Some(pruning)
     }
 
     /// Waits still in progress count up to now: a scan that ends early

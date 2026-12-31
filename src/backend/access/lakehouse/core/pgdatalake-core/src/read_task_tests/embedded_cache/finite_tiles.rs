@@ -55,7 +55,11 @@ fn row(file: usize, position: usize) -> Row {
     } else {
         format!("{file}:{position}")
     };
-    (file as i64, position as i64, label)
+    (
+        i64::try_from(file).unwrap(),
+        i64::try_from(position).unwrap(),
+        label,
+    )
 }
 
 /// What Iceberg's rules leave, worked out without the reader.
@@ -90,8 +94,8 @@ fn table() -> Origin {
             // Template 0 has sequence 1 and template 1 has sequence 2.
             let mut entry = data[usize::from(file >= OLD_FILES)].clone();
             entry.data_file.file_path = format!("{ROOT}/part-{file}.parquet");
-            entry.data_file.record_count = rows.len() as i64;
-            entry.data_file.file_size_in_bytes = bytes.len() as i64;
+            entry.data_file.record_count = i64::try_from(rows.len()).unwrap();
+            entry.data_file.file_size_in_bytes = i64::try_from(bytes.len()).unwrap();
             objects.insert(path(file), bytes);
             entry
         })
@@ -99,7 +103,12 @@ fn table() -> Origin {
 
     let (targets, positions): (Vec<_>, Vec<_>) = POSITIONS
         .iter()
-        .map(|&(file, at)| (format!("{ROOT}/part-{file}.parquet"), at as i64))
+        .map(|&(file, at)| {
+            (
+                format!("{ROOT}/part-{file}.parquet"),
+                i64::try_from(at).unwrap(),
+            )
+        })
         .unzip();
     let position = parquet(vec![
         (
@@ -116,20 +125,20 @@ fn table() -> Origin {
     let mut delete = deletes[0].clone();
     delete.data_file.file_path = format!("{ROOT}/{POSITION}");
     delete.data_file.content = DataContent::PositionDeletes;
-    delete.data_file.record_count = POSITIONS.len() as i64;
-    delete.data_file.file_size_in_bytes = position.len() as i64;
+    delete.data_file.record_count = i64::try_from(POSITIONS.len()).unwrap();
+    delete.data_file.file_size_in_bytes = i64::try_from(position.len()).unwrap();
     delete.data_file.equality_ids = None;
     deletes.push(delete);
 
     let data = build_manifest_bytes_entries(&entries).unwrap();
     let deletes = build_manifest_bytes_entries(&deletes).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&fixed["list.avro"]).unwrap();
-    list[0].manifest_length = data.len() as i64;
-    list[0].added_files_count = Some(FILES as i64);
-    list[0].added_rows_count = Some((0..FILES).map(rows_in).sum::<usize>() as i64);
-    list[1].manifest_length = deletes.len() as i64;
+    list[0].manifest_length = i64::try_from(data.len()).unwrap();
+    list[0].added_files_count = Some(i64::try_from(FILES).unwrap());
+    list[0].added_rows_count = Some(i64::try_from((0..FILES).map(rows_in).sum::<usize>()).unwrap());
+    list[1].manifest_length = i64::try_from(deletes.len()).unwrap();
     list[1].added_files_count = Some(2);
-    list[1].added_rows_count = Some(1 + POSITIONS.len() as i64);
+    list[1].added_rows_count = Some(1 + i64::try_from(POSITIONS.len()).unwrap());
     fixed.insert("data.avro", data);
     fixed.insert("deletes.avro", deletes);
     fixed.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
@@ -505,7 +514,9 @@ fn a_stage_reads_the_rows_and_sends_the_requests_of_the_serial_tiles() {
             assert_eq!(files.start, next, "{case}");
             next = files.end;
             let rows = rows_of(batches);
-            assert!(rows.iter().all(|r| files.contains(&(r.0 as usize))));
+            assert!(rows
+                .iter()
+                .all(|r| files.contains(&usize::try_from(r.0).unwrap())));
             assert_eq!(&rows, serial, "{case}, files {files:?}");
         }
         assert_eq!(next, FILES);
@@ -654,8 +665,8 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
         let plan = prepare(&origin, &meter, FILES, BYTE_BUDGET).with_range_admission(&ranges);
         let host = Host::new(2);
         let mark = origin.mark();
-        let (hold, held) = mpsc::channel();
-        origin.script(&path(1), Answer::HoldFor(LIMIT, hold));
+        let (hold_reports, held) = mpsc::channel();
+        origin.script(&path(1), Answer::HoldFor(LIMIT, hold_reports));
         let (send, parked) = mpsc::channel();
         let send = Mutex::new(send);
         let read_first = Meeting::default();
@@ -680,7 +691,7 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
         let (count, slice) = parked.recv_timeout(LIMIT).unwrap();
         assert_eq!(count, 1);
         let release = held.recv_timeout(LIMIT).unwrap();
-        let sent = origin.mark();
+        let requests_before_stop = origin.mark();
         let unanswered = meter.snapshot().range_get.unknown;
         let active = ranges.stats().active_requests;
         let charged = retained(&plan);
@@ -715,7 +726,11 @@ fn a_stage_stopped_during_a_request_ends_without_the_answer() {
         assert_eq!(attempts.in_flight, 0);
         // Nobody is left who could use the answer.
         let _ = release.send(());
-        assert_eq!(origin.mark(), sent, "a request followed the stop");
+        assert_eq!(
+            origin.mark(),
+            requests_before_stop,
+            "a request followed the stop"
+        );
         assert_eq!(begun(&log), [0, 1]);
         assert_eq!(files_read(&origin, mark), paths(0..2));
         assert_reads_again(&host, 2, &plan, &ranges, 8);
@@ -751,7 +766,7 @@ fn a_stage_cancelled_between_tiles_begins_no_other() {
         for _ in 0..width {
             parked.recv_timeout(LIMIT).unwrap();
         }
-        let sent = origin.mark();
+        let requests_before_stop = origin.mark();
         token.cancel();
         let error = block_on(stage).err();
         assert!(matches!(
@@ -759,7 +774,11 @@ fn a_stage_cancelled_between_tiles_begins_no_other() {
             Some(StageError::Worker(WorkerError::Cancelled))
         ));
         assert_all_returned(&host, width, &plan, &ranges, 8);
-        assert_eq!(origin.mark(), sent, "a request followed the stop");
+        assert_eq!(
+            origin.mark(),
+            requests_before_stop,
+            "a request followed the stop"
+        );
         assert_eq!(begun(&log), (0..width).collect::<Vec<_>>());
         assert_eq!(files_read(&origin, mark), paths(0..width));
         assert_reads_again(&host, width, &plan, &ranges, 8);
@@ -775,11 +794,11 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     let plan = roomy(&origin).with_range_admission(&ranges);
     let host = Host::new(3);
     let mark = origin.mark();
-    let (hold, held) = mpsc::channel();
+    let (hold_reports, held) = mpsc::channel();
     for file in 0..3 {
-        origin.script(&path(file), Answer::HoldFor(LIMIT, hold.clone()));
+        origin.script(&path(file), Answer::HoldFor(LIMIT, hold_reports.clone()));
     }
-    let taken = block_on(ranges.acquire(1)).unwrap();
+    let range_slot = block_on(ranges.acquire(1)).unwrap();
     let apart = Meeting::default();
     let token = ReadCancellation::default();
     let (stage, _) = stage(&host, 3, mint(&plan, 1), &token, move |at, tile, token| {
@@ -791,7 +810,7 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     let mut stage = pin!(stage);
     dispatch(stage.as_mut());
     let first = held.recv_timeout(LIMIT).unwrap();
-    drop(taken);
+    drop(range_slot);
     // The second request goes out while the first is still open, and the
     // third when one of them has ended.
     let second = held.recv_timeout(LIMIT).unwrap();
@@ -805,7 +824,10 @@ fn a_stage_waits_for_range_slots_and_goes_on() {
     drop(parts);
     let stats = ranges.stats();
     assert_eq!(stats.peak_requests, 2);
-    assert_eq!(stats.admitted as usize, 1 + origin.since(mark).len());
+    assert_eq!(
+        usize::try_from(stats.admitted).unwrap(),
+        1 + origin.since(mark).len()
+    );
     assert_all_returned(&host, 3, &plan, &ranges, 2);
 }
 
@@ -821,7 +843,7 @@ fn a_stage_waits_for_range_bytes_and_goes_on() {
     }
     let length = |call: &crate::reuse::test_origin::Served| {
         let (start, end) = call.byte_range.unwrap();
-        (end.unwrap() - start + 1) as usize
+        usize::try_from(end.unwrap() - start + 1).unwrap()
     };
     let serial = origin.since(mark);
     let largest = serial.iter().map(length).max().unwrap();
@@ -830,9 +852,9 @@ fn a_stage_waits_for_range_bytes_and_goes_on() {
     let plan = roomy(&origin).with_range_admission(&ranges);
     let host = Host::new(3);
     let mark = origin.mark();
-    let (hold, held) = mpsc::channel();
+    let (hold_reports, held) = mpsc::channel();
     for file in 0..3 {
-        origin.script(&path(file), Answer::HoldFor(LIMIT, hold.clone()));
+        origin.script(&path(file), Answer::HoldFor(LIMIT, hold_reports.clone()));
     }
     let token = ReadCancellation::default();
     let (stage, _) = stage(&host, 3, mint(&plan, 1), &token, |_, tile, token| {
@@ -850,7 +872,10 @@ fn a_stage_waits_for_range_bytes_and_goes_on() {
     drop(parts);
     let stats = ranges.stats();
     assert_eq!(stats.peak_bytes, largest);
-    assert_eq!(stats.admitted as usize, origin.since(mark).len());
+    assert_eq!(
+        usize::try_from(stats.admitted).unwrap(),
+        origin.since(mark).len()
+    );
     assert_eq!(origin.since(mark).len(), serial.len());
     assert_all_returned(&host, 3, &plan, &ranges, 8);
 }
@@ -884,15 +909,15 @@ fn a_stage_refuses_what_can_never_fit() {
         prepare(&origin, &S3RequestMeter::default(), 1, BYTE_BUDGET).with_range_admission(&ranges);
     let mark = origin.mark();
     let token = ReadCancellation::default();
-    let taken = Meeting::default();
+    let rendezvous = Meeting::default();
     let (refused, log) = stage(&host, 2, mint(&plan, 1), &token, move |at, tile, token| {
         if at == 1 {
-            taken.wait(2);
+            rendezvous.wait(2);
             return read(tile, token);
         }
         let mut stream = tile.open(token.clone())?;
         let batch = stream.next_batch()?.unwrap();
-        taken.wait(2);
+        rendezvous.wait(2);
         until_cancelled(token);
         Ok(vec![batch])
     });

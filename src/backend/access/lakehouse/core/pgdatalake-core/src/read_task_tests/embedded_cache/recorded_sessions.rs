@@ -124,8 +124,8 @@ fn cancellation_during_an_eager_delete_returns_the_stream_slot() {
             let before = f.origin.mark();
             let cache = f.cache.stats();
             let meter = S3RequestMeter::default();
-            let (hold, held) = mpsc::channel();
-            f.origin.script(&delete, Answer::Hold(hold));
+            let (hold_reports, held) = mpsc::channel();
+            f.origin.script(&delete, Answer::Hold(hold_reports));
             let (done, result) = mpsc::channel();
             let release = std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -405,8 +405,8 @@ fn a_grant_lost_during_a_range_discards_only_the_pending_batch() {
                     ));
                     assert!(stream.completed_observation().is_none());
                 };
-                let (hold, held) = mpsc::channel();
-                f.origin.script(SECOND_PATH, Answer::Hold(hold));
+                let (hold_reports, held) = mpsc::channel();
+                f.origin.script(SECOND_PATH, Answer::Hold(hold_reports));
                 std::thread::scope(|scope| {
                     let (lost, pool, ranges, meter) = (&lost, &pool, &ranges, &meter);
                     scope.spawn(move || {

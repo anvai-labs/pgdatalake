@@ -210,9 +210,9 @@ impl PreparedReadPlan {
     /// A task's file size in the manifest, 0 when it has none.
     #[cfg(feature = "host-integration")]
     pub(crate) fn task_bytes(&self, task: u64) -> u64 {
-        self.plan()
-            .tasks
-            .get(task as usize)
+        usize::try_from(task)
+            .ok()
+            .and_then(|task| self.plan().tasks.get(task))
             .and_then(|task| u64::try_from(task.entry.data_file.file_size_in_bytes).ok())
             .unwrap_or(0)
     }
@@ -762,20 +762,8 @@ impl PreparedReadPlan {
         if let Some(token) = options.cancellation {
             token.check()?;
         }
-        // Historical key fields are private to the delete evaluator. A
-        // caller can supply its own column names, even on a worker.
+        self.refuse_dropped_columns(projection)?;
         let maps = &self.inventory.maps;
-        if !maps.dropped.is_empty() {
-            if let Some(name) = projection
-                .iter()
-                .find(|name| maps.dropped.contains_key(**name))
-            {
-                return Err(StorageError::Decode(format!(
-                    "column {name:?} is absent from the pinned schema"
-                ))
-                .into());
-            }
-        }
         let deletes = self.inventory.deletes.for_task(
             &file.file_path,
             task.sequence_number,
@@ -808,36 +796,7 @@ impl PreparedReadPlan {
         // Both builders copy every schema name, even for required or
         // unprojected fields. A scoped map also copies private delete keys.
         #[cfg(feature = "host-integration")]
-        let _column_map_credit = if needs_columns && front::on_helper() && front::enabled() {
-            let names = self
-                .schema()
-                .fields
-                .iter()
-                .map(|field| &field.name)
-                .chain(maps.dropped.keys());
-            let defaults = self
-                .schema()
-                .fields
-                .iter()
-                .filter(|field| {
-                    !field.required && field.r#type == crate::catalog::metadata::IcebergType::String
-                })
-                .filter_map(|field| field.initial_default.as_ref()?.as_str());
-            let bytes = names
-                .map(String::as_str)
-                .chain(defaults)
-                .try_fold(0_u64, |total, text| {
-                    total.checked_add(u64::try_from(text.len()).ok()?)
-                })
-                .ok_or_else(|| {
-                    StorageError::MemoryBudgetExhausted(
-                        "helper column map strings too large".into(),
-                    )
-                })?;
-            front::ExecutionPermit::take(bytes)?
-        } else {
-            front::ExecutionPermit::Free
-        };
+        let _column_map_credit = self.column_map_credit(needs_columns)?;
         let schema_columns: BTreeMap<String, SchemaColumn>;
         let columns = if needs_columns {
             schema_columns = match scope {
@@ -879,38 +838,123 @@ impl PreparedReadPlan {
                     }
                 }
                 let (mut io, key) = open(index)?;
-                match scope.and_then(|s| s.recorded_cache.as_ref()) {
-                    Some(data) => {
-                        crate::reuse::ranges::bind_embedded(
-                            &mut io,
-                            &self.s3,
-                            &key,
-                            (plan.table_uuid, plan.snapshot_id, plan.schema_id),
-                            data,
-                            &file.file_path,
-                        )?;
-                    }
-                    #[cfg(feature = "host-integration")]
-                    None if self.static_data_grant && self.authority.owns_statement_handle(&io) => {
-                        crate::reuse::ranges::bind(
-                            &mut io,
-                            &self.s3,
-                            &key,
-                            (plan.table_uuid, plan.snapshot_id, plan.schema_id),
-                            self.instance.clone(),
-                            self.range_host
-                                .clone()
-                                .unwrap_or_else(crate::reuse::ranges::Host::current),
-                            self.data_age,
-                        )?;
-                    }
-                    None => {}
-                }
+                self.bind_ranges(&mut io, &key, file)?;
                 Ok(ParquetRows::open_with_guarded_row_groups(
-                    &io, &key, projection, deletes, predicate, fields, columns, guarded,
+                    &io,
+                    &key,
+                    crate::parquet::FileRead {
+                        projection,
+                        deletes,
+                        predicate,
+                        binding: fields,
+                        columns,
+                        guarded,
+                    },
                 )?)
             }
         }
+    }
+}
+
+impl PreparedReadPlan {
+    /// What a helper reserves for the strings a column map copies: every
+    /// schema name, the private delete keys and the string defaults.
+    #[cfg(feature = "host-integration")]
+    fn column_map_credit(
+        &self,
+        needs_columns: bool,
+    ) -> Result<front::ExecutionPermit, TaskOpenError> {
+        let maps = &self.inventory.maps;
+        Ok(if needs_columns && front::on_helper() && front::enabled() {
+            let names = self
+                .schema()
+                .fields
+                .iter()
+                .map(|field| &field.name)
+                .chain(maps.dropped.keys());
+            let defaults = self
+                .schema()
+                .fields
+                .iter()
+                .filter(|field| {
+                    !field.required && field.r#type == crate::catalog::metadata::IcebergType::String
+                })
+                .filter_map(|field| field.initial_default.as_ref()?.as_str());
+            let bytes = names
+                .map(String::as_str)
+                .chain(defaults)
+                .try_fold(0_u64, |total, text| {
+                    total.checked_add(u64::try_from(text.len()).ok()?)
+                })
+                .ok_or_else(|| {
+                    StorageError::MemoryBudgetExhausted(
+                        "helper column map strings too large".into(),
+                    )
+                })?;
+            front::ExecutionPermit::take(bytes)?
+        } else {
+            front::ExecutionPermit::Free
+        })
+    }
+
+    /// Refuses a projection that names a column the pinned schema dropped.
+    fn refuse_dropped_columns(&self, projection: &[&str]) -> Result<(), TaskOpenError> {
+        // Historical key fields are private to the delete evaluator. A
+        // caller can supply its own column names, even on a worker.
+        let maps = &self.inventory.maps;
+        if !maps.dropped.is_empty() {
+            if let Some(name) = projection
+                .iter()
+                .find(|name| maps.dropped.contains_key(**name))
+            {
+                return Err(StorageError::Decode(format!(
+                    "column {name:?} is absent from the pinned schema"
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Binds the handle of one data file to the range cache it may use: the
+    /// recorded data of a scoped read, or the cache of the instance for a
+    /// statement handle under a static grant.
+    fn bind_ranges(
+        &self,
+        io: &mut StorageIo,
+        key: &str,
+        file: &DataFile,
+    ) -> Result<(), StorageError> {
+        let plan = self.plan();
+        let scope = self.scope.as_ref();
+        match scope.and_then(|s| s.recorded_cache.as_ref()) {
+            Some(data) => {
+                crate::reuse::ranges::bind_embedded(
+                    io,
+                    &self.s3,
+                    key,
+                    (plan.table_uuid, plan.snapshot_id, plan.schema_id),
+                    data,
+                    &file.file_path,
+                )?;
+            }
+            #[cfg(feature = "host-integration")]
+            None if self.static_data_grant && self.authority.owns_statement_handle(io) => {
+                crate::reuse::ranges::bind(
+                    io,
+                    &self.s3,
+                    key,
+                    (plan.table_uuid, plan.snapshot_id, plan.schema_id),
+                    self.instance.clone(),
+                    self.range_host
+                        .clone()
+                        .unwrap_or_else(crate::reuse::ranges::Host::current),
+                    self.data_age,
+                )?;
+            }
+            None => {}
+        }
+        Ok(())
     }
 }
 
@@ -1056,7 +1100,7 @@ fn materialize_default(
             .map(CellValue::Int64),
         IT::Long => integer().map(CellValue::Int64),
         IT::Float => number()
-            .filter(|f| f.is_finite() && (*f as f32).is_finite())
+            .filter(|f| f.is_finite() && crate::num::f32_from_f64(*f).is_finite())
             .map(CellValue::Float64),
         IT::Double => number().filter(|f| f.is_finite()).map(CellValue::Float64),
         IT::String => json.as_str().map(|s| CellValue::Str(s.to_owned())),

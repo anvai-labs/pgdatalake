@@ -52,6 +52,22 @@ fn conflict(message: &str) -> VisibleReadError {
 /// Build one replacement vector for an unpartitioned file. This first profile requires
 /// delete manifests containing only deletion vectors. Other delete encodings need their
 /// own proof of row visibility and file retirement before a mutation can proceed.
+///
+/// # Errors
+///
+/// Returns `VisibleReadError::Unsupported` when `captured` holds no position or
+/// more than 65536, when the table is not Iceberg v3, when the target file is
+/// partitioned, or when the parent snapshot has delete files that are not
+/// deletion vectors. Returns a `StorageError::Conflict` when the table or its
+/// `main` head is no longer what `captured` recorded, when the current schema
+/// is not the schema of the parent snapshot, when the default partition spec
+/// is missing or undeclared, when the captured file is absent at the parent
+/// with its data sequence or has a negative partition spec ID, when the file
+/// already has a deletion vector with an older data sequence, or when a
+/// captured position is out of bounds, repeated or already deleted. Returns
+/// the error of the cancellation check, of the catalog observation and of each
+/// storage read unchanged, and a `StorageError::Decode` for a record count or a
+/// prior deletion vector that does not fit the data file.
 pub fn prepare_file_deletion(
     enrollment: &PublishedTable,
     namespace: &[&str],
@@ -111,6 +127,34 @@ pub fn prepare_file_deletion(
     })
 }
 
+/// Refuses a parent in which another live entry claims bytes of the vector
+/// being superseded.
+fn reject_overlapping_vector(
+    plan: &ScanPlan,
+    captured: &CapturedFilePositions<'_>,
+    puffin_file: &str,
+    old: &DeletionVectorDescriptor,
+) -> Result<(), VisibleReadError> {
+    // One old selector retires one live entry. A second file must not claim
+    // any of these bytes, even if that file's vector would never be read.
+    // Range ends have already been overflow checked against the object size.
+    for task in &plan.delete_tasks {
+        let sibling = &task.entry.data_file;
+        if sibling.file_path == puffin_file
+            && sibling.referenced_data_file.as_deref() != Some(captured.data_file)
+        {
+            let other = DeletionVectorDescriptor::read(sibling)?;
+            if old.offset < other.offset + other.length && other.offset < old.offset + old.length {
+                return Err(StorageError::Decode(
+                    "superseded deletion vector overlaps another live manifest entry".into(),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_from_plan(
     plan: &ScanPlan,
     captured: &CapturedFilePositions<'_>,
@@ -166,25 +210,7 @@ pub(crate) fn prepare_from_plan(
         }
     }
     let superseded = if let Some((index, puffin_file, old)) = previous {
-        // One old selector retires one live entry. A second file must not claim
-        // any of these bytes, even if that file's vector would never be read.
-        // Range ends have already been overflow checked against the object size.
-        for task in &plan.delete_tasks {
-            let sibling = &task.entry.data_file;
-            if &sibling.file_path == puffin_file
-                && sibling.referenced_data_file.as_deref() != Some(captured.data_file)
-            {
-                let other = DeletionVectorDescriptor::read(sibling)?;
-                if old.offset < other.offset + other.length
-                    && other.offset < old.offset + old.length
-                {
-                    return Err(StorageError::Decode(
-                        "superseded deletion vector overlaps another live manifest entry".into(),
-                    )
-                    .into());
-                }
-            }
-        }
+        reject_overlapping_vector(plan, captured, puffin_file, &old)?;
         let reader = open_vector(index)?;
         let mut positions = reader.read_dv(old.target, old.offset, old.length, old.cardinality)?;
         if positions

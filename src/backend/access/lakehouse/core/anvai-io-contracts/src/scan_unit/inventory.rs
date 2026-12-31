@@ -24,6 +24,12 @@ pub struct InventoryDelete<'a> {
 /// Feed the inventory to `sink` in small parts, so that a host can hash it
 /// without holding it. Both lists are in plan order. After a refusal the sink
 /// has seen a part of the bytes, so throw its digest away.
+///
+/// # Errors
+///
+/// Returns [`ScanUnitRefusal::InvalidInventory`] when a file size, content
+/// offset or content length is negative, or when a list yields fewer or more
+/// entries than the length it reported.
 pub fn write_inventory<'a, D, E>(
     table_uuid: Uuid,
     snapshot_id: i64,
@@ -82,7 +88,8 @@ fn optional(value: Option<i64>, sink: &mut impl FnMut(&[u8])) -> Result<(), Scan
 }
 
 fn file(file: InventoryFile<'_>, sink: &mut impl FnMut(&[u8])) -> Result<(), ScanUnitRefusal> {
-    number(file.path.len() as i64, sink);
+    let length = i64::try_from(file.path.len()).map_err(|_| ScanUnitRefusal::InvalidInventory)?;
+    number(length, sink);
     sink(file.path.as_bytes());
     optional(file.size, sink)?;
     number(file.sequence_number, sink);

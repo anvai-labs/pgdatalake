@@ -13,6 +13,7 @@ use super::group_ranges::ContinuedGroups;
 use super::row_filter::RowFilter;
 use super::row_positions::SelectedRows;
 use super::{BatchReader, RangedReader, StorageError, WindowBudget};
+use crate::num::addressable;
 use crate::storage::RowDemand;
 use anvai_io_plan::parquet::filter_first::{looking_on_pays, selection_pays};
 use arrow::array::{ArrayRef, BooleanArray};
@@ -221,6 +222,15 @@ impl Join {
     }
 }
 
+/// What a look at the filter's columns of a group found.
+struct Looked {
+    /// The batches read, in order.
+    held: VecDeque<RecordBatch>,
+    matches: Matches,
+    /// Whether all of the group was looked at.
+    complete: bool,
+}
+
 /// Runs of matching rows found so far.
 #[derive(Default)]
 struct Matches {
@@ -357,12 +367,14 @@ impl FilterFirst {
                 0
             };
             self.skip(skipped);
-            let behind = (skipped != 0).then(|| {
-                RowSelection::from(vec![
-                    RowSelector::skip(skipped as usize),
-                    RowSelector::select((part.count - skipped) as usize),
-                ])
-            });
+            let behind = if skipped == 0 {
+                None
+            } else {
+                Some(RowSelection::from(vec![
+                    RowSelector::skip(addressable(skipped, "Parquet rows to skip")?),
+                    RowSelector::select(addressable(part.count - skipped, "Parquet rows to read")?),
+                ]))
+            };
             let mut others = self.decoder(part.index, &self.others, behind)?;
             let mut read = skipped;
             let second = loop {
@@ -450,25 +462,19 @@ impl FilterFirst {
         starts.into()
     }
 
-    /// Decides how to read what is left of a group. `others` stands where the
-    /// part begins, if it was opened.
-    fn look_ahead(
+    /// Reads the filter's columns for as long as looking on pays, or to the
+    /// end of the group.
+    fn look(
         &mut self,
-        part: Part,
-        mut asked: ParquetRecordBatchReader,
-        others: Option<ParquetRecordBatchReader>,
-    ) -> Result<Group, StorageError> {
-        let ranged = self.source.ranged.clone();
-        if part.done != 0 {
-            self.grow_windows();
-        }
-        let left = part.count.saturating_sub(part.done);
-        let at = part.first + part.done;
+        ranged: &RangedReader,
+        asked: &mut ParquetRecordBatchReader,
+        left: u64,
+        started: bool,
+    ) -> Result<Looked, StorageError> {
         let places: Vec<usize> = (0..self.source.asked.len()).collect();
         let mut held = VecDeque::new();
         let mut size = 0;
         let mut matches = Matches::default();
-        let started = others.is_some();
         let mut seen = 0;
         // Whether all of the group was looked at.
         let complete = loop {
@@ -497,6 +503,33 @@ impl FilterFirst {
             }
             self.grow_windows();
         };
+        Ok(Looked {
+            held,
+            matches,
+            complete,
+        })
+    }
+
+    /// Decides how to read what is left of a group. `others` stands where the
+    /// part begins, if it was opened.
+    fn look_ahead(
+        &mut self,
+        part: Part,
+        mut asked: ParquetRecordBatchReader,
+        others: Option<ParquetRecordBatchReader>,
+    ) -> Result<Group, StorageError> {
+        let ranged = self.source.ranged.clone();
+        if part.done != 0 {
+            self.grow_windows();
+        }
+        let left = part.count.saturating_sub(part.done);
+        let at = part.first + part.done;
+        let started = others.is_some();
+        let Looked {
+            mut held,
+            matches,
+            complete,
+        } = self.look(&ranged, &mut asked, left, started)?;
         let join = self.join();
         if complete && matches.rows == 0 {
             self.skip(left);

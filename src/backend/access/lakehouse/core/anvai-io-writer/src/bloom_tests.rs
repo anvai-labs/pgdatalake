@@ -1,4 +1,4 @@
-use super::bloom::{FILTERING_WRITER, MAX_PENDING};
+use super::bloom::{whole, FILTERING_WRITER, MAX_PENDING};
 use super::*;
 use arrow::array::{Array, ArrayRef, Date32Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{Field, Schema};
@@ -23,7 +23,15 @@ fn policy(entries: &[(&str, &str)]) -> WritePolicy {
 
 /// Columns whose filters are worth their size, `wide` and `text`, and others.
 fn rows(from: usize, count: usize) -> RecordBatch {
-    let mixed = move |n: usize| ((from + n) as i64).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64);
+    let mixed = move |n: usize| {
+        i64::try_from(from + n)
+            .unwrap()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15_u64.cast_signed())
+    };
+    let low = |n: i64| {
+        let [b0, b1, b2, b3, ..] = n.to_le_bytes();
+        i32::from_le_bytes([b0, b1, b2, b3])
+    };
     let columns: [(&str, ArrayRef); 6] = [
         (
             "wide",
@@ -34,13 +42,13 @@ fn rows(from: usize, count: usize) -> RecordBatch {
         (
             "narrow",
             Arc::new(Int32Array::from_iter_values(
-                (0..count).map(|n| mixed(n) as i32),
+                (0..count).map(|n| low(mixed(n))),
             )),
         ),
         (
             "ordered",
             Arc::new(Int64Array::from_iter_values(
-                (from..from + count).map(|n| n as i64),
+                (from..from + count).map(|n| i64::try_from(n).unwrap()),
             )),
         ),
         (
@@ -59,7 +67,9 @@ fn rows(from: usize, count: usize) -> RecordBatch {
         ),
         (
             "day",
-            Arc::new(Date32Array::from_iter_values((0..count).map(|n| n as i32))),
+            Arc::new(Date32Array::from_iter_values(
+                (0..count).map(|n| i32::try_from(n).unwrap()),
+            )),
         ),
     ];
     let fields: Vec<_> = columns
@@ -192,7 +202,7 @@ fn every_value_is_in_the_filter_of_its_group() {
             let meta = footer
                 .row_group(group)
                 .column(batch.schema().index_of(name).unwrap());
-            assert!(meta.bloom_filter_offset().unwrap() as u64 >= data_end);
+            assert!(u64::try_from(meta.bloom_filter_offset().unwrap()).unwrap() >= data_end);
             assert!(i64::from(meta.bloom_filter_length().unwrap()) * 4 <= meta.compressed_size());
             let start = group * ROWS;
             let part = column.slice(start, ROWS.min(batch.num_rows() - start));
@@ -468,4 +478,43 @@ fn the_identity_of_a_rewrite_names_the_filters() {
     let one = policy(&[ALL[0]]).identity();
     let two = policy(&[ALL[0], ("fpp.column.wide", "0.02")]).identity();
     assert!(plain != one && one != two);
+}
+
+#[test]
+fn the_whole_part_of_a_number_is_what_a_cast_gives() {
+    assert_eq!(whole(0.0), 0);
+    assert_eq!(whole(-0.0), 0);
+    assert_eq!(whole(0.999_999), 0);
+    assert_eq!(whole(f64::MIN_POSITIVE), 0);
+    assert_eq!(whole(1.0), 1);
+    assert_eq!(whole(1.999_999), 1);
+    assert_eq!(whole(100.7), 100);
+    assert_eq!(whole(40_000.0), 40_000);
+    assert_eq!(whole(1_048_576.5), 1_048_576);
+    assert_eq!(whole(4_294_967_295.0), 4_294_967_295);
+    assert_eq!(whole(9_007_199_254_740_991.0), (1 << 53) - 1);
+    assert_eq!(whole(9_007_199_254_740_992.0), 1 << 53);
+    assert_eq!(whole(2.0_f64.powi(63)), 1 << 63);
+    assert_eq!(whole(2.0_f64.powi(64).next_down()), u64::MAX - 2047);
+    assert_eq!(whole(2.0_f64.powi(64)), u64::MAX);
+    assert_eq!(whole(f64::MAX), u64::MAX);
+    assert_eq!(whole(f64::INFINITY), u64::MAX);
+    assert_eq!(whole(-1.0), 0);
+    assert_eq!(whole(-0.5), 0);
+    assert_eq!(whole(f64::NEG_INFINITY), 0);
+    assert_eq!(whole(f64::NAN), 0);
+    assert_eq!(whole(-f64::NAN), 0);
+    // Every power of two and its neighbours, against shifts.
+    for power in 0..64_u32 {
+        let exact = 1_u64 << power;
+        let value = 2.0_f64.powi(i32::try_from(power).unwrap());
+        assert_eq!(whole(value), exact);
+        assert_eq!(whole(value * 1.5), exact + exact / 2);
+        let below = if power <= 53 {
+            exact - 1
+        } else {
+            exact - (1 << (power - 53))
+        };
+        assert_eq!(whole(value.next_down()), below, "{power}");
+    }
 }

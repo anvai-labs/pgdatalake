@@ -443,7 +443,10 @@ impl Collection<'_> {
             path: path.into(),
             tag: tag.into_boxed_str(),
             length: metadata.size,
-            prefix: sha256(bytes.get(..self.attempt.owner.probe.bytes(metadata.size) as usize)?),
+            prefix: sha256(
+                bytes
+                    .get(..usize::try_from(self.attempt.owner.probe.bytes(metadata.size)).ok()?)?,
+            ),
         });
         Some(())
     }

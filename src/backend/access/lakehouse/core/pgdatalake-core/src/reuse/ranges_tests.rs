@@ -353,7 +353,10 @@ fn single_gap_uses_one_conditional_read_and_multiple_holes_fall_back() {
     ] {
         let mark = origin.mark();
         let got = cold.get_range(KEY, start, size).unwrap();
-        assert_eq!(got, bytes[start as usize..(start + size) as usize]);
+        assert_eq!(
+            got,
+            bytes[usize::try_from(start).unwrap()..usize::try_from(start + size).unwrap()]
+        );
         let requests = origin.since(mark);
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].byte_range, Some(interval));
@@ -901,10 +904,13 @@ fn identical_block_coordinates_do_not_alias_across_hierarchies() {
         let cache = ReaderCache::new(bytes, 1024 * 1024);
         for (i, id) in ids.iter().enumerate() {
             assert!(cache.candidate(id).is_none());
-            cache.publish(*id, 64, &tag, 12, &[i as u8; 16]);
+            cache.publish(*id, 64, &tag, 12, &[u8::try_from(i).unwrap(); 16]);
         }
         for (i, id) in ids.iter().enumerate() {
-            assert_eq!(cache.lookup(id, 64, &tag, 14, 5), Some(vec![i as u8; 5]));
+            assert_eq!(
+                cache.lookup(id, 64, &tag, 14, 5),
+                Some(vec![u8::try_from(i).unwrap(); 5])
+            );
             assert_eq!(cache.lookup(id, 64, &tag, 11, 5), None);
             assert_eq!(cache.lookup(id, 65, &tag, 14, 5), None);
             assert_eq!(cache.lookup(id, 64, "changed", 14, 5), None);
@@ -1592,7 +1598,7 @@ fn funded_extent_reprices_all_gaps_after_a_competing_fill() {
     // more than the original full-file reservation.
     let other = owner.clone();
     for start in [2, 5] {
-        let pos = start as usize;
+        let pos = usize::try_from(start).unwrap();
         let credit = RetentionReservation {
             id: start,
             bytes: other.plan(id, 9, &tag, start, &data[pos..=pos]).unwrap(),

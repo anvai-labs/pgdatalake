@@ -287,6 +287,93 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).unwrap()
 }
 
+type Answer = Response<std::io::Cursor<Vec<u8>>>;
+
+fn redirect() -> Answer {
+    Response::from_data(Vec::new())
+        .with_status_code(307)
+        .with_header(header("Location", "/unexpected-route"))
+}
+
+fn empty() -> Answer {
+    Response::from_data(Vec::new())
+}
+
+/// The catalog takes a commit and loses its reply, unless it redirects.
+fn accept_post(state: &mut RemoteState, req: &mut tiny_http::Request) -> Answer {
+    let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+    if state.post_redirect {
+        state.posts.push(body);
+        redirect()
+    } else {
+        let proposed = body["updates"][0]["snapshot"].clone();
+        let snapshot = proposed["snapshot-id"].clone();
+        let md = &mut state.catalog["metadata"];
+        md["snapshots"].as_array_mut().unwrap().push(proposed);
+        md["current-snapshot-id"] = snapshot.clone();
+        md["refs"]["main"]["snapshot-id"] = snapshot;
+        state.posts.push(body);
+        empty().with_status_code(504)
+    }
+}
+
+/// The store creates an object for the send session, once.
+fn store_object(state: &mut RemoteState, req: &mut tiny_http::Request, path: String) -> Answer {
+    assert!(req
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("x-amz-security-token") && h.value.as_str() == "send-session"));
+    assert!(req
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("If-None-Match") && h.value.as_str() == "*"));
+    let mut body = Vec::new();
+    req.as_reader().read_to_end(&mut body).unwrap();
+    assert!(state.objects.insert(path.clone(), body).is_none());
+    state.object_writes.push(path);
+    if let Some(cancelled) = &state.cancel_after_three_puts {
+        if state.object_writes.len() == 3 {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+    empty().with_header(header("ETag", "\"created\""))
+}
+
+/// The store serves a range of an object to the session its path belongs to.
+fn serve_object(
+    state: &mut RemoteState,
+    req: &tiny_http::Request,
+    path: &str,
+    auth: &str,
+) -> Answer {
+    let (key, token) = if path == PARENT_PATH {
+        ("Credential=enrolled-key/", "send-session")
+    } else {
+        ("Credential=lookup-key/", "lookup-session")
+    };
+    assert!(auth.contains(key));
+    assert!(req
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("x-amz-security-token") && h.value.as_str() == token));
+    state.object_reads.push(path.to_string());
+    if state.object_redirect {
+        redirect()
+    } else {
+        assert!(req.headers().iter().any(|h| h.field.equiv("Range")));
+        let body = state.objects[path].clone();
+        let len = body.len();
+        Response::from_data(body)
+            .with_status_code(206)
+            .with_header(header(
+                "Content-Range",
+                &format!("bytes 0-{}/{len}", len - 1),
+            ))
+            .with_header(header("ETag", "\"stored\""))
+            .with_header(header("Last-Modified", "Sat, 21 Nov 2026 14:00:00 GMT"))
+    }
+}
+
 impl FakeProviders {
     fn start() -> Self {
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
@@ -310,12 +397,6 @@ impl FakeProviders {
                     .iter()
                     .find(|h| h.field.equiv("Authorization"))
                     .map_or_default(|h| h.value.as_str());
-                let redirect = || {
-                    Response::from_data(Vec::new())
-                        .with_status_code(307)
-                        .with_header(header("Location", "/unexpected-route"))
-                };
-                let empty = || Response::from_data(Vec::new());
                 let response = match (req.method(), path.as_str()) {
                     (&Method::Get, ROUTE) => {
                         assert!(matches!(
@@ -331,74 +412,14 @@ impl FakeProviders {
                     }
                     (&Method::Post, ROUTE) => {
                         assert_eq!(auth, "Bearer catalog-token");
-                        let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                        if state.post_redirect {
-                            state.posts.push(body);
-                            redirect()
-                        } else {
-                            let proposed = body["updates"][0]["snapshot"].clone();
-                            let snapshot = proposed["snapshot-id"].clone();
-                            let md = &mut state.catalog["metadata"];
-                            md["snapshots"].as_array_mut().unwrap().push(proposed);
-                            md["current-snapshot-id"] = snapshot.clone();
-                            md["refs"]["main"]["snapshot-id"] = snapshot;
-                            state.posts.push(body);
-                            empty().with_status_code(504)
-                        }
+                        accept_post(&mut state, &mut req)
                     }
                     (&Method::Put, _) if path.starts_with(OBJECT_PATH) => {
                         assert!(auth.contains("Credential=enrolled-key/"));
-                        assert!(req
-                            .headers()
-                            .iter()
-                            .any(|h| h.field.equiv("x-amz-security-token")
-                                && h.value.as_str() == "send-session"));
-                        assert!(req
-                            .headers()
-                            .iter()
-                            .any(|h| h.field.equiv("If-None-Match") && h.value.as_str() == "*"));
-                        let mut body = Vec::new();
-                        req.as_reader().read_to_end(&mut body).unwrap();
-                        assert!(state.objects.insert(path.clone(), body).is_none());
-                        state.object_writes.push(path);
-                        if let Some(cancelled) = &state.cancel_after_three_puts {
-                            if state.object_writes.len() == 3 {
-                                cancelled.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        empty().with_header(header("ETag", "\"created\""))
+                        store_object(&mut state, &mut req, path)
                     }
                     (&Method::Get, _) if path.starts_with(OBJECT_PATH) => {
-                        let (key, token) = if path == PARENT_PATH {
-                            ("Credential=enrolled-key/", "send-session")
-                        } else {
-                            ("Credential=lookup-key/", "lookup-session")
-                        };
-                        assert!(auth.contains(key));
-                        assert!(req
-                            .headers()
-                            .iter()
-                            .any(|h| h.field.equiv("x-amz-security-token")
-                                && h.value.as_str() == token));
-                        state.object_reads.push(path.clone());
-                        if state.object_redirect {
-                            redirect()
-                        } else {
-                            assert!(req.headers().iter().any(|h| h.field.equiv("Range")));
-                            let body = state.objects[&path].clone();
-                            let len = body.len();
-                            Response::from_data(body)
-                                .with_status_code(206)
-                                .with_header(header(
-                                    "Content-Range",
-                                    &format!("bytes 0-{}/{len}", len - 1),
-                                ))
-                                .with_header(header("ETag", "\"stored\""))
-                                .with_header(header(
-                                    "Last-Modified",
-                                    "Sat, 21 Nov 2026 14:00:00 GMT",
-                                ))
-                        }
+                        serve_object(&mut state, &req, &path, auth)
                     }
                     _ => {
                         state.reads.push(path);
@@ -431,10 +452,10 @@ impl Drop for FakeProviders {
 fn refuses_wrong_claim_and_provider_identity_before_object_io() {
     let remote = FakeProviders::start();
     let publisher = publisher(target(&remote.endpoint())).unwrap();
-    let mut stale = claim();
-    stale.binding.as_mut().unwrap().binding_generation -= 1;
+    let mut stale_claim = claim();
+    stale_claim.binding.as_mut().unwrap().binding_generation -= 1;
     assert!(matches!(
-        publisher.prepare(&stale, &[member()]),
+        publisher.prepare(&stale_claim, &[member()]),
         Err(StorageError::Conflict(_))
     ));
     let mut stale_authority = claim();
@@ -515,11 +536,13 @@ fn preparation_refuses_stale_owner_wrong_scope_oversize_expiry_and_cancellation(
     let lookup = publisher_for(approved_target, PublicationPurpose::Lookup).unwrap();
     let cancelled = AtomicBool::new(false);
     let (hint, mut claim) = acquired_send();
-    let stale = PublicationDispatchHint {
+    let stale_hint = PublicationDispatchHint {
         owner_generation: hint.owner_generation - 1,
         ..hint
     };
-    assert!(prepare_publication_send(&publisher, stale, &claim, &[member()], &cancelled).is_err());
+    assert!(
+        prepare_publication_send(&publisher, stale_hint, &claim, &[member()], &cancelled).is_err()
+    );
     assert!(prepare_publication_send(&lookup, hint, &claim, &[member()], &cancelled).is_err());
 
     claim.binding.as_mut().unwrap().binding_generation += 1;
@@ -710,7 +733,10 @@ fn every_captured_row_reaches_a_file_the_snapshot_names() {
         for entry in crate::manifest::parse_manifest(&object(&manifest.manifest_path)).unwrap() {
             named += 1;
             let bytes = object(&entry.data_file.file_path);
-            assert_eq!(entry.data_file.file_size_in_bytes, bytes.len() as i64);
+            assert_eq!(
+                entry.data_file.file_size_in_bytes,
+                i64::try_from(bytes.len()).unwrap()
+            );
             let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
             let before = rows.len();
             for row in file.get_row_iter(None).unwrap() {
@@ -718,7 +744,10 @@ fn every_captured_row_reaches_a_file_the_snapshot_names() {
                 assert_eq!(row.get_long(0).unwrap(), row.get_long(9).unwrap());
                 rows.push(row.get_long(0).unwrap());
             }
-            assert_eq!(entry.data_file.record_count, (rows.len() - before) as i64);
+            assert_eq!(
+                entry.data_file.record_count,
+                i64::try_from(rows.len() - before).unwrap()
+            );
         }
     }
     assert!(named > 2, "only {named} files: this must split");
@@ -729,6 +758,63 @@ fn every_captured_row_reaches_a_file_the_snapshot_names() {
     assert_eq!(stored.count(), named);
     rows.sort_unstable();
     assert_eq!(rows, (0..8000).collect::<Vec<_>>());
+}
+
+/// The base's manifest list and every manifest it carries must lie in the
+/// enrolled table; a base that names another table's is refused before any
+/// object is written.
+#[test]
+fn a_base_naming_manifests_outside_the_enrolled_table_stores_nothing() {
+    let refusal = |remote: &FakeProviders| {
+        let publisher = publisher(target(&remote.endpoint())).unwrap();
+        let refused = match publisher.prepare(&claim(), &[member()]) {
+            Err(StorageError::ReadDenied(message)) => message,
+            Err(other) => panic!("expected a denied read, got {other:?}"),
+            Ok(_) => panic!("a foreign manifest was carried"),
+        };
+        let state = remote.state.lock().unwrap();
+        assert!(state.object_writes.is_empty(), "{:?}", state.object_writes);
+        assert_eq!(state.posts, Vec::<Value>::new());
+        refused
+    };
+
+    let remote = FakeProviders::start();
+    remote.state.lock().unwrap().catalog["metadata"]["snapshots"][0]["manifest-list"] =
+        json!("s3://another/warehouse/events/metadata/parent.avro");
+    assert_eq!(
+        refusal(&remote),
+        "base manifest list is outside the enrolled table"
+    );
+    assert_eq!(
+        remote.state.lock().unwrap().object_reads,
+        Vec::<String>::new()
+    );
+
+    let remote = FakeProviders::start();
+    let foreign = crate::manifest::ManifestListEntry {
+        manifest_path: "s3://another/warehouse/events/metadata/m0.avro".into(),
+        manifest_length: 1,
+        partition_spec_id: 0,
+        added_snapshot_id: 100,
+        added_files_count: Some(1),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
+        added_rows_count: Some(1),
+        existing_rows_count: Some(0),
+        deleted_rows_count: Some(0),
+        content: Some(0),
+        sequence_number: Some(1),
+        min_sequence_number: Some(1),
+    };
+    remote.state.lock().unwrap().objects.insert(
+        PARENT_PATH.into(),
+        crate::snapshot_write::build_manifest_list_bytes(&[foreign]).unwrap(),
+    );
+    assert_eq!(
+        refusal(&remote),
+        "carried manifest is outside the enrolled table"
+    );
+    assert_eq!(remote.state.lock().unwrap().object_reads, [PARENT_PATH]);
 }
 
 #[test]
@@ -819,56 +905,266 @@ fn dropping_owned_preparation_keeps_only_create_only_objects() {
     assert_eq!(state.catalog["metadata"]["current-snapshot-id"], 100);
 }
 
+use crate::ffi::{
+    pg_datalake_drop_managed_send, pg_datalake_prepare_managed_send,
+    pg_datalake_submit_managed_send, PgDatalakeCredentialBytes, PgDatalakeNativeSendAuthorization,
+    PgDatalakeNativeSendCredentials, PgDatalakeNativeSendInputs, PgDatalakeNativeSendMember,
+    PgDatalakeNativeSendProposal, PgDatalakeNativeSendStatus,
+    PgDatalakePublicationCredentialMaterial,
+};
+
+fn credential_span(bytes: &[u8]) -> PgDatalakeCredentialBytes {
+    PgDatalakeCredentialBytes {
+        data: bytes.as_ptr(),
+        len: bytes.len(),
+    }
+}
+
+/// The job of one native send and the bytes the host passes for it. What
+/// the interface's structures point at lives here, on the heap.
+struct NativeJob {
+    hint: PublicationDispatchHint,
+    claim: PublicationClaim,
+    target: Value,
+    target_bytes: Vec<u8>,
+    request: Value,
+    request_bytes: Vec<u8>,
+    expiry: u64,
+}
+
+impl NativeJob {
+    fn new(enrolled: &PublicationTarget) -> Self {
+        use std::fmt::Write;
+
+        let target = json!({
+            "binding": {
+                "authority_id": enrolled.binding.authority_id,
+                "binding_id": enrolled.binding.binding_id,
+                "incarnation_id": enrolled.binding.incarnation_id,
+                "binding_generation": enrolled.binding.binding_generation,
+            },
+            "table_uuid": enrolled.table_uuid,
+            "table_root": enrolled.table_root,
+            "schema_id": enrolled.schema_id,
+            "spec_id": enrolled.spec_id,
+            "ref_name": enrolled.ref_name,
+            "catalog_endpoint": enrolled.catalog_endpoint,
+            "catalog_prefix": enrolled.catalog_prefix,
+            "namespace": enrolled.namespace,
+            "table_name": enrolled.table_name,
+            "object_endpoint": enrolled.object_endpoint,
+            "s3_region": enrolled.s3_region,
+        });
+        let (hint, claim) = acquired_send();
+        let mut input_digest = String::with_capacity(64);
+        for byte in claim.identity.input_digest {
+            write!(input_digest, "{byte:02x}").unwrap();
+        }
+        let request = json!({
+            "target": &target,
+            "operation_id": claim.identity.operation_id,
+            "owner_generation": claim.generation,
+            "input_digest": input_digest,
+            "ledger_id": "77",
+            "observation": {
+                "mode": "send", "operation_id": hint.operation_id, "binding_id": hint.binding_id,
+                "owner_generation": hint.owner_generation,
+            },
+        });
+        let request_bytes = serde_json::to_vec(&request).unwrap();
+        let target_bytes = serde_json::to_vec(&target).unwrap();
+        let expiry = (SystemTime::now() + Duration::from_secs(60))
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Self {
+            hint,
+            claim,
+            target,
+            target_bytes,
+            request,
+            request_bytes,
+            expiry,
+        }
+    }
+
+    /// Credentials of the enrolled target that outlive the test.
+    fn credentials(&self) -> PgDatalakeNativeSendCredentials {
+        PgDatalakeNativeSendCredentials {
+            target: self.target_bytes.as_ptr(),
+            target_len: self.target_bytes.len(),
+            material: PgDatalakePublicationCredentialMaterial {
+                catalog_token: credential_span(b"catalog-token"),
+                access_key: credential_span(b"enrolled-key"),
+                secret_key: credential_span(b"fixture-secret"),
+                session_token: credential_span(b"send-session"),
+                expires_unix_seconds: self.expiry,
+            },
+        }
+    }
+
+    /// The authorization of this job's claim for `snapshot`, with a digest
+    /// no proposal has.
+    fn authorization(&self, snapshot: i64) -> PgDatalakeNativeSendAuthorization {
+        PgDatalakeNativeSendAuthorization {
+            operation_id: *self.claim.identity.operation_id.as_bytes(),
+            owner_generation: self.claim.generation,
+            input_digest: self.claim.identity.input_digest,
+            intent_xid: 42,
+            parent_is_null: false,
+            parent: 100,
+            snapshot,
+            proposal_digest: [0; 32],
+        }
+    }
+}
+
+/// A job whose credentials, observation, options, members, token, ledger or
+/// chain cannot be admitted prepares nothing and reaches no provider. Each
+/// change is undone before the next.
+fn assert_a_job_that_cannot_be_admitted_does_no_io<H>(
+    remote: &FakeProviders,
+    job: &NativeJob,
+    input: &mut PgDatalakeNativeSendInputs,
+    credentials: &mut PgDatalakeNativeSendCredentials,
+    prepare: impl Fn(
+        &PgDatalakeNativeSendInputs,
+        &PgDatalakeNativeSendCredentials,
+    ) -> (*mut H, PgDatalakeNativeSendProposal),
+) {
+    let mut wrong_scope = job.target.clone();
+    wrong_scope["table_root"] = json!(format!("{ROOT}-other"));
+    let wrong_target = serde_json::to_vec(&wrong_scope).unwrap();
+    credentials.target = wrong_target.as_ptr();
+    credentials.target_len = wrong_target.len();
+    let (handle, view) = prepare(input, credentials);
+    assert!(handle.is_null() && view.body.is_null() && view.body_len == 0);
+    credentials.target = job.target_bytes.as_ptr();
+    credentials.target_len = job.target_bytes.len();
+
+    let mut stale_request = job.request.clone();
+    stale_request["observation"]["owner_generation"] = json!(job.hint.owner_generation - 1);
+    let stale_request = serde_json::to_vec(&stale_request).unwrap();
+    input.request = stale_request.as_ptr();
+    input.request_len = stale_request.len();
+    assert!(prepare(input, credentials).0.is_null());
+    input.request = job.request_bytes.as_ptr();
+    input.request_len = job.request_bytes.len();
+
+    let write_options_len = input.write_options_len;
+    input.write_options_len = 0;
+    assert!(prepare(input, credentials).0.is_null());
+    input.write_options_len = write_options_len;
+
+    credentials.material.expires_unix_seconds = 0;
+    assert!(prepare(input, credentials).0.is_null());
+    credentials.material.expires_unix_seconds = job.expiry;
+    let member_count = input.member_count;
+    input.member_count = MAX_PUBLICATION_MEMBERS + 1;
+    assert!(prepare(input, credentials).0.is_null());
+    input.member_count = member_count;
+    let oversized_token = [b'x'; 4097];
+    let approved_token = credentials.material.catalog_token;
+    credentials.material.catalog_token = credential_span(&oversized_token);
+    assert!(prepare(input, credentials).0.is_null());
+    credentials.material.catalog_token = approved_token;
+    for ledger in ["", "0", "042", "-7", "18446744073709551615", "4 2"] {
+        let mut malformed = job.request.clone();
+        malformed["ledger_id"] = json!(ledger);
+        let malformed = serde_json::to_vec(&malformed).unwrap();
+        input.request = malformed.as_ptr();
+        input.request_len = malformed.len();
+        assert!(prepare(input, credentials).0.is_null(), "{ledger:?}");
+    }
+    input.request = job.request_bytes.as_ptr();
+    input.request_len = job.request_bytes.len();
+    // The ledger names at most the 512 most recent snapshots its lineage
+    // verified; a job naming more is refused. The widest 513 still fit the
+    // job's byte bound, so the count is what refuses.
+    let mut oversized_chain = job.request.clone();
+    oversized_chain["chain"] = json!({
+        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES + 1],
+    });
+    let oversized_chain = serde_json::to_vec(&oversized_chain).unwrap();
+    assert!(oversized_chain.len() <= MAX_JOB_BYTES);
+    input.request = oversized_chain.as_ptr();
+    input.request_len = oversized_chain.len();
+    assert!(prepare(input, credentials).0.is_null());
+    input.request = job.request_bytes.as_ptr();
+    input.request_len = job.request_bytes.len();
+    let state = remote.state.lock().unwrap();
+    assert!(state.reads.is_empty() && state.object_reads.is_empty());
+    assert!(state.object_writes.is_empty() && state.posts.is_empty());
+}
+
+fn assert_nothing_stored_and_forget_the_reads(remote: &FakeProviders) {
+    let mut state = remote.state.lock().unwrap();
+    assert!(state.object_writes.is_empty() && state.posts.is_empty());
+    state.reads.clear();
+    state.object_reads.clear();
+}
+
+fn assert_the_proposal_is_retained_and_stamped(
+    job: &NativeJob,
+    view: &PgDatalakeNativeSendProposal,
+    exact_body: &[u8],
+) {
+    let exact = AuthorizedPublication {
+        identity: job.claim.identity,
+        expected_parent: Some(view.parent),
+        snapshot_id: view.snapshot,
+        request_digest: view.digest,
+        request_body: exact_body,
+    };
+    assert!(exact.matches_retained_request());
+    // The job names its ledger (0.3), so the proposal carries the stamps.
+    let body: Value = serde_json::from_slice(exact_body).unwrap();
+    let summary = &body["updates"][0]["snapshot"]["summary"];
+    assert_eq!(summary["pgdatalake.send-ledger-id"], "77");
+    assert_eq!(summary["pgdatalake.send-segment-ids"], "11");
+}
+
+/// One preparation read the route and the parent list once, stored a data
+/// file, a manifest and a list, and sent nothing.
+fn assert_one_uncompressed_file_and_no_post(remote: &FakeProviders) {
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.reads, [ROUTE]);
+    assert_eq!(state.object_reads, [PARENT_PATH]);
+    assert_eq!(state.object_writes.len(), 3);
+    let file = state
+        .object_writes
+        .iter()
+        .find(|path| path.ends_with(".parquet"))
+        .unwrap();
+    let file = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(
+        state.objects[file].clone(),
+    ))
+    .unwrap();
+    // The options crossed the C interface: zstd is the default.
+    assert_eq!(
+        parquet::file::reader::FileReader::metadata(&file)
+            .row_group(0)
+            .column(0)
+            .compression(),
+        parquet::basic::Compression::UNCOMPRESSED
+    );
+    assert_eq!(state.posts, [] as [Value; 0]);
+    assert_eq!(state.catalog["metadata"]["current-snapshot-id"], 100);
+}
+
+fn assert_one_post_moved_main_to(remote: &FakeProviders, snapshot: i64) {
+    let state = remote.state.lock().unwrap();
+    assert_eq!(state.posts.len(), 1);
+    assert_eq!(state.catalog["metadata"]["current-snapshot-id"], snapshot);
+}
+
 #[test]
 #[allow(unsafe_code)]
 fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
-    use crate::ffi::{
-        pg_datalake_drop_managed_send, pg_datalake_prepare_managed_send,
-        pg_datalake_submit_managed_send, PgDatalakeCredentialBytes,
-        PgDatalakeNativeSendAuthorization, PgDatalakeNativeSendCredentials,
-        PgDatalakeNativeSendInputs, PgDatalakeNativeSendMember, PgDatalakeNativeSendProposal,
-        PgDatalakeNativeSendStatus, PgDatalakePublicationCredentialMaterial,
-    };
-    use std::{fmt::Write, mem::MaybeUninit};
+    use std::mem::MaybeUninit;
 
     let remote = FakeProviders::start();
-    let target = target(&remote.endpoint());
-    let credential_target = json!({
-        "binding": {
-            "authority_id": target.binding.authority_id,
-            "binding_id": target.binding.binding_id,
-            "incarnation_id": target.binding.incarnation_id,
-            "binding_generation": target.binding.binding_generation,
-        },
-        "table_uuid": target.table_uuid,
-        "table_root": target.table_root,
-        "schema_id": target.schema_id,
-        "spec_id": target.spec_id,
-        "ref_name": target.ref_name,
-        "catalog_endpoint": target.catalog_endpoint,
-        "catalog_prefix": target.catalog_prefix,
-        "namespace": target.namespace,
-        "table_name": target.table_name,
-        "object_endpoint": target.object_endpoint,
-        "s3_region": target.s3_region,
-    });
-    let (hint, claim) = acquired_send();
-    let mut input_digest = String::with_capacity(64);
-    for byte in claim.identity.input_digest {
-        write!(input_digest, "{byte:02x}").unwrap();
-    }
-    let request = json!({
-        "target": &credential_target,
-        "operation_id": claim.identity.operation_id,
-        "owner_generation": claim.generation,
-        "input_digest": input_digest,
-        "ledger_id": "77",
-        "observation": {
-            "mode": "send", "operation_id": hint.operation_id, "binding_id": hint.binding_id,
-            "owner_generation": hint.owner_generation,
-        },
-    });
-    let request_bytes = serde_json::to_vec(&request).unwrap();
+    let job = NativeJob::new(&target(&remote.endpoint()));
     let schema = br#"[{"name":"id","type":"long"}]"#;
     let write_options = br#"{"parquet_compression":"uncompressed"}"#;
     let member = member();
@@ -878,29 +1174,10 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         payload: member.payload.as_ptr(),
         payload_len: member.payload.len(),
     }];
-    let target_bytes = serde_json::to_vec(&credential_target).unwrap();
-    let expiry = (SystemTime::now() + Duration::from_secs(60))
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let span = |bytes: &[u8]| PgDatalakeCredentialBytes {
-        data: bytes.as_ptr(),
-        len: bytes.len(),
-    };
-    let mut credentials = PgDatalakeNativeSendCredentials {
-        target: target_bytes.as_ptr(),
-        target_len: target_bytes.len(),
-        material: PgDatalakePublicationCredentialMaterial {
-            catalog_token: span(b"catalog-token"),
-            access_key: span(b"enrolled-key"),
-            secret_key: span(b"fixture-secret"),
-            session_token: span(b"send-session"),
-            expires_unix_seconds: expiry,
-        },
-    };
+    let mut credentials = job.credentials();
     let mut input = PgDatalakeNativeSendInputs {
-        request: request_bytes.as_ptr(),
-        request_len: request_bytes.len(),
+        request: job.request_bytes.as_ptr(),
+        request_len: job.request_bytes.len(),
         schema: schema.as_ptr(),
         schema_len: schema.len(),
         write_options: write_options.as_ptr(),
@@ -921,69 +1198,13 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
         (handle, unsafe { view.assume_init() })
     };
 
-    let mut wrong_scope = credential_target;
-    wrong_scope["table_root"] = json!(format!("{ROOT}-other"));
-    let wrong_target = serde_json::to_vec(&wrong_scope).unwrap();
-    credentials.target = wrong_target.as_ptr();
-    credentials.target_len = wrong_target.len();
-    let (handle, view) = prepare(&input, &credentials);
-    assert!(handle.is_null() && view.body.is_null() && view.body_len == 0);
-    credentials.target = target_bytes.as_ptr();
-    credentials.target_len = target_bytes.len();
-
-    let mut stale = request.clone();
-    stale["observation"]["owner_generation"] = json!(hint.owner_generation - 1);
-    let stale = serde_json::to_vec(&stale).unwrap();
-    input.request = stale.as_ptr();
-    input.request_len = stale.len();
-    assert!(prepare(&input, &credentials).0.is_null());
-    input.request = request_bytes.as_ptr();
-    input.request_len = request_bytes.len();
-
-    input.write_options_len = 0;
-    assert!(prepare(&input, &credentials).0.is_null());
-    input.write_options_len = write_options.len();
-
-    credentials.material.expires_unix_seconds = 0;
-    assert!(prepare(&input, &credentials).0.is_null());
-    credentials.material.expires_unix_seconds = expiry;
-    input.member_count = MAX_PUBLICATION_MEMBERS + 1;
-    assert!(prepare(&input, &credentials).0.is_null());
-    input.member_count = ffi_members.len();
-    let oversized_token = [b'x'; 4097];
-    let approved_token = credentials.material.catalog_token;
-    credentials.material.catalog_token = span(&oversized_token);
-    assert!(prepare(&input, &credentials).0.is_null());
-    credentials.material.catalog_token = approved_token;
-    for ledger in ["", "0", "042", "-7", "18446744073709551615", "4 2"] {
-        let mut malformed = request.clone();
-        malformed["ledger_id"] = json!(ledger);
-        let malformed = serde_json::to_vec(&malformed).unwrap();
-        input.request = malformed.as_ptr();
-        input.request_len = malformed.len();
-        assert!(prepare(&input, &credentials).0.is_null(), "{ledger:?}");
-    }
-    input.request = request_bytes.as_ptr();
-    input.request_len = request_bytes.len();
-    // The ledger names at most the 512 most recent snapshots its lineage
-    // verified; a job naming more is refused. The widest 513 still fit the
-    // job's byte bound, so the count is what refuses.
-    let mut oversized_chain = request.clone();
-    oversized_chain["chain"] = json!({
-        "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES + 1],
-    });
-    let oversized_chain = serde_json::to_vec(&oversized_chain).unwrap();
-    assert!(oversized_chain.len() <= MAX_JOB_BYTES);
-    input.request = oversized_chain.as_ptr();
-    input.request_len = oversized_chain.len();
-    assert!(prepare(&input, &credentials).0.is_null());
-    input.request = request_bytes.as_ptr();
-    input.request_len = request_bytes.len();
-    {
-        let state = remote.state.lock().unwrap();
-        assert!(state.reads.is_empty() && state.object_reads.is_empty());
-        assert!(state.object_writes.is_empty() && state.posts.is_empty());
-    }
+    assert_a_job_that_cannot_be_admitted_does_no_io(
+        &remote,
+        &job,
+        &mut input,
+        &mut credentials,
+        prepare,
+    );
 
     // Options the caller could not build stop a send that needs a file, by name.
     input.write_options = std::ptr::null();
@@ -992,75 +1213,25 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     assert!(handle.is_null() && view.unwritable && !view.refused && !view.adopted);
     let reason = unsafe { std::ffi::CStr::from_ptr(view.reason.as_ptr()) };
     assert!(reason.to_str().unwrap().contains("writer options"));
-    {
-        let mut state = remote.state.lock().unwrap();
-        assert!(state.object_writes.is_empty() && state.posts.is_empty());
-        state.reads.clear();
-        state.object_reads.clear();
-    }
+    assert_nothing_stored_and_forget_the_reads(&remote);
 
     let (mut handle, view) = prepare(&input, &credentials);
     assert!(!handle.is_null());
     assert!(!view.parent_is_null && view.parent == 100);
     assert!((1..=64 * 1024).contains(&view.body_len));
     let exact_body = unsafe { std::slice::from_raw_parts(view.body, view.body_len) }.to_vec();
-    let exact = AuthorizedPublication {
-        identity: claim.identity,
-        expected_parent: Some(view.parent),
-        snapshot_id: view.snapshot,
-        request_digest: view.digest,
-        request_body: &exact_body,
-    };
-    assert!(exact.matches_retained_request());
-    // The job names its ledger (0.3), so the proposal carries the stamps.
-    let body: Value = serde_json::from_slice(&exact_body).unwrap();
-    let summary = &body["updates"][0]["snapshot"]["summary"];
-    assert_eq!(summary["pgdatalake.send-ledger-id"], "77");
-    assert_eq!(summary["pgdatalake.send-segment-ids"], "11");
+    assert_the_proposal_is_retained_and_stamped(&job, &view, &exact_body);
     unsafe {
         pg_datalake_drop_managed_send(&raw mut handle);
         pg_datalake_drop_managed_send(&raw mut handle);
     }
     assert!(handle.is_null());
 
-    {
-        let state = remote.state.lock().unwrap();
-        assert_eq!(state.reads, [ROUTE]);
-        assert_eq!(state.object_reads, [PARENT_PATH]);
-        assert_eq!(state.object_writes.len(), 3);
-        let file = state
-            .object_writes
-            .iter()
-            .find(|path| path.ends_with(".parquet"))
-            .unwrap();
-        let file = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(
-            state.objects[file].clone(),
-        ))
-        .unwrap();
-        // The options crossed the C interface: zstd is the default.
-        assert_eq!(
-            parquet::file::reader::FileReader::metadata(&file)
-                .row_group(0)
-                .column(0)
-                .compression(),
-            parquet::basic::Compression::UNCOMPRESSED
-        );
-        assert_eq!(state.posts, [] as [Value; 0]);
-        assert_eq!(state.catalog["metadata"]["current-snapshot-id"], 100);
-    }
+    assert_one_uncompressed_file_and_no_post(&remote);
 
     let (mut mismatched, proposal) = prepare(&input, &credentials);
     assert!(!mismatched.is_null());
-    let mut authorization = PgDatalakeNativeSendAuthorization {
-        operation_id: *claim.identity.operation_id.as_bytes(),
-        owner_generation: claim.generation,
-        input_digest: claim.identity.input_digest,
-        intent_xid: 42,
-        parent_is_null: false,
-        parent: 100,
-        snapshot: proposal.snapshot,
-        proposal_digest: [0; 32],
-    };
+    let mut authorization = job.authorization(proposal.snapshot);
     let refused =
         unsafe { pg_datalake_submit_managed_send(&raw mut mismatched, &raw const authorization) };
     assert_eq!(refused, PgDatalakeNativeSendStatus::ManagedSendRefused);
@@ -1070,7 +1241,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     // Control for the chain bound: the same job with 512 prepares, because
     // none of those snapshots is on main and nothing the ledger verified or
     // its anchor stops the walk.
-    let mut bounded_chain = request.clone();
+    let mut bounded_chain = job.request.clone();
     bounded_chain["chain"] = json!({
         "verified": vec![i64::MIN; MAX_CHAIN_ENTRIES],
     });
@@ -1080,8 +1251,8 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     let (mut control, _) = prepare(&input, &credentials);
     assert!(!control.is_null());
     unsafe { pg_datalake_drop_managed_send(&raw mut control) };
-    input.request = request_bytes.as_ptr();
-    input.request_len = request_bytes.len();
+    input.request = job.request_bytes.as_ptr();
+    input.request_len = job.request_bytes.len();
 
     let (mut owner, exact) = prepare(&input, &credentials);
     assert!(!owner.is_null());
@@ -1096,12 +1267,7 @@ fn native_prepare_owner_requires_exact_authorization_and_submits_once() {
     assert!(owner.is_null());
     assert_eq!(sent, PgDatalakeNativeSendStatus::ManagedSendUnknown);
     assert_eq!(replay, PgDatalakeNativeSendStatus::ManagedSendRefused);
-    let state = remote.state.lock().unwrap();
-    assert_eq!(state.posts.len(), 1);
-    assert_eq!(
-        state.catalog["metadata"]["current-snapshot-id"],
-        exact.snapshot
-    );
+    assert_one_post_moved_main_to(&remote, exact.snapshot);
 }
 
 #[test]
@@ -1217,9 +1383,9 @@ fn one_pinned_post_and_read_only_exact_recovery() {
         }
     );
 
-    let mut stale = claim;
-    stale.binding.as_mut().unwrap().binding_generation += 1;
-    assert!(verifier.lookup(&stale, intent).is_err());
+    let mut stale_claim = claim;
+    stale_claim.binding.as_mut().unwrap().binding_generation += 1;
+    assert!(verifier.lookup(&stale_claim, intent).is_err());
 
     let state = remote.state.lock().unwrap();
     assert_eq!(state.reads, vec![ROUTE; 3]);
@@ -1543,11 +1709,11 @@ fn chained(summaries: &[Option<Value>; 3]) -> TableMetadata {
         "last-sequence-number": 3, "current-snapshot-id": 44,
         "snapshots": (0..3).map(|index| {
             let mut snapshot = json!({
-                "snapshot-id": 44 - index as i64, "timestamp-ms": index, "sequence-number": 3 - index,
-                "manifest-list": format!("s3://w/t/metadata/snap-{}.avro", 44 - index as i64),
+                "snapshot-id": 44 - i64::try_from(index).unwrap(), "timestamp-ms": index, "sequence-number": 3 - index,
+                "manifest-list": format!("s3://w/t/metadata/snap-{}.avro", 44 - i64::try_from(index).unwrap()),
             });
             if index < 2 {
-                snapshot["parent-snapshot-id"] = json!(43 - index as i64);
+                snapshot["parent-snapshot-id"] = json!(43 - i64::try_from(index).unwrap());
             }
             if let Some(summary) = &summaries[index] {
                 snapshot["summary"] = summary.clone();
@@ -1573,23 +1739,86 @@ fn carried_at(outcome: CarrierOnMain) -> Option<(i64, Option<i64>)> {
     }
 }
 
+/// The claim both walks judge carriers for.
+fn claimed_identity() -> PublicationIdentity {
+    PublicationIdentity {
+        operation_id: Uuid::from_u128(6),
+        table_uuid: Uuid::from_u128(5),
+        input_digest: [3; 32],
+    }
+}
+
+/// What a ledger knows of its lineage.
+fn lineage(anchor: Option<i64>, verified: &[i64]) -> PublicationChain {
+    PublicationChain {
+        anchor,
+        verified: verified.to_vec(),
+    }
+}
+
+fn assert_another_writers_snapshot_is_passed_over(identity: &PublicationIdentity) {
+    // Neither is a snapshot another writer left, even above a lost carrier
+    // of this ledger: the walk passes it over and finds the carrier below.
+    for other in [json!({"operation": "append"}), json!({})] {
+        let unstamped: TableMetadata = serde_json::from_value(json!({
+            "format-version": 2, "table-uuid": Uuid::from_u128(1),
+            "location": "s3://w/t", "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "last-sequence-number": 3, "current-snapshot-id": 44,
+            "snapshots": [
+                {"snapshot-id": 44, "timestamp-ms": 0, "sequence-number": 3,
+                 "manifest-list": "s3://w/t/metadata/snap-44.avro",
+                 "parent-snapshot-id": 43, "summary": other},
+                {"snapshot-id": 43, "timestamp-ms": 1, "sequence-number": 2,
+                 "manifest-list": "s3://w/t/metadata/snap-43.avro",
+                 "parent-snapshot-id": 42, "summary": bound_carrier(6, [3; 32])},
+                {"snapshot-id": 42, "timestamp-ms": 2, "sequence-number": 1,
+                 "manifest-list": "s3://w/t/metadata/snap-42.avro"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            carried_at(carrier_on_main(
+                identity,
+                &unstamped,
+                &lineage(None, &[]),
+                None
+            )),
+            Some((43, Some(42)))
+        );
+        assert_eq!(
+            carrier_on_main(identity, &unstamped, &lineage(None, &[43]), None),
+            CarrierOnMain::Clear,
+            "a lost carrier this lineage verified ends the walk"
+        );
+    }
+}
+
+fn assert_an_empty_table_is_clear(identity: &PublicationIdentity) {
+    // An empty table has nothing to judge.
+    let empty: TableMetadata = serde_json::from_value(json!({
+        "format-version": 2, "table-uuid": Uuid::from_u128(1),
+        "location": "s3://w/t", "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+        "last-sequence-number": 0, "current-snapshot-id": null, "snapshots": []
+    }))
+    .unwrap();
+    assert_eq!(
+        carrier_on_main(identity, &empty, &lineage(None, &[]), None),
+        CarrierOnMain::Clear
+    );
+}
+
 /// 04b, "A lost tail on a bound table": the dispatcher's walk starts at the
 /// head and stops at the first snapshot verified in this lineage or at the
 /// anchor, whichever it meets first. Only a carrier the bound transport
 /// stamped is judged; another writer's is passed over.
 #[test]
 fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
-    let identity = PublicationIdentity {
-        operation_id: Uuid::from_u128(6),
-        table_uuid: Uuid::from_u128(5),
-        input_digest: [3; 32],
-    };
+    let identity = claimed_identity();
     let foreign = || bound_carrier(77, [7; 32]);
     let mine = || bound_carrier(6, [3; 32]);
-    let chain = |anchor: Option<i64>, verified: &[i64]| PublicationChain {
-        anchor,
-        verified: verified.to_vec(),
-    };
+    let chain = lineage;
     let clear = CarrierOnMain::Clear;
 
     // Nothing is known: a bound carrier at the head is judged.
@@ -1677,53 +1906,37 @@ fn the_walk_starts_at_the_head_and_stops_at_what_the_ledger_knows() {
         ),
         clear
     );
-    // Neither is a snapshot another writer left, even above a lost carrier
-    // of this ledger: the walk passes it over and finds the carrier below.
-    for other in [json!({"operation": "append"}), json!({})] {
-        let unstamped: TableMetadata = serde_json::from_value(json!({
-            "format-version": 2, "table-uuid": Uuid::from_u128(1),
-            "location": "s3://w/t", "current-schema-id": 0,
-            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
-            "last-sequence-number": 3, "current-snapshot-id": 44,
-            "snapshots": [
-                {"snapshot-id": 44, "timestamp-ms": 0, "sequence-number": 3,
-                 "manifest-list": "s3://w/t/metadata/snap-44.avro",
-                 "parent-snapshot-id": 43, "summary": other},
-                {"snapshot-id": 43, "timestamp-ms": 1, "sequence-number": 2,
-                 "manifest-list": "s3://w/t/metadata/snap-43.avro",
-                 "parent-snapshot-id": 42, "summary": mine()},
-                {"snapshot-id": 42, "timestamp-ms": 2, "sequence-number": 1,
-                 "manifest-list": "s3://w/t/metadata/snap-42.avro"}
-            ]
-        }))
-        .unwrap();
+    assert_another_writers_snapshot_is_passed_over(&identity);
+    assert_an_empty_table_is_clear(&identity);
+}
+
+fn assert_what_the_ledger_knows_stops_the_walk(
+    identity: &PublicationIdentity,
+    stamps: &crate::catalog::publication::BoundMemberStamps,
+    head: &Value,
+) {
+    // What the ledger already verified, and its anchor, still stop the walk
+    // before any carrier is judged.
+    for known in [
+        PublicationChain {
+            anchor: None,
+            verified: vec![44],
+        },
+        PublicationChain {
+            anchor: Some(44),
+            verified: vec![],
+        },
+    ] {
         assert_eq!(
-            carried_at(carrier_on_main(
-                &identity,
-                &unstamped,
-                &chain(None, &[]),
-                None
-            )),
-            Some((43, Some(42)))
-        );
-        assert_eq!(
-            carrier_on_main(&identity, &unstamped, &chain(None, &[43]), None),
-            clear,
-            "a lost carrier this lineage verified ends the walk"
+            carrier_on_main(
+                identity,
+                &chained(&[Some(head.clone()), None, None]),
+                &known,
+                Some(stamps)
+            ),
+            CarrierOnMain::Clear
         );
     }
-    // An empty table has nothing to judge.
-    let empty: TableMetadata = serde_json::from_value(json!({
-        "format-version": 2, "table-uuid": Uuid::from_u128(1),
-        "location": "s3://w/t", "current-schema-id": 0,
-        "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
-        "last-sequence-number": 0, "current-snapshot-id": null, "snapshots": []
-    }))
-    .unwrap();
-    assert_eq!(
-        carrier_on_main(&identity, &empty, &chain(None, &[]), None),
-        clear
-    );
 }
 
 /// 04b, "A lost tail on a bound table", stage 3: a carrier this ledger
@@ -1738,11 +1951,7 @@ fn a_carrier_of_this_ledger_is_judged_member_by_member() {
         SEND_SEGMENT_IDS_KEY,
     };
 
-    let identity = PublicationIdentity {
-        operation_id: Uuid::from_u128(6),
-        table_uuid: Uuid::from_u128(5),
-        input_digest: [3; 32],
-    };
+    let identity = claimed_identity();
     let chain = PublicationChain {
         anchor: None,
         verified: vec![],
@@ -1839,26 +2048,5 @@ fn a_carrier_of_this_ledger_is_judged_member_by_member() {
         ),
         CarrierOnMain::Refused { snapshot: 44 }
     );
-    // What the ledger already verified, and its anchor, still stop the walk
-    // before any carrier is judged.
-    for known in [
-        PublicationChain {
-            anchor: None,
-            verified: vec![44],
-        },
-        PublicationChain {
-            anchor: Some(44),
-            verified: vec![],
-        },
-    ] {
-        assert_eq!(
-            carrier_on_main(
-                &identity,
-                &chained(&[Some(carrier("43", "11", d11.clone())), None, None]),
-                &known,
-                Some(&stamps)
-            ),
-            CarrierOnMain::Clear
-        );
-    }
+    assert_what_the_ledger_knows_stops_the_walk(&identity, &stamps, &carrier("43", "11", d11));
 }

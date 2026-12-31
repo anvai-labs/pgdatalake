@@ -352,6 +352,13 @@ pub(crate) fn checked_endpoint(value: &str, storage: bool) -> Result<String, Rea
 /// directory with the file name as the key; S3 locations carry the full
 /// bucket-relative key already.
 /// Open an object-store location; exposed for examples/diagnostics.
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `path_uri` is not a location this crate
+/// reads (see [`parse_location`]), when it is an `http` location, when a local
+/// path has no file name or no parent directory, or when the store cannot be
+/// opened (see [`StorageIo::open`]).
 pub fn open_for(
     path_uri: &str,
     s3: Option<&S3Options>,

@@ -10,6 +10,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::float_conv::u64_to_f64;
+
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const BUILTIN_CATALOG: &[u8] = include_bytes!("read_pricing_defaults.json");
 
@@ -272,6 +274,13 @@ impl Default for PriceCatalog {
 impl PriceCatalog {
     /// An external profile replaces the entire matching built-in profile.
     /// Other built-in profiles remain available.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PricingError::Invalid` when `bytes` exceed 1 MiB, when the
+    /// version or revision is not supported, or when a profile is invalid or
+    /// its scope repeated, and `PricingError::Json` when `bytes` are not a
+    /// pricing document.
     pub fn from_json(bytes: &[u8]) -> Result<Self, PricingError> {
         let mut configured = Self::decode(bytes)?;
         let defaults = Self::default();
@@ -319,6 +328,13 @@ impl PriceCatalog {
         })
     }
 
+    /// Read a catalog from the file at `path`, as [`Self::from_json`] reads its
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PricingError::Io` when the file cannot be opened or read, and
+    /// every error of [`Self::from_json`] for its content.
     pub fn from_file(path: &Path) -> Result<Self, PricingError> {
         let mut bytes = Vec::new();
         File::open(path)
@@ -379,7 +395,6 @@ impl PriceCatalog {
     /// Counts are already classified billable units. An omitted meter means
     /// measured zero. The host declines the quote when usage coverage is unknown.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)] // Cost is an estimate in USD.
     pub fn quote(
         &self,
         scope: &PricingScope,
@@ -403,7 +418,8 @@ impl PriceCatalog {
             let Some(rate) = profile.rates.get(&meter) else {
                 return PriceQuote::Unpriced;
             };
-            let amount = count as f64 / rate.units as f64 * rate.usd;
+            // Cost is an estimate in USD: each count rounds to the nearest float8.
+            let amount = u64_to_f64(count) / u64_to_f64(rate.units) * rate.usd;
             match meter {
                 StorageMeter::TransferBytes => transfer_usd += amount,
                 StorageMeter::RetrievalBytes => retrieval_usd += amount,
@@ -444,6 +460,11 @@ impl PricingHandle {
         Self(RwLock::new(Arc::new(catalog)))
     }
 
+    /// The built-in catalog, or the one in the file at `path` if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`PriceCatalog::from_file`] does when `path` is given.
     pub fn load(path: Option<&Path>) -> Result<Self, PricingError> {
         path.map_or_else(
             || Ok(Self::default()),
@@ -458,12 +479,23 @@ impl PricingHandle {
 
     /// Validate a replacement before swapping it in. Existing snapshots and
     /// the current catalog on parse failure remain usable.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`PriceCatalog::from_json`] does; the current catalog then
+    /// stays.
     pub fn refresh_json(&self, bytes: &[u8]) -> Result<(), PricingError> {
         let next = Arc::new(PriceCatalog::from_json(bytes)?);
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
         Ok(())
     }
 
+    /// As [`Self::refresh_json`], from the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`PriceCatalog::from_file`] does; the current catalog then
+    /// stays.
     pub fn refresh_file(&self, path: &Path) -> Result<(), PricingError> {
         let next = Arc::new(PriceCatalog::from_file(path)?);
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
@@ -612,6 +644,48 @@ mod tests {
         );
     }
 
+    /// The Azure Data Lake profile prices its own endpoint only: neither the
+    /// Blob endpoint nor `OneLake` borrows it.
+    fn assert_azure_is_priced_by_family_and_endpoint(catalog: &PriceCatalog) {
+        let azure = PricingScope {
+            provider: StorageProvider::AzureBlob,
+            region: "eastus".into(),
+            storage_class: "hot".into(),
+            route: "same-region-direct".into(),
+            variant: "adls-gen2-hns-lrs".into(),
+            storage_family: Some(StorageFamily::AzureDataLake),
+        };
+        assert_eq!(
+            catalog.quote_location(
+                "abfss://files@account.dfs.core.windows.net/table",
+                Some(VerifiedPricing::Cloud(&azure)),
+                Some(&BTreeMap::from([(StorageMeter::IterativeRead, 10_000)]))
+            ),
+            PriceQuote::Priced {
+                tariff: catalog.provenance(&azure).unwrap(),
+                api_usd: 0.065,
+                retrieval_usd: 0.0,
+                transfer_usd: 0.0
+            }
+        );
+        assert_eq!(
+            catalog.quote_location(
+                "wasbs://files@account.blob.core.windows.net/table",
+                Some(VerifiedPricing::Cloud(&azure)),
+                Some(&BTreeMap::from([(StorageMeter::Read, 10_000)]))
+            ),
+            PriceQuote::Unpriced
+        );
+        assert_eq!(
+            catalog.quote_location(
+                "abfss://workspace@onelake.dfs.fabric.microsoft.com/item",
+                Some(VerifiedPricing::Cloud(&azure)),
+                Some(&BTreeMap::new())
+            ),
+            PriceQuote::Unpriced
+        );
+    }
+
     #[test]
     fn default_price_profiles_require_exact_verified_cloud_scope() {
         let catalog = PriceCatalog::default();
@@ -703,43 +777,7 @@ mod tests {
                 transfer_usd: 0.0
             }
         );
-        let azure = PricingScope {
-            provider: StorageProvider::AzureBlob,
-            region: "eastus".into(),
-            storage_class: "hot".into(),
-            route: "same-region-direct".into(),
-            variant: "adls-gen2-hns-lrs".into(),
-            storage_family: Some(StorageFamily::AzureDataLake),
-        };
-        assert_eq!(
-            catalog.quote_location(
-                "abfss://files@account.dfs.core.windows.net/table",
-                Some(VerifiedPricing::Cloud(&azure)),
-                Some(&BTreeMap::from([(StorageMeter::IterativeRead, 10_000)]))
-            ),
-            PriceQuote::Priced {
-                tariff: catalog.provenance(&azure).unwrap(),
-                api_usd: 0.065,
-                retrieval_usd: 0.0,
-                transfer_usd: 0.0
-            }
-        );
-        assert_eq!(
-            catalog.quote_location(
-                "wasbs://files@account.blob.core.windows.net/table",
-                Some(VerifiedPricing::Cloud(&azure)),
-                Some(&BTreeMap::from([(StorageMeter::Read, 10_000)]))
-            ),
-            PriceQuote::Unpriced
-        );
-        assert_eq!(
-            catalog.quote_location(
-                "abfss://workspace@onelake.dfs.fabric.microsoft.com/item",
-                Some(VerifiedPricing::Cloud(&azure)),
-                Some(&BTreeMap::new())
-            ),
-            PriceQuote::Unpriced
-        );
+        assert_azure_is_priced_by_family_and_endpoint(&catalog);
     }
 
     #[test]

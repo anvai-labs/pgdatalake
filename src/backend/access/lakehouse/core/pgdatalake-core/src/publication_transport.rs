@@ -139,6 +139,15 @@ fn canonical_endpoint(endpoint: &str, storage: bool) -> Result<String, StorageEr
 impl ScopedPublisher {
     /// Credentials are resolved independently for the immutable descriptor.
     /// The caller supplies the source PostgreSQL column order and types.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::ReadDenied` when `credentials` were resolved for
+    /// another target or purpose or have expired. Returns
+    /// `StorageError::Config` when the target, the credentials or the limits
+    /// are malformed, when the storage root is not a canonical S3 root, when
+    /// the catalog or object endpoint is not canonical, or when the catalog
+    /// client cannot be created.
     pub fn new(
         target: PublicationTarget,
         purpose: PublicationPurpose,
@@ -285,12 +294,11 @@ impl ScopedPublisher {
         let mut row_count = 0usize;
         for member in members {
             bytes = bytes.saturating_add(member.payload.len());
-            if member.row_count <= 0 {
-                return Err(StorageError::Decode(
-                    "invalid captured segment row count".into(),
-                ));
-            }
-            row_count = row_count.saturating_add(member.row_count as usize);
+            let rows = usize::try_from(member.row_count)
+                .ok()
+                .filter(|&rows| rows != 0)
+                .ok_or_else(|| StorageError::Decode("invalid captured segment row count".into()))?;
+            row_count = row_count.saturating_add(rows);
         }
         if row_count > self.limits.captured_rows || bytes > self.limits.captured_bytes {
             return Err(over_budget());
@@ -374,7 +382,7 @@ impl ScopedPublisher {
         for member in members {
             let rows: Vec<serde_json::Value> = serde_json::from_slice(&member.payload)
                 .map_err(|_| StorageError::Decode("invalid captured segment JSON".into()))?;
-            if rows.len() != member.row_count as usize {
+            if usize::try_from(member.row_count) != Ok(rows.len()) {
                 return Err(StorageError::Decode(
                     "captured segment row count differs from the payload".into(),
                 ));
@@ -395,7 +403,10 @@ impl ScopedPublisher {
         // The snapshot marks every member as published, so a row that no file
         // holds would be lost.
         let captured: i64 = members.iter().map(|m| i64::from(m.row_count)).sum();
-        let written: i64 = files.iter().map(|file| file.rows as i64).sum();
+        let written: i64 = files
+            .iter()
+            .map(|file| crate::num::recorded(file.rows, "written row count"))
+            .sum::<Result<_, _>>()?;
         if written != captured {
             return Err(StorageError::Decode(format!(
                 "the files hold {written} of {captured} captured rows"
@@ -472,17 +483,17 @@ fn carrier_on_main(
         let Some(stamps) = stamps else {
             return refused();
         };
-        let Some(carrier) = BoundMemberStamps::parse(summary) else {
+        let Some(carrier_stamps) = BoundMemberStamps::parse(summary) else {
             return refused();
         };
-        if carrier.ledger_id != stamps.ledger_id {
+        if carrier_stamps.ledger_id != stamps.ledger_id {
             return refused();
         }
         let carried: Vec<i64> = stamps
             .segment_ids
             .iter()
             .zip(&stamps.segment_digests)
-            .filter(|(member, stamp)| carrier.carries(**member, stamp))
+            .filter(|(member, stamp)| carrier_stamps.carries(**member, stamp))
             .map(|(member, _)| *member)
             .collect();
         if carried.is_empty() {
@@ -494,6 +505,95 @@ fn carrier_on_main(
         };
     }
     CarrierOnMain::Clear
+}
+
+impl ScopedPublisher {
+    /// The stamps of a claim that names its ledger, one per member (04b
+    /// stage 2); none for a claim that names no ledger.
+    fn member_stamps(
+        claim: &PublicationClaim,
+        members: &[CapturedMember],
+    ) -> Result<Option<BoundMemberStamps>, StorageError> {
+        Ok(match claim.ledger_id.as_deref() {
+            None => None,
+            Some(ledger) => {
+                let inputs: Vec<(i64, i32, [u8; 32])> = members
+                    .iter()
+                    .map(|member| (member.segment_id, member.row_count, sha256(&member.payload)))
+                    .collect();
+                Some(
+                    BoundMemberStamps::from_members(ledger, &inputs).ok_or_else(|| {
+                        StorageError::Conflict(
+                            "a stamped publication holds 1 to 256 ascending members".into(),
+                        )
+                    })?,
+                )
+            }
+        })
+    }
+
+    /// The manifests the base's list carries, read within the manifest
+    /// limits; denied when the list or one of them lies outside the enrolled
+    /// table.
+    fn carried_manifests(
+        &self,
+        base: &TableMetadata,
+    ) -> Result<Vec<crate::manifest::ManifestListEntry>, StorageError> {
+        let Some(snapshot) = base.current_snapshot() else {
+            return Ok(Vec::new());
+        };
+        let path = &snapshot.manifest_list;
+        if !scoped_manifest_location(&self.target.table_root, path) {
+            return Err(StorageError::ReadDenied(
+                "base manifest list is outside the enrolled table".into(),
+            ));
+        }
+        let (io, key) = self.open_scoped_object(path)?;
+        let manifests = crate::manifest::parse_manifest_list(&io.get_bytes_bounded(
+            &key,
+            self.limits.manifest_bytes,
+            self.limits.manifest_timeout,
+        )?)?;
+        if manifests.iter().any(|manifest| {
+            !scoped_manifest_location(&self.target.table_root, &manifest.manifest_path)
+        }) {
+            return Err(StorageError::ReadDenied(
+                "carried manifest is outside the enrolled table".into(),
+            ));
+        }
+        Ok(manifests)
+    }
+
+    /// Stores each encoded file as a new object under the table's data
+    /// directory, in order, and describes it for the manifest.
+    fn put_data_files(
+        io: &StorageIo,
+        bucket: &str,
+        key: &str,
+        encoded: Vec<Encoded>,
+    ) -> Result<Vec<NewDataFile>, StorageError> {
+        let mut files = Vec::with_capacity(encoded.len());
+        for (seq, file) in encoded.into_iter().enumerate() {
+            let object = format!("{key}/data/{}-{}-{seq}.parquet", file.rows, Uuid::new_v4());
+            // The admitted batch bounds the file, and this handle only takes
+            // bytes: its credentials are the binding's.
+            let mut bytes = Vec::with_capacity(file.bytes);
+            std::io::Read::read_to_end(&mut &file.spool, &mut bytes)
+                .map_err(|error| StorageError::Config(format!("Parquet spool: {error}")))?;
+            io.put_bytes_new(&object, bytes)?;
+            files.push(NewDataFile {
+                file_path: format!("s3://{bucket}/{object}"),
+                record_count: crate::num::recorded(file.rows, "data file row count")?,
+                file_size_in_bytes: crate::num::recorded(file.bytes, "data file size")?,
+                column_sizes: file.stats.column_sizes,
+                value_counts: file.stats.value_counts,
+                null_value_counts: file.stats.null_value_counts,
+                lower_bounds: file.stats.lower_bounds,
+                upper_bounds: file.stats.upper_bounds,
+            });
+        }
+        Ok(files)
+    }
 }
 
 impl PublicationCatalog for ScopedPublisher {
@@ -517,22 +617,7 @@ impl PublicationCatalog for ScopedPublisher {
         // carries one stamp per member. The members were matched to the
         // claim's input digest before this call, so each stamp is bound to
         // the claim. A stamped claim holds at most 256 members.
-        let stamps = match claim.ledger_id.as_deref() {
-            None => None,
-            Some(ledger) => {
-                let inputs: Vec<(i64, i32, [u8; 32])> = members
-                    .iter()
-                    .map(|member| (member.segment_id, member.row_count, sha256(&member.payload)))
-                    .collect();
-                Some(
-                    BoundMemberStamps::from_members(ledger, &inputs).ok_or_else(|| {
-                        StorageError::Conflict(
-                            "a stamped publication holds 1 to 256 ascending members".into(),
-                        )
-                    })?,
-                )
-            }
-        };
+        let stamps = Self::member_stamps(claim, members)?;
 
         let base = self
             .target_metadata(self.load().map_err(storage_error)?)
@@ -583,56 +668,14 @@ impl PublicationCatalog for ScopedPublisher {
             Err(reason) => return Ok(SendPreparation::Unwritable { reason }),
         };
         let encoded = self.encode(&base, policy, members)?;
-        let carried_manifests = if let Some(snapshot) = base.current_snapshot() {
-            let path = &snapshot.manifest_list;
-            if !scoped_manifest_location(&self.target.table_root, path) {
-                return Err(StorageError::ReadDenied(
-                    "base manifest list is outside the enrolled table".into(),
-                ));
-            }
-            let (io, key) = self.open_scoped_object(path)?;
-            let manifests = crate::manifest::parse_manifest_list(&io.get_bytes_bounded(
-                &key,
-                self.limits.manifest_bytes,
-                self.limits.manifest_timeout,
-            )?)?;
-            if manifests.iter().any(|manifest| {
-                !scoped_manifest_location(&self.target.table_root, &manifest.manifest_path)
-            }) {
-                return Err(StorageError::ReadDenied(
-                    "carried manifest is outside the enrolled table".into(),
-                ));
-            }
-            manifests
-        } else {
-            Vec::new()
-        };
+        let carried_manifests = self.carried_manifests(&base)?;
 
         let location = parse_location(&self.target.table_root)?;
         let Location::S3 { bucket, key } = &location else {
             unreachable!("validated S3 root");
         };
         let io = self.open_object(&location)?;
-        let mut files = Vec::with_capacity(encoded.len());
-        for (seq, file) in encoded.into_iter().enumerate() {
-            let object = format!("{key}/data/{}-{}-{seq}.parquet", file.rows, Uuid::new_v4());
-            // The admitted batch bounds the file, and this handle only takes
-            // bytes: its credentials are the binding's.
-            let mut bytes = Vec::with_capacity(file.bytes);
-            std::io::Read::read_to_end(&mut &file.spool, &mut bytes)
-                .map_err(|error| StorageError::Config(format!("Parquet spool: {error}")))?;
-            io.put_bytes_new(&object, bytes)?;
-            files.push(NewDataFile {
-                file_path: format!("s3://{bucket}/{object}"),
-                record_count: file.rows as i64,
-                file_size_in_bytes: file.bytes as i64,
-                column_sizes: file.stats.column_sizes,
-                value_counts: file.stats.value_counts,
-                null_value_counts: file.stats.null_value_counts,
-                lower_bounds: file.stats.lower_bounds,
-                upper_bounds: file.stats.upper_bounds,
-            });
-        }
+        let files = Self::put_data_files(&io, bucket, key, encoded)?;
         let snapshot_id = ((Uuid::new_v4().as_u128() >> 64) as i64) & i64::MAX;
         let written = write_table_snapshot(
             &io,
@@ -642,7 +685,9 @@ impl PublicationCatalog for ScopedPublisher {
                 snapshot_id,
                 timestamp_ms: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_millis() as i64),
+                    .map_or(0, |elapsed| {
+                        i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                    }),
                 parent_snapshot_id: base.current_snapshot_id,
                 last_sequence_number: base.last_sequence_number,
                 schema_id: Some(base.current_schema_id),

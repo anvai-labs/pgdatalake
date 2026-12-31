@@ -266,7 +266,7 @@ fn full_host_fence_table_closes_enrollment_but_preserves_independent_reads() {
             path,
             ..Binding::approved()
         };
-        let scope = path as u8;
+        let scope = u8::try_from(path).unwrap();
         let first = owner.stage(scope, &input, 0, b"xyz").unwrap();
         owner.commit(first.compare()).unwrap();
         let bad = owner.stage(3, &input, 0, b"xy!").unwrap();
@@ -330,14 +330,15 @@ fn independent_and_linked_arms_have_identical_scoped_traces() {
             }
             9 => {
                 if let Some((id, a, b, from, to)) = held.pop() {
-                    let expected = &data[from as usize..to as usize];
+                    let expected =
+                        &data[usize::try_from(from).unwrap()..usize::try_from(to).unwrap()];
                     assert_eq!(control.deliver(a).unwrap(), expected);
                     assert_eq!(linked.deliver(b).unwrap(), expected);
                     model.release(id);
                 }
             }
             _ => {
-                let bytes = &data[start as usize..end as usize];
+                let bytes = &data[usize::try_from(start).unwrap()..end as usize];
                 let result = fill(&mut control, scope, start, bytes);
                 assert_eq!(fill(&mut linked, scope, start, bytes), result);
                 if result.is_ok() {

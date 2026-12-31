@@ -452,15 +452,15 @@ impl Index {
         if self.disqualified || fill.whole_charge() > self.capacity {
             return Err(Skip::Rejected(OVERHEAD + fill.data.len() as u64));
         }
-        let Some(file) = self.files.get(&fill.id) else {
+        let Some(kept) = self.files.get(&fill.id) else {
             record(fill.offset..fill.end);
             return Ok(fill.whole_charge());
         };
-        if file.tag != *fill.tag || file.len != fill.len {
+        if kept.tag != *fill.tag || kept.len != fill.len {
             return Err(Skip::Unchanged);
         }
         let mut charge = 0_u64;
-        for gap in gaps(&file.blocks, fill.offset, fill.end, |block| block.len()) {
+        for gap in gaps(&kept.blocks, fill.offset, fill.end, |block| block.len()) {
             let bytes = gap.end - gap.start;
             charge = charge
                 .checked_add(OVERHEAD + bytes)
@@ -501,7 +501,7 @@ impl Index {
             return Insert::Returned;
         }
         self.tick += 1;
-        let file = self.files.entry(id).or_insert_with(|| File {
+        let kept = self.files.entry(id).or_insert_with(|| File {
             tag: fill.tag.clone(),
             len: fill.len,
             tick: self.tick,
@@ -509,19 +509,19 @@ impl Index {
             blocks: BTreeMap::new(),
             reservations: Vec::new(),
         });
-        self.order.remove(&(file.tick, id));
-        file.tick = self.tick;
-        self.order.insert((file.tick, id));
+        self.order.remove(&(kept.tick, id));
+        kept.tick = self.tick;
+        self.order.insert((kept.tick, id));
         for gap in extents {
             // Both indices lie within the received slice.
             let from = usize::try_from(gap.start - fill.offset).unwrap();
             let to = usize::try_from(gap.end - fill.offset).unwrap();
-            file.blocks
+            kept.blocks
                 .insert(gap.start, Box::from(&fill.data[from..to]));
         }
-        file.cost += charge;
+        kept.cost += charge;
         self.used += charge;
-        file.reservations
+        kept.reservations
             .extend(reservation.map(|credit| credit.id));
         Insert::Retained
     }
@@ -745,6 +745,22 @@ fn range_id(
     hash.finish().as_ref().try_into().unwrap()
 }
 
+/// What the pool says of a new binding, read under one hold of its lock:
+/// whether it may retain, how it probes, and whether reads of a required
+/// generation coalesce.
+fn pool_admission(
+    pool: &Pool,
+    private_backend: bool,
+    required: bool,
+) -> (bool, ValidationProbe, bool) {
+    let index = locked(pool);
+    (
+        index.capacity > 0 && (!private_backend || !index.disqualified),
+        index.probe,
+        required && index.flights.is_some(),
+    )
+}
+
 fn bind_in(
     io: &mut StorageIo,
     s3: &S3Options,
@@ -765,14 +781,7 @@ fn bind_in(
         private_backend,
         required,
     } = binding;
-    let (eligible, probe, coalesce) = {
-        let index = locked(&pool);
-        (
-            index.capacity > 0 && (!private_backend || !index.disqualified),
-            index.probe,
-            required.is_some() && index.flights.is_some(),
-        )
-    };
+    let (eligible, probe, coalesce) = pool_admission(&pool, private_backend, required.is_some());
     let authority = match partition {
         RangeDomain::Embedded(_) | RangeDomain::Verified(_) => io.scoped_data_authority.as_ref(),
         #[cfg(feature = "host-integration")]
@@ -1114,15 +1123,17 @@ impl Lease {
                 gap
             };
             let missing = gap.end - gap.start;
+            let capacity = usize::try_from(size).ok()?;
+            let hole = usize::try_from(missing).ok()?;
             let scratch = match window {
                 Some(window) => Some(window.claim_local(missing)?),
                 None if crate::memory::front::enabled() => return None,
                 None => None,
             };
-            let mut output = Vec::with_capacity(size as usize);
+            let mut output = Vec::with_capacity(capacity);
             file.append_covered(start, gap.start, &mut output)?;
             let at = output.len();
-            output.resize(at + missing as usize, 0);
+            output.resize(at + hole, 0);
             file.append_covered(gap.end, end, &mut output)?;
             Some((
                 PartialRange {
@@ -1134,6 +1145,97 @@ impl Lease {
                 size - missing,
             ))
         })
+    }
+
+    /// The validator this handle is pinned to, decided once: that of a
+    /// cached candidate once the provider confirms it, the required one, or
+    /// the one of the first range, which is then left in `first`.
+    async fn first_pin(
+        &self,
+        io: &StorageIo,
+        key: &str,
+        start: u64,
+        size: u64,
+        first: &mut Option<Reply>,
+    ) -> Result<Option<Arc<str>>, StorageError> {
+        #[cfg(feature = "host-integration")]
+        let (mut checked, asking) = (false, self.taking().map(DataAge::asking));
+        let candidate = match &self.backend {
+            _ if !self.may_reuse() => None,
+            #[cfg(feature = "host-integration")]
+            Backend::Instance(client) => match self.taking() {
+                None => client.candidate(self.id),
+                Some(age) => client.candidate_checked(self.id).map(|(len, tag, check)| {
+                    checked = age.counts(check, data_age::now());
+                    (len, tag)
+                }),
+            },
+            Backend::Local => ReaderCache::from_pool(&self.pool).candidate(&self.id),
+        };
+        if let Some((len, tag)) = candidate {
+            if len != self.len
+                || self
+                    .required
+                    .as_ref()
+                    .is_some_and(|expected| *expected != tag)
+            {
+                return Err(mismatch());
+            }
+            // Pinned to the validator: a range the cache lacks is
+            // still a conditional request.
+            #[cfg(feature = "host-integration")]
+            if checked {
+                store::record(store::Event::SkipData);
+                return Ok(Some(tag));
+            }
+            let check = self.validation_grant.as_ref().map(ValidationGrant::begin);
+            let tag = self.probe(io, key, tag).await?;
+            #[cfg(feature = "host-integration")]
+            self.tell(&tag, asking);
+            if let Some(check) = check {
+                check.verified(self.id, self.len, &tag);
+            }
+            return Ok(Some(tag));
+        }
+        if let Some(tag) = &self.required {
+            // A concurrent fill cannot substitute for this handle's
+            // first provider decision, even on a cold candidate miss.
+            *first = Some(self.checked_data(io, key, start, size, tag).await?);
+            return Ok(Some(tag.clone()));
+        }
+        let response = io.fetch_range(key, start, size, None).await?;
+        if response.0.len() as u64 != size || response.1.size != self.len {
+            return Err(mismatch());
+        }
+        // A non-S3-style validator cannot opt this file into reuse.
+        let tag = response
+            .1
+            .e_tag
+            .as_deref()
+            .filter(|tag| store::s3_validator(tag))
+            .map(Arc::from);
+        *first = Some(response);
+        #[cfg(feature = "host-integration")]
+        if let Some(tag) = &tag {
+            self.tell(tag, asking);
+        }
+        Ok(tag)
+    }
+
+    /// Hands a fetched range to the cache this lease may fill.
+    fn publish(&self, pin: &Arc<str>, offset: u64, data: &[u8]) {
+        if self.may_reuse() {
+            match &self.backend {
+                #[cfg(feature = "host-integration")]
+                Backend::Instance(client) => {
+                    client.publish(self.id, self.len, pin, offset, data);
+                }
+                Backend::Local => owner::credit_back(
+                    ReaderCache::from_pool(&self.pool)
+                        .publish(self.id, self.len, pin, offset, data),
+                ),
+            }
+        }
     }
 
     async fn read_pinned(
@@ -1167,70 +1269,7 @@ impl Lease {
         let mut first = None;
         let pin = self
             .pin
-            .get_or_init(|| async {
-                #[cfg(feature = "host-integration")]
-                let (mut checked, asking) = (false, self.taking().map(DataAge::asking));
-                let candidate = match &self.backend {
-                    _ if !self.may_reuse() => None,
-                    #[cfg(feature = "host-integration")]
-                    Backend::Instance(client) => match self.taking() {
-                        None => client.candidate(self.id),
-                        Some(age) => client.candidate_checked(self.id).map(|(len, tag, check)| {
-                            checked = age.counts(check, data_age::now());
-                            (len, tag)
-                        }),
-                    },
-                    Backend::Local => ReaderCache::from_pool(&self.pool).candidate(&self.id),
-                };
-                if let Some((len, tag)) = candidate {
-                    if len != self.len
-                        || self
-                            .required
-                            .as_ref()
-                            .is_some_and(|expected| *expected != tag)
-                    {
-                        return Err(mismatch());
-                    }
-                    // Pinned to the validator: a range the cache lacks is
-                    // still a conditional request.
-                    #[cfg(feature = "host-integration")]
-                    if checked {
-                        store::record(store::Event::SkipData);
-                        return Ok(Some(tag));
-                    }
-                    let check = self.validation_grant.as_ref().map(ValidationGrant::begin);
-                    let tag = self.probe(io, key, tag).await?;
-                    #[cfg(feature = "host-integration")]
-                    self.tell(&tag, asking);
-                    if let Some(check) = check {
-                        check.verified(self.id, self.len, &tag);
-                    }
-                    return Ok(Some(tag));
-                }
-                if let Some(tag) = &self.required {
-                    // A concurrent fill cannot substitute for this handle's
-                    // first provider decision, even on a cold candidate miss.
-                    first = Some(self.checked_data(io, key, start, size, tag).await?);
-                    return Ok(Some(tag.clone()));
-                }
-                let response = io.fetch_range(key, start, size, None).await?;
-                if response.0.len() as u64 != size || response.1.size != self.len {
-                    return Err(mismatch());
-                }
-                // A non-S3-style validator cannot opt this file into reuse.
-                let tag = response
-                    .1
-                    .e_tag
-                    .as_deref()
-                    .filter(|tag| store::s3_validator(tag))
-                    .map(Arc::from);
-                first = Some(response);
-                #[cfg(feature = "host-integration")]
-                if let Some(tag) = &tag {
-                    self.tell(tag, asking);
-                }
-                Ok(tag)
-            })
+            .get_or_init(|| self.first_pin(io, key, start, size, &mut first))
             .await
             .as_ref()
             .map_err(Clone::clone)?;
@@ -1257,12 +1296,12 @@ impl Lease {
                     start,
                     size,
                 };
-                let mut followed = None;
+                let mut meter_after_follow = None;
                 match flights::claim_observed(&self.pool, range, self.meter.as_ref()) {
                     flights::Claim::Lead(guard) => leader = Some(guard),
                     flights::Claim::Follow(follower) => {
                         flights::wait(follower).await;
-                        followed = self.meter.as_ref();
+                        meter_after_follow = self.meter.as_ref();
                     }
                     flights::Claim::Bypass | flights::Claim::Expired => {}
                 }
@@ -1272,7 +1311,7 @@ impl Lease {
                 // Also close the race between the first miss and claiming
                 // a just-completed key. No bytes travel on the wakeup.
                 let hit = self.cached(pin, start, size, || true);
-                if let Some(meter) = followed {
+                if let Some(meter) = meter_after_follow {
                     meter.recheck(hit.is_some());
                 }
                 if let Some(hit) = hit {
@@ -1300,21 +1339,7 @@ impl Lease {
                 response
             }
         };
-        if self.may_reuse() {
-            match &self.backend {
-                #[cfg(feature = "host-integration")]
-                Backend::Instance(client) => {
-                    client.publish(self.id, self.len, pin, offset, &response.0);
-                }
-                Backend::Local => owner::credit_back(ReaderCache::from_pool(&self.pool).publish(
-                    self.id,
-                    self.len,
-                    pin,
-                    offset,
-                    &response.0,
-                )),
-            }
-        }
+        self.publish(pin, offset, &response.0);
         drop(leader);
         Ok(match partial {
             Some(parts) => parts.assemble(response),

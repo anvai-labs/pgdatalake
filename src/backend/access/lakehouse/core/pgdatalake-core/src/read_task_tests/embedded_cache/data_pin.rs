@@ -143,7 +143,7 @@ fn reordered_publication(rest: bool, duplicate: bool) -> Fixture {
     }
     let body = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&f.origin.object(LIST).unwrap()).unwrap();
-    list[0].manifest_length = body.len() as i64;
+    list[0].manifest_length = i64::try_from(body.len()).unwrap();
     let bytes = build_manifest_list_bytes(&list).unwrap();
     f.witness = hex_digest(sha256(&bytes));
     f.origin.replace(DATA_MANIFEST, body);

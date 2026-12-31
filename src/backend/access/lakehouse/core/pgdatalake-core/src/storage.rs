@@ -128,6 +128,12 @@ pub enum Location {
 /// from the bucket root (Iceberg locations are absolute within the bucket);
 /// for Local the root is the directory prefix and `get_bytes()` keys are
 /// relative to it.
+///
+/// # Errors
+///
+/// Returns `StorageError::Config` when `loc` is an `s3://` URI without a key,
+/// or is none of an `s3://`, `file://`, `http://` or `https://` URI or an
+/// absolute path.
 pub fn parse_location(loc: &str) -> Result<Location, StorageError> {
     if let Some(rest) = loc.strip_prefix("s3://") {
         let (bucket, root) = rest
@@ -623,6 +629,13 @@ fn count_remote_open() {
 fn count_remote_open() {}
 
 impl StorageIo {
+    /// Open a handle on the store of `loc`. An S3 location needs `s3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when an S3 location comes without options
+    /// or without static credentials, or when the provider's client cannot be
+    /// built from them.
     pub fn open(loc: &Location, s3: Option<&S3Options>) -> Result<Self, StorageError> {
         Self::open_inner(loc, s3, false, None, false, None)
     }
@@ -673,6 +686,57 @@ impl StorageIo {
         Self::open_inner(loc, Some(s3), true, credentials, reuse_transport, meter)
     }
 
+    /// The S3 client settings of one handle: its bucket, the credentials it
+    /// was given or the static keys of `opts`, the endpoint and region, and
+    /// the connector that carries its requests.
+    fn s3_builder(
+        bucket: &str,
+        opts: &S3Options,
+        credentials: Option<object_store::aws::AwsCredentialProvider>,
+        scoped: bool,
+        reuse_transport: bool,
+        meter: Option<&S3RequestMeter>,
+    ) -> Result<object_store::aws::AmazonS3Builder, StorageError> {
+        let mut b = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name(bucket)
+            .with_allow_http(s3_allow_http(opts.endpoint.as_deref()));
+        if let Some(credentials) = credentials {
+            b = b.with_credentials(credentials);
+        } else if let (Some(ak), Some(sk)) = (&opts.access_key_id, &opts.secret_access_key) {
+            b = b.with_access_key_id(ak).with_secret_access_key(sk);
+        } else {
+            return Err(StorageError::Config(
+                "static S3 credentials missing: set s3_access_key/s3_secret_key \
+                         on the user mapping (ambient cloud-credential fallback is disabled)"
+                    .into(),
+            ));
+        }
+        if let Some(ep) = &opts.endpoint {
+            b = b.with_endpoint(ep);
+        }
+        if let Some(r) = &opts.region {
+            b = b.with_region(r);
+        }
+        if scoped {
+            b = b.with_virtual_hosted_style_request(false);
+        }
+        let pooled = opts
+            .endpoint
+            .as_deref()
+            .filter(|_| reuse_transport)
+            .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped, meter));
+        if let Some(connector) = pooled {
+            b = b.with_http_connector(ProofConnector(connector));
+        } else if scoped {
+            b = b.with_http_connector(ProofConnector(ScopedS3Connector(meter.cloned())));
+        } else {
+            b = b.with_http_connector(ProofConnector(
+                object_store::client::ReqwestConnector::default(),
+            ));
+        }
+        Ok(b)
+    }
+
     fn open_inner(
         loc: &Location,
         s3: Option<&S3Options>,
@@ -697,44 +761,8 @@ impl StorageIo {
                 let opts = s3.ok_or_else(|| {
                     StorageError::Config("s3 location requires S3Options".to_string())
                 })?;
-                let mut b = object_store::aws::AmazonS3Builder::new()
-                    .with_bucket_name(bucket)
-                    .with_allow_http(s3_allow_http(opts.endpoint.as_deref()));
-                if let Some(credentials) = credentials {
-                    b = b.with_credentials(credentials);
-                } else if let (Some(ak), Some(sk)) = (&opts.access_key_id, &opts.secret_access_key)
-                {
-                    b = b.with_access_key_id(ak).with_secret_access_key(sk);
-                } else {
-                    return Err(StorageError::Config(
-                        "static S3 credentials missing: set s3_access_key/s3_secret_key \
-                         on the user mapping (ambient cloud-credential fallback is disabled)"
-                            .into(),
-                    ));
-                }
-                if let Some(ep) = &opts.endpoint {
-                    b = b.with_endpoint(ep);
-                }
-                if let Some(r) = &opts.region {
-                    b = b.with_region(r);
-                }
-                if scoped {
-                    b = b.with_virtual_hosted_style_request(false);
-                }
-                let pooled = opts
-                    .endpoint
-                    .as_deref()
-                    .filter(|_| reuse_transport)
-                    .and_then(|endpoint| ReadTransport::for_endpoint(endpoint, scoped, meter));
-                if let Some(connector) = pooled {
-                    b = b.with_http_connector(ProofConnector(connector));
-                } else if scoped {
-                    b = b.with_http_connector(ProofConnector(ScopedS3Connector(meter.cloned())));
-                } else {
-                    b = b.with_http_connector(ProofConnector(
-                        object_store::client::ReqwestConnector::default(),
-                    ));
-                }
+                let b =
+                    Self::s3_builder(bucket, opts, credentials, scoped, reuse_transport, meter)?;
                 let s3 = b.build().map_err(|e| StorageError::Config(e.to_string()))?;
                 #[cfg(feature = "host-integration")]
                 if !scoped {
@@ -968,6 +996,15 @@ impl StorageIo {
     }
 
     /// GET one object as bytes; 404s map to `StorageError::NotFound`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::NotFound` when the object is absent,
+    /// `StorageError::ReadDenied` when the provider denies access or rejects
+    /// the credentials, `StorageError::ReadInterrupted` when the handle's
+    /// interrupt fires, `StorageError::Config` when called from inside an
+    /// entered runtime, and `StorageError::Http` for any other provider
+    /// failure.
     pub fn get_bytes(&self, key: &str) -> Result<Vec<u8>, StorageError> {
         self.get_bytes_with_meta(key, None).map(|(bytes, _)| bytes)
     }
@@ -1181,6 +1218,10 @@ impl StorageIo {
     /// cached (a stat is metadata, not the immutable-bytes the §6.2 law
     /// is about). Not sent by a Parquet open that carries a declared
     /// length (`with_declared_len`, spec 23 §5).
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::get_bytes`] does.
     pub fn stat_len(&self, key: &str) -> Result<u64, StorageError> {
         self.read(self.stat_len_async(key))
     }
@@ -1201,6 +1242,15 @@ impl StorageIo {
     /// block cache. Byte-identity contract: the returned bytes MUST
     /// equal `&get_bytes(key)[offset..offset+len]` (tested). Out-of-range
     /// is an Http error from `object_store`, surfaced as-is.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::get_bytes`] does. A range that starts at or past the
+    /// object's end, or an empty one, is an error of the provider
+    /// (`StorageError::Http` unless the provider reports one of the kinds
+    /// above). A range that starts inside the object and runs past its end is
+    /// not an error on a handle without a data lease: the provider clips it to
+    /// the object's end and the shorter body is returned.
     pub fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, StorageError> {
         self.get_range_in_window(key, offset, len, None)
     }
@@ -1232,6 +1282,10 @@ impl StorageIo {
     /// 23 §5). Same request, accounting and body validation. A `file://`
     /// store answers from the file it opened: the length it stat'ed on that
     /// handle and an `ETag` built from inode, mtime and length.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::get_range`] does.
     pub fn get_range_with_meta(
         &self,
         key: &str,
@@ -1582,6 +1636,10 @@ impl StorageIo {
 
     /// PUT one object (used by later write-path slices; exposed now so the
     /// fixture example can verify the roundtrip).
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Http` when the provider refuses or fails the PUT.
     #[allow(dead_code)]
     #[cfg(feature = "host-integration")]
     pub fn put_bytes(&self, key: &str, data: Vec<u8>) -> Result<(), StorageError> {
@@ -1626,7 +1684,7 @@ async fn collect_body(
             let object_store::GetResultPayload::File(mut file, _) = result.payload else {
                 unreachable!("payload matched File");
             };
-            bytes.resize(length as usize, 0);
+            bytes.resize(crate::num::addressable(length, "object range")?, 0);
             file.seek(SeekFrom::Start(result.range.start))
                 .and_then(|_| file.read_exact(&mut bytes))
                 .map_err(|error| StorageError::Http(error.to_string()))?;
@@ -1660,6 +1718,12 @@ async fn collect_body(
 
 /// Convenience: fetch + parse a metadata.json in one call. Gzip is decoded
 /// transparently (Lakekeeper writes `.gz.metadata.json`).
+///
+/// # Errors
+///
+/// Fails as [`StorageIo::get_bytes`] does on the read, and returns
+/// `StorageError::Decode` when the bytes are a broken gzip stream or not a
+/// table metadata document.
 pub fn fetch_metadata(
     io: &StorageIo,
     metadata_location_key: &str,
@@ -1723,6 +1787,11 @@ pub(crate) fn expand_metadata_bounded(
 
 /// Gzip magic 0x1f 0x8b; plain JSON passes through untouched.
 /// public wrapper for examples/tests
+///
+/// # Errors
+///
+/// Returns `StorageError::Decode` when `bytes` start with the gzip magic and do
+/// not decompress.
 pub fn maybe_gunzip_pub(bytes: Vec<u8>) -> Result<Vec<u8>, StorageError> {
     maybe_gunzip(bytes)
 }

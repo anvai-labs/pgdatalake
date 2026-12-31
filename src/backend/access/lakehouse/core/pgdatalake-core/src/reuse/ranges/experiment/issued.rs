@@ -242,7 +242,7 @@ fn reusing_a_scope_cannot_retarget_a_queued_request() {
         let old = host.issue(&context, &file).unwrap();
         old.acquire(&mut host.owner);
         let pin = old.lookup(&mut host.owner, 0, 4).unwrap().unwrap();
-        let fill = old
+        let pending_fill = old
             .response(&host.owner, &file, 4, b"ef")
             .unwrap()
             .compare();
@@ -252,7 +252,7 @@ fn reusing_a_scope_cannot_retarget_a_queued_request() {
         let current = host.issue(&context, &file).unwrap();
         current.acquire(&mut host.owner);
         denied(&mut host, &old);
-        assert_eq!(host.owner.commit(fill), Err(Error::Stale));
+        assert_eq!(host.owner.commit(pending_fill), Err(Error::Stale));
         assert!(host.owner.deliver(pin).is_none());
         let fresh = current.lookup(&mut host.owner, 0, 4).unwrap().unwrap();
         assert_eq!(host.owner.deliver(fresh).unwrap(), b"abcd");

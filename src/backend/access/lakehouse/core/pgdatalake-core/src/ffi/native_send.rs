@@ -303,7 +303,7 @@ pub unsafe extern "C" fn pg_datalake_prepare_managed_send(
                         .bytes()
                         .filter(|byte| (b' '..=b'~').contains(byte));
                     for (slot, byte) in proposal.reason[..last].iter_mut().zip(text) {
-                        *slot = byte as c_char;
+                        *slot = c_char::from_ne_bytes([byte]);
                     }
                     view.write(proposal);
                 }

@@ -52,9 +52,11 @@ impl<'a> Overwrite<'a> {
         };
         let mut walk = Self::new(deleted);
         let plan = crate::scan::walk_snapshot(
-            md,
-            snapshot,
-            md.current_schema(),
+            crate::scan::PinnedSnapshot {
+                md,
+                snapshot,
+                schema: md.current_schema(),
+            },
             s3,
             None,
             scope,

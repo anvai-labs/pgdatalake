@@ -61,7 +61,7 @@ impl Column {
             Kind::Int64 => DataType::Int64,
             Kind::Date32 => DataType::Date32,
             Kind::Utf8 => DataType::Utf8,
-            Kind::Decimal128(p, s) if (1..=38).contains(&p) && s >= 0 && s as u8 <= p => {
+            Kind::Decimal128(p, s) if (1..=38).contains(&p) && s >= 0 && s.unsigned_abs() <= p => {
                 DataType::Decimal128(p, s)
             }
             Kind::Decimal128(..) => return Err(invalid()),
@@ -152,7 +152,7 @@ impl Manifest {
         let mut bytes = vec![0; MAX_MANIFEST];
         let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
         serde_json::to_writer(&mut writer, self).map_err(|_| invalid())?;
-        let size = writer.position() as usize;
+        let size = usize::try_from(writer.position()).map_err(|_| invalid())?;
         bytes.truncate(size);
         Ok(bytes)
     }
@@ -216,4 +216,43 @@ pub(super) fn decode(
         schema,
         DirectInventory::new(parts, limits).map_err(StorageError::Decode)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Column, DataType, Kind};
+
+    /// A decimal's scale lies between zero and its precision, which lies
+    /// between 1 and 38.
+    #[test]
+    fn a_decimal_column_needs_a_scale_within_its_precision() {
+        let field = |precision, scale| {
+            Column {
+                name: "amount".into(),
+                nullable: true,
+                field_id: None,
+                kind: Kind::Decimal128(precision, scale),
+            }
+            .field()
+        };
+        for (precision, scale) in [(1, 0), (1, 1), (5, 5), (9, 2), (38, 0), (38, 38)] {
+            assert_eq!(
+                field(precision, scale).unwrap().data_type(),
+                &DataType::Decimal128(precision, scale)
+            );
+        }
+        for (precision, scale) in [
+            (0, 0),
+            (39, 0),
+            (5, 6),
+            (5, -1),
+            (5, i8::MIN),
+            (38, 39),
+            (38, i8::MAX),
+            (200, -56),
+        ] {
+            let error = field(precision, scale).unwrap_err().to_string();
+            assert!(error.contains("invalid direct manifest"), "{error}");
+        }
+    }
 }

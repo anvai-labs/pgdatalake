@@ -99,6 +99,12 @@ impl OAuth2Builder {
         self
     }
 
+    /// Build the provider. No token is fetched until the first request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Http`] when the HTTP client cannot be created, for
+    /// instance when the TLS backend fails to start.
     pub fn build(self) -> Result<OAuth2ClientCredentials, RestError> {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))

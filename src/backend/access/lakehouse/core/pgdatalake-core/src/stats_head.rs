@@ -729,7 +729,7 @@ mod tests {
             .into_iter()
             .map(|mut entry| {
                 if entry.manifest_path == MANIFEST {
-                    entry.manifest_length = manifest.len() as i64;
+                    entry.manifest_length = i64::try_from(manifest.len()).unwrap();
                 }
                 entry
             })
@@ -768,6 +768,36 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(len(), 0, "a refusal remembers nothing");
+    }
+
+    /// What a hit may ask of the origin: the configuration and one
+    /// load-table, and no object.
+    fn assert_a_hit_cost_two_catalog_requests(served: &[crate::reuse::test_origin::Served]) {
+        assert_eq!(
+            served.len(),
+            2,
+            "configuration and load-table only: {served:?}"
+        );
+        assert!(
+            served.iter().all(|served| served.path.starts_with("/v1/")),
+            "no object read on a hit: {served:?}"
+        );
+        assert_eq!(
+            served
+                .iter()
+                .filter(|served| served.path.contains("/tables/events"))
+                .count(),
+            1,
+            "one load-table: {served:?}"
+        );
+        assert_eq!(
+            served
+                .iter()
+                .filter(|served| served.path.contains("/config"))
+                .count(),
+            1,
+            "one configuration: {served:?}"
+        );
     }
 
     /// Against the mock origin: the first head reads metadata and the
@@ -839,31 +869,7 @@ mod tests {
         assert!(hit, "the pointer did not move");
         assert_eq!(second, first);
         let served = origin.since(mark);
-        assert_eq!(
-            served.len(),
-            2,
-            "configuration and load-table only: {served:?}"
-        );
-        assert!(
-            served.iter().all(|served| served.path.starts_with("/v1/")),
-            "no object read on a hit: {served:?}"
-        );
-        assert_eq!(
-            served
-                .iter()
-                .filter(|served| served.path.contains("/tables/events"))
-                .count(),
-            1,
-            "one load-table: {served:?}"
-        );
-        assert_eq!(
-            served
-                .iter()
-                .filter(|served| served.path.contains("/config"))
-                .count(),
-            1,
-            "one configuration: {served:?}"
-        );
+        assert_a_hit_cost_two_catalog_requests(&served);
 
         // Another engine commits: the catalog answers another pointer.
         origin.point(DEFAULT_ROUTE, METADATA_V2);

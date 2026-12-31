@@ -63,6 +63,15 @@ pub struct PublicationCredentialResolver {
 }
 
 impl PublicationCredentialResolver {
+    /// Index the approved grants by binding and purpose.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PublicationCredentialError::InvalidGrant` when a grant has a
+    /// nil binding, authority or incarnation ID, a generation that is not
+    /// positive, or a blank credential reference, and
+    /// `PublicationCredentialError::DuplicateGrant` when two grants name the
+    /// same binding and purpose.
     pub fn new(
         approved: impl IntoIterator<Item = PublicationCredentialGrant>,
     ) -> Result<Self, PublicationCredentialError> {
@@ -91,6 +100,14 @@ impl PublicationCredentialResolver {
     /// Match the complete SQL descriptor and purpose against independent
     /// approval before calling the trusted issuer. Recheck expiry after
     /// issuance because IO may take longer than the grant or either token.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PublicationCredentialError::NotApproved` when no grant matches
+    /// the whole of `target` for `purpose`, and
+    /// `PublicationCredentialError::Expired` when the grant has expired before
+    /// issuance, or the grant or either issued token after it. Returns the
+    /// error of `issue` unchanged.
     pub fn resolve(
         &self,
         target: &PublicationTarget,

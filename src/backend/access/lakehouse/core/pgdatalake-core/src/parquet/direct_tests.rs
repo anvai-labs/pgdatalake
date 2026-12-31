@@ -115,7 +115,7 @@ fn direct_parquet_does_not_inherit_a_table_delete_mask() {
     deletes.positions.insert(0);
     let mut table =
         ParquetRows::open_with_deletes(&io, "data.parquet", &["id"], deletes, None).unwrap();
-    assert!(table.next().unwrap());
+    assert!(table.advance().unwrap());
     assert!(matches!(table.value(0), CellValue::Int64(1)));
     let mut direct = DirectParquet::open(
         bytes,

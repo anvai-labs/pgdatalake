@@ -263,13 +263,9 @@ struct SnapshotSchema<'a> {
     historical: Vec<&'a Schema>,
 }
 
-#[cfg(test)]
-thread_local! { static DEFAULT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-fn snapshot_schema<'a>(
-    md: &'a TableMetadata,
-    snapshot: &Snapshot,
-) -> Result<SnapshotSchema<'a>, ReadError> {
+/// The schemas of the table by ID. A v3 table is admitted only with user
+/// fields a scoped read can materialize, and no table with a repeated ID.
+fn schemas_by_id(md: &TableMetadata) -> Result<BTreeMap<i64, &Schema>, ReadError> {
     let mut schemas = BTreeMap::new();
     for schema in &md.schemas {
         if md.format_version == FormatVersion::V3 {
@@ -302,6 +298,50 @@ fn snapshot_schema<'a>(
             ));
         }
     }
+    Ok(schemas)
+}
+
+/// The one snapshot of the table with the requested ID.
+fn pinned_snapshot(md: &TableMetadata, snapshot_id: i64) -> Result<&Snapshot, ReadError> {
+    let mut matches = md
+        .snapshots
+        .iter()
+        .filter(|snapshot| snapshot.snapshot_id == snapshot_id);
+    let snapshot = matches.next().ok_or_else(|| {
+        ReadError(
+            PgDatalakeReadStatus::ReadPinUnavailable,
+            "requested snapshot is absent from the enrolled table".into(),
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(ReadError(
+            PgDatalakeReadStatus::ReadUnavailable,
+            "enrolled table has duplicate entries for the requested snapshot ID".into(),
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// How the files of a scoped read bind their columns to the schema.
+fn scoped_field_mode(md: &TableMetadata) -> ScopedFieldMode {
+    // v3 always binds by physical ID, including files retained by an upgrade.
+    if md.format_version == FormatVersion::V3 || md.schemas.len() > 1 {
+        ScopedFieldMode::Evolved
+    } else if md.properties.contains_key("schema.name-mapping.default") {
+        ScopedFieldMode::StableWithNameMapping
+    } else {
+        ScopedFieldMode::Stable
+    }
+}
+
+#[cfg(test)]
+thread_local! { static DEFAULT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn snapshot_schema<'a>(
+    md: &'a TableMetadata,
+    snapshot: &Snapshot,
+) -> Result<SnapshotSchema<'a>, ReadError> {
+    let schemas = schemas_by_id(md)?;
     let current = schemas.get(&md.current_schema_id).copied().ok_or_else(|| {
         ReadError(
             PgDatalakeReadStatus::ReadUnavailable,
@@ -677,22 +717,7 @@ impl BoundReadObservation {
         inventory: Option<&crate::reuse::inventory::Attempt>,
     ) -> Result<BoundSnapshotPlan, ReadError> {
         let md = self.metadata();
-        let mut matches = md
-            .snapshots
-            .iter()
-            .filter(|snapshot| snapshot.snapshot_id == snapshot_id);
-        let snapshot = matches.next().ok_or_else(|| {
-            ReadError(
-                PgDatalakeReadStatus::ReadPinUnavailable,
-                "requested snapshot is absent from the enrolled table".into(),
-            )
-        })?;
-        if matches.next().is_some() {
-            return Err(ReadError(
-                PgDatalakeReadStatus::ReadUnavailable,
-                "enrolled table has duplicate entries for the requested snapshot ID".into(),
-            ));
-        }
+        let snapshot = pinned_snapshot(md, snapshot_id)?;
         let admitted = snapshot_schema(md, snapshot)?;
         let schema = admitted.selected;
         if recorded.is_some_and(|(id, _)| i64::from(id) != schema.schema_id) {
@@ -701,14 +726,7 @@ impl BoundReadObservation {
                 "recorded schema differs from selected snapshot".into(),
             ));
         }
-        // v3 always binds by physical ID, including files retained by an upgrade.
-        let field_mode = if md.format_version == FormatVersion::V3 || md.schemas.len() > 1 {
-            ScopedFieldMode::Evolved
-        } else if md.properties.contains_key("schema.name-mapping.default") {
-            ScopedFieldMode::StableWithNameMapping
-        } else {
-            ScopedFieldMode::Stable
-        };
+        let field_mode = scoped_field_mode(md);
         // Both admitted formats use manifest lists. A new metadata layout
         // must supply its own pinned task inventory at this boundary.
         //
@@ -993,31 +1011,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_bound_scan_keeps_a_failed_observation_from_a_lost_object() {
+    /// The origin of the two tests of a retained pin: one table, its
+    /// catalog route, and what each test lets it serve.
+    mod pinned_origin {
         use serde_json::json;
+        use std::time::Duration;
         use tiny_http::{Header, Response, Server};
 
-        const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
-        const ROOT: &str = "s3://warehouse/ns/events";
-        const PIN: i64 = 9_007_199_254_740_993;
-        // What the origin withholds, what a bound scan reports for it, and
-        // whether the observation succeeded and planning began.
-        for (without, expected, planned) in [
-            (
-                "metadata object",
-                PgDatalakeReadStatus::ReadObservationFailed,
-                false,
-            ),
-            (
-                "manifest list",
-                PgDatalakeReadStatus::ReadObjectAbsent,
-                true,
-            ),
-        ] {
-            let server = Server::http("127.0.0.1:0").unwrap();
-            let endpoint = format!("http://{}", server.server_addr().to_ip().unwrap());
-            let worker = std::thread::spawn(move || {
+        pub(super) const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
+        pub(super) const ROOT: &str = "s3://warehouse/ns/events";
+        pub(super) const PIN: i64 = 9_007_199_254_740_993;
+
+        /// Answers the catalog, then withholds the metadata object or, when
+        /// `planned`, serves it and withholds the manifest list.
+        pub(super) fn withholding(server: Server, planned: bool) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
                 let recv = || {
                     server
                         .recv_timeout(Duration::from_secs(3))
@@ -1083,7 +1091,109 @@ mod tests {
                     .recv_timeout(Duration::from_millis(200))
                     .unwrap()
                     .is_none());
-            });
+            })
+        }
+
+        /// Serves the catalog answer, the metadata of two snapshots and the
+        /// empty manifest list of the retained one.
+        pub(super) fn serving_the_retained_pin(server: Server) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
+                let recv = || {
+                    server
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap()
+                        .unwrap()
+                };
+                let header = |name: &str, value: &str| Header::from_bytes(name, value).unwrap();
+                let catalog = recv();
+                assert_eq!(catalog.url(), "/v1/site/namespaces/ns/tables/events");
+                catalog
+                    .respond(Response::from_string(
+                        json!({"metadata-location": format!("{ROOT}/metadata/current.json"),
+                           "metadata": {"location": "s3://foreign/unsafe"}})
+                        .to_string(),
+                    ))
+                    .unwrap();
+                let object = recv();
+                assert_eq!(object.url(), "/warehouse/ns/events/metadata/current.json");
+                assert!(object
+                    .headers()
+                    .iter()
+                    .any(|field| field.field.equiv("Range")));
+                let metadata = json!({
+                "format-version": 2,
+                "table-uuid": UUID,
+                "location": ROOT,
+                "schemas": [
+                    {"type": "struct", "schema-id": 0, "fields": [
+                        {"id": 1, "name": "old_id", "required": true, "type": "long"},
+                        {"id": 2, "name": "label", "required": false, "type": "string"}
+                    ]},
+                    {"type": "struct", "schema-id": 1, "fields": [
+                        {"id": 2, "name": "label", "required": false, "type": "string"},
+                        {"id": 1, "name": "new_id", "required": true, "type": "long"}
+                    ]}
+                ],
+                "current-schema-id": 1,
+                "current-snapshot-id": PIN+1,
+                "snapshots": [
+                    {"snapshot-id": PIN, "schema-id": 0, "timestamp-ms": 1000, "manifest-list": format!("{ROOT}/metadata/retained.avro")},
+                    {"snapshot-id": PIN+1, "schema-id": 1, "timestamp-ms": 1001, "manifest-list": format!("{ROOT}/metadata/current.avro")}
+                ]
+            })
+            .to_string();
+                let content_range = format!("bytes 0-{}/{}", metadata.len() - 1, metadata.len());
+                let etag = header("ETag", r#""fixture""#);
+                let modified = header("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT");
+                object
+                    .respond(
+                        Response::from_string(metadata)
+                            .with_status_code(206)
+                            .with_header(header("Content-Range", &content_range))
+                            .with_header(etag.clone())
+                            .with_header(modified.clone()),
+                    )
+                    .unwrap();
+                let manifest = recv();
+                assert_eq!(
+                    manifest.url(),
+                    "/warehouse/ns/events/metadata/retained.avro"
+                );
+                manifest
+                    .respond(
+                        Response::from_data(
+                            crate::manifest::encode::build_manifest_list_bytes(&[]).unwrap(),
+                        )
+                        .with_header(etag)
+                        .with_header(modified),
+                    )
+                    .unwrap();
+            })
+        }
+    }
+
+    #[test]
+    fn a_bound_scan_keeps_a_failed_observation_from_a_lost_object() {
+        use pinned_origin::{PIN, ROOT, UUID};
+        use tiny_http::Server;
+
+        // What the origin withholds, what a bound scan reports for it, and
+        // whether the observation succeeded and planning began.
+        for (without, expected, planned) in [
+            (
+                "metadata object",
+                PgDatalakeReadStatus::ReadObservationFailed,
+                false,
+            ),
+            (
+                "manifest list",
+                PgDatalakeReadStatus::ReadObjectAbsent,
+                true,
+            ),
+        ] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", server.server_addr().to_ip().unwrap());
+            let worker = pinned_origin::withholding(server, planned);
 
             let binding = ReadBinding::new(
                 UUID,
@@ -1241,86 +1351,12 @@ mod tests {
 
     #[test]
     fn one_approved_observation_plans_its_exact_retained_pin() {
-        use serde_json::json;
-        use tiny_http::{Header, Response, Server};
+        use pinned_origin::{PIN, ROOT, UUID};
+        use tiny_http::Server;
 
-        const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
-        const ROOT: &str = "s3://warehouse/ns/events";
-        const PIN: i64 = 9_007_199_254_740_993;
         let server = Server::http("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", server.server_addr().to_ip().unwrap());
-        let worker = std::thread::spawn(move || {
-            let recv = || {
-                server
-                    .recv_timeout(Duration::from_secs(3))
-                    .unwrap()
-                    .unwrap()
-            };
-            let header = |name: &str, value: &str| Header::from_bytes(name, value).unwrap();
-            let catalog = recv();
-            assert_eq!(catalog.url(), "/v1/site/namespaces/ns/tables/events");
-            catalog
-                .respond(Response::from_string(
-                    json!({"metadata-location": format!("{ROOT}/metadata/current.json"),
-                           "metadata": {"location": "s3://foreign/unsafe"}})
-                    .to_string(),
-                ))
-                .unwrap();
-            let object = recv();
-            assert_eq!(object.url(), "/warehouse/ns/events/metadata/current.json");
-            assert!(object
-                .headers()
-                .iter()
-                .any(|field| field.field.equiv("Range")));
-            let metadata = json!({
-                "format-version": 2,
-                "table-uuid": UUID,
-                "location": ROOT,
-                "schemas": [
-                    {"type": "struct", "schema-id": 0, "fields": [
-                        {"id": 1, "name": "old_id", "required": true, "type": "long"},
-                        {"id": 2, "name": "label", "required": false, "type": "string"}
-                    ]},
-                    {"type": "struct", "schema-id": 1, "fields": [
-                        {"id": 2, "name": "label", "required": false, "type": "string"},
-                        {"id": 1, "name": "new_id", "required": true, "type": "long"}
-                    ]}
-                ],
-                "current-schema-id": 1,
-                "current-snapshot-id": PIN+1,
-                "snapshots": [
-                    {"snapshot-id": PIN, "schema-id": 0, "timestamp-ms": 1000, "manifest-list": format!("{ROOT}/metadata/retained.avro")},
-                    {"snapshot-id": PIN+1, "schema-id": 1, "timestamp-ms": 1001, "manifest-list": format!("{ROOT}/metadata/current.avro")}
-                ]
-            })
-            .to_string();
-            let content_range = format!("bytes 0-{}/{}", metadata.len() - 1, metadata.len());
-            let etag = header("ETag", r#""fixture""#);
-            let modified = header("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT");
-            object
-                .respond(
-                    Response::from_string(metadata)
-                        .with_status_code(206)
-                        .with_header(header("Content-Range", &content_range))
-                        .with_header(etag.clone())
-                        .with_header(modified.clone()),
-                )
-                .unwrap();
-            let manifest = recv();
-            assert_eq!(
-                manifest.url(),
-                "/warehouse/ns/events/metadata/retained.avro"
-            );
-            manifest
-                .respond(
-                    Response::from_data(
-                        crate::manifest::encode::build_manifest_list_bytes(&[]).unwrap(),
-                    )
-                    .with_header(etag)
-                    .with_header(modified),
-                )
-                .unwrap();
-        });
+        let worker = pinned_origin::serving_the_retained_pin(server);
 
         let binding = ReadBinding::new(
             UUID,
@@ -1394,26 +1430,26 @@ mod tests {
         }
     }
 
-    // These fixture builders embed their arguments in the returned JSON.
-    #[allow(clippy::needless_pass_by_value)]
+    // These fixture builders move their arguments into the returned JSON.
     fn pin_metadata(schemas: serde_json::Value, selected: i64) -> TableMetadata {
-        serde_json::from_value(serde_json::json!({
+        let mut metadata = serde_json::json!({
             "format-version": 2,
             "table-uuid": "2a830328-da37-4b0b-a867-78912e62c620",
             "location": "s3://warehouse/ns/events",
-            "schemas": schemas,
             "current-schema-id": 1,
             "current-snapshot-id": 42,
             "snapshots": [{
                 "snapshot-id": 42, "timestamp-ms": 1000, "schema-id": selected,
                 "manifest-list": "s3://warehouse/ns/events/metadata/untouchable.avro"
             }]
-        }))
-        .unwrap()
+        });
+        metadata["schemas"] = schemas;
+        serde_json::from_value(metadata).unwrap()
     }
-    #[allow(clippy::needless_pass_by_value)]
     fn schema(id: i64, fields: serde_json::Value) -> serde_json::Value {
-        serde_json::json!({"type": "struct", "schema-id": id, "fields": fields})
+        let mut schema = serde_json::json!({"type": "struct", "schema-id": id});
+        schema["fields"] = fields;
+        schema
     }
     fn id() -> serde_json::Value {
         serde_json::json!({"id": 1, "name": "id", "required": true, "type": "long"})
@@ -1440,6 +1476,55 @@ mod tests {
         );
     }
 
+    /// The fields the schemas of `bound_reads_admit_a_table_that_added_optional_fields` vary.
+    mod added_fields {
+        use serde_json::json;
+        pub(super) fn label(required: bool) -> serde_json::Value {
+            json!({"id": 2, "name": "label", "required": required, "type": "string"})
+        }
+        pub(super) fn label_as_long() -> serde_json::Value {
+            json!({"id": 2, "name": "label", "required": false, "type": "long"})
+        }
+        pub(super) fn extra(required: bool, default: Option<&str>) -> serde_json::Value {
+            json!({"id": 3, "name": "extra", "required": required, "type": "string",
+                   "initial-default": default})
+        }
+    }
+
+    fn assert_a_changed_field_is_refused(earlier: &serde_json::Value) {
+        use added_fields::{extra, label, label_as_long};
+        use serde_json::json;
+        // a field two schemas disagree on is refused for either snapshot
+        for (earlier, later) in [
+            (
+                earlier.clone(),
+                json!([id(), label(true), extra(false, None)]),
+            ),
+            (
+                json!([id(), label_as_long()]),
+                json!([id(), label(false), extra(false, None)]),
+            ),
+        ] {
+            for selected in [0, 1] {
+                let md = pin_metadata(
+                    json!([schema(0, earlier.clone()), schema(1, later.clone())]),
+                    selected,
+                );
+                let snapshot = &md.snapshots[0];
+                let Err(error) = snapshot_schema(&md, snapshot) else {
+                    panic!("a changed field was admitted (schema {selected})");
+                };
+                assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
+                assert!(
+                    error
+                        .1
+                        .contains("a field's type and requiredness to be stable"),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+
     /// Module 06b, a bound read of a table that evolved (spec 05 §4). A
     /// field an earlier schema lacks was added by the snapshot's time: it
     /// is admitted when optional and without an initial default, and is the
@@ -1451,18 +1536,9 @@ mod tests {
     /// type or requiredness differs between two schemas is refused.
     #[test]
     fn bound_reads_admit_a_table_that_added_optional_fields() {
+        use added_fields::{extra, label};
         use serde_json::json;
 
-        fn label(required: bool) -> serde_json::Value {
-            json!({"id": 2, "name": "label", "required": required, "type": "string"})
-        }
-        fn label_as_long() -> serde_json::Value {
-            json!({"id": 2, "name": "label", "required": false, "type": "long"})
-        }
-        fn extra(required: bool, default: Option<&str>) -> serde_json::Value {
-            json!({"id": 3, "name": "extra", "required": required, "type": "string",
-                   "initial-default": default})
-        }
         let earlier = json!([id(), label(false)]);
         let optional = json!([id(), label(false), extra(false, None)]);
 
@@ -1564,35 +1640,7 @@ mod tests {
             "the dropped field is not one a file written before an addition lacks"
         );
 
-        // a field two schemas disagree on is refused for either snapshot
-        for (earlier, later) in [
-            (
-                earlier.clone(),
-                json!([id(), label(true), extra(false, None)]),
-            ),
-            (
-                json!([id(), label_as_long()]),
-                json!([id(), label(false), extra(false, None)]),
-            ),
-        ] {
-            for selected in [0, 1] {
-                let md = pin_metadata(
-                    json!([schema(0, earlier.clone()), schema(1, later.clone())]),
-                    selected,
-                );
-                let snapshot = &md.snapshots[0];
-                let Err(error) = snapshot_schema(&md, snapshot) else {
-                    panic!("a changed field was admitted (schema {selected})");
-                };
-                assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
-                assert!(
-                    error
-                        .1
-                        .contains("a field's type and requiredness to be stable"),
-                    "{error:?}"
-                );
-            }
-        }
+        assert_a_changed_field_is_refused(&earlier);
     }
 
     /// The dropped fields carried when an equality delete is keyed on
@@ -1606,25 +1654,34 @@ mod tests {
         dropped_fields(admitted, referenced)
     }
 
-    /// A dropped field needs an unambiguous name, stable type and
-    /// requiredness, and no initial default only when a delete uses it.
-    #[test]
-    fn bound_reads_admit_a_table_that_dropped_a_field() {
-        use crate::catalog::metadata::IcebergType;
+    /// The schemas `bound_reads_admit_a_table_that_dropped_a_field` builds
+    /// and what it asks of each.
+    mod dropped_field {
+        use super::*;
         use serde_json::json;
 
-        fn field(id: i64, name: &str, ty: &str, default: Option<&str>) -> serde_json::Value {
+        pub(super) fn field(
+            id: i64,
+            name: &str,
+            ty: &str,
+            default: Option<&str>,
+        ) -> serde_json::Value {
             json!({"id": id, "name": name, "required": false, "type": ty,
                    "initial-default": default})
         }
-        let tag = |default: Option<&str>| field(3, "tag", "string", default);
-        let dropped = |schemas: serde_json::Value, selected: i64| {
+
+        pub(super) fn tag(default: Option<&str>) -> serde_json::Value {
+            field(3, "tag", "string", default)
+        }
+
+        pub(super) fn dropped(schemas: serde_json::Value, selected: i64) -> IcebergFields {
             let md = pin_metadata(schemas, selected);
             let snapshot = &md.snapshots[0];
             let admitted = snapshot_schema(&md, snapshot).expect("the schema is admitted");
             all_dropped(&admitted).unwrap()
-        };
-        let refused = |schemas: serde_json::Value, selected: i64, message: &str| {
+        }
+
+        pub(super) fn refused(schemas: serde_json::Value, selected: i64, message: &str) {
             let md = pin_metadata(schemas, selected);
             let snapshot = &md.snapshots[0];
             let admitted = snapshot_schema(&md, snapshot)
@@ -1634,7 +1691,88 @@ mod tests {
             };
             assert_eq!(error.0, PgDatalakeReadStatus::ReadUnsupported, "{error:?}");
             assert!(error.1.contains(message), "{error:?}");
-        };
+        }
+    }
+
+    fn assert_each_unusable_dropped_field_is_refused(required_tag: &serde_json::Value) {
+        use dropped_field::{field, refused, tag};
+        use serde_json::json;
+
+        // a name the snapshot's schema uses again cannot tell the delete's key
+        // from the new field
+        refused(
+            json!([
+                schema(0, json!([id(), field(3, "tag", "string", None)])),
+                schema(1, json!([id(), field(4, "tag", "string", None)]))
+            ]),
+            1,
+            "name of another field",
+        );
+        // nor can two dropped fields under one name
+        refused(
+            json!([
+                schema(0, json!([id(), field(3, "tag", "string", None)])),
+                schema(1, json!([id(), field(5, "tag", "string", None)])),
+                schema(2, json!([id()]))
+            ]),
+            2,
+            "name of another field",
+        );
+        // a defaulted field would read its default where this reader reads NULL
+        refused(
+            json!([
+                schema(0, json!([id(), tag(Some("x"))])),
+                schema(1, json!([id()]))
+            ]),
+            1,
+            "without an initial default",
+        );
+        refused(
+            json!([
+                schema(0, json!([id(), tag(None)])),
+                schema(1, json!([id(), tag(Some("x"))])),
+                schema(2, json!([id()]))
+            ]),
+            2,
+            "without an initial default",
+        );
+        // a field two earlier schemas typed differently
+        refused(
+            json!([
+                schema(0, json!([id(), field(3, "tag", "string", None)])),
+                schema(1, json!([id(), field(3, "tag", "long", None)])),
+                schema(2, json!([id()]))
+            ]),
+            2,
+            "keep one type",
+        );
+        refused(
+            json!([
+                schema(0, json!([id(), required_tag])),
+                schema(1, json!([id(), tag(None)])),
+                schema(2, json!([id()]))
+            ]),
+            2,
+            "requiredness",
+        );
+        // a type this reader carries no key column for
+        refused(
+            json!([
+                schema(0, json!([id(), field(3, "tag", "date", None)])),
+                schema(1, json!([id()]))
+            ]),
+            1,
+            "supported type",
+        );
+    }
+
+    /// A dropped field needs an unambiguous name, stable type and
+    /// requiredness, and no initial default only when a delete uses it.
+    #[test]
+    fn bound_reads_admit_a_table_that_dropped_a_field() {
+        use crate::catalog::metadata::IcebergType;
+        use dropped_field::{dropped, field, tag};
+        use serde_json::json;
 
         // dropped: admitted, carried by its name for the deletes keyed on it
         let md = pin_metadata(
@@ -1705,72 +1843,7 @@ mod tests {
             );
         }
 
-        // a name the snapshot's schema uses again cannot tell the delete's key
-        // from the new field
-        refused(
-            json!([
-                schema(0, json!([id(), field(3, "tag", "string", None)])),
-                schema(1, json!([id(), field(4, "tag", "string", None)]))
-            ]),
-            1,
-            "name of another field",
-        );
-        // nor can two dropped fields under one name
-        refused(
-            json!([
-                schema(0, json!([id(), field(3, "tag", "string", None)])),
-                schema(1, json!([id(), field(5, "tag", "string", None)])),
-                schema(2, json!([id()]))
-            ]),
-            2,
-            "name of another field",
-        );
-        // a defaulted field would read its default where this reader reads NULL
-        refused(
-            json!([
-                schema(0, json!([id(), tag(Some("x"))])),
-                schema(1, json!([id()]))
-            ]),
-            1,
-            "without an initial default",
-        );
-        refused(
-            json!([
-                schema(0, json!([id(), tag(None)])),
-                schema(1, json!([id(), tag(Some("x"))])),
-                schema(2, json!([id()]))
-            ]),
-            2,
-            "without an initial default",
-        );
-        // a field two earlier schemas typed differently
-        refused(
-            json!([
-                schema(0, json!([id(), field(3, "tag", "string", None)])),
-                schema(1, json!([id(), field(3, "tag", "long", None)])),
-                schema(2, json!([id()]))
-            ]),
-            2,
-            "keep one type",
-        );
-        refused(
-            json!([
-                schema(0, json!([id(), required_tag])),
-                schema(1, json!([id(), tag(None)])),
-                schema(2, json!([id()]))
-            ]),
-            2,
-            "requiredness",
-        );
-        // a type this reader carries no key column for
-        refused(
-            json!([
-                schema(0, json!([id(), field(3, "tag", "date", None)])),
-                schema(1, json!([id()]))
-            ]),
-            1,
-            "supported type",
-        );
+        assert_each_unusable_dropped_field_is_refused(&required_tag);
 
         // the rules are a delete's: a dropped field no equality delete is
         // keyed on is carried by no one, whatever its type, default or name
@@ -1792,21 +1865,23 @@ mod tests {
         );
     }
 
-    /// A catalog may reuse the original schema ID after a drop. Only the
-    /// pin's ancestors distinguish this case from the original snapshot.
-    #[test]
-    fn the_schemas_in_play_are_the_ones_the_lineage_records() {
-        use crate::catalog::metadata::IcebergType;
+    /// The tables `the_schemas_in_play_are_the_ones_the_lineage_records`
+    /// builds and what a pin of each plans.
+    mod lineage_schemas {
+        use super::*;
         use serde_json::json;
 
-        fn field(id: i64, name: &str, required: bool, ty: &str) -> serde_json::Value {
+        pub(super) fn field(id: i64, name: &str, required: bool, ty: &str) -> serde_json::Value {
             json!({"id": id, "name": name, "required": required, "type": ty,
                    "initial-default": null})
         }
-        let metadata = |schemas: serde_json::Value,
-                        snapshots: &[(i64, i64, Option<i64>)],
-                        current: i64|
-         -> TableMetadata {
+
+        /// A table of `schemas` whose snapshots are (ID, schema ID, parent).
+        pub(super) fn metadata(
+            schemas: &serde_json::Value,
+            snapshots: &[(i64, i64, Option<i64>)],
+            current: i64,
+        ) -> TableMetadata {
             let snapshots: Vec<serde_json::Value> = snapshots
                 .iter()
                 .map(|(id, schema_id, parent)| {
@@ -1830,8 +1905,11 @@ mod tests {
                 "snapshots": snapshots
             }))
             .unwrap()
-        };
-        let plans = |md: &TableMetadata, pinned: i64| {
+        }
+
+        /// The schema a pin selects, the dropped fields it carries and the
+        /// fields its files may lack.
+        pub(super) fn plans(md: &TableMetadata, pinned: i64) -> (i64, IcebergFields, AbsentFields) {
             let snapshot = md
                 .snapshots
                 .iter()
@@ -1841,13 +1919,48 @@ mod tests {
             let dropped = all_dropped(&admitted).unwrap();
             let absent = admitted.absent;
             (admitted.selected.schema_id, dropped, absent)
-        };
+        }
+    }
+
+    fn assert_ambiguous_ancestry_is_refused(with_tag: &serde_json::Value) {
+        use lineage_schemas::metadata;
+        use serde_json::json;
+
+        // Ambiguous ancestry cannot justify treating missing fields as NULL.
+        let md = metadata(
+            &json!([schema(0, json!([id()])), with_tag.clone()]),
+            &[(1, 0, None), (1, 1, None), (2, 0, Some(1))],
+            0,
+        );
+        assert!(matches!(
+            snapshot_schema(&md, &md.snapshots[2]),
+            Err(ReadError(PgDatalakeReadStatus::ReadUnavailable, _))
+        ));
+        let md = metadata(
+            &json!([schema(0, json!([id()])), with_tag]),
+            &[(1, 0, Some(2)), (2, 1, Some(1))],
+            0,
+        );
+        assert!(matches!(
+            snapshot_schema(&md, &md.snapshots[0]),
+            Err(ReadError(PgDatalakeReadStatus::ReadUnavailable, _))
+        ));
+    }
+
+    /// A catalog may reuse the original schema ID after a drop. Only the
+    /// pin's ancestors distinguish this case from the original snapshot.
+    #[test]
+    fn the_schemas_in_play_are_the_ones_the_lineage_records() {
+        use crate::catalog::metadata::IcebergType;
+        use lineage_schemas::{field, metadata, plans};
+        use serde_json::json;
+
         let with_tag = schema(1, json!([id(), field(3, "tag", false, "string")]));
         let tag: IcebergFields = BTreeMap::from([("tag".to_owned(), (3, IcebergType::String))]);
 
         // dropped, with the dropped column's schema ABOVE the snapshot's own
         let md = metadata(
-            json!([schema(0, json!([id()])), with_tag.clone()]),
+            &json!([schema(0, json!([id()])), with_tag.clone()]),
             &[(1, 0, None), (2, 1, Some(1)), (3, 0, Some(2))],
             0,
         );
@@ -1877,7 +1990,7 @@ mod tests {
             schema(1, json!([id(), field(3, "tag", false, "string")])),
         ]);
         let md = metadata(
-            restored.clone(),
+            &restored,
             &[(1, 0, None), (2, 1, Some(1)), (3, 0, Some(2))],
             0,
         );
@@ -1899,7 +2012,7 @@ mod tests {
         let mut required = restored.clone();
         required[0]["fields"][1]["required"] = json!(true);
         let md = metadata(
-            required,
+            &required,
             &[(1, 0, None), (2, 1, Some(1)), (3, 0, Some(2))],
             0,
         );
@@ -1915,7 +2028,7 @@ mod tests {
         // a schema outside the lineage and above the snapshot's own: no file
         // of the snapshot was written under it
         let md = metadata(
-            json!([schema(0, json!([id()])), with_tag.clone()]),
+            &json!([schema(0, json!([id()])), with_tag.clone()]),
             &[(1, 0, None)],
             1,
         );
@@ -1924,31 +2037,13 @@ mod tests {
         // an expired lineage falls back on the lower IDs: nothing is known
         // to be in play for the lowest schema
         let md = metadata(
-            json!([schema(0, json!([id()])), with_tag.clone()]),
+            &json!([schema(0, json!([id()])), with_tag.clone()]),
             &[(3, 0, Some(99))],
             0,
         );
         assert_eq!(plans(&md, 3), (0, IcebergFields::new(), BTreeSet::new()));
 
-        // Ambiguous ancestry cannot justify treating missing fields as NULL.
-        let md = metadata(
-            json!([schema(0, json!([id()])), with_tag.clone()]),
-            &[(1, 0, None), (1, 1, None), (2, 0, Some(1))],
-            0,
-        );
-        assert!(matches!(
-            snapshot_schema(&md, &md.snapshots[2]),
-            Err(ReadError(PgDatalakeReadStatus::ReadUnavailable, _))
-        ));
-        let md = metadata(
-            json!([schema(0, json!([id()])), with_tag]),
-            &[(1, 0, Some(2)), (2, 1, Some(1))],
-            0,
-        );
-        assert!(matches!(
-            snapshot_schema(&md, &md.snapshots[0]),
-            Err(ReadError(PgDatalakeReadStatus::ReadUnavailable, _))
-        ));
+        assert_ambiguous_ancestry_is_refused(&with_tag);
     }
 
     #[test]

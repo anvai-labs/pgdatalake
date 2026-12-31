@@ -67,8 +67,8 @@ fn write(dir: &Path, key: &str, groups: &[&[i32]], page_rows: usize, pages: bool
     let mut row = 0_i64;
     for days in groups {
         let defined = vec![1_i16; days.len()];
-        let keys: Vec<i64> = (row..row + days.len() as i64).collect();
-        row += days.len() as i64;
+        let keys: Vec<i64> = (row..row + i64::try_from(days.len()).unwrap()).collect();
+        row += i64::try_from(days.len()).unwrap();
         let mut group = writer.next_row_group().unwrap();
         let mut column = group.next_column().unwrap().unwrap();
         column
@@ -237,7 +237,7 @@ fn a_continued_group_decodes_days_with_its_own_reader() {
     let second = metadata.metadata().row_group(1);
     let (start, _) = second.column(0).byte_range();
     let (last, len) = second.column(1).byte_range();
-    let span = start as usize..(last + len) as usize;
+    let span = usize::try_from(start).unwrap()..usize::try_from(last + len).unwrap();
     let fixture = RangeFixture::new(bytes.to_vec());
     let mut io = fixture.io.clone();
     io.read_coalescing = true;
@@ -274,7 +274,7 @@ fn mixed_int96_and_date_keep_independent_units() {
     let days = [-719_162_i32, 0, 193_579, 2_932_896];
     let timestamps = days.map(|day| {
         let mut value = Int96::new();
-        value.set_data(123_456_000, 0, (day + 2_440_588) as u32);
+        value.set_data(123_456_000, 0, u32::try_from(day + 2_440_588).unwrap());
         value
     });
     let mut group = writer.next_row_group().unwrap();
@@ -323,10 +323,10 @@ fn mixed_int96_and_date_keep_independent_units() {
         assert_eq!(pairs, expected);
         let mut rows = ParquetRows::open_eager_with_field_ids(&io, "mixed.parquet", None).unwrap();
         for (_, us) in expected {
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             assert_eq!(rows.value(1), CellValue::TimestampMicros(us));
         }
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
     }
 }
 
@@ -457,10 +457,10 @@ fn a_delete_file_gives_its_date() {
     let io = origin(dir.path());
     let mut rows = ParquetRows::open_eager_with_field_ids(&io, "small.parquet", None).unwrap();
     for date in DATES {
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str(date.into()));
     }
-    assert!(!rows.next().unwrap());
+    assert!(!rows.advance().unwrap());
 }
 
 /// The row interface gives the date itself.
@@ -471,10 +471,10 @@ fn a_date_column_gives_its_date() {
     let io = origin(dir.path());
     let mut rows = ParquetRows::open(&io, "small.parquet", &["d"]).unwrap();
     for date in DATES {
-        assert!(rows.next().unwrap());
+        assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str(date.into()));
     }
-    assert!(!rows.next().unwrap());
+    assert!(!rows.advance().unwrap());
 }
 
 /// Project two nullable INT96 columns around the group-pruning key. A
@@ -499,7 +499,11 @@ fn signed_int96_respects_nulls_pruned_groups_and_short_batches() {
         let mut start = row_group.next_column().unwrap().unwrap();
         let nanos = 86_400_000_000_000_u64 - 1 - group.unsigned_abs() * 1000;
         let mut before = Int96::new();
-        before.set_data(nanos as u32, (nanos >> 32) as u32, 2_440_587);
+        before.set_data(
+            (nanos & 0xffff_ffff) as u32,
+            (nanos >> 32) as u32,
+            2_440_587,
+        );
         start
             .typed::<Int96Type>()
             .write_batch(&[before; 257], Some(&[1, 0].repeat(257)), None)
@@ -516,7 +520,7 @@ fn signed_int96_respects_nulls_pruned_groups_and_short_batches() {
         key.close().unwrap();
         let mut end = row_group.next_column().unwrap().unwrap();
         let mut after = Int96::new();
-        after.set_data((group as u32) * 1000 + 999, 0, 2_440_588);
+        after.set_data(u32::try_from(group).unwrap() * 1000 + 999, 0, 2_440_588);
         end.typed::<Int96Type>()
             .write_batch(&[after; 257], Some(&[0, 1].repeat(257)), None)
             .unwrap();

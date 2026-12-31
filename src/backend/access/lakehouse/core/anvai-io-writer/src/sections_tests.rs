@@ -20,10 +20,20 @@ const ROWS: usize = 4 * GROUP + 250;
 
 /// A column of each type the writer takes, with a NULL in every seventh row.
 fn columns() -> Vec<(&'static str, ArrayRef)> {
-    let live = |i: usize| !i.is_multiple_of(7);
-    let at = |i: usize| i as i128 * 1_000_003_007 - 500_000_000_000;
-    let text =
-        |i: usize, pad: usize| live(i).then(|| format!("{:06}{}", i % 1000, "x".repeat(pad)));
+    let mut all = number_columns();
+    all.extend(time_columns());
+    all.extend(decimal_columns());
+    all.extend(byte_columns());
+    all
+}
+
+/// Whether a row of the fixture holds a value: every seventh is NULL.
+fn live(i: usize) -> bool {
+    !i.is_multiple_of(7)
+}
+
+/// The Boolean, the whole numbers and the floats.
+fn number_columns() -> Vec<(&'static str, ArrayRef)> {
     vec![
         (
             "flag",
@@ -37,7 +47,7 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
                 live(i).then_some(match i {
                     1 => i32::MIN,
                     2 => i32::MAX,
-                    _ => (i % 2000) as i32 - 1000,
+                    _ => i32::try_from(i % 2000).unwrap() - 1000,
                 })
             }))) as ArrayRef,
         ),
@@ -47,7 +57,7 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
                 live(i).then_some(match i {
                     1 => i64::MIN,
                     2 => i64::MAX,
-                    _ => i as i64 * 1_000_003_007 - 500_000_000_000,
+                    _ => i64::try_from(i).unwrap() * 1_000_003_007 - 500_000_000_000,
                 })
             }))) as ArrayRef,
         ),
@@ -85,33 +95,46 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
                 (0..ROWS).map(|i| live(i).then_some(f64::NAN)),
             )) as ArrayRef,
         ),
+    ]
+}
+
+/// The dates, times and timestamps.
+fn time_columns() -> Vec<(&'static str, ArrayRef)> {
+    vec![
         (
             "day",
-            Arc::new(Date32Array::from_iter(
-                (0..ROWS).map(|i| live(i).then_some((i % 40_000) as i32 - 20_000)),
-            )) as ArrayRef,
+            Arc::new(Date32Array::from_iter((0..ROWS).map(|i| {
+                live(i).then_some(i32::try_from(i % 40_000).unwrap() - 20_000)
+            }))) as ArrayRef,
         ),
         (
             "time",
-            Arc::new(Time64MicrosecondArray::from_iter(
-                (0..ROWS).map(|i| live(i).then_some((i % 86_400) as i64 * 1_000_000)),
-            )) as ArrayRef,
+            Arc::new(Time64MicrosecondArray::from_iter((0..ROWS).map(|i| {
+                live(i).then_some(i64::try_from(i % 86_400).unwrap() * 1_000_000)
+            }))) as ArrayRef,
         ),
         (
             "moment",
             Arc::new(TimestampMicrosecondArray::from_iter((0..ROWS).map(|i| {
-                live(i).then_some(i as i64 * 1_000_003 - 5_000_000_000_000)
+                live(i).then_some(i64::try_from(i).unwrap() * 1_000_003 - 5_000_000_000_000)
             }))) as ArrayRef,
         ),
         (
             "utc",
             Arc::new(
                 TimestampMicrosecondArray::from_iter(
-                    (0..ROWS).map(|i| live(i).then_some(i as i64 * 60_000_007)),
+                    (0..ROWS).map(|i| live(i).then_some(i64::try_from(i).unwrap() * 60_000_007)),
                 )
                 .with_timezone("UTC"),
             ) as ArrayRef,
         ),
+    ]
+}
+
+/// The decimals of each stored width.
+fn decimal_columns() -> Vec<(&'static str, ArrayRef)> {
+    let at = |i: usize| i as i128 * 1_000_003_007 - 500_000_000_000;
+    vec![
         (
             "dec6",
             Arc::new(
@@ -141,6 +164,14 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
                 .unwrap(),
             ) as ArrayRef,
         ),
+    ]
+}
+
+/// The texts, short and long, the bytes and the UUIDs.
+fn byte_columns() -> Vec<(&'static str, ArrayRef)> {
+    let text =
+        |i: usize, pad: usize| live(i).then(|| format!("{:06}{}", i % 1000, "x".repeat(pad)));
+    vec![
         (
             "text",
             Arc::new(StringArray::from_iter((0..ROWS).map(|i| text(i, 0)))) as ArrayRef,
@@ -160,7 +191,7 @@ fn columns() -> Vec<(&'static str, ArrayRef)> {
         (
             "raw",
             Arc::new(BinaryArray::from_iter(
-                (0..ROWS).map(|i| live(i).then(|| vec![i as u8; i % 5])),
+                (0..ROWS).map(|i| live(i).then(|| vec![i.to_le_bytes()[0]; i % 5])),
             )) as ArrayRef,
         ),
         (
@@ -249,6 +280,22 @@ fn floats(group: &RecordBatch, c: usize) -> Option<(f64, f64, u64)> {
     Some((least, most, u64::try_from(nans).unwrap()))
 }
 
+/// `floats` for a column of `f32`, in its own width.
+fn singles(group: &RecordBatch, c: usize) -> Option<(f32, f32, u64)> {
+    let column = group.column(c);
+    let column = column.as_any().downcast_ref::<Float32Array>().unwrap();
+    let mut values = (0..column.len())
+        .filter(|&i| !column.is_null(i))
+        .map(|i| column.value(i))
+        .collect::<Vec<_>>();
+    let nans = values.iter().filter(|v| v.is_nan()).count();
+    let only = nans == values.len();
+    values.retain(|v| !v.is_nan() || only);
+    let least = values.iter().copied().min_by(f32::total_cmp)?;
+    let most = values.iter().copied().max_by(f32::total_cmp)?;
+    Some((least, most, u64::try_from(nans).unwrap()))
+}
+
 /// The least and greatest non-null Boolean values.
 fn flags(group: &RecordBatch, c: usize) -> Option<(bool, bool)> {
     let column = group.column(c).as_any().downcast_ref::<BooleanArray>()?;
@@ -297,6 +344,106 @@ fn signed(bytes: &[u8]) -> i128 {
     i128::from_be_bytes(out)
 }
 
+/// The bounds a column chunk states against the values of its row group.
+fn check_chunk_bounds(
+    statistics: &Statistics,
+    group: &RecordBatch,
+    c: usize,
+    name: &str,
+    said: &str,
+) {
+    match statistics {
+        Statistics::Boolean(t) => {
+            assert_eq!(
+                (*t.min_opt().unwrap(), *t.max_opt().unwrap()),
+                flags(group, c).unwrap(),
+                "{said}"
+            );
+            assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+        }
+        Statistics::Int32(t) => {
+            let (least, most) = whole(group, c).unwrap();
+            assert_eq!(
+                (
+                    i128::from(*t.min_opt().unwrap()),
+                    i128::from(*t.max_opt().unwrap())
+                ),
+                (least, most),
+                "{said}"
+            );
+            assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+        }
+        Statistics::Int64(t) => {
+            let (least, most) = whole(group, c).unwrap();
+            assert_eq!(
+                (
+                    i128::from(*t.min_opt().unwrap()),
+                    i128::from(*t.max_opt().unwrap())
+                ),
+                (least, most),
+                "{said}"
+            );
+            assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+        }
+        Statistics::Float(t) => {
+            let (least, most, nans) = singles(group, c).unwrap();
+            assert_eq!(
+                (
+                    t.min_opt().unwrap().to_bits(),
+                    t.max_opt().unwrap().to_bits()
+                ),
+                (least.to_bits(), most.to_bits()),
+                "{said}"
+            );
+            assert_eq!(t.nan_count_opt(), Some(nans), "{said}: count of NaN");
+            assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+        }
+        Statistics::Double(t) => {
+            let (least, most, nans) = floats(group, c).unwrap();
+            assert_eq!(
+                (
+                    t.min_opt().unwrap().to_bits(),
+                    t.max_opt().unwrap().to_bits()
+                ),
+                (least.to_bits(), most.to_bits()),
+                "{said}"
+            );
+            assert_eq!(t.nan_count_opt(), Some(nans), "{said}: count of NaN");
+            assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+        }
+        Statistics::ByteArray(t) => {
+            let (least, most) = byte_values(group, c).unwrap();
+            let (low, high) = (t.min_bytes_opt().unwrap(), t.max_bytes_opt().unwrap());
+            if matches!(name, "text65" | "long_text") {
+                // The fixture uses ASCII with an 'x' suffix. Cutting
+                // at 64 bytes increments the last byte of the upper bound.
+                let mut upper = most[..64].to_vec();
+                upper[63] += 1;
+                assert_eq!((low, high), (&least[..64], upper.as_slice()), "{said}");
+                assert!(!t.min_is_exact() && !t.max_is_exact(), "{said}");
+            } else {
+                assert_eq!((low, high), (least.as_slice(), most.as_slice()), "{said}");
+                assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+            }
+        }
+        Statistics::FixedLenByteArray(t) => {
+            let (low, high) = (t.min_bytes_opt().unwrap(), t.max_bytes_opt().unwrap());
+            if matches!(group.column(c).data_type(), DataType::Decimal128(_, _)) {
+                let (least, most) = whole(group, c).unwrap();
+                assert_eq!((signed(low), signed(high)), (least, most), "{said}");
+                assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+            } else {
+                let (least, most) = byte_values(group, c).unwrap();
+                assert_eq!((low, high), (least.as_slice(), most.as_slice()), "{said}");
+                assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
+            }
+        }
+        Statistics::Int96(_) => {
+            panic!("{said}: statistics of Int96, a type the writer does not take")
+        }
+    }
+}
+
 /// One file against the rows it holds.
 fn check(mut spool: File, rows: &RecordBatch, way: &str) {
     spool.seek(SeekFrom::Start(0)).unwrap();
@@ -311,7 +458,7 @@ fn check(mut spool: File, rows: &RecordBatch, way: &str) {
     let schema = rows.schema();
     let mut at = 0;
     for g in 0..metadata.num_row_groups() {
-        let count = metadata.row_group(g).num_rows() as usize;
+        let count = usize::try_from(metadata.row_group(g).num_rows()).unwrap();
         let group = rows.slice(at, count);
         at += count;
         let index = metadata.page_index_for_row_group(g);
@@ -330,96 +477,7 @@ fn check(mut spool: File, rows: &RecordBatch, way: &str) {
                 statistics.min_bytes_opt().is_some() && statistics.max_bytes_opt().is_some(),
                 "{said}: no bounds"
             );
-            match statistics {
-                Statistics::Boolean(t) => {
-                    assert_eq!(
-                        (*t.min_opt().unwrap(), *t.max_opt().unwrap()),
-                        flags(&group, c).unwrap(),
-                        "{said}"
-                    );
-                    assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
-                }
-                Statistics::Int32(t) => {
-                    let (least, most) = whole(&group, c).unwrap();
-                    assert_eq!(
-                        (
-                            i128::from(*t.min_opt().unwrap()),
-                            i128::from(*t.max_opt().unwrap())
-                        ),
-                        (least, most),
-                        "{said}"
-                    );
-                    assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
-                }
-                Statistics::Int64(t) => {
-                    let (least, most) = whole(&group, c).unwrap();
-                    assert_eq!(
-                        (
-                            i128::from(*t.min_opt().unwrap()),
-                            i128::from(*t.max_opt().unwrap())
-                        ),
-                        (least, most),
-                        "{said}"
-                    );
-                    assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
-                }
-                Statistics::Float(t) => {
-                    let (least, most, nans) = floats(&group, c).unwrap();
-                    assert_eq!(
-                        (
-                            t.min_opt().unwrap().to_bits(),
-                            t.max_opt().unwrap().to_bits()
-                        ),
-                        ((least as f32).to_bits(), (most as f32).to_bits()),
-                        "{said}"
-                    );
-                    assert_eq!(t.nan_count_opt(), Some(nans), "{said}: count of NaN");
-                    assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
-                }
-                Statistics::Double(t) => {
-                    let (least, most, nans) = floats(&group, c).unwrap();
-                    assert_eq!(
-                        (
-                            t.min_opt().unwrap().to_bits(),
-                            t.max_opt().unwrap().to_bits()
-                        ),
-                        (least.to_bits(), most.to_bits()),
-                        "{said}"
-                    );
-                    assert_eq!(t.nan_count_opt(), Some(nans), "{said}: count of NaN");
-                    assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
-                }
-                Statistics::ByteArray(t) => {
-                    let (least, most) = byte_values(&group, c).unwrap();
-                    let (low, high) = (t.min_bytes_opt().unwrap(), t.max_bytes_opt().unwrap());
-                    if matches!(name.as_str(), "text65" | "long_text") {
-                        // The fixture uses ASCII with an 'x' suffix. Cutting
-                        // at 64 bytes increments the last byte of the upper bound.
-                        let mut upper = most[..64].to_vec();
-                        upper[63] += 1;
-                        assert_eq!((low, high), (&least[..64], upper.as_slice()), "{said}");
-                        assert!(!t.min_is_exact() && !t.max_is_exact(), "{said}");
-                    } else {
-                        assert_eq!((low, high), (least.as_slice(), most.as_slice()), "{said}");
-                        assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
-                    }
-                }
-                Statistics::FixedLenByteArray(t) => {
-                    let (low, high) = (t.min_bytes_opt().unwrap(), t.max_bytes_opt().unwrap());
-                    if matches!(group.column(c).data_type(), DataType::Decimal128(_, _)) {
-                        let (least, most) = whole(&group, c).unwrap();
-                        assert_eq!((signed(low), signed(high)), (least, most), "{said}");
-                        assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
-                    } else {
-                        let (least, most) = byte_values(&group, c).unwrap();
-                        assert_eq!((low, high), (least.as_slice(), most.as_slice()), "{said}");
-                        assert!(t.min_is_exact() && t.max_is_exact(), "{said}");
-                    }
-                }
-                Statistics::Int96(_) => {
-                    panic!("{said}: statistics of Int96, a type the writer does not take")
-                }
-            }
+            check_chunk_bounds(statistics, &group, c, name, &said);
             let pages = index
                 .offset_index(c)
                 .unwrap_or_else(|| panic!("{said}: no offset index"))
@@ -492,12 +550,12 @@ fn check_manifest(stats: &ColumnStats, rows: &RecordBatch) {
         let upper = stats.upper_bounds.get(&id).map(Vec::as_slice);
         assert_eq!(
             stats.value_counts.get(&id),
-            Some(&(rows.num_rows() as i64)),
+            Some(&i64::try_from(rows.num_rows()).unwrap()),
             "{name}: count of values"
         );
         assert_eq!(
             stats.null_value_counts.get(&id),
-            Some(&(rows.column(c).null_count() as i64)),
+            Some(&i64::try_from(rows.column(c).null_count()).unwrap()),
             "{name}: count of NULLs"
         );
         let pair = |least: Vec<u8>, most: Vec<u8>| (Some(least), Some(most));
@@ -527,14 +585,11 @@ fn check_manifest(stats: &ColumnStats, rows: &RecordBatch) {
                 )
             }
             DataType::Float32 => {
-                let (least, most, nans) = floats(rows, c).unwrap();
+                let (least, most, nans) = singles(rows, c).unwrap();
                 if nans != 0 && least.is_nan() {
                     (None, None)
                 } else {
-                    pair(
-                        (least as f32).to_le_bytes().to_vec(),
-                        (most as f32).to_le_bytes().to_vec(),
-                    )
+                    pair(least.to_le_bytes().to_vec(), most.to_le_bytes().to_vec())
                 }
             }
             DataType::Float64 => {

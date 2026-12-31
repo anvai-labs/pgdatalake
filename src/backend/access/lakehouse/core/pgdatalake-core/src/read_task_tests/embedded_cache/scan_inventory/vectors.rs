@@ -12,7 +12,7 @@ fn manifest_binds_both_shared_puffin_ranges() {
     let deletes = ranges.map(|(offset, length)| InventoryDelete {
         file: InventoryFile {
             path: &path,
-            size: Some(bytes.len() as i64),
+            size: Some(i64::try_from(bytes.len()).unwrap()),
             sequence_number: 2,
         },
         content_offset: Some(offset),
@@ -73,8 +73,8 @@ fn shared_puffin() -> (Vec<u8>, [(i64, i64); 2]) {
         let vector =
             crate::puffin::encode_deletion_vector(&path, 3, &rows.iter().copied().collect())
                 .unwrap();
-        let start = vector.content_offset as usize;
-        let length = vector.content_size_in_bytes as usize;
+        let start = usize::try_from(vector.content_offset).unwrap();
+        let length = usize::try_from(vector.content_size_in_bytes).unwrap();
         let offset = bytes.len();
         bytes.extend_from_slice(&vector.bytes[start..start + length]);
         blobs.push(json!({
@@ -82,12 +82,15 @@ fn shared_puffin() -> (Vec<u8>, [(i64, i64); 2]) {
             "offset":offset, "length":length,
             "properties":{"referenced-data-file":path, "cardinality":rows.len().to_string()}
         }));
-        (offset as i64, length as i64)
+        (
+            i64::try_from(offset).unwrap(),
+            i64::try_from(length).unwrap(),
+        )
     });
     let footer = serde_json::to_vec(&json!({"blobs":blobs})).unwrap();
     bytes.extend_from_slice(b"PFA1");
     bytes.extend_from_slice(&footer);
-    bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&u32::try_from(footer.len()).unwrap().to_le_bytes());
     bytes.extend_from_slice(&[0; 4]);
     bytes.extend_from_slice(b"PFA1");
     (bytes, ranges)

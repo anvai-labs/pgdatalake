@@ -76,7 +76,7 @@ impl File {
             count = count.checked_add(1)?;
             visit(
                 &extent.payload,
-                (start - base) as usize..(limit - base) as usize,
+                usize::try_from(start - base).unwrap()..usize::try_from(limit - base).unwrap(),
             );
             start = limit;
         }

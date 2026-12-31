@@ -98,12 +98,27 @@ pub enum SendPreparation {
 /// The operator supplies this adapter with the claim's approved route and
 /// scope. No preparation may submit a catalog request that changes the ref.
 pub trait PublicationCatalog {
+    /// Prepare the send of `claim` with `members`: a proposal to send or to
+    /// record, or the reason why nothing is sent.
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error when the catalog or the object store
+    /// cannot be read or a file of the proposal cannot be written. The worker
+    /// reports it at stage `prepare_unsent`.
     fn prepare(
         &self,
         claim: &PublicationClaim,
         members: &[CapturedMember],
     ) -> Result<SendPreparation, StorageError>;
 
+    /// Look for proof that the catalog accepted `intent`, without sending it.
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error when the catalog or the manifest list
+    /// cannot be read. The worker then leaves the claim pending with
+    /// `PendingReason::LookupUnavailable`.
     fn lookup(
         &self,
         claim: &PublicationClaim,

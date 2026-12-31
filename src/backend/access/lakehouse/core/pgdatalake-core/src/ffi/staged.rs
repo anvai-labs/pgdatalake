@@ -73,7 +73,8 @@ impl DeltaDecoder {
             return Ok(PgDatalakeRowBatch::default());
         };
         let rows = batch.num_rows();
-        let live_idx: Vec<_> = (0..rows as u32).collect();
+        let live_idx: Vec<_> =
+            (0..u32::try_from(rows).map_err(|_| "staged batch row exceeds 32 bits")?).collect();
         let cols = crate::parquet::ParquetRows::batch_columns(
             &batch,
             0..batch.num_columns(),
@@ -217,6 +218,10 @@ pub unsafe extern "C" fn pg_datalake_delta_batch(
 /// # Safety
 /// A live decoder with a current batch. Consume the result before any
 /// subsequent call on the handle. The error buffer is writable.
+///
+/// # Panics
+/// Does not panic across the boundary: a formatted date or time holds no NUL
+/// byte, so each `expect` holds, and the body runs under `guarded`.
 #[no_mangle]
 pub unsafe extern "C" fn pg_datalake_delta_cell_text(
     decoder: *mut DeltaDecoder,

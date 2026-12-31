@@ -726,10 +726,12 @@ fn borrowed_credit_follows_the_last_slice() {
     super::set_owner(Some(&server.path));
     set_enabled(true);
     let budget = ReadBudget::start(None).unwrap().unwrap();
-    let first = budget
-        .claim(MINIMUM_WINDOW)
-        .unwrap()
-        .into_bytes(vec![0; MINIMUM_WINDOW as usize]);
+    let first =
+        budget.claim(MINIMUM_WINDOW).unwrap().into_bytes(vec![
+            0;
+            usize::try_from(MINIMUM_WINDOW)
+                .unwrap()
+        ]);
     let tail = first.slice(64..);
     drop(first);
     assert!(
@@ -876,11 +878,13 @@ fn scan_helpers_return_final_slice_credit_after_worker_exit() {
         helper(MINIMUM_WINDOW, move || {
             let budget = ReadBudget::start(None).unwrap().expect("worker budget");
             assert!(budget.claim(MINIMUM_WINDOW + 1).is_err());
-            let data =
-                budget
-                    .claim(MINIMUM_WINDOW)
-                    .unwrap()
-                    .into_bytes(vec![0; MINIMUM_WINDOW as usize]);
+            let data = budget.claim(MINIMUM_WINDOW).unwrap().into_bytes(vec![
+                0;
+                usize::try_from(
+                    MINIMUM_WINDOW
+                )
+                .unwrap()
+            ]);
             send.send(data.slice(64..)).unwrap();
         })
     };
@@ -1024,7 +1028,7 @@ fn one_reserve(server: &Server, lose_reply: bool, run: impl FnOnce(Client)) -> u
         assert_eq!(reply[0], super::reply::GRANTED);
         if !lose_reply {
             stream
-                .write_all(&(reply.len() as u32).to_be_bytes())
+                .write_all(&u32::try_from(reply.len()).unwrap().to_be_bytes())
                 .unwrap();
             stream.write_all(&reply).unwrap();
         }
@@ -1197,7 +1201,7 @@ fn one_connection_settles_sixteen_releases_and_a_lost_reply_is_replayable() {
                 answer.truncate(1);
             }
             stream
-                .write_all(&(answer.len() as u32).to_be_bytes())
+                .write_all(&u32::try_from(answer.len()).unwrap().to_be_bytes())
                 .unwrap();
             stream.write_all(&answer).unwrap();
         });

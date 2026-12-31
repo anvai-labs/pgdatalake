@@ -60,10 +60,27 @@ fn snapshot<'de, D: Deserializer<'de>>(de: D) -> Result<SnapshotPin, D::Error> {
 }
 
 impl ReleaseWire {
+    /// Read a release manifest without checking its rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunInputError::InvalidWire`] when `raw` is not one JSON object
+    /// of this shape; unknown members and trailing bytes count.
     pub fn decode(raw: &[u8]) -> Result<Self, RunInputError> {
         decode(raw).map(Self)
     }
 
+    /// Check the rules and give the manifest that the rest of the crate
+    /// accepts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunInputError::UnsupportedVersion`] when the version is not 1.
+    /// Returns [`RunInputError::InvalidWire`] when the kind is not `release`,
+    /// when there is no member, or when a member has a blank alias, authority
+    /// or reference, a negative schema ID, an unspecified snapshot, or an
+    /// invalid metadata identity (a malformed digest, a blank provider
+    /// revision, or a manifest-list digest with an empty snapshot).
     pub fn validate(self) -> Result<ReleaseManifest, RunInputError> {
         let Self(wire) = self;
         if wire.version != 1 {

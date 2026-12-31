@@ -24,7 +24,7 @@ fn chunk(last_nanos: u64) -> (Arc<Bytes>, ParquetMetaData) {
     let mut field = group.next_column().unwrap().unwrap();
     let values = [(2_440_587, DAY - 1_001), (2_440_588, last_nanos)].map(|(day, nanos)| {
         let mut time = Int96::new();
-        time.set_data(nanos as u32, (nanos >> 32) as u32, day);
+        time.set_data((nanos & 0xffff_ffff) as u32, (nanos >> 32) as u32, day);
         time
     });
     field
@@ -179,7 +179,11 @@ fn events() -> (Bytes, ParquetMetaData) {
                 levels.push(i16::from(defined));
                 if defined {
                     let mut time = Int96::new();
-                    time.set_data((100 * missing + id) as u32 * 1000, 0, 2_440_588);
+                    time.set_data(
+                        u32::try_from(100 * missing + id).unwrap() * 1000,
+                        0,
+                        2_440_588,
+                    );
                     values.push(time);
                 }
             }
@@ -274,6 +278,35 @@ fn trace_detects_a_read_spanning_a_column_boundary() {
     }
 }
 
+/// The two batches of `events`, read without a helper's credit.
+fn two_expected_batches(
+    bytes: &Bytes,
+    physical: &PhysicalProjection,
+) -> Vec<arrow::record_batch::RecordBatch> {
+    let builder = file_reader(bytes.clone()).unwrap().with_batch_size(ROWS);
+    let expected = file_batches(bytes.clone(), builder, physical, None)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(expected.len(), 2);
+    assert_eq!((expected[0].num_rows(), expected[1].num_rows()), (ROWS, 3));
+    expected
+}
+
+/// The refusal came at the second INT96 leaf, so no read touched it.
+fn the_refused_leaf_was_not_read(metadata: &ParquetMetaData, reads: &[Range<u64>]) {
+    for group in metadata.row_groups() {
+        for leaf in 0..3 {
+            let (start, len) = group.column(leaf).byte_range();
+            assert_eq!(
+                touches(reads, start, len),
+                leaf != 2,
+                "leaf {leaf} at {start}+{len}, reads {reads:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn helper_int96_second_output_refusal_stops_cursor() {
     std::thread::spawn(|| {
@@ -281,13 +314,7 @@ fn helper_int96_second_output_refusal_stops_cursor() {
 
         let (bytes, metadata) = events();
         let physical = PhysicalProjection::new(vec![0, 1, 2]);
-        let builder = file_reader(bytes.clone()).unwrap().with_batch_size(ROWS);
-        let expected = file_batches(bytes.clone(), builder, &physical, None)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(expected.len(), 2);
-        assert_eq!((expected[0].num_rows(), expected[1].num_rows()), (ROWS, 3));
+        let expected = two_expected_batches(&bytes, &physical);
 
         // int96::open retains two decoders, a leaf mask and projected array
         // and field slots. Both decoders share the largest input scratch.
@@ -338,16 +365,7 @@ fn helper_int96_second_output_refusal_stops_cursor() {
         };
         assert_eq!(message, "74 bytes for a Parquet buffer");
         let reads = source.reads.lock().unwrap().clone();
-        for group in metadata.row_groups() {
-            for leaf in 0..3 {
-                let (start, len) = group.column(leaf).byte_range();
-                assert_eq!(
-                    touches(&reads, start, len),
-                    leaf != 2,
-                    "leaf {leaf} at {start}+{len}, reads {reads:?}"
-                );
-            }
-        }
+        the_refused_leaf_was_not_read(&metadata, &reads);
         assert_eq!(credit.free(), total - indices - views - 1);
         drop(held);
         assert_eq!(credit.free(), total);
@@ -377,7 +395,7 @@ fn helper_int96_second_output_refusal_stops_cursor() {
             assert_eq!(parts.start_abs, start as u64);
             assert_eq!(
                 parts.live_idx,
-                (0..batch.num_rows() as u32).collect::<Vec<_>>()
+                (0..u32::try_from(batch.num_rows()).unwrap()).collect::<Vec<_>>()
             );
             assert_eq!(parts.data, batch);
 

@@ -26,6 +26,12 @@ pub trait TokenProvider: Send + Sync {
     /// Resolve the bearer token for one request. Loud failure: a provider
     /// that cannot produce a usable token errors the request instead of
     /// degrading to an empty (or stale-expired) bearer (13-review #6).
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error whenever it has no usable token to
+    /// give, for instance when a refresh failed and the token it holds has
+    /// expired. The request is then not sent.
     fn token(&self) -> Result<String, RestError>;
 }
 
@@ -41,6 +47,13 @@ pub struct RequestView<'a> {
 /// token, or a signature over the request (`super::sigv4`). Called once per
 /// request, after its URL, query and body are final.
 pub trait RequestAuthorizer: Send + Sync {
+    /// The headers to add to `request`, each in place of a header of that name.
+    ///
+    /// # Errors
+    ///
+    /// An implementation returns an error when it cannot authorize the request,
+    /// for instance when no token is available or the request cannot be signed.
+    /// The request is then not sent.
     fn headers(
         &self,
         request: &RequestView<'_>,
@@ -470,12 +483,21 @@ impl std::fmt::Display for RestError {
 impl std::error::Error for RestError {}
 
 impl RestCatalog {
+    /// A catalog at `endpoint` whose requests carry a bearer token of `tokens`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Http`] when the HTTP client cannot be created.
     pub fn new(endpoint: &str, tokens: Box<dyn TokenProvider>) -> Result<Self, RestError> {
         Self::with_authorizer(endpoint, Arc::new(Bearer(tokens)))
     }
 
     /// A catalog whose requests `auth` authorizes: a bearer token or a
     /// request signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Http`] when the HTTP client cannot be created.
     pub fn with_authorizer(
         endpoint: &str,
         auth: Arc<dyn RequestAuthorizer>,
@@ -575,6 +597,14 @@ impl RestCatalog {
     /// (doc 03 §2). Namespace levels are URL-encoded and joined by %1F per
     /// the Iceberg REST spec; the table name is URL-encoded too. Uses the
     /// stored prefix when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::NotFound`] for a 404, [`RestError::Denied`] for a
+    /// 401 or 403 on a scoped client, and [`RestError::Http`] for any other
+    /// status that is not a success, or when the request cannot be built or
+    /// sent. Returns the authorizer's error when it refuses the request, and
+    /// [`RestError::Decode`] when the body is not a loadTable result.
     pub fn load_table(
         &self,
         namespace: &[&str],
@@ -671,6 +701,15 @@ impl RestCatalog {
     /// Returns the table names (the `name` component of each identifier).
     /// Follows `next-page-token` to completion so paginated catalogs do not
     /// yield a silently partial listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::NotFound`] for a 404, [`RestError::Denied`] for a
+    /// 401 or 403 on a scoped client, and [`RestError::Http`] for any other
+    /// status that is not a success, or when a request cannot be built or sent.
+    /// Returns the authorizer's error when it refuses a request. Returns
+    /// [`RestError::Decode`] when a page does not decode, when a page token
+    /// repeats, or when the listing runs past 1000 pages.
     pub fn list_tables(&self, namespace: &[&str]) -> Result<Vec<String>, RestError> {
         const MAX_PAGES: usize = 1000;
         #[derive(serde::Deserialize)]
@@ -745,6 +784,13 @@ impl RestCatalog {
 impl RestCatalog {
     /// `POST /v1/{prefix}/namespaces` — createNamespace; 409 (already
     /// exists) surfaces as Conflict so callers can upsert.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Conflict`] for a 409 and [`RestError::Http`] for
+    /// any other status that is not a success, or when the request cannot be
+    /// built or sent. Returns the authorizer's error when it refuses the
+    /// request.
     pub fn create_namespace(&self, namespace: &[&str]) -> Result<(), RestError> {
         let prefix = self.current_prefix();
         let ns_json = namespace
@@ -785,6 +831,14 @@ impl RestCatalog {
 
     /// `POST /v1/{prefix}/namespaces/{ns}/tables` — createTable with the
     /// schema (server assigns metadata location + uuid).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Conflict`] for a 409 and [`RestError::Http`] for
+    /// any other status that is not a success, or when the request cannot be
+    /// serialized, built or sent. Returns the authorizer's error when it
+    /// refuses the request, and [`RestError::Decode`] when the body is not a
+    /// loadTable result.
     pub fn create_table(
         &self,
         namespace: &[&str],
@@ -852,6 +906,14 @@ impl RestCatalog {
     /// `warehouse` is optional per the REST spec but some profiles (e.g.
     /// Lakekeeper) require it — doc 03 §2: profile quirks are data, and the
     /// caller supplies the right value per profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::Denied`] for a 401 or 403 on a scoped client and
+    /// [`RestError::Http`] for any other status that is not a success, or when
+    /// the request cannot be built or gets no answer within the request
+    /// timeout. Returns the authorizer's error when it refuses the request, and
+    /// [`RestError::Decode`] when the body is not a configuration object.
     pub fn fetch_config(&self, warehouse: Option<&str>) -> Result<CatalogConfig, RestError> {
         let _profile = crate::read_profile::Timer::new(|p| &mut p.catalog_ns);
         let mut url = format!("{}/v1/config", self.endpoint);
@@ -1152,19 +1214,10 @@ mod tests {
         );
     }
 
-    /// Spec 23 §2: every catalog request the reader issues is counted by
-    /// purpose, so a claim about request counts can be reconciled with an
-    /// independent wire recorder. Only a completed exchange counts: a
-    /// request that never got a response did not reach the ledger. The
-    /// ledger is process-global and tests run in parallel, so attribution
-    /// uses this thread's capture.
-    #[test]
-    fn rest_calls_are_counted_in_the_request_ledger() {
-        use crate::reuse::meter::RequestCounters;
-
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_string();
-        let responder = std::thread::spawn(move || {
+    /// Answers the config, table, list and pointer requests, in that order,
+    /// and checks that no fifth request arrives.
+    fn answer_the_four_calls(server: tiny_http::Server) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
             for (url, body) in [
                 (
                     "/v1/config?warehouse=wh",
@@ -1194,7 +1247,22 @@ mod tests {
                 .recv_timeout(Duration::from_millis(100))
                 .unwrap()
                 .is_none());
-        });
+        })
+    }
+
+    /// Spec 23 §2: every catalog request the reader issues is counted by
+    /// purpose, so a claim about request counts can be reconciled with an
+    /// independent wire recorder. Only a completed exchange counts: a
+    /// request that never got a response did not reach the ledger. The
+    /// ledger is process-global and tests run in parallel, so attribution
+    /// uses this thread's capture.
+    #[test]
+    fn rest_calls_are_counted_in_the_request_ledger() {
+        use crate::reuse::meter::RequestCounters;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let responder = answer_the_four_calls(server);
 
         let catalog = RestCatalog::new(
             &format!("http://{addr}"),

@@ -10,6 +10,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::DecodeResult;
 
 use super::{footer_types_only, RangedReader};
+use crate::num::addressable;
 use crate::storage::StorageError;
 
 const BATCH_ROWS: i64 = super::PG_DATALAKE_BATCH_ROWS_DEFAULT as i64;
@@ -135,8 +136,8 @@ impl CoalescedRead {
         let mut ranges = self.ranges.iter().peekable();
         for (window, bytes) in self.windows.iter().zip(data) {
             while let Some(range) = ranges.next_if(|range| range.end <= window.end) {
-                let start = (range.start - window.start) as usize;
-                let end = (range.end - window.start) as usize;
+                let start = addressable(range.start - window.start, "Parquet window offset")?;
+                let end = addressable(range.end - window.start, "Parquet window offset")?;
                 parts.push(bytes.slice(start..end));
             }
         }

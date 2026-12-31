@@ -35,6 +35,133 @@ enum Case {
     Drop,
 }
 
+/// The metadata behind the fixture's pointer: three snapshots, with the
+/// schemas and the schema ids the case asks for.
+fn pinned_metadata(case: Case, root: &str) -> serde_json::Value {
+    let selected_schema = match case {
+        Case::MissingSchema => None,
+        Case::ChangedSchema => Some(2),
+        _ => Some(3),
+    };
+    let mut schemas = vec![json!({"type": "struct", "schema-id": 3, "fields": [
+        {"id": 1, "name": "id", "required": true, "type": "long"}
+    ]})];
+    if matches!(
+        case,
+        Case::ChangedSchema | Case::ChangedCurrentSchema | Case::EvolvedSchema
+    ) {
+        schemas.push(json!({"type": "struct", "schema-id": 2, "fields": [
+            {"id": 1, "name": "old_id", "required": true, "type": "long"}
+        ]}));
+    }
+    if matches!(case, Case::DuplicateSchema) {
+        schemas.push(json!({"type": "struct", "schema-id": 3, "fields": []}));
+    }
+    if matches!(case, Case::MissingSchemaDefinition) {
+        schemas.remove(0);
+    }
+    let current_schema = if matches!(case, Case::ChangedCurrentSchema) {
+        2
+    } else {
+        3
+    };
+    json!({
+        "format-version": 2,
+        "table-uuid": UUID.to_str().unwrap(),
+        "location": root,
+        "schemas": schemas,
+        "current-schema-id": current_schema,
+        "current-snapshot-id": HEAD,
+        "refs": {"main": {"type": "branch", "snapshot-id": HEAD}},
+        "snapshots": [
+            {"snapshot-id": ANCHOR, "schema-id": selected_schema, "timestamp-ms": 1,
+             "sequence-number": 1, "manifest-list": format!("{root}/metadata/retained.avro")},
+            {"snapshot-id": HEAD, "schema-id": 3, "timestamp-ms": 2,
+             "sequence-number": 2, "manifest-list": format!("{root}/metadata/current.avro"),
+             "parent-snapshot-id": ANCHOR, "summary": {"operation":"append"}},
+            {"snapshot-id": SIBLING, "schema-id": 3, "timestamp-ms": 3,
+             "sequence-number": 2, "manifest-list": format!("{root}/metadata/sibling.avro")}
+        ]
+    })
+}
+
+/// Give the metadata the default partition spec of the case and format.
+fn set_partition_specs(metadata: &mut serde_json::Value, case: Case, v3: bool) {
+    if matches!(case, Case::StableV2 | Case::MappedV2) {
+        metadata["default-spec-id"] = json!(7);
+        metadata["partition-specs"] = json!([{"spec-id":7, "fields":[]}]);
+        if matches!(case, Case::MappedV2) {
+            metadata["properties"] = json!({"schema.name-mapping.default":"[]"});
+        }
+    }
+    if v3 {
+        metadata["format-version"] = json!(3);
+        if !matches!(case, Case::Advanced) {
+            metadata["current-snapshot-id"] = json!(ANCHOR);
+            metadata["refs"]["main"]["snapshot-id"] = json!(ANCHOR);
+        }
+        let fields = if matches!(
+            case,
+            Case::Partitioned
+                | Case::EvolvedSpec
+                | Case::UnknownPartitionSource
+                | Case::UnqualifiedTransform
+        ) {
+            json!([{"field-id": 1000, "source-id": 1, "name": "id", "transform": "identity"}])
+        } else {
+            json!([])
+        };
+        if !matches!(case, Case::MissingSpec) {
+            let spec = if matches!(case, Case::WrongSpec) {
+                8
+            } else {
+                7
+            };
+            metadata["default-spec-id"] = json!(spec);
+            metadata["partition-specs"] = json!([{"spec-id": spec, "fields": fields}]);
+        }
+    }
+}
+
+/// Change the metadata in the one way the case names, if it names one.
+fn apply_case_to_metadata(metadata: &mut serde_json::Value, case: Case) {
+    match case {
+        Case::EvolvedSpec | Case::DuplicateSpec => {
+            let historical = if matches!(case, Case::DuplicateSpec) {
+                7
+            } else {
+                0
+            };
+            metadata["partition-specs"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"spec-id": historical, "fields": []}));
+        }
+        Case::AbsentDefaultSpec => metadata["partition-specs"][0]["spec-id"] = json!(0),
+        Case::UnknownPartitionSource => {
+            metadata["partition-specs"][0]["fields"][0]["source-id"] = json!(99);
+        }
+        Case::UnqualifiedTransform => {
+            metadata["partition-specs"][0]["fields"][0]["transform"] = json!("bucket[16]");
+        }
+        Case::MissingSchemaId => {
+            metadata["schemas"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("schema-id");
+            metadata["current-schema-id"] = json!(0);
+            metadata["snapshots"][0]["schema-id"] = json!(0);
+        }
+        Case::MissingSpecFields => {
+            metadata["partition-specs"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("fields");
+        }
+        _ => {}
+    }
+}
+
 fn provider(case: Case, v3: bool) -> (CString, std::thread::JoinHandle<()>) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let endpoint =
@@ -62,120 +189,9 @@ fn provider(case: Case, v3: bool) -> (CString, std::thread::JoinHandle<()>) {
             .headers()
             .iter()
             .any(|field| field.field.equiv("Range")));
-        let selected_schema = match case {
-            Case::MissingSchema => None,
-            Case::ChangedSchema => Some(2),
-            _ => Some(3),
-        };
-        let mut schemas = vec![json!({"type": "struct", "schema-id": 3, "fields": [
-            {"id": 1, "name": "id", "required": true, "type": "long"}
-        ]})];
-        if matches!(
-            case,
-            Case::ChangedSchema | Case::ChangedCurrentSchema | Case::EvolvedSchema
-        ) {
-            schemas.push(json!({"type": "struct", "schema-id": 2, "fields": [
-                {"id": 1, "name": "old_id", "required": true, "type": "long"}
-            ]}));
-        }
-        if matches!(case, Case::DuplicateSchema) {
-            schemas.push(json!({"type": "struct", "schema-id": 3, "fields": []}));
-        }
-        if matches!(case, Case::MissingSchemaDefinition) {
-            schemas.remove(0);
-        }
-        let current_schema = if matches!(case, Case::ChangedCurrentSchema) {
-            2
-        } else {
-            3
-        };
-        let mut metadata = json!({
-            "format-version": 2,
-            "table-uuid": UUID.to_str().unwrap(),
-            "location": root,
-            "schemas": schemas,
-            "current-schema-id": current_schema,
-            "current-snapshot-id": HEAD,
-            "refs": {"main": {"type": "branch", "snapshot-id": HEAD}},
-            "snapshots": [
-                {"snapshot-id": ANCHOR, "schema-id": selected_schema, "timestamp-ms": 1,
-                 "sequence-number": 1, "manifest-list": format!("{root}/metadata/retained.avro")},
-                {"snapshot-id": HEAD, "schema-id": 3, "timestamp-ms": 2,
-                 "sequence-number": 2, "manifest-list": format!("{root}/metadata/current.avro"),
-                 "parent-snapshot-id": ANCHOR, "summary": {"operation":"append"}},
-                {"snapshot-id": SIBLING, "schema-id": 3, "timestamp-ms": 3,
-                 "sequence-number": 2, "manifest-list": format!("{root}/metadata/sibling.avro")}
-            ]
-        });
-        if matches!(case, Case::StableV2 | Case::MappedV2) {
-            metadata["default-spec-id"] = json!(7);
-            metadata["partition-specs"] = json!([{"spec-id":7, "fields":[]}]);
-            if matches!(case, Case::MappedV2) {
-                metadata["properties"] = json!({"schema.name-mapping.default":"[]"});
-            }
-        }
-        if v3 {
-            metadata["format-version"] = json!(3);
-            if !matches!(case, Case::Advanced) {
-                metadata["current-snapshot-id"] = json!(ANCHOR);
-                metadata["refs"]["main"]["snapshot-id"] = json!(ANCHOR);
-            }
-            let fields = if matches!(
-                case,
-                Case::Partitioned
-                    | Case::EvolvedSpec
-                    | Case::UnknownPartitionSource
-                    | Case::UnqualifiedTransform
-            ) {
-                json!([{"field-id": 1000, "source-id": 1, "name": "id", "transform": "identity"}])
-            } else {
-                json!([])
-            };
-            if !matches!(case, Case::MissingSpec) {
-                let spec = if matches!(case, Case::WrongSpec) {
-                    8
-                } else {
-                    7
-                };
-                metadata["default-spec-id"] = json!(spec);
-                metadata["partition-specs"] = json!([{"spec-id": spec, "fields": fields}]);
-            }
-        }
-        match case {
-            Case::EvolvedSpec | Case::DuplicateSpec => {
-                let historical = if matches!(case, Case::DuplicateSpec) {
-                    7
-                } else {
-                    0
-                };
-                metadata["partition-specs"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"spec-id": historical, "fields": []}));
-            }
-            Case::AbsentDefaultSpec => metadata["partition-specs"][0]["spec-id"] = json!(0),
-            Case::UnknownPartitionSource => {
-                metadata["partition-specs"][0]["fields"][0]["source-id"] = json!(99);
-            }
-            Case::UnqualifiedTransform => {
-                metadata["partition-specs"][0]["fields"][0]["transform"] = json!("bucket[16]");
-            }
-            Case::MissingSchemaId => {
-                metadata["schemas"][0]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("schema-id");
-                metadata["current-schema-id"] = json!(0);
-                metadata["snapshots"][0]["schema-id"] = json!(0);
-            }
-            Case::MissingSpecFields => {
-                metadata["partition-specs"][0]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("fields");
-            }
-            _ => {}
-        }
+        let mut metadata = pinned_metadata(case, root);
+        set_partition_specs(&mut metadata, case, v3);
+        apply_case_to_metadata(&mut metadata, case);
         let metadata = metadata.to_string();
         let range = format!("bytes 0-{}/{}", metadata.len() - 1, metadata.len());
         let etag = header("ETag", r#""managed-fixture""#);
@@ -624,6 +640,64 @@ fn v2_pending_proof_accepts_an_empty_parent_prefix() {
     assert_eq!((count, output), (0, -1));
 }
 
+/// Of the cut candidates for a v3 anchor, only the anchor with one complete,
+/// empty membership and nothing visible is selected.
+fn assert_only_the_complete_empty_membership_is_selected(
+    owner: *mut ManagedReadObservation,
+    status: &mut PgDatalakeReadStatus,
+) {
+    let member = 42_i64;
+    let retained = 1_u8;
+    for (pin, membership, members, visible, ok) in [
+        (SIBLING, 1, 0, 0, false),
+        (ANCHOR, 0, 0, 0, false),
+        (ANCHOR, 1, 1, 0, false),
+        (ANCHOR, 1, 1, 1, false),
+        (ANCHOR, 1, 0, 1, false),
+        (ANCHOR, 1, 0, 0, true),
+    ] {
+        let candidate = PgDatalakeManagedCutCandidate {
+            pin,
+            membership,
+            members: if members == 0 {
+                std::ptr::null()
+            } else {
+                &raw const member
+            },
+            member_count: members,
+        };
+        let mut selected = 0;
+        let mut overlay = 0;
+        let count = unsafe {
+            pg_datalake_managed_read_select_cut(
+                owner,
+                &raw const candidate,
+                1,
+                if visible == 0 {
+                    std::ptr::null()
+                } else {
+                    &raw const member
+                },
+                if visible == 0 {
+                    std::ptr::null()
+                } else {
+                    &raw const retained
+                },
+                visible,
+                &raw mut selected,
+                &raw mut overlay,
+                1,
+                &raw mut *status,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(*status == PgDatalakeReadStatus::ReadOk, ok);
+        assert_eq!(selected, if ok { ANCHOR } else { 0 });
+        assert_eq!(count, 0);
+    }
+}
+
 #[test]
 fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
     for plan_selected in [true, false] {
@@ -663,56 +737,7 @@ fn v3_anchor_requires_one_complete_empty_membership_before_planning() {
         assert_eq!(included, 0);
         assert_eq!(status, PgDatalakeReadStatus::ReadUnsupported);
         if plan_selected {
-            let member = 42_i64;
-            let retained = 1_u8;
-            for (pin, membership, members, visible, ok) in [
-                (SIBLING, 1, 0, 0, false),
-                (ANCHOR, 0, 0, 0, false),
-                (ANCHOR, 1, 1, 0, false),
-                (ANCHOR, 1, 1, 1, false),
-                (ANCHOR, 1, 0, 1, false),
-                (ANCHOR, 1, 0, 0, true),
-            ] {
-                let candidate = PgDatalakeManagedCutCandidate {
-                    pin,
-                    membership,
-                    members: if members == 0 {
-                        std::ptr::null()
-                    } else {
-                        &raw const member
-                    },
-                    member_count: members,
-                };
-                let mut selected = 0;
-                let mut overlay = 0;
-                let count = unsafe {
-                    pg_datalake_managed_read_select_cut(
-                        owner,
-                        &raw const candidate,
-                        1,
-                        if visible == 0 {
-                            std::ptr::null()
-                        } else {
-                            &raw const member
-                        },
-                        if visible == 0 {
-                            std::ptr::null()
-                        } else {
-                            &raw const retained
-                        },
-                        visible,
-                        &raw mut selected,
-                        &raw mut overlay,
-                        1,
-                        &raw mut status,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                };
-                assert_eq!(status == PgDatalakeReadStatus::ReadOk, ok);
-                assert_eq!(selected, if ok { ANCHOR } else { 0 });
-                assert_eq!(count, 0);
-            }
+            assert_only_the_complete_empty_membership_is_selected(owner, &mut status);
         }
         // Single unpartitioned enrollments need every task for tombstone lookup.
         let hint = c"{\"and\":[{\"op\":\"eq\",\"field\":\"id\",\"type\":\"long\",\"value\":42}]}";

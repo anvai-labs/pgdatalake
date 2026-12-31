@@ -48,7 +48,7 @@ impl<'a> Widths<'a> {
             .iter()
             .fold(self.fixed, |sum, (offsets, col)| {
                 // append_array copies the full offset span, even under a null.
-                let bytes = 4 + (offsets[index + 1] - offsets[index]) as usize;
+                let bytes = 4 + offsets[index + 1].abs_diff(offsets[index]) as usize;
                 sum.saturating_add(if col.is_null(index) {
                     bytes.max(8)
                 } else {
@@ -105,6 +105,14 @@ impl Group {
 /// one provisional spool at a time and can reject it to stop further pulls.
 /// Only a successful return permits the host to consider publication. On
 /// any error the host must discard or reconcile every provisional output.
+///
+/// # Errors
+///
+/// Returns the error of `input` or of `receive` unchanged. Otherwise returns a
+/// message when [`GroupWriter::new`] refuses the schema, when a batch does not
+/// match the frozen schema, holds a decimal beyond its precision or a null in a
+/// required column, when a row is wider than 128 MiB, when the row count
+/// overflows `u64`, or when the spool file or the Parquet encoder fails.
 pub fn emit_batches(
     schema: SchemaRef,
     policy: WritePolicy,
@@ -117,6 +125,11 @@ pub fn emit_batches(
 /// Standalone Parquet. Untagged schemas stay untagged. Preserve a complete
 /// set of supplied field IDs without inferring table membership. As with
 /// [`emit_batches`], all received files are provisional until success.
+///
+/// # Errors
+///
+/// Fails as [`emit_batches`] does, except that a schema needs field IDs only
+/// when at least one column carries one.
 pub fn emit_parquet(
     schema: SchemaRef,
     policy: WritePolicy,

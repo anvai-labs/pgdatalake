@@ -24,6 +24,12 @@ impl StorageIo {
     /// A listing is complete or it is an error: more than `limit` objects
     /// refuse the call, and so does any page the provider fails to return.
     /// A caller deciding what is unreferenced must never see a partial list.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Config` when the provider would not receive
+    /// `prefix` as written or the listing holds more than `limit` objects. A
+    /// page that fails is the read error of [`Self::get_bytes`].
     pub fn list_prefix(
         &self,
         prefix: &str,
@@ -111,10 +117,13 @@ mod tests {
             [("w/t/data/a.parquet", 18), ("w/t/data/b.parquet", 18)]
         );
         // milliseconds since the epoch, not seconds and not a constant
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
         assert!(listed
             .iter()
             .all(|o| (now_ms - o.last_modified_ms).abs() < 3_600_000));

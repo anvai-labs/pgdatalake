@@ -192,7 +192,7 @@ fn costs(shape: Shape, data: &Bytes, later: bool, stop: bool) -> (Cost, Cost) {
         let mut found = 0;
         while let Some(view) = rows.next_batch().unwrap() {
             for &index in &view.live_idx {
-                let row = view.start_abs as usize + index as usize;
+                let row = usize::try_from(view.start_abs).unwrap() + index as usize;
                 let numbers = 1 + shape.texts.len();
                 for (place, column) in view.cols.iter().enumerate().skip(numbers) {
                     assert_eq!(column.i64s[index as usize], value(place, row), "row {row}");
@@ -227,7 +227,7 @@ const GROUP: usize = 262_144;
 /// The filter columns are read in small windows until `SMALL_WINDOWS` rows
 /// have passed: with small pages, one request for each of theirs.
 fn small_reads(shape: Shape) -> usize {
-    1 + SMALL_WINDOWS as usize / shape.page_rows
+    1 + usize::try_from(SMALL_WINDOWS).unwrap() / shape.page_rows
 }
 
 /// Conditions that skip little must not cost much, wherever the first match
@@ -251,7 +251,7 @@ fn costs_little(page_rows: usize, dictionary: bool) {
                 let said = format!("{shape:?} first {first} stop {stop}: {before:?} {now:?}");
                 assert!(now.gets <= before.gets + small_reads(shape), "{said}");
                 // Rows that were decoded and dropped do not count.
-                let skipped = if first < SMALL_WINDOWS as usize {
+                let skipped = if first < usize::try_from(SMALL_WINDOWS).unwrap() {
                     0
                 } else {
                     first / 1_024 * 1_024
@@ -599,8 +599,8 @@ fn sweep(lane: u64, cases: usize) {
         println!(
             "S {} {} {} {} {said}",
             now.bytes * 10_000 / before.bytes.max(1),
-            now.bytes as i64 - before.bytes as i64,
-            now.gets as i64 - before.gets as i64,
+            i64::try_from(now.bytes).unwrap() - i64::try_from(before.bytes).unwrap(),
+            i64::try_from(now.gets).unwrap() - i64::try_from(before.gets).unwrap(),
             before.gets
         );
     }

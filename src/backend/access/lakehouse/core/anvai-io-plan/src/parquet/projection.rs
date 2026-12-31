@@ -8,14 +8,16 @@ use super::{groups::WINDOW_BYTES, MAX_BYTES, MAX_SLOTS};
 pub struct DecodeBatchRows(u32);
 
 impl DecodeBatchRows {
-    pub const MIN: usize = 1024;
+    const FLOOR: u32 = 1024;
+    pub const MIN: usize = Self::FLOOR as usize;
     pub const MAX: usize = 131_072;
 
     #[must_use]
     pub fn new(rows: usize) -> Option<Self> {
-        (Self::MIN..=Self::MAX)
-            .contains(&rows)
-            .then_some(Self(rows as u32))
+        u32::try_from(rows)
+            .ok()
+            .filter(|_| (Self::MIN..=Self::MAX).contains(&rows))
+            .map(Self)
     }
 
     #[must_use]
@@ -45,13 +47,14 @@ impl DecodeBatchRows {
                 return Self::default();
             }
         }
-        Self(self.0.min((GROWTH_BYTES / width) as u32))
+        // A quotient past `u32` is above every count held here.
+        u32::try_from(GROWTH_BYTES / width).map_or(self, |rows| Self(self.0.min(rows)))
     }
 }
 
 impl Default for DecodeBatchRows {
     fn default() -> Self {
-        Self(Self::MIN as u32)
+        Self(Self::FLOOR)
     }
 }
 

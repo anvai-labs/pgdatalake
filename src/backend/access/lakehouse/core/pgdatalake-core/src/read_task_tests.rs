@@ -133,7 +133,7 @@ fn with_label_delete(
             file_format: "PARQUET".into(),
             partition: None,
             record_count: rows,
-            file_size_in_bytes: bytes.len() as i64,
+            file_size_in_bytes: i64::try_from(bytes.len()).unwrap(),
             column_sizes: BTreeMap::new(),
             value_counts: BTreeMap::new(),
             null_value_counts: BTreeMap::new(),
@@ -165,7 +165,7 @@ fn with_label_delete(
     .unwrap();
     let manifest = |name, bytes: &[u8], content, files, rows| ManifestListEntry {
         manifest_path: format!("{ROOT}/{name}"),
-        manifest_length: bytes.len() as i64,
+        manifest_length: i64::try_from(bytes.len()).unwrap(),
         partition_spec_id: 0,
         content: Some(content),
         added_snapshot_id: PIN,
@@ -205,6 +205,44 @@ fn with_label_delete(
     ])
 }
 
+/// An entry the pinned snapshot added, with no statistics.
+fn added_entry(
+    file: &str,
+    bytes: &[u8],
+    content: DataContent,
+    sequence: i64,
+    rows: i64,
+    equality_ids: Option<Vec<i32>>,
+) -> ManifestEntry {
+    ManifestEntry {
+        status: ManifestEntryStatus::Added,
+        snapshot_id: PIN,
+        sequence_number: Some(sequence),
+        file_sequence_number: Some(sequence),
+        data_file: DataFile {
+            content,
+            file_path: format!("{ROOT}/{file}"),
+            file_format: "PARQUET".into(),
+            partition: None,
+            record_count: rows,
+            file_size_in_bytes: i64::try_from(bytes.len()).unwrap(),
+            column_sizes: BTreeMap::new(),
+            value_counts: BTreeMap::new(),
+            null_value_counts: BTreeMap::new(),
+            nan_value_counts: BTreeMap::new(),
+            lower_bounds: BTreeMap::new(),
+            upper_bounds: BTreeMap::new(),
+            key_metadata: None,
+            split_offsets: None,
+            equality_ids,
+            sort_order_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        },
+    }
+}
+
 /// The fixture with the column its equality delete is keyed on dropped:
 /// `label` (ID 11) was added in schema 1 and dropped again, and the catalog
 /// recorded the drop by setting the current schema back to schema 0 — so the
@@ -227,33 +265,7 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
             Arc::new(Int64Array::from(vec![20, 21, 22])),
         ),
     ]);
-    let entry = |file, bytes: &[u8], content, sequence, rows, equality_ids| ManifestEntry {
-        status: ManifestEntryStatus::Added,
-        snapshot_id: PIN,
-        sequence_number: Some(sequence),
-        file_sequence_number: Some(sequence),
-        data_file: DataFile {
-            content,
-            file_path: format!("{ROOT}/{file}"),
-            file_format: "PARQUET".into(),
-            partition: None,
-            record_count: rows,
-            file_size_in_bytes: bytes.len() as i64,
-            column_sizes: BTreeMap::new(),
-            value_counts: BTreeMap::new(),
-            null_value_counts: BTreeMap::new(),
-            nan_value_counts: BTreeMap::new(),
-            lower_bounds: BTreeMap::new(),
-            upper_bounds: BTreeMap::new(),
-            key_metadata: None,
-            split_offsets: None,
-            equality_ids,
-            sort_order_id: None,
-            referenced_data_file: None,
-            content_offset: None,
-            content_size_in_bytes: None,
-        },
-    };
+    let entry = added_entry;
     let mut first = entry(FIRST, &objects[FIRST], DataContent::Data, 1, 3, None);
     first.data_file.lower_bounds.insert(11, b"erase".to_vec());
     first.data_file.upper_bounds.insert(11, b"keep".to_vec());
@@ -263,7 +275,7 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
     let list = build_manifest_list_bytes(&[
         ManifestListEntry {
             manifest_path: format!("{ROOT}/data.avro"),
-            manifest_length: data_manifest.len() as i64,
+            manifest_length: i64::try_from(data_manifest.len()).unwrap(),
             partition_spec_id: 0,
             content: Some(0),
             added_snapshot_id: PIN,
@@ -278,7 +290,7 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
         },
         ManifestListEntry {
             manifest_path: format!("{ROOT}/deletes.avro"),
-            manifest_length: objects["deletes.avro"].len() as i64,
+            manifest_length: i64::try_from(objects["deletes.avro"].len()).unwrap(),
             partition_spec_id: 0,
             content: Some(1),
             added_snapshot_id: PIN,
@@ -320,11 +332,91 @@ fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
     objects
 }
 
+/// A manifest of `files` (name, sequence, rows, price) written by hand, so
+/// its partition tuple can be the decimal, the integer or none.
+fn hand_written_manifest(
+    objects: &BTreeMap<&'static str, Vec<u8>>,
+    (partitioned, integer_part): (bool, bool),
+    content: i32,
+    files: &[(&str, i64, i64, i32)],
+) -> Vec<u8> {
+    use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
+
+    let partition_fields = if partitioned && integer_part {
+        json!([{"name":"former_prefix","field-id":1000,"type":"long"}])
+    } else if partitioned {
+        json!([{"name":"price_part","field-id":1000,"type":{
+            "type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2
+        }}])
+    } else {
+        json!([])
+    };
+    let schema = AvroSchema::parse(&json!({
+        "type":"record", "name":"manifest_entry", "fields":[
+            {"name":"status","type":"int"},
+            {"name":"snapshot_id","type":"long"},
+            {"name":"sequence_number","type":"long"},
+            {"name":"data_file","type":{"type":"record","name":"file","fields":[
+                {"name":"content","type":"int"},
+                {"name":"file_path","type":"string"},
+                {"name":"file_format","type":"string"},
+                {"name":"record_count","type":"long"},
+                {"name":"file_size_in_bytes","type":"long"},
+                {"name":"equality_ids","type":["null",{"type":"array","items":"int"}]},
+                {"name":"partition","type":{"type":"record","name":"r102","fields":partition_fields}}
+            ]}}
+        ]
+    })).unwrap();
+    let mut writer = Writer::new(&schema, Vec::new());
+    writer
+        .add_user_metadata("format-version".into(), b"2")
+        .unwrap();
+    for &(name, sequence, rows, price) in files {
+        let partition = if partitioned && integer_part {
+            vec![("former_prefix".into(), Value::Long(i64::from(price)))]
+        } else if partitioned {
+            vec![(
+                "price_part".into(),
+                Value::Decimal(Decimal::from(price.to_be_bytes())),
+            )]
+        } else {
+            vec![]
+        };
+        let keys = if content == 2 {
+            Value::Union(1, Box::new(Value::Array(vec![Value::Int(11)])))
+        } else {
+            Value::Union(0, Box::new(Value::Null))
+        };
+        writer
+            .append(Value::Record(vec![
+                ("status".into(), Value::Int(1)),
+                ("snapshot_id".into(), Value::Long(PIN)),
+                ("sequence_number".into(), Value::Long(sequence)),
+                (
+                    "data_file".into(),
+                    Value::Record(vec![
+                        ("content".into(), Value::Int(content)),
+                        ("file_path".into(), Value::String(format!("{ROOT}/{name}"))),
+                        ("file_format".into(), Value::String("PARQUET".into())),
+                        ("record_count".into(), Value::Long(rows)),
+                        (
+                            "file_size_in_bytes".into(),
+                            Value::Long(i64::try_from(objects[name].len()).unwrap()),
+                        ),
+                        ("equality_ids".into(), keys),
+                        ("partition".into(), Value::Record(partition)),
+                    ]),
+                ),
+            ]))
+            .unwrap();
+    }
+    writer.into_inner().unwrap()
+}
+
 fn partitioned_equality_objects(
     partitioned_delete: bool,
     integer_part: bool,
 ) -> BTreeMap<&'static str, Vec<u8>> {
-    use apache_avro::{types::Value, Decimal, Schema as AvroSchema, Writer};
     use arrow::array::Decimal128Array;
 
     let mut objects = fixture_objects(Some(7));
@@ -365,83 +457,15 @@ fn partitioned_equality_objects(
         );
     }
     let manifest = |partitioned: bool, content: i32, files: &[(&str, i64, i64, i32)]| {
-        let partition_fields = if partitioned && integer_part {
-            json!([{"name":"former_prefix","field-id":1000,"type":"long"}])
-        } else if partitioned {
-            json!([{"name":"price_part","field-id":1000,"type":{
-                "type":"fixed","name":"decimal9","size":4,"logicalType":"decimal","precision":9,"scale":2
-            }}])
-        } else {
-            json!([])
-        };
-        let schema = AvroSchema::parse(&json!({
-            "type":"record", "name":"manifest_entry", "fields":[
-                {"name":"status","type":"int"},
-                {"name":"snapshot_id","type":"long"},
-                {"name":"sequence_number","type":"long"},
-                {"name":"data_file","type":{"type":"record","name":"file","fields":[
-                    {"name":"content","type":"int"},
-                    {"name":"file_path","type":"string"},
-                    {"name":"file_format","type":"string"},
-                    {"name":"record_count","type":"long"},
-                    {"name":"file_size_in_bytes","type":"long"},
-                    {"name":"equality_ids","type":["null",{"type":"array","items":"int"}]},
-                    {"name":"partition","type":{"type":"record","name":"r102","fields":partition_fields}}
-                ]}}
-            ]
-        })).unwrap();
-        let mut writer = Writer::new(&schema, Vec::new());
-        writer
-            .add_user_metadata("format-version".into(), b"2")
-            .unwrap();
-        for &(name, sequence, rows, price) in files {
-            let partition = if partitioned && integer_part {
-                vec![("former_prefix".into(), Value::Long(i64::from(price)))]
-            } else if partitioned {
-                vec![(
-                    "price_part".into(),
-                    Value::Decimal(Decimal::from(price.to_be_bytes())),
-                )]
-            } else {
-                vec![]
-            };
-            let keys = if content == 2 {
-                Value::Union(1, Box::new(Value::Array(vec![Value::Int(11)])))
-            } else {
-                Value::Union(0, Box::new(Value::Null))
-            };
-            writer
-                .append(Value::Record(vec![
-                    ("status".into(), Value::Int(1)),
-                    ("snapshot_id".into(), Value::Long(PIN)),
-                    ("sequence_number".into(), Value::Long(sequence)),
-                    (
-                        "data_file".into(),
-                        Value::Record(vec![
-                            ("content".into(), Value::Int(content)),
-                            ("file_path".into(), Value::String(format!("{ROOT}/{name}"))),
-                            ("file_format".into(), Value::String("PARQUET".into())),
-                            ("record_count".into(), Value::Long(rows)),
-                            (
-                                "file_size_in_bytes".into(),
-                                Value::Long(objects[name].len() as i64),
-                            ),
-                            ("equality_ids".into(), keys),
-                            ("partition".into(), Value::Record(partition)),
-                        ]),
-                    ),
-                ]))
-                .unwrap();
-        }
-        writer.into_inner().unwrap()
+        hand_written_manifest(&objects, (partitioned, integer_part), content, files)
     };
     let data_manifest = manifest(true, 0, &[(FIRST, 1, 3, 1234), (LATER, 2, 3, 2500)]);
     let delete_manifest = manifest(partitioned_delete, 2, &[(DELETE, 2, 1, 1234)]);
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
     list[0].partition_spec_id = 1;
-    list[0].manifest_length = data_manifest.len() as i64;
+    list[0].manifest_length = i64::try_from(data_manifest.len()).unwrap();
     list[1].partition_spec_id = i32::from(partitioned_delete);
-    list[1].manifest_length = delete_manifest.len() as i64;
+    list[1].manifest_length = i64::try_from(delete_manifest.len()).unwrap();
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     objects.insert("data.avro", data_manifest);
     objects.insert("deletes.avro", delete_manifest);
@@ -518,6 +542,113 @@ struct SignedFixture {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Answers the catalog's one route, recording the request first.
+fn answer_catalog(
+    request: tiny_http::Request,
+    provider_response: &mut ProviderResponse,
+    log: &Mutex<Vec<SignedRequest>>,
+) {
+    assert_eq!(request.method(), &Method::Get);
+    assert!(request.headers().iter().any(|header| {
+        header.field.equiv("Authorization") && header.value.as_str() == "Bearer fixture"
+    }));
+    log.lock().unwrap().push(SignedRequest {
+        name: CATALOG,
+        method: Method::Get,
+        range: None,
+    });
+    if provider_response.hold(CATALOG) {
+        return;
+    }
+    if matches!(provider_response, ProviderResponse::DenyCatalog) {
+        request.respond(Response::empty(403)).unwrap();
+        return;
+    }
+    request
+        .respond(Response::from_string(
+            json!({
+                "metadata-location": format!("{ROOT}/metadata.json")
+            })
+            .to_string(),
+        ))
+        .unwrap();
+}
+
+/// Answers a signed request for an object, whole or by range, recording it
+/// before the provider's scripted refusal, if any, applies.
+fn answer_object(
+    request: tiny_http::Request,
+    objects: &BTreeMap<&'static str, Vec<u8>>,
+    provider_response: &mut ProviderResponse,
+    log: &Mutex<Vec<SignedRequest>>,
+) {
+    assert!(request.headers().iter().any(|header| {
+        header.field.equiv("Authorization")
+            && header.value.as_str().contains("Credential=test-key/")
+    }));
+    let object = request.url().strip_prefix("/warehouse/ns/events/").unwrap();
+    let (&name, bytes) = objects.get_key_value(object).unwrap();
+    let range = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|header| {
+            let (first, last) = header
+                .value
+                .as_str()
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let first = first.parse::<usize>().unwrap();
+            let last = last.parse::<usize>().unwrap().min(bytes.len() - 1);
+            (first, last)
+        });
+    log.lock().unwrap().push(SignedRequest {
+        name,
+        method: request.method().clone(),
+        range,
+    });
+    if request.method() == &Method::Get && provider_response.hold(name) {
+        return;
+    }
+    if matches!(*provider_response, ProviderResponse::Absent(absent) if name == absent) {
+        request.respond(Response::empty(404)).unwrap();
+        return;
+    }
+    if range.is_some()
+        && matches!(*provider_response, ProviderResponse::RetryRange(retry) if name == retry)
+    {
+        *provider_response = ProviderResponse::Available;
+        request.respond(Response::empty(503)).unwrap();
+        return;
+    }
+    if range.is_some()
+        && (matches!(*provider_response, ProviderResponse::DenyRange(denied) if name == denied)
+            || matches!(*provider_response, ProviderResponse::DenyOffset(denied, offset) if name == denied && range.is_some_and(|(start,_)| start == offset)))
+    {
+        request.respond(Response::empty(403)).unwrap();
+        return;
+    }
+    let mut response = if let Some((first, last)) = range {
+        Response::from_data(bytes[first..=last].to_vec())
+            .with_status_code(206)
+            .with_header(
+                Header::from_bytes(
+                    "Content-Range",
+                    format!("bytes {first}-{last}/{}", bytes.len()),
+                )
+                .unwrap(),
+            )
+    } else {
+        Response::from_data(bytes.clone())
+    };
+    response.add_header(Header::from_bytes("ETag", r#""fixture""#).unwrap());
+    response
+        .add_header(Header::from_bytes("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT").unwrap());
+    request.respond(response).unwrap();
+}
+
 impl SignedFixture {
     fn new(
         objects: BTreeMap<&'static str, Vec<u8>>,
@@ -531,99 +662,10 @@ impl SignedFixture {
         let worker = std::thread::spawn(move || {
             for request in provider.incoming_requests() {
                 if request.url() == CATALOG {
-                    assert_eq!(request.method(), &Method::Get);
-                    assert!(request.headers().iter().any(|header| {
-                        header.field.equiv("Authorization")
-                            && header.value.as_str() == "Bearer fixture"
-                    }));
-                    log.lock().unwrap().push(SignedRequest {
-                        name: CATALOG,
-                        method: Method::Get,
-                        range: None,
-                    });
-                    if provider_response.hold(CATALOG) {
-                        continue;
-                    }
-                    if matches!(provider_response, ProviderResponse::DenyCatalog) {
-                        request.respond(Response::empty(403)).unwrap();
-                        continue;
-                    }
-                    request
-                        .respond(Response::from_string(
-                            json!({
-                                "metadata-location": format!("{ROOT}/metadata.json")
-                            })
-                            .to_string(),
-                        ))
-                        .unwrap();
+                    answer_catalog(request, &mut provider_response, &log);
                     continue;
                 }
-                assert!(request.headers().iter().any(|header| {
-                    header.field.equiv("Authorization")
-                        && header.value.as_str().contains("Credential=test-key/")
-                }));
-                let object = request.url().strip_prefix("/warehouse/ns/events/").unwrap();
-                let (&name, bytes) = objects.get_key_value(object).unwrap();
-                let range = request
-                    .headers()
-                    .iter()
-                    .find(|h| h.field.equiv("Range"))
-                    .map(|header| {
-                        let (first, last) = header
-                            .value
-                            .as_str()
-                            .strip_prefix("bytes=")
-                            .unwrap()
-                            .split_once('-')
-                            .unwrap();
-                        let first = first.parse::<usize>().unwrap();
-                        let last = last.parse::<usize>().unwrap().min(bytes.len() - 1);
-                        (first, last)
-                    });
-                log.lock().unwrap().push(SignedRequest {
-                    name,
-                    method: request.method().clone(),
-                    range,
-                });
-                if request.method() == &Method::Get && provider_response.hold(name) {
-                    continue;
-                }
-                if matches!(provider_response, ProviderResponse::Absent(absent) if name == absent) {
-                    request.respond(Response::empty(404)).unwrap();
-                    continue;
-                }
-                if range.is_some()
-                    && matches!(provider_response, ProviderResponse::RetryRange(retry) if name == retry)
-                {
-                    provider_response = ProviderResponse::Available;
-                    request.respond(Response::empty(503)).unwrap();
-                    continue;
-                }
-                if range.is_some()
-                    && (matches!(provider_response, ProviderResponse::DenyRange(denied) if name == denied)
-                        || matches!(provider_response, ProviderResponse::DenyOffset(denied, offset) if name == denied && range.is_some_and(|(start,_)| start == offset)))
-                {
-                    request.respond(Response::empty(403)).unwrap();
-                    continue;
-                }
-                let mut response = if let Some((first, last)) = range {
-                    Response::from_data(bytes[first..=last].to_vec())
-                        .with_status_code(206)
-                        .with_header(
-                            Header::from_bytes(
-                                "Content-Range",
-                                format!("bytes {first}-{last}/{}", bytes.len()),
-                            )
-                            .unwrap(),
-                        )
-                } else {
-                    Response::from_data(bytes.clone())
-                };
-                response.add_header(Header::from_bytes("ETag", r#""fixture""#).unwrap());
-                response.add_header(
-                    Header::from_bytes("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT").unwrap(),
-                );
-                request.respond(response).unwrap();
+                answer_object(request, &objects, &mut provider_response, &log);
             }
         });
         Self {
@@ -708,7 +750,7 @@ fn lookahead_objects() -> BTreeMap<&'static str, Vec<u8>> {
     }
     let bytes = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[0].manifest_length = bytes.len() as i64;
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
     list[0].added_files_count = Some(4);
     list[0].added_rows_count = Some(12);
     objects.insert("data.avro", bytes);
@@ -807,7 +849,7 @@ fn visible_continuation_depends_on_delivery_even_with_footer_lookahead() {
                     ),
                 ]),
             );
-            entries[0].data_file.file_size_in_bytes = objects[FIRST].len() as i64;
+            entries[0].data_file.file_size_in_bytes = i64::try_from(objects[FIRST].len()).unwrap();
         }
         // Unprojected payload makes the second file eligible for a suffix.
         let later = parquet(vec![
@@ -828,11 +870,11 @@ fn visible_continuation_depends_on_delivery_even_with_footer_lookahead() {
             ),
         ]);
         let len = later.len();
-        entries[1].data_file.file_size_in_bytes = len as i64;
+        entries[1].data_file.file_size_in_bytes = i64::try_from(len).unwrap();
         objects.insert(LATER, later);
         let bytes = build_manifest_bytes_entries(&entries).unwrap();
         let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-        list[0].manifest_length = bytes.len() as i64;
+        list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
         objects.insert("data.avro", bytes);
         objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
         let fixture = SignedFixture::new(objects, ProviderResponse::Available);
@@ -1002,7 +1044,7 @@ fn footer_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
 
 fn scores(rows: &mut crate::parquet::ParquetRows) -> Vec<i64> {
     let mut seen = Vec::new();
-    while rows.next().unwrap() {
+    while rows.advance().unwrap() {
         match rows.value(0) {
             crate::parquet::CellValue::Int64(value) => seen.push(value),
             other => panic!("score is {other:?}"),
@@ -1018,7 +1060,7 @@ fn misdeclared_objects(delta: i64) -> BTreeMap<&'static str, Vec<u8>> {
     entries[0].data_file.file_size_in_bytes += delta;
     let bytes = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[0].manifest_length = bytes.len() as i64;
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
     objects.insert("data.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     objects
@@ -1067,7 +1109,7 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
     for delta in [-1, 1] {
         let objects = misdeclared_objects(delta);
         let file_len = objects[FIRST].len();
-        let tail_start = (file_len as i64 + delta - 8) as usize;
+        let tail_start = usize::try_from(i64::try_from(file_len).unwrap() + delta - 8).unwrap();
 
         let _off = crate::read_parallel::test_skip_file_head(false);
         let fixture = SignedFixture::new(objects.clone(), ProviderResponse::Available);
@@ -1092,7 +1134,7 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
         assert!(
             message.contains(&format!(
                 "object size {file_len} differs from the manifest's {}",
-                file_len as i64 + delta
+                i64::try_from(file_len).unwrap() + delta
             )),
             "{message}"
         );
@@ -1100,7 +1142,8 @@ fn declared_length_that_differs_from_the_object_is_refused_before_rows() {
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert_eq!(asked[0].method, Method::Get);
         // clipped to the object when the manifest overstates it
-        let tail_end = (file_len as i64 + delta - 1).clamp(0, file_len as i64 - 1) as usize;
+        let signed_len = i64::try_from(file_len).unwrap();
+        let tail_end = usize::try_from((signed_len + delta - 1).clamp(0, signed_len - 1)).unwrap();
         assert_eq!(asked[0].range, Some((tail_start, tail_end)));
     }
 }
@@ -1113,7 +1156,7 @@ fn overstated_last_objects() -> BTreeMap<&'static str, Vec<u8>> {
     entries[3].data_file.file_size_in_bytes += 1;
     let bytes = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[0].manifest_length = bytes.len() as i64;
+    list[0].manifest_length = i64::try_from(bytes.len()).unwrap();
     objects.insert("data.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
     objects
@@ -1242,12 +1285,12 @@ fn add_position_delete(objects: &mut BTreeMap<&'static str, Vec<u8>>, row: i64) 
     let mut delete = entries[0].clone();
     delete.data_file.file_path = format!("{ROOT}/{POSITION}");
     delete.data_file.content = DataContent::PositionDeletes;
-    delete.data_file.file_size_in_bytes = length as i64;
+    delete.data_file.file_size_in_bytes = i64::try_from(length).unwrap();
     delete.data_file.equality_ids = None;
     entries.push(delete);
     let bytes = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[1].manifest_length = bytes.len() as i64;
+    list[1].manifest_length = i64::try_from(bytes.len()).unwrap();
     list[1].added_files_count = Some(2);
     objects.insert("deletes.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
@@ -1469,7 +1512,7 @@ fn open_and_read(read: &PreparedReadPlan) -> Vec<crate::parquet::CellValue> {
         .open_task(0, &["score"], ReadTaskOptions::default())
         .unwrap();
     let mut values = Vec::new();
-    while rows.next().unwrap() {
+    while rows.advance().unwrap() {
         values.push(rows.value(0));
     }
     values
@@ -1510,7 +1553,7 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
             .unwrap();
         assert_eq!(rows.column_names(), projection);
         for row in 1..=2 {
-            assert!(rows.next().unwrap());
+            assert!(rows.advance().unwrap());
             for (index, &name) in projection.iter().enumerate() {
                 let expected = match name {
                     "score" => CellValue::Int64(20),
@@ -1522,7 +1565,7 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
                 assert_eq!(rows.value(index), expected, "projection {projection:?}");
             }
         }
-        assert!(!rows.next().unwrap());
+        assert!(!rows.advance().unwrap());
 
         let mut batches = read
             .open_task(0, projection, ReadTaskOptions::default())
@@ -1767,14 +1810,14 @@ fn historical_deleted_entry_does_not_mask_readded_live_file() {
     let new_bytes = build_manifest_bytes_entries(&data[1..]).unwrap();
     let mut old_manifest = manifests[0].clone();
     old_manifest.manifest_path = format!("{ROOT}/history.avro");
-    old_manifest.manifest_length = old_bytes.len() as i64;
+    old_manifest.manifest_length = i64::try_from(old_bytes.len()).unwrap();
     old_manifest.added_snapshot_id = PIN - 1;
     old_manifest.sequence_number = Some(1);
     old_manifest.added_files_count = Some(1);
     old_manifest.added_rows_count = Some(3);
     old_manifest.deleted_files_count = Some(1);
     old_manifest.deleted_rows_count = Some(3);
-    manifests[0].manifest_length = new_bytes.len() as i64;
+    manifests[0].manifest_length = i64::try_from(new_bytes.len()).unwrap();
     manifests[0].min_sequence_number = Some(2);
     manifests[0].added_files_count = Some(1);
     manifests[0].added_rows_count = Some(3);
@@ -1879,7 +1922,7 @@ fn scoped_parquet_profile_rejects_unsupported_live_content_before_file_reads() {
         list.iter_mut()
             .find(|m| m.manifest_path == format!("{ROOT}/{manifest}"))
             .unwrap()
-            .manifest_length = bytes.len() as i64;
+            .manifest_length = i64::try_from(bytes.len()).unwrap();
         objects.insert(manifest, bytes);
         objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
         let fixture = SignedFixture::new(objects, ProviderResponse::Available);
@@ -2227,7 +2270,7 @@ fn scoped_scan_opens_one_handle_for_all_its_files_in_a_sharing_statement() {
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
             let mut file = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 file.push(rows.value(0));
             }
             scores.push(file);
@@ -2380,7 +2423,7 @@ fn scoped_scan_decides_its_handle_when_prepared_not_when_a_file_opens() {
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
             let mut file = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 file.push(rows.value(0));
             }
             scores.push(file);
@@ -2438,7 +2481,7 @@ fn a_bound_scan_prepared_under_a_paused_cursor_shares_within_itself_only() {
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
             let mut file = Vec::new();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 file.push(rows.value(0));
             }
             scores.push(file);
@@ -2502,7 +2545,7 @@ fn a_bound_scan_follows_the_statement_taken_up_last() {
             let mut rows = read
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 rows_seen += 1;
             }
         }
@@ -2557,7 +2600,7 @@ fn two_bound_scans_of_one_pinned_table_share_the_statement_handle() {
             let mut rows = read
                 .open_task(task, &["score"], ReadTaskOptions::default())
                 .unwrap();
-            while rows.next().unwrap() {
+            while rows.advance().unwrap() {
                 rows_seen += 1;
             }
         }
@@ -3178,7 +3221,7 @@ fn scoped_name_mapping_requires_physical_ids_for_data_and_equality_keys() {
             );
         } else {
             let mut file = task.unwrap();
-            assert!(file.next().unwrap());
+            assert!(file.advance().unwrap());
             assert_eq!(file.value(0), CellValue::Int64(20));
             assert_eq!(
                 long_column(batch.unwrap().unwrap().record_batch(), 0).values(),
@@ -3580,7 +3623,7 @@ fn a_bound_read_deletes_by_a_column_the_pinned_schema_dropped() {
             .open_task(task, &["score"], ReadTaskOptions::default())
             .unwrap();
         let mut values = Vec::new();
-        while rows.next().unwrap() {
+        while rows.advance().unwrap() {
             values.push(rows.value(0));
         }
         assert_eq!(values, expected, "task {task}");
@@ -3670,12 +3713,12 @@ fn dropped_key_without_history_is_unsupported_before_delete_io() {
     )]);
     first.data_file.equality_ids = Some(vec![7]);
     first.data_file.file_path = format!("{ROOT}/score-delete.parquet");
-    first.data_file.file_size_in_bytes = data.len() as i64;
+    first.data_file.file_size_in_bytes = i64::try_from(data.len()).unwrap();
     objects.insert("score-delete.parquet", data);
     entries.insert(0, first);
     let manifest = build_manifest_bytes_entries(&entries).unwrap();
     let mut list = crate::manifest::parse_manifest_list(&objects["list.avro"]).unwrap();
-    list[1].manifest_length = manifest.len() as i64;
+    list[1].manifest_length = i64::try_from(manifest.len()).unwrap();
     list[1].added_files_count = Some(2);
     list[1].added_rows_count = Some(2);
     objects.insert("deletes.avro", manifest);

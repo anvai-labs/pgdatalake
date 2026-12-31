@@ -76,6 +76,28 @@ fn number(
     }
 }
 
+/// The whole part of `value`, as `value as u64` gives it: nothing for a
+/// NaN or a value below one, and the greatest `u64` from 2^64 upwards.
+pub(crate) fn whole(value: f64) -> u64 {
+    const HIDDEN: u64 = 1 << 52;
+    // The exponent field of 1.0, and the one whose last place is a unit.
+    const ONE: u64 = 1023;
+    const UNITS: u64 = ONE + 52;
+
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    let significand = (bits & (HIDDEN - 1)) | HIDDEN;
+    if value.is_nan() || value.is_sign_negative() || exponent < ONE {
+        0
+    } else if exponent >= ONE + 64 {
+        u64::MAX
+    } else if exponent >= UNITS {
+        significand << (exponent - UNITS)
+    } else {
+        significand >> (UNITS - exponent)
+    }
+}
+
 impl Blooms {
     /// Field by field: a local list of columns replaces the one of the
     /// properties, and a local rate that of every column.
@@ -104,14 +126,17 @@ impl Blooms {
                 number(properties, &key, DEFAULT_FPP, LEAST_FPP, MOST_FPP, notices)
             });
             let ndv = format!("{NDV}{column}");
-            let ndv = number(properties, &ndv, rows, 1.0, rows, notices) as u64;
+            let ndv = whole(number(properties, &ndv, rows, 1.0, rows, notices));
             found.columns.insert(column.to_owned(), Bloom { fpp, ndv });
         }
         if found.columns.is_empty() {
             return Ok(found);
         }
         let largest = f64::from(LARGEST);
-        found.max_bytes = number(properties, MAX_BYTES, largest, 32.0, largest, notices) as u32;
+        let max_bytes = whole(number(
+            properties, MAX_BYTES, largest, 32.0, largest, notices,
+        ));
+        found.max_bytes = u32::try_from(max_bytes).unwrap_or(u32::MAX);
         if properties
             .get(ADAPTIVE)
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
@@ -222,7 +247,7 @@ impl Blooms {
 fn fitting(bloom: &Bloom, max_bytes: u32) -> u64 {
     let bytes = 1_u32 << max_bytes.max(32).ilog2();
     let most = -(1.0 - bloom.fpp.powf(0.125)).ln() * f64::from(bytes);
-    bloom.ndv.min(most as u64).max(1)
+    bloom.ndv.min(whole(most)).max(1)
 }
 
 /// The encoded length of a filter that is worth its place in the file.

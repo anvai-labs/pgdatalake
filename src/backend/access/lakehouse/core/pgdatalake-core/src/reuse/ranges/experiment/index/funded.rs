@@ -104,7 +104,7 @@ fn replacement_funds_both_buffers_before_touching_live_entries() {
             .index
             .add_gap(start, funded(&owner, start, &[byte]))
             .unwrap();
-        oracle[start as usize] = Some(byte);
+        oracle[usize::try_from(start).unwrap()] = Some(byte);
     }
     let grant = book.snapshot();
     let values = owner.physical.snapshot();
@@ -141,7 +141,7 @@ fn replacement_funds_both_buffers_before_touching_live_entries() {
     check(&vector.index, &oracle);
     for start in [2, 9] {
         drop(vector.index.retire_at(start).unwrap());
-        oracle[start as usize] = None;
+        oracle[usize::try_from(start).unwrap()] = None;
         check(&vector.index, &oracle);
     }
     assert_eq!(owner.physical.snapshot(), Vec::new());

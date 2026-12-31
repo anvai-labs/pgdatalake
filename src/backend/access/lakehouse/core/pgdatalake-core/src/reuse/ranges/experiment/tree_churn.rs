@@ -24,7 +24,9 @@ fn replay(alternate: bool) -> (usize, usize) {
     let mut parked: Vec<_> = (0..WIDTH)
         .map(|i| {
             let key = i as u64;
-            let mut plan = owner.stage(1, &binding, key, &[i as u8]).unwrap();
+            let mut plan = owner
+                .stage(1, &binding, key, &[u8::try_from(i).unwrap()])
+                .unwrap();
             Some(plan.extents.remove(&key).unwrap())
         })
         .collect();
@@ -55,7 +57,10 @@ fn replay(alternate: bool) -> (usize, usize) {
     });
     assert_eq!(end.live, 0);
     for (i, extent) in parked.iter().enumerate() {
-        assert_eq!(&*extent.as_ref().unwrap().payload.body.bytes, &[i as u8]);
+        assert_eq!(
+            &*extent.as_ref().unwrap().payload.body.bytes,
+            &[u8::try_from(i).unwrap()]
+        );
     }
     for book in [&owner.logical, &owner.physical] {
         assert_eq!(book.stats().1.retention, WIDTH as u64 * (OVERHEAD + 1));
