@@ -857,6 +857,26 @@ last cross-thread drop, on both idle and full ledgers. This
 observes connections to this owner, not failed local attempts
 or calls to other services.
 
+**2026-12-31 · Unbudgeted worker connections.** Share
+the caller registration control with the funded test. Require
+the successful registration and the next status read to add
+two connections without changing the idle ledger. With the
+budget off, give a separate worker the address and client.
+Check that lookup, registration, reservation and release all
+decline. Observe completion on that worker. The caller's final
+status must be the only new connection and report the original
+balances. Keep the task free of cache reads so that permitted
+cache traffic stays outside this check.
+
+**2026-12-31 · Interrupted first open.** In the Rust FFI test
+wait for the first request for a grant. Clear any earlier error text
+before setting the one-shot caller probe. Check fresh diagnostics separately on a repeated pull and on
+the first valid grant. After the probe clears, require a stale
+grant to fail and the next pull to keep the cancellation error.
+Check stop and verify no further origin request on either path.
+On the same session a fresh handle must deliver a batch and
+advance the request counter. This exercises the local fixture.
+
 ### Caller column views in funded pools (S4i)
 
 Before starting a funded pool, set aside part of its execution grant for

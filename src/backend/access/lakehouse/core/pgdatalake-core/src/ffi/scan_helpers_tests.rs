@@ -426,6 +426,59 @@ fn binary_spans_survive_until_the_next_pull() {
 }
 
 #[test]
+fn interruption_retires_the_first_pending_open_without_a_request() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static INTERRUPT: Cell<bool> = const { Cell::new(false) };
+    }
+    extern "C" fn probe() -> bool {
+        INTERRUPT.replace(false)
+    }
+
+    let (read, requests) = ffi_fixture(false, None);
+    let session = ScanSession::from_read_plan(read);
+    let before = requests();
+    let mut err = Error::default();
+    for grant in [false, true] {
+        let id = err.begin(&session, c"[\"score\"]", Some(probe));
+        assert_ne!(id, 0, "{}", err.text());
+        let _stop = StopOnDrop(id);
+        assert!(matches!(err.pull(id), Err(-1)));
+        assert_eq!(stats(id), Some((0, 0, 0, 0)));
+
+        // The successful begin and pending pull may leave the old error intact.
+        err.0.fill(0);
+        INTERRUPT.set(true);
+        if grant {
+            assert_eq!(err.open(id, 1), 2);
+        } else {
+            assert!(matches!(err.pull(id), Err(2)));
+        }
+        assert_eq!(err.text(), "scan helper cancelled");
+        assert!(!INTERRUPT.get());
+
+        // The caller has cleared the interrupt. Its old grant is now stale.
+        assert_eq!(err.open(id, 1), 2);
+        assert_eq!(err.text(), "invalid scan helper open grant");
+        assert!(matches!(err.pull(id), Err(2)));
+        assert_eq!(err.text(), "scan helper cancelled");
+        assert_eq!(
+            pg_datalake_scan_helpers_failure_status(id),
+            PgDatalakeReadStatus::ReadUnavailable
+        );
+        assert_eq!(stats(id), None);
+        assert_eq!(err.stop(id), 0);
+        assert_eq!(requests(), before);
+    }
+
+    let id = err.begin(&session, c"[\"score\"]", Some(probe));
+    let _stop = StopOnDrop(id);
+    assert_eq!(err.next(id).unwrap().0, 0);
+    assert!(requests() > before);
+}
+
+#[test]
 fn main_thread_probe_cancels_a_held_read_and_the_error_sticks() {
     use crate::read_root::PgDatalakeReadStatus::{ReadOk, ReadUnavailable};
     use std::cell::Cell;

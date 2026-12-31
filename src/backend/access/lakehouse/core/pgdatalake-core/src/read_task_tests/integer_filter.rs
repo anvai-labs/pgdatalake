@@ -15,7 +15,7 @@ struct DataRequests {
     response_bytes: usize,
 }
 
-fn filter_objects(metrics: bool) -> BTreeMap<&'static str, Vec<u8>> {
+pub(super) fn filter_objects(metrics: bool) -> BTreeMap<&'static str, Vec<u8>> {
     let mut objects = fixture_objects(Some(7));
     if metrics {
         let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();

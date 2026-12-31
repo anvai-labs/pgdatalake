@@ -1117,6 +1117,38 @@ still owns policy, dispatch and scheduling. No 08d qualification.
 Arrow validity at both surviving rows after cancellation. A null on
 the deleted row leaves the result unchanged.
 
+**2026-12-31 · Detached guide links.** Each source archive and the
+[Reader kit](reader-conformance.md) must contain the local targets
+of the guide's relative Markdown links.
+
+**2026-12-31 · Unbudgeted workers.** The [F5 test][hold06o] checks
+owner exclusion with a worker that reads no cache data. An
+unbudgeted worker still has its existing cache permissions.
+
+**2026-12-31 · Pending first open.** The [caller test][hold06o]
+checks interruption with a grant outstanding. A later grant cannot
+revive the cancelled handle. File scheduling stays in the host.
+
+**2026-12-31 · Pruned inventory.** The [F2 fixture][grant06o] checks
+the host's pruned assignment against the manifest planner on a
+fixed test snapshot. No filtered stream is opened.
+
+**2026-12-31 · Full local stream.** The [Rust host test][hold06o]
+checks authorization and cancellation with the only stream in use.
+An inner refusal leaves the existing stream and output alone.
+
+**2026-12-31 · Late dispatch checks.** The [F2 replay][grant06o] checks
+twelve dispatch sets. Coverage failures must consume no planner
+ends. The host continues to own dispatch.
+
+**2026-12-31 · Record members.** The [F2 replay][grant06o] adds
+six cases for version handling, duplicate fields and nullability.
+The supported version and decision to execute stay unchanged.
+
+**2026-12-31 · Independent observations.** The [F2 control][grant06o]
+inspects the equality delete metadata. The [F6 test][hold06o]
+requires fresh caller diagnostics for each interruption.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

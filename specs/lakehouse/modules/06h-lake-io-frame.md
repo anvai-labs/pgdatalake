@@ -1002,14 +1002,29 @@ the December baseline. They leave host qualification open.
   with the UUID fixed and expects refusal before the manifest list.
   Check that published streams report metadata versions 2 and 3.
 
+**2026-12-31 · Guide links in each archive.** Run the existing
+spec citation parser on the UTF-8 guide inside each candidate ZIP.
+For relative Markdown links and definitions require the target
+file or directory inside that same component. An adjacent checkout
+cannot supply a missing file. The distribution test checks paths,
+leaving anchors, external sites and literal command paths outside
+this check.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
-pairs the original ScanUnit v1 example with twelve cases for
+pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal
 before version, audience or syntax checks, and each of those checks
 with the tag accepted. Exercise both signed snapshot overflows,
 a numeric snapshot and an overflowing epoch. Replay each against
 the original bytes. This fixture assigns the host's answer and
 tests no clock, live grant or object request.
+
+**2026-12-31 · Six further opening cases.** Reject duplicate
+versions even when both specify the same future version. A single
+future version with an extra member reports an unsupported contract.
+That extra member under v1, a duplicate input generation and an
+omitted predicate each invalidate the unit. An explicit null
+predicate is valid. Each of these cases calls the test host once.
 
 **2026-12-31 · F2 record checks.** The 21 cases in
 `scan-unit-checks-v1.json` test steps 4–6 on the v1 example with
@@ -1026,6 +1041,15 @@ aligned assignment consumes every end. Reject gaps, overlaps,
 reused partitions and mixed epochs before taking any end.
 Splitting at task three passes coverage and fails alignment on
 the second end. These are local checks before dispatch.
+
+**2026-12-31 · Further dispatch sets.** With the same 14
+files, check five aligned intervals out of order. Accept after
+eleven planner ends. Reusing a nonadjacent partition at the
+last interval or dispatching no work must fail before any end.
+A final split at 13 passes coverage but fails alignment on end
+eleven. The twelve cases keep the same format. Require canonical
+unsigned decimal strings for each assignment field. Only an
+omitted epoch inherits the seed.
 
 **2026-12-31 · F2 test host.** Use `scan-unit-host-v1.json`
 with the two-file manifest fixture and one file per tile. The
@@ -1062,6 +1086,26 @@ Only the existing read control proceeds to load deletes and
 read its assigned tile. This exercises the Rust fixture host
 without changing the recorded Reader or activating an executor.
 
+**2026-12-31 · F2 pruned plan.** The recorded walk checks the
+manifest list witness and schema pin. Bind the matching evidence
+from the host fixture to that schema. On a second walk over the
+same immutable objects, use the manifest planner with the bound
+predicate. Only the recorded walk checks the witness. Expect three
+physical rows, one task and the equality delete in the inventory.
+
+Build two records from the writer inputs, one for each three-row
+file. Approve each separately. The record naming the other file
+must fail the inventory check without consuming a tile end. The
+matching record must consume the end at one. Both walks and both
+checks together read only catalog, metadata and manifests. This
+is a planning test. The published Reader continues to refuse
+prefiltered plans.
+
+**2026-12-31 · Delete metadata after pruning.** The v1 inventory
+does not encode delete kind or equality field IDs. Inspect the
+pruned plan directly for exactly one equality delete using field
+11. Do this before comparing the ordered inventory digest.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,
@@ -1080,6 +1124,16 @@ authority, manifest proof or evidence of refusal before object I/O.
 F1 C Stream delivery, remaining fixture files, capability negotiation,
 F2 execution, port coverage and the isolated build remain open. Follow
 the [group exits](#revised-delivery-order) before extraction.
+
+**2026-12-31 · Full local stream.** In the Linux test, use the
+outer directory callback to hold the sole stream. Check three
+inner opens against that owner. Grant denial must report the
+denial. Cancellation during a successful grant must interrupt the
+read. A current direct grant without cancellation must reach the
+stream limit. No inner attempt may invoke its directory callback.
+Return the outer directory error, confirm that its slot is free
+and repeat. Keep the unrelated 11-byte output charged until its
+own release. The test opens no real directory.
 
 **2026-12-29 · Recorded Rust admission.** The existing v1
 [validator checks](../23-reader-reuse.md#recorded-s3-data-validators)

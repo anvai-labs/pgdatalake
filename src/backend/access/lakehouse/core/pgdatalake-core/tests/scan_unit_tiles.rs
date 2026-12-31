@@ -191,17 +191,57 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
     assert_splits_are_judged_on_tile_boundaries(claims, &trusted, &ends, &case.ends);
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assignment {
+    #[serde(deserialize_with = "decimal")]
+    partition: u64,
+    #[serde(deserialize_with = "decimal")]
+    start: u64,
+    #[serde(deserialize_with = "decimal")]
+    end: u64,
+    #[serde(default, deserialize_with = "explicit_epoch")]
+    epoch: Option<u64>,
+}
+
+fn decimal<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+    let raw: String = serde::Deserialize::deserialize(de)?;
+    let value: u64 = raw.parse().map_err(serde::de::Error::custom)?;
+    if value.to_string() != raw {
+        return Err(serde::de::Error::custom(
+            "expected a canonical unsigned decimal string",
+        ));
+    }
+    Ok(value)
+}
+
+// Only an omitted epoch inherits the seed. An explicit null is invalid.
+fn explicit_epoch<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
+    decimal(de).map(Some)
+}
+
+#[test]
+fn dispatch_assignments_require_canonical_decimal_strings() {
+    for field in ["partition", "start", "end", "epoch"] {
+        for invalid in [
+            serde_json::json!("01"),
+            serde_json::json!("+1"),
+            serde_json::json!("18446744073709551616"),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            let mut unit = serde_json::json!({"partition": "0", "start": "0", "end": "4"});
+            unit[field] = invalid;
+            assert!(
+                serde_json::from_value::<Assignment>(unit.clone()).is_err(),
+                "{unit}"
+            );
+        }
+    }
+}
+
 // Each unit inherits the same locally trusted tiles.unit before minting.
 fn replay_dispatches(claims: &ScanUnitClaims, trusted: &TrustedInventory<'_>, ends: &[u64]) {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Assignment {
-        partition: String,
-        start: String,
-        end: String,
-        epoch: Option<String>,
-    }
-
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Case {
@@ -221,10 +261,10 @@ fn replay_dispatches(claims: &ScanUnitClaims, trusted: &TrustedInventory<'_>, en
             .into_iter()
             .map(|unit| {
                 ScanUnit::new(ScanUnitClaims {
-                    partition: unit.partition.parse().unwrap(),
-                    start: unit.start.parse().unwrap(),
-                    end: unit.end.parse().unwrap(),
-                    epoch: unit.epoch.map_or(claims.epoch, |s| s.parse().unwrap()),
+                    partition: unit.partition,
+                    start: unit.start,
+                    end: unit.end,
+                    epoch: unit.epoch.unwrap_or(claims.epoch),
                     ..claims.clone()
                 })
                 .unwrap()
@@ -259,6 +299,10 @@ fn replay_dispatches(claims: &ScanUnitClaims, trusted: &TrustedInventory<'_>, en
             "duplicate_partition",
             "mixed_epochs",
             "inside_tile",
+            "shuffled_aligned",
+            "late_duplicate_partition",
+            "late_inside_tile",
+            "empty_dispatch",
         ]
     );
 }

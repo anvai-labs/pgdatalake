@@ -35,6 +35,8 @@ the byte array `tag` and the requested `audience`. The test host
 checks the tagged message and tag bytes and uses `accept` to
 return success or `invalid_tag`. Compare `calls` with the host
 call count and `result` with `ok` or the stable refusal code.
+Across the eighteen cases preserve duplicate keys until validation.
+A missing predicate is invalid. An explicit null is valid.
 The case `id` identifies the check. No tag algorithm is specified.
 
 For `scan-unit-checks-v1.json`, apply each pair in `replace`
@@ -47,8 +49,10 @@ inventory. Feed synthetic `ends` from task zero and compare both
 `result` and the number `consumed`.
 
 For `scan-unit-dispatch-v1.json`, start each assignment from
-`tiles.unit` in the seed file. Replace the indicated decimal
-strings, keeping the epoch when omitted. Compare `coverage`
+`tiles.unit` in the seed file. For each of the twelve sets, use
+canonical unsigned 64-bit decimal strings for partition, start,
+end and any explicit epoch. Only an omitted epoch inherits the
+seed. Reject nulls, signs and redundant leading zeros. Compare `coverage`
 without tile checks, then `tiled` with the 14-file inventory and
 its planner ends. Check how many ends the latter reads against
 `ends_read`.

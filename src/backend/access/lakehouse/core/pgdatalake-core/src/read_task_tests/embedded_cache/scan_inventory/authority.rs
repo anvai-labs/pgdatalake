@@ -4,6 +4,8 @@ use crate::published_reader::transport_schema;
 use anvai_io_contracts::predicate::bind_typed_pruning;
 use anvai_io_contracts::scan_unit::{ScanUnitRefusal as Refusal, SealedScanUnit};
 
+mod pruning;
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Replay {
@@ -284,8 +286,7 @@ impl HostPlan<'_> {
     }
 }
 
-#[test]
-fn replay_assignment_before_delete_loading() {
+fn replay_inputs() -> (Replay, Bindings) {
     let replay: Replay = serde_json::from_str(include_str!(
         "../../../../tests/fixtures/scan-unit-host-v1.json"
     ))
@@ -296,6 +297,12 @@ fn replay_assignment_before_delete_loading() {
     ))
     .unwrap();
     assert_eq!(bindings.version, 1);
+    (replay, bindings)
+}
+
+#[test]
+fn replay_assignment_before_delete_loading() {
+    let (replay, bindings) = replay_inputs();
     // Field 19 binds on the latest schema only. Keep the pin at schema 0.
     let mut objects = fixture_objects(Some(7));
     let mut md: serde_json::Value = serde_json::from_slice(&objects["metadata.json"]).unwrap();

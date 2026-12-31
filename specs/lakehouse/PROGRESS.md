@@ -492,6 +492,38 @@ assignments, output isolation, helper funding and cancellation.
 check rejects nulls at either live position even when the backing
 values still equal the expected scores.
 
+2026-12-31 UTC · The [Reader distribution tests](../../scripts/test_reader_conformance.py)
+check relative Markdown links in each packaged guide against
+that archive alone. Source checkout files cannot satisfy them.
+
+2026-12-31 UTC · The [Linux worker check](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+counts owner connections in a cache-free task even with budgeting
+off. The caller can register but the worker cannot use its client.
+
+2026-12-31 UTC · The [helper handle](modules/06m-scan-helpers.md#backend-issued-execution-credit-s4h)
+test interrupts a pending first open on either the next pull or
+the open call. Neither path sends a file request.
+
+2026-12-31 UTC · The [F2 planning fixture](modules/06h-lake-io-frame.md#reader-vectors)
+checks one pruned file and a retained equality delete. Approving
+the other file with the same task count fails before any tile end.
+
+2026-12-31 UTC · The [Linux local admission check][ftile06p] holds one stream
+and unrelated output while three inner attempts exercise grant,
+cancellation and stream-limit precedence.
+
+2026-12-31 UTC · The [dispatch cases](modules/06h-lake-io-frame.md#reader-vectors)
+now cover shuffled assignments, a late duplicate, a final
+interior cut and empty coverage over fourteen files.
+
+2026-12-31 UTC · The [portable opening checks](modules/06h-lake-io-frame.md#reader-vectors)
+distinguish a missing predicate from null and a duplicate version
+from an unsupported version with an extra member.
+
+2026-12-31 UTC · The [pruned plan check](modules/06h-lake-io-frame.md#reader-vectors)
+checks the equality delete kind and key separately from the digest.
+The two FFI interruption cases clear old diagnostics before probing.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
