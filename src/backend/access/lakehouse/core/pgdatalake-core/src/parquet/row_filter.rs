@@ -1138,6 +1138,103 @@ mod tests {
         assert_eq!(mask.unwrap().set_indices().collect::<Vec<_>>(), [1]);
     }
 
+    fn eq(field: &str, value: Value) -> ScanPredicate {
+        leaf(Op::Eq, field, value)
+    }
+
+    fn null(field: &str) -> ScanPredicate {
+        ScanPredicate::IsNull {
+            field: field.into(),
+        }
+    }
+
+    fn not_null(field: &str) -> ScanPredicate {
+        ScanPredicate::NotNull {
+            field: field.into(),
+        }
+    }
+
+    fn list(keys: Vec<i64>) -> ScanPredicate {
+        ScanPredicate::IntegerIn {
+            field: "a".into(),
+            keys: keys.try_into().unwrap(),
+        }
+    }
+
+    /// What `p` keeps of the seven rows of `a`, `b` and `f`, once it agrees on
+    /// a slice of them and on a file that holds the columns elsewhere.
+    fn kept_wherever_the_columns_lie(batch: &RecordBatch, p: &ScanPredicate) -> Option<String> {
+        for from in [0, 3] {
+            let part = batch.slice(from, 7 - from);
+            let whole = RowFilter::compile(p, &["a", "b", "f"]).keeps(batch, &[0, 1, 2]);
+            let sliced = RowFilter::compile(p, &["a", "b", "f"]).keeps(&part, &[0, 1, 2]);
+            assert_eq!(whole.map(|m| m.slice(from, 7 - from)), sliced, "{p:?}");
+        }
+        // A file may hold the columns of the projection in another order,
+        // beside columns of the same types.
+        let place = |index: usize| batch.column(index).clone();
+        let moved = RecordBatch::try_from_iter([
+            ("b", place(1)),
+            ("d", Arc::new(StringArray::from(vec!["-"; 7])) as ArrayRef),
+            ("f", place(2)),
+            ("c", Arc::new(Int32Array::from(vec![-1; 7])) as ArrayRef),
+            ("a", place(0)),
+        ])
+        .unwrap();
+        let filter = RowFilter::compile(p, &["a", "b", "f"]);
+        assert_eq!(
+            filter.keeps(&moved, &[4, 0, 2]),
+            filter.keeps(batch, &[0, 1, 2]),
+            "{p:?}"
+        );
+        let mask = filter.keeps(batch, &[0, 1, 2])?;
+        Some(mask.iter().map(|k| if k { '1' } else { '.' }).collect())
+    }
+
+    /// Lists on a column of large texts, on a wide integer column, and on two
+    /// columns of texts. `b` holds the texts of the first.
+    fn lists_of_other_columns_decide(b: &[Option<&str>]) {
+        let any = ScanPredicate::Or;
+        let large: ArrayRef = Arc::new(LargeStringArray::from(b.to_vec()));
+        let batch = RecordBatch::try_from_iter([("b", large)]).unwrap();
+        let either = any(vec![eq("b", json!("y")), eq("b", json!("z"))]);
+        let mask = RowFilter::compile(&either, &["b"]).keeps(&batch, &[0]);
+        let mask: Vec<bool> = mask.unwrap().iter().collect();
+        assert_eq!(mask, [false, true, false, true, true, true, true]);
+        // Many integers on a wide column, and on one that has none.
+        let wide: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(1 << 40),
+            None,
+            Some(5),
+            Some(2),
+        ]));
+        let texts: ArrayRef = Arc::new(StringArray::from(vec!["5"; 4]));
+        let batch = RecordBatch::try_from_iter([("a", wide), ("b", texts)]).unwrap();
+        let many = |field: &str| {
+            let keys = (5..20).chain([1 << 40]);
+            any(keys.map(|n: i64| eq(field, json!(n))).collect())
+        };
+        let mask = RowFilter::compile(&many("a"), &["a", "b"]).keeps(&batch, &[0, 1]);
+        let mask: Vec<bool> = mask.unwrap().iter().collect();
+        assert_eq!(mask, [true, true, true, false]);
+        let mask = RowFilter::compile(&many("b"), &["a", "b"]).keeps(&batch, &[0, 1]);
+        assert!(mask.is_none());
+        // Two columns of texts each keep a list of their own.
+        let (one, two) = (["x", "y", "x", "z"], ["y", "x", "x", "y"]);
+        let batch = RecordBatch::try_from_iter([
+            ("b", Arc::new(StringArray::from(one.to_vec())) as ArrayRef),
+            ("c", Arc::new(StringArray::from(two.to_vec())) as ArrayRef),
+        ])
+        .unwrap();
+        let either = any(vec![eq("b", json!("y")), eq("c", json!("y"))]);
+        let mask = RowFilter::compile(&either, &["b", "c"]).keeps(&batch, &[0, 1]);
+        let mask: Vec<bool> = mask.unwrap().iter().collect();
+        assert_eq!(mask, [true, true, false, true]);
+        // A column the scan does not read is as good as unknown.
+        let outside = any(vec![null("a"), null("elsewhere")]);
+        assert!(RowFilter::compile(&outside, &["a"]).is_empty());
+    }
+
     /// Each condition against each row, by what PostgreSQL makes of it: `None`
     /// is NULL. A row may go only when the whole is not true, and one that
     /// comes out false by comparisons and NULL tests alone has to go.
@@ -1159,44 +1256,7 @@ mod tests {
             ("f", Arc::new(Float64Array::from(vec![1.0; 7])) as ArrayRef),
         ])
         .unwrap();
-        let eq = |field: &str, value: Value| leaf(Op::Eq, field, value);
-        let null = |field: &str| ScanPredicate::IsNull {
-            field: field.into(),
-        };
-        let not_null = |field: &str| ScanPredicate::NotNull {
-            field: field.into(),
-        };
-        let list = |keys: Vec<i64>| ScanPredicate::IntegerIn {
-            field: "a".into(),
-            keys: keys.try_into().unwrap(),
-        };
-        let kept = |p: &ScanPredicate| -> Option<String> {
-            for from in [0, 3] {
-                let part = batch.slice(from, 7 - from);
-                let whole = RowFilter::compile(p, &["a", "b", "f"]).keeps(&batch, &[0, 1, 2]);
-                let sliced = RowFilter::compile(p, &["a", "b", "f"]).keeps(&part, &[0, 1, 2]);
-                assert_eq!(whole.map(|m| m.slice(from, 7 - from)), sliced, "{p:?}");
-            }
-            // A file may hold the columns of the projection in another order,
-            // beside columns of the same types.
-            let place = |index: usize| batch.column(index).clone();
-            let moved = RecordBatch::try_from_iter([
-                ("b", place(1)),
-                ("d", Arc::new(StringArray::from(vec!["-"; 7])) as ArrayRef),
-                ("f", place(2)),
-                ("c", Arc::new(Int32Array::from(vec![-1; 7])) as ArrayRef),
-                ("a", place(0)),
-            ])
-            .unwrap();
-            let filter = RowFilter::compile(p, &["a", "b", "f"]);
-            assert_eq!(
-                filter.keeps(&moved, &[4, 0, 2]),
-                filter.keeps(&batch, &[0, 1, 2]),
-                "{p:?}"
-            );
-            let mask = filter.keeps(&batch, &[0, 1, 2])?;
-            Some(mask.iter().map(|k| if k { '1' } else { '.' }).collect())
-        };
+        let kept = |p: &ScanPredicate| kept_wherever_the_columns_lie(&batch, p);
         let any = ScanPredicate::Or;
         let all = ScanPredicate::And;
         let unknown = || eq("f", json!(1));
@@ -1286,43 +1346,6 @@ mod tests {
             let want = want.map(|w| w.replace(' ', ""));
             assert_eq!(kept(&predicate), want, "{predicate:?}");
         }
-        let large: ArrayRef = Arc::new(LargeStringArray::from(b.to_vec()));
-        let batch = RecordBatch::try_from_iter([("b", large)]).unwrap();
-        let either = any(vec![eq("b", json!("y")), eq("b", json!("z"))]);
-        let mask = RowFilter::compile(&either, &["b"]).keeps(&batch, &[0]);
-        let mask: Vec<bool> = mask.unwrap().iter().collect();
-        assert_eq!(mask, [false, true, false, true, true, true, true]);
-        // Many integers on a wide column, and on one that has none.
-        let wide: ArrayRef = Arc::new(Int64Array::from(vec![
-            Some(1 << 40),
-            None,
-            Some(5),
-            Some(2),
-        ]));
-        let texts: ArrayRef = Arc::new(StringArray::from(vec!["5"; 4]));
-        let batch = RecordBatch::try_from_iter([("a", wide), ("b", texts)]).unwrap();
-        let many = |field: &str| {
-            let keys = (5..20).chain([1 << 40]);
-            any(keys.map(|n: i64| eq(field, json!(n))).collect())
-        };
-        let mask = RowFilter::compile(&many("a"), &["a", "b"]).keeps(&batch, &[0, 1]);
-        let mask: Vec<bool> = mask.unwrap().iter().collect();
-        assert_eq!(mask, [true, true, true, false]);
-        let mask = RowFilter::compile(&many("b"), &["a", "b"]).keeps(&batch, &[0, 1]);
-        assert!(mask.is_none());
-        // Two columns of texts each keep a list of their own.
-        let (one, two) = (["x", "y", "x", "z"], ["y", "x", "x", "y"]);
-        let batch = RecordBatch::try_from_iter([
-            ("b", Arc::new(StringArray::from(one.to_vec())) as ArrayRef),
-            ("c", Arc::new(StringArray::from(two.to_vec())) as ArrayRef),
-        ])
-        .unwrap();
-        let either = any(vec![eq("b", json!("y")), eq("c", json!("y"))]);
-        let mask = RowFilter::compile(&either, &["b", "c"]).keeps(&batch, &[0, 1]);
-        let mask: Vec<bool> = mask.unwrap().iter().collect();
-        assert_eq!(mask, [true, true, false, true]);
-        // A column the scan does not read is as good as unknown.
-        let outside = any(vec![null("a"), null("elsewhere")]);
-        assert!(RowFilter::compile(&outside, &["a"]).is_empty());
+        lists_of_other_columns_decide(&b);
     }
 }
