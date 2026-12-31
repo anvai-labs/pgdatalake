@@ -351,6 +351,10 @@ credit. Funding that metadata remains open.
 timestamp output credit. Either the last value or validity
 slice keeps both buffers charged.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md) ships the
+ScanUnit and F5/F6 inputs directly from the same crate fixtures
+as the workspace and stock builds.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

@@ -945,6 +945,10 @@ Keep the same 06l evidence, preferences and 08d gates.
 funds timestamp values and validity before advancing its column.
 No change to host admission, 06l evidence, preferences or 08d gates.
 
+**2026-12-31 · Portable fixtures.** The [Reader kit][kit06o] carries
+the same ScanUnit, admission and cancellation examples as both
+source archives. No new 06l facts, preferences or 08d qualification.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

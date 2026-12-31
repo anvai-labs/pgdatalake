@@ -16,6 +16,17 @@ two-table release. Use the installed package check and Rust
 `--test signed_release` to replay it. A deployment must enroll trusted
 inputs independently. These signatures concern table publication only.
 
+**2026-12-31 · Portable Reader inputs.** The reader ZIP also
+carries four JSON examples under `specs/lakehouse/modules/fixtures`.
+Use `scan-unit-v1.json` for the record and tile boundaries,
+`reader-f5-v1.json` for admission, `reader-f6-v1.json` for
+cancellation and `reader-f5-f6-v1.json` for cancellation with a
+retained slice. The producer reads each file from the same Git blob
+used in both source archives. It rejects duplicate archive paths.
+The Rust tests and the independent ScanUnit generator remain in the
+workspace. These examples neither authorize execution nor qualify a
+host.
+
 ## Prepare one source candidate
 
 Use Linux, Git and Python 3.10 or newer. From the checkout run the following
