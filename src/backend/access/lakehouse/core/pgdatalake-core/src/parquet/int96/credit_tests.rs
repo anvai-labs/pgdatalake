@@ -9,6 +9,7 @@ use parquet::data_type::Int32Type;
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 const DAY: u64 = 86_400_000_000_000;
@@ -198,7 +199,7 @@ fn events() -> (Bytes, ParquetMetaData) {
 #[derive(Clone)]
 struct TracedBytes {
     bytes: Bytes,
-    reads: Arc<Mutex<Vec<u64>>>,
+    reads: Arc<Mutex<Vec<Range<u64>>>>,
 }
 
 impl Length for TracedBytes {
@@ -207,17 +208,69 @@ impl Length for TracedBytes {
     }
 }
 
+struct TracedRead {
+    inner: <Bytes as ChunkReader>::T,
+    offset: u64,
+    reads: Arc<Mutex<Vec<Range<u64>>>>,
+}
+
+impl std::io::Read for TracedRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let start = self.offset;
+        self.offset += n as u64;
+        self.reads.lock().unwrap().push(start..self.offset);
+        Ok(n)
+    }
+}
+
 impl ChunkReader for TracedBytes {
-    type T = <Bytes as ChunkReader>::T;
+    type T = TracedRead;
 
     fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        self.reads.lock().unwrap().push(start);
-        self.bytes.get_read(start)
+        // Even opening a reader without consuming bytes is visible on a retry.
+        self.reads.lock().unwrap().push(start..start);
+        Ok(TracedRead {
+            inner: self.bytes.get_read(start)?,
+            offset: start,
+            reads: self.reads.clone(),
+        })
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        self.reads.lock().unwrap().push(start);
+        self.reads
+            .lock()
+            .unwrap()
+            .push(start..start + length as u64);
         self.bytes.get_bytes(start, length)
+    }
+}
+
+fn touches(reads: &[Range<u64>], start: u64, len: u64) -> bool {
+    reads
+        .iter()
+        .any(|r| !r.is_empty() && r.start < start + len && start < r.end)
+}
+
+#[test]
+fn trace_detects_a_read_spanning_a_column_boundary() {
+    use std::io::Read;
+    for stream in [false, true] {
+        let source = TracedBytes {
+            bytes: Bytes::from_static(b"0123456789"),
+            reads: Arc::default(),
+        };
+        if stream {
+            let mut reader = source.get_read(1).unwrap();
+            reader.read_exact(&mut [0; 2]).unwrap();
+            assert!(!touches(&source.reads.lock().unwrap(), 4, 3));
+            reader.read_exact(&mut [0; 3]).unwrap();
+        } else {
+            source.get_bytes(1, 5).unwrap();
+        }
+        let reads = source.reads.lock().unwrap();
+        assert!(touches(&reads, 4, 3));
+        assert!(!touches(&reads, 6, 1));
     }
 }
 
@@ -254,11 +307,11 @@ fn helper_int96_second_output_refusal_stops_cursor() {
             reads: Arc::default(),
         };
         let open = || {
+            source.reads.lock().unwrap().clear();
             let builder = file_reader(source.clone()).unwrap().with_batch_size(ROWS);
             let count = super::count(&builder, &physical);
             assert_eq!(count, 2);
             let batches = super::open(builder, source.clone(), &physical, count, None).unwrap();
-            source.reads.lock().unwrap().clear();
             assert_eq!(credit.free(), total - projection);
             let budget = credit.clone();
             let mut rows = ParquetRows::from_test_batches(batches.inspect(move |result| {
@@ -289,8 +342,9 @@ fn helper_int96_second_output_refusal_stops_cursor() {
             for leaf in 0..3 {
                 let (start, len) = group.column(leaf).byte_range();
                 assert_eq!(
-                    reads.iter().any(|at| (start..start + len).contains(at)),
-                    leaf != 2
+                    touches(&reads, start, len),
+                    leaf != 2,
+                    "leaf {leaf} at {start}+{len}, reads {reads:?}"
                 );
             }
         }

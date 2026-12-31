@@ -1924,7 +1924,10 @@ In a Rust fixture with two groups of five and seven rows, pull
 nine rows and then three. Allow 147 bytes for the first pair
 of timestamp outputs. Require the first column's credit back
 before cursor teardown. Require no read of the second column,
-index reservation or partial batch. Both pull paths must repeat
+index reservation or partial batch. From open onward compare
+whole direct byte ranges and bytes consumed by stream reads
+against each column interval. A read starting in the preceding
+column can overlap the refused column. Both pull paths must repeat
 the error without further reads after credit returns.
 
 At 148 bytes, compare the resulting batches with the ordinary

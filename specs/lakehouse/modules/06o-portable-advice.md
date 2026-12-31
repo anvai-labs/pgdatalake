@@ -945,7 +945,7 @@ Keep the same 06l evidence, preferences and 08d gates.
 funds timestamp values and validity before advancing its column.
 No change to host admission, 06l evidence, preferences or 08d gates.
 
-**2026-12-31 · Portable fixtures.** The [Reader kit][kit06o] carries
+**2026-12-31 · Portable fixtures.** The [Reader kit](reader-conformance.md) carries
 the same ScanUnit, admission and cancellation examples as both
 source archives. No new 06l facts, preferences or 08d qualification.
 
@@ -955,7 +955,8 @@ residual, 06l evidence, preferences and 08d gates unchanged.
 
 **2026-12-31 · INT96 cursor.** [Cursor tests](06m-scan-helpers.md#transfer-the-projected-batch)
 compare a funded pair of timestamp columns to ordinary Arrow
-output and check refusal before index allocation. Keep host
+output and check refusal before index allocation. Check every
+read interval from open onward, including crossing reads. Keep host
 admission, 06l facts, preferences and 08d gates unchanged.
 
 **2026-12-31 · Deletion vector ranges.** The [F2 test][grant06o]

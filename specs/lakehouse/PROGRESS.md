@@ -361,7 +361,7 @@ retain nine distinct keys.
 
 2026-12-31 UTC · A [two-column INT96 test][batch06p] checks full
 refund and terminal cursor failure when only the first column
-can be funded.
+can be funded. Trace byte intervals including reads during open.
 
 2026-12-31 UTC · The [F2 fixture][sequence06p] binds both ranges in
 one Puffin file. A changed offset or length refuses before any
