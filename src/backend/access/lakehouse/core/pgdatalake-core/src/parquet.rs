@@ -2940,7 +2940,7 @@ fn helper_utf8_default(value: &str, rows: usize, payload: usize) -> Result<Array
     offsets.push(0);
     for _ in 0..rows {
         values.extend_from_slice(value.as_bytes());
-        offsets.push(values.len() as i32);
+        offsets.push(i32::try_from(values.len()).map_err(|_| overflow())?);
     }
     let offsets = retain_buffer(Buffer::from_vec(offsets), &permit);
     let values = retain_buffer(Buffer::from_vec(values), &permit);
@@ -3030,8 +3030,14 @@ impl Absence {
     /// NULL: the column map refuses to build such a pair, and a reader
     /// handed one must not invent values.
     fn column(&self, rows: usize) -> Result<arrow::array::ArrayRef, StorageError> {
+        use crate::num::f32_from_f64;
         use arrow::array::{BooleanArray, StringArray};
         use arrow::datatypes::{DataType, Float32Type, Float64Type, Int32Type, Int64Type};
+        let uncarried = |ty: &DataType| {
+            StorageError::Decode(format!(
+                "parquet read: a default the reader does not carry for a column of type {ty}"
+            ))
+        };
         Ok(match self {
             Absence::Null(ty) => {
                 #[cfg(feature = "host-integration")]
@@ -3047,16 +3053,17 @@ impl Absence {
                 }
                 Arc::new(BooleanArray::from(vec![Some(*b); rows]))
             }
-            Absence::Default(DataType::Int32, CellValue::Int64(v)) if i32::try_from(*v).is_ok() => {
-                numeric_default::<Int32Type>(*v as i32, rows)?
+            Absence::Default(ty @ DataType::Int32, CellValue::Int64(v)) => {
+                let v = i32::try_from(*v).map_err(|_| uncarried(ty))?;
+                numeric_default::<Int32Type>(v, rows)?
             }
             Absence::Default(DataType::Int64, CellValue::Int64(v)) => {
                 numeric_default::<Int64Type>(*v, rows)?
             }
             Absence::Default(DataType::Float32, CellValue::Float64(f))
-                if (*f as f32).is_finite() =>
+                if f32_from_f64(*f).is_finite() =>
             {
-                numeric_default::<Float32Type>(*f as f32, rows)?
+                numeric_default::<Float32Type>(f32_from_f64(*f), rows)?
             }
             Absence::Default(DataType::Float64, CellValue::Float64(f)) => {
                 numeric_default::<Float64Type>(*f, rows)?
@@ -3074,11 +3081,7 @@ impl Absence {
                 }
                 Arc::new(StringArray::from(vec![Some(value.as_str()); rows]))
             }
-            Absence::Default(ty, _) => {
-                return Err(StorageError::Decode(format!(
-                    "parquet read: a default the reader does not carry for a column of type {ty}"
-                )))
-            }
+            Absence::Default(ty, _) => return Err(uncarried(ty)),
         })
     }
 }
