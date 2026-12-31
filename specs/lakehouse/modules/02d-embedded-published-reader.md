@@ -982,6 +982,16 @@ these boundaries separately. A fresh authorized read of the intact
 file must return both groups. These controls cover local clients and
 a loopback origin. They do not establish a remote abort deadline.
 
+**2026-12-31 · Both physical generations.** Run the detached
+file checker against both v2 pins below. Compare the physical
+field layout, sequence and every row in its original position
+before applying deletes. A changed value on a deleted row can
+otherwise escape all four output checks. Require all four named
+cases at each pin. The control changes only the older erase score
+among the input rows. Its visible results must match the original,
+including the newer 12, the repeated 20 and one null. This is a
+file-level check independent of the installed host gates.
+
 The physical fixture builds v2 metadata JSON, a manifest list, separate data
 and delete manifests, two data files and three delete files. In particular,
 the position delete for position zero in the newer file is too old to apply.

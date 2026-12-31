@@ -16,7 +16,7 @@ from avro.io import DatumReader
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from embedded_reader_fixture import VECTOR_PATH, materialize, stream_table
+from embedded_reader_fixture import VECTOR_PATH, alternate_generation, materialize, stream_table
 
 POSITION_PATH_ID = 2147483546
 POSITION_ORDINAL_ID = 2147483545
@@ -292,6 +292,48 @@ def check_apache_schema(metadata_path, classpath):
     )
 
 
+def check_row_cases(root, metadata_path, vector):
+    fields, files, schemas = read_snapshot(root, metadata_path, vector["table"])
+    assert list(fields.values()) == vector["schema"]
+    oldest_data = min(vector["data_files"], key=lambda file: file["data_sequence_number"])
+    prior_schema_id = vector["table"]["schema_id"] - 1
+    assert schemas[prior_schema_id]["fields"] == [
+        fields[field["id"]] | field for field in oldest_data["physical_fields"]
+    ]
+    check_delete_files(root, vector, files)
+    # Check physical order before deletes can hide a wrong row or generation.
+    data = {spec["id"]: spec for spec in vector["data_files"]}
+    for sequence, file in files:
+        if file["content"] != 0:
+            continue
+        name = local_path(file["file_path"]).name
+        spec = data[name]
+        assert sequence == spec["data_sequence_number"], name
+        layout = [(f["id"], f["name"]) for f in spec["physical_fields"]]
+        parquet = pq.ParquetFile(local_path(file["file_path"]))
+        assert len(parquet.schema_arrow) == len(layout), name
+        assert list(parquet_fields(parquet).items()) == layout, name
+        ids = [ident for ident, _ in layout]
+        actual = [[row[i] for i in ids] for row in parquet_rows(file, ids)]
+        assert actual == spec["rows"], (name, actual)
+
+    assert Counter(case["id"] for case in vector["cases"]) == Counter([
+        "renamed-projection-and-deletes", "residual-after-deletes",
+        "residual-on-unprojected-field", "zero-column-count-after-deletes",
+    ])
+    for case in vector["cases"]:
+        projection = case["projection"]
+        transport, rows = scan(files, projection, case.get("residual"))
+        expected = case["expected"]
+        assert [fields[i]["id"] for i in projection] == expected["schema_field_ids"], case["id"]
+        assert transport == case.get("transport_projection", projection), case["id"]
+        assert len(rows) == expected["row_count"], (case["id"], rows)
+        expected_rows = expected.get("rows_unordered", [[]] * expected["row_count"])
+        assert Counter(rows) == Counter(map(tuple, expected_rows)), (case["id"], rows)
+        print(f"{vector['table']['snapshot_id']} {case['id']}: {len(rows)} rows")
+    return files
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -299,41 +341,23 @@ def main():
     )
     args = parser.parse_args()
     vector = json.loads(VECTOR_PATH.read_text())
+    # The original has 12 in both generations. A wrong survivor can pass its bag.
+    assert vector["table"]["snapshot_id"] == "9007199254740993"
+    control = alternate_generation(deepcopy(vector))
+    assert control["table"]["snapshot_id"] == "9007199254740995"
+    assert control["table"]["table_uuid"] != vector["table"]["table_uuid"]
+    assert control["cases"] == vector["cases"]
+    for fixture, score in ((vector, 12), (control, 120)):
+        data = {file["id"]: file for file in fixture["data_files"]}
+        assert ["erase", score] in data["old.parquet"]["rows"]
+        assert [12, "erase"] in data["new.parquet"]["rows"]
+    with TemporaryDirectory(prefix="embedded-generation-") as tmp:
+        root = Path(tmp).resolve()
+        check_row_cases(root, materialize(deepcopy(control), root), control)
     with TemporaryDirectory(prefix="embedded-reader-") as tmp:
         root = Path(tmp).resolve()
-        metadata_path = materialize(vector, root)
-        fields, files, schemas = read_snapshot(root, metadata_path, vector["table"])
-        assert list(fields.values()) == vector["schema"]
-        oldest_data = min(vector["data_files"], key=lambda file: file["data_sequence_number"])
-        prior_schema_id = vector["table"]["schema_id"] - 1
-        assert schemas[prior_schema_id]["fields"] == [
-            fields[field["id"]] | field for field in oldest_data["physical_fields"]
-        ]
-        assert {
-            local_path(file["file_path"]).name: (
-                sequence,
-                list(parquet_fields(pq.ParquetFile(local_path(file["file_path"]))).items()),
-            )
-            for sequence, file in files
-            if file["content"] == 0
-        } == {
-            file["id"]: (
-                file["data_sequence_number"],
-                [(f["id"], f["name"]) for f in file["physical_fields"]],
-            )
-            for file in vector["data_files"]
-        }
-        check_delete_files(root, vector, files)
-        for case in vector["cases"]:
-            projection = case["projection"]
-            transport, rows = scan(files, projection, case.get("residual"))
-            expected = case["expected"]
-            assert [fields[i]["id"] for i in projection] == expected["schema_field_ids"], case["id"]
-            assert transport == case.get("transport_projection", projection), case["id"]
-            assert len(rows) == expected["row_count"], (case["id"], rows)
-            expected_rows = expected.get("rows_unordered", [[]] * expected["row_count"])
-            assert Counter(rows) == Counter(map(tuple, expected_rows)), (case["id"], rows)
-            print(f"{case['id']}: {len(rows)} rows")
+        metadata_path = materialize(deepcopy(vector), root)
+        files = check_row_cases(root, metadata_path, vector)
         if args.apache_classpath:
             check_apache_schema(metadata_path, args.apache_classpath)
         stream = vector["stream_fixture"]

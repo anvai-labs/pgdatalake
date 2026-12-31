@@ -264,6 +264,13 @@ python3 -I -B -m unittest discover -s kit/scripts/qualification -p test_governed
 python3 kit/src/test/lakehouse/fixtures/embedded-reader-physical-check.py
 ```
 
+The physical checker runs all four row cases at both v2 pins.
+It checks raw rows in position order, including rows that deletes
+will hide. At the second pin the older score changes from 12 to
+120. The newer 12 must survive. At each pin expect six scores,
+four rows after the score filter, five after the customer filter
+and six rows with no projected columns.
+
 The governed-read replay uses only the standard library. It compares
 18 synthetic attempts against `governed-read-v1.json` in the Reader
 ZIP and checks that the CLI rejects ambiguous observations. This

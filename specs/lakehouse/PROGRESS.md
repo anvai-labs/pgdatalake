@@ -648,6 +648,10 @@ batch containing rows still needs one.
 now have independent checks on their actions and outcomes. Swapping
 the faults cannot preserve a passing test.
 
+2026-12-31 UTC · The [physical checker](modules/02d-embedded-published-reader.md#portable-oracle-and-handoff)
+now verifies data before deletes and runs the four row cases on
+both generations. The older score of 120 must be removed.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

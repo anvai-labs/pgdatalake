@@ -1287,6 +1287,10 @@ Neither terminal pull repeats requests or grant callbacks.
 binds each case name to its group ordinals, actions and terminal
 evidence before any host replay.
 
+**2026-12-31 · Delete generation.** At both [v2 pins](02d-embedded-published-reader.md#portable-oracle-and-handoff)
+compare physical rows in position order, then compare visible
+bags including duplicate scores and nulls.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
