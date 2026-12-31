@@ -591,6 +591,10 @@ checks the features available without the rest of the workspace.
 2026-12-31 UTC · The [Reader kit][sequence06p] now reproduces the ScanUnit
 seed, including both signed snapshot limits, without the Rust workspace.
 
+2026-12-31 UTC · The [statement test][sequence06p] validates both sides of a
+self-join before sending a unit. Either a repeated ID or a bad
+second cut leaves the dispatch list empty.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

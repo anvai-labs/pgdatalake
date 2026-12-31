@@ -1033,6 +1033,16 @@ unpacked archive. Compare every byte and check the signed snapshot
 limits. This checks representation only. Consumers still need an
 independent source of authority.
 
+**2026-12-31 · Two scans in one statement.** Check two orders
+of the same projected fields against the same trusted inventory.
+Each scan must cover the planner tiles by itself. Combining the
+projections into one coverage check must fail with `mixed_units`.
+The synthetic host also rejects a partition ID shared across
+scans. Dispatch only after both checks pass. Change one ID and
+verify the four sends in input order. Then move the second scan's
+cut inside a tile and verify zero sends again. This exercises a
+minting host in tests only.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal

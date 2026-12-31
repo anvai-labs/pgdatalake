@@ -187,6 +187,7 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
     }
 
     replay_dispatches(claims, &trusted, &ends);
+    replay_statement(claims, &trusted, &ends);
 
     assert_splits_are_judged_on_tile_boundaries(claims, &trusted, &ends, &case.ends);
 }
@@ -202,6 +203,19 @@ struct Assignment {
     end: u64,
     #[serde(default, deserialize_with = "explicit_epoch")]
     epoch: Option<u64>,
+}
+
+impl Assignment {
+    fn mint(&self, claims: &ScanUnitClaims) -> ScanUnit {
+        ScanUnit::new(ScanUnitClaims {
+            partition: self.partition,
+            start: self.start,
+            end: self.end,
+            epoch: self.epoch.unwrap_or(claims.epoch),
+            ..claims.clone()
+        })
+        .unwrap()
+    }
 }
 
 fn decimal<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
@@ -259,16 +273,7 @@ fn replay_dispatches(claims: &ScanUnitClaims, trusted: &TrustedInventory<'_>, en
         let units: Vec<_> = case
             .units
             .into_iter()
-            .map(|unit| {
-                ScanUnit::new(ScanUnitClaims {
-                    partition: unit.partition,
-                    start: unit.start,
-                    end: unit.end,
-                    epoch: unit.epoch.unwrap_or(claims.epoch),
-                    ..claims.clone()
-                })
-                .unwrap()
-            })
+            .map(|unit| unit.mint(claims))
             .collect();
         let coverage = check_coverage(trusted.tasks, &units);
         assert_eq!(
@@ -305,4 +310,88 @@ fn replay_dispatches(claims: &ScanUnitClaims, trusted: &TrustedInventory<'_>, en
             "empty_dispatch",
         ]
     );
+}
+
+// Synthetic minting host for a self-join. Tile coverage is per scan, but
+// partition IDs belong to the statement. No unit may leave during preflight.
+fn dispatch_statement(
+    scans: [&[ScanUnit]; 2],
+    trusted: &TrustedInventory<'_>,
+    ends: &[u64],
+    mut send: impl FnMut(&ScanUnit),
+) -> Result<(), ScanUnitRefusal> {
+    let mut partitions = std::collections::BTreeSet::new();
+    for units in scans {
+        check_tiled_coverage(trusted, units, ends.iter().copied())?;
+        for unit in units {
+            if !partitions.insert(unit.claims().partition) {
+                return Err(ScanUnitRefusal::DuplicatePartition);
+            }
+        }
+    }
+    for unit in scans.into_iter().flatten() {
+        send(unit);
+    }
+    Ok(())
+}
+
+fn replay_statement(claims: &ScanUnitClaims, trusted: &TrustedInventory<'_>, ends: &[u64]) {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Statement {
+        first: [Assignment; 2],
+        second: [Assignment; 2],
+        #[serde(deserialize_with = "decimal")]
+        repaired_partition: u64,
+        #[serde(deserialize_with = "decimal")]
+        invalid_cut: u64,
+    }
+
+    let mut case: Statement =
+        serde_json::from_str(include_str!("fixtures/scan-unit-statement-v1.json")).unwrap();
+    // Both projections read the same immutable inventory in the same epoch.
+    assert_eq!(claims.input.field_ids, [7, 3]);
+    let mut other = claims.clone();
+    other.input.field_ids.reverse();
+    // The two scans cannot be checked as one concatenated dispatch.
+    let mixed = [case.first[0].mint(claims), case.second[0].mint(&other)];
+    assert_eq!(
+        check_coverage(trusted.tasks, &mixed),
+        Err(ScanUnitRefusal::MixedUnits)
+    );
+    assert_eq!(case.first[0].partition, case.second[1].partition);
+    let first = case.first.map(|unit| unit.mint(claims));
+    check_tiled_coverage(trusted, &first, ends.iter().copied()).unwrap();
+
+    let replay = |assignments: &[Assignment; 2], expected_scan| {
+        let second = assignments.each_ref().map(|unit| unit.mint(&other));
+        assert_eq!(
+            check_tiled_coverage(trusted, &second, ends.iter().copied()),
+            expected_scan
+        );
+        for unit in first.iter().chain(&second) {
+            assert_eq!(unit.claims().epoch, claims.epoch);
+        }
+        let mut sent = Vec::new();
+        let result = dispatch_statement([&first, &second], trusted, ends, |unit| {
+            sent.push(unit.claims().partition);
+        });
+        (result, sent)
+    };
+
+    assert_eq!(
+        replay(&case.second, Ok(())),
+        (Err(ScanUnitRefusal::DuplicatePartition), vec![])
+    );
+    // Repair only the last ID, preserving both scans' inventories and cuts.
+    case.second[1].partition = case.repaired_partition;
+    assert_eq!(
+        replay(&case.second, Ok(())),
+        (Ok(()), vec![u64::MAX, 0, 7, u64::MAX - 1])
+    );
+    // Even with distinct IDs the first scan must wait for the second.
+    case.second[0].end = case.invalid_cut;
+    case.second[1].start = case.invalid_cut;
+    let invalid = Err(ScanUnitRefusal::MisalignedInterval);
+    assert_eq!(replay(&case.second, invalid), (invalid, vec![]));
 }

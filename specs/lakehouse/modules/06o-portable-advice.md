@@ -1210,6 +1210,10 @@ missing dependency features.
 **2026-12-31 · Independent seed replay.** Each archive regenerates the
 [ScanUnit vectors][tiles06o] byte for byte with the same Python script.
 
+**2026-12-31 · Statement coverage.** A [synthetic host][tiles06o]
+checks tile boundaries per scan and partition IDs across the two
+scans. An ID repair alone lets it send all four units.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

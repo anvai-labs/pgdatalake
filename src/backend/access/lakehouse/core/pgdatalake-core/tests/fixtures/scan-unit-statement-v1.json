@@ -1,0 +1,12 @@
+{
+  "first": [
+    {"partition": "18446744073709551615", "start": "4", "end": "14"},
+    {"partition": "0", "start": "0", "end": "4"}
+  ],
+  "second": [
+    {"partition": "7", "start": "0", "end": "12"},
+    {"partition": "18446744073709551615", "start": "12", "end": "14"}
+  ],
+  "repaired_partition": "18446744073709551614",
+  "invalid_cut": "13"
+}
