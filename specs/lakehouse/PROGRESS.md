@@ -560,6 +560,10 @@ retries.
 18 portable inputs. Its distribution test checks each name in
 the packaged guide and compares bytes across all three archives.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md) now contains
+the governed-read oracle and runs its CLI and negative controls
+from the extracted archive alone.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

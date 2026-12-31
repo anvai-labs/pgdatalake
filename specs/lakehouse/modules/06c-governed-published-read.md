@@ -151,6 +151,13 @@ revocation before dispatch requires zero outbound requests. The four
 provider-response fault tests exercise the actual planning route. A run that
 fails early without reaching that route cannot qualify those cases.
 
+**2026-12-31 · Detached replay.** The [Reader kit](reader-conformance.md)
+ships this verifier, its synthetic tests and the public oracle.
+Extract the Reader ZIP alone and run the replay from outside
+the checkout. Require the CLI and negative cases to run and the
+oracle bytes to match the committed fixture. No service, provider
+identity or live authorization is involved.
+
 The [synthetic recorder example and negative controls](../../../scripts/qualification/test_governed_read.py)
 also show the serialized fields and deliberate corruptions. The CLI exits
 nonzero for mismatched, ambiguous or missing evidence. A passing run covers

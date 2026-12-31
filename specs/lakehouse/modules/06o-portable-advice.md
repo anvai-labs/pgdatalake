@@ -1182,6 +1182,10 @@ nulls during recorded retries.
 shares inputs for helper termination, a denied partial open and
 cancellation at delivery with both source archives.
 
+**2026-12-31 · Detached governed reads.** The [kit](reader-conformance.md)
+ships the synthetic oracle beside the verifier's other inputs.
+Discovery runs outside the checkout and must exercise the CLI.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

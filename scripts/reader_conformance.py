@@ -49,10 +49,11 @@ INPUTS = {
         *COMMON, *PORT_VECTORS,
         *(f"{VECTORS}/{name}" for name in (
             *WIRE, "run-input-v1.schema.json", "embedded-reader-v1.json",
+            "governed-read-v1.json",
             "catalog-contract-v1.json", "catalog-table-definition-v1.schema.json",
         )),
         *(f"scripts/qualification/{name}" for name in (
-            "run_input.py", "test_run_input.py", "governed_read.py",
+            "run_input.py", "test_run_input.py", "governed_read.py", "test_governed_read.py",
         )),
         *(f"{FIXTURES}/{name}" for name in (
             "embedded_reader_fixture.py", "embedded-reader-physical-check.py",
