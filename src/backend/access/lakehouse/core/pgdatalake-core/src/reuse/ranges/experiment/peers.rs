@@ -9,19 +9,20 @@ use crate::memory::admission::{
 use crate::memory::host::{table_bytes, Host, HostError, Interrupt};
 use std::num::{NonZeroU32, NonZeroU64};
 
-const KEY: u32 = 7;
+pub(super) const KEY: u32 = 7;
 
 // With exclusive access to the host, only a new record can pay for
 // another response. A retried ID may already fund a paused caller.
-fn receive(
+pub(super) fn receive(
     owner: &Owner,
     prepared: &mut Option<Prepared>,
     host: &mut Host<'_>,
     receiver: Holder,
+    key: u32,
 ) -> Result<Option<(Vec<u8>, ReservationId)>, HostError> {
     let size = NonZeroU64::new(prepared.as_ref().unwrap().capacity() as u64).unwrap();
     let before = host.records();
-    let id = host.reserve(receiver, Class::Execution, size, KEY)?;
+    let id = host.reserve(receiver, Class::Execution, size, key)?;
     if host.records() == before {
         return Ok(None);
     }
@@ -58,7 +59,7 @@ fn cancelled_and_paused_receivers_reconcile_by_generation_after_ram_loss() {
         let mut table = vec![0; table_bytes(SLOTS).unwrap()];
         let mut host = attach(&mut table, 1, Limits::new(3, 0).unwrap());
         assert_eq!(
-            receive(&owner, &mut first, &mut host, cancelled),
+            receive(&owner, &mut first, &mut host, cancelled, KEY),
             Err(HostError::Ledger(AdmissionError::BudgetExceeded))
         );
         assert_eq!(host.records(), 0);
@@ -66,7 +67,7 @@ fn cancelled_and_paused_receivers_reconcile_by_generation_after_ram_loss() {
 
         let limits = Limits::new(8, 0).unwrap();
         host.set_limits(limits).unwrap();
-        let (output, lost) = receive(&owner, &mut first, &mut host, cancelled)
+        let (output, lost) = receive(&owner, &mut first, &mut host, cancelled, KEY)
             .unwrap()
             .unwrap();
         assert_eq!(owner.separate_copies().receipts(), Vec::<u64>::new());
@@ -77,7 +78,7 @@ fn cancelled_and_paused_receivers_reconcile_by_generation_after_ram_loss() {
 
         // The PID and key recur before the earlier exit is confirmed.
         let mut second = prepare(2);
-        let (output, live) = receive(&owner, &mut second, &mut host, paused)
+        let (output, live) = receive(&owner, &mut second, &mut host, paused, KEY)
             .unwrap()
             .unwrap();
         assert_ne!(live, lost);
@@ -86,7 +87,7 @@ fn cancelled_and_paused_receivers_reconcile_by_generation_after_ram_loss() {
         let mut host = attach(host.into_table(), 1, limits);
         // Losing the sender's history cannot turn a matching replay
         // into fresh destination capacity.
-        assert_eq!(receive(&owner, &mut late, &mut host, paused), Ok(None));
+        assert_eq!(receive(&owner, &mut late, &mut host, paused, KEY), Ok(None));
         assert_eq!(owner.separate_copies().receipts(), charges);
         let size = NonZeroU64::new(output.capacity() as u64).unwrap();
         owner.restart();
@@ -123,7 +124,7 @@ fn cancelled_and_paused_receivers_reconcile_by_generation_after_ram_loss() {
 
         // A new reservation fits now. A stale prepared reply still cannot
         // cross the epoch, and both sides must retire their credit.
-        assert_eq!(receive(&owner, &mut late, &mut host, paused), Ok(None));
+        assert_eq!(receive(&owner, &mut late, &mut host, paused, KEY), Ok(None));
         assert!(late.is_none());
         assert_eq!(owner.physical.receipts(), Vec::<u64>::new());
         assert_eq!(owner.separate_copies().receipts(), Vec::<u64>::new());
