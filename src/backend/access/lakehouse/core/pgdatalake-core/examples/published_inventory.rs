@@ -4,7 +4,7 @@ use arrow::array::{Array, Int64Array};
 use pgdatalake_core::{
     catalog::run_input::{RunRecord, RunRequest},
     published_reader::{
-        run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions},
+        run::{RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunReadOptions, RunStream},
         s3_run::S3PublishedTable,
         ReadCancellation, StorageCredentials,
     },
@@ -58,6 +58,72 @@ fn verified_gets(stats: S3RequestMetrics) -> Result<u64> {
     Ok(stats.range_get.http_2xx + stats.whole_get.http_2xx)
 }
 
+/// The request for one pin of the fixture and the record that admits it
+/// for this pass.
+fn recorded_run(f: &Fixture, layout: &Layout, round: usize) -> Result<(RunRequest, RunRecord)> {
+    let mut target = json!({
+        "resolved_by": "catalog", "authority": "local", "profile": "direct-s3",
+        "binding_id": "sales", "generation": 1, "table_uuid": f.table_uuid,
+        "ref": "main", "field_ids": [f.field], "snapshot_id": layout.pin.to_string()
+    });
+    let selection = json!({"kind": "exact"});
+    let request = RunRequest::decode(&serde_json::to_vec(&json!({
+        "version":1,"selection":selection,"inputs":{"sales":target}
+    }))?)?;
+    target["schema_id"] = json!(0);
+    target["metadata_identity"] = json!({"kind":"manifest_list_sha256","value":layout.list_sha256});
+    let record = RunRecord::decode(&serde_json::to_vec(&json!({
+        "version":1,"installation":"trial","run_id":format!("read-{round}"),
+        "intent_sha256":request.intent_sha256(),"selection":selection,"inputs":{"sales":target}
+    }))?)?;
+    Ok((request, record))
+}
+
+fn enrollment(f: &Fixture) -> RunEnrollment<'static> {
+    RunEnrollment {
+        installation: "trial",
+        authority: "local",
+        profile: "direct-s3",
+        binding_id: "sales",
+        generation: 1,
+        reference: "main",
+        table_uuid: f.table_uuid,
+    }
+}
+
+/// Reads the stream to its end; returns the unfinished digest of its one
+/// projected column, nulls included, and the rows read.
+fn digest_rows(stream: &mut RunStream<'_>) -> Result<(Context, u64)> {
+    let mut digest = Context::new(&SHA256);
+    let mut rows = 0u64;
+    let mut block = Vec::new();
+    while let Some(batch) = stream.next_batch()? {
+        let column = batch
+            .record_batch()
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("expected Int64")?;
+        block.clear();
+        for value in column {
+            block.push(u8::from(value.is_some()));
+            block.extend_from_slice(&value.unwrap_or_default().to_le_bytes());
+        }
+        digest.update(&block);
+        rows += column.len() as u64;
+    }
+    Ok((digest, rows))
+}
+
+/// Finishes the digest and writes it in hexadecimal.
+fn hex(digest: Context) -> Result<String> {
+    let mut observed = String::new();
+    for byte in digest.finish().as_ref() {
+        write!(observed, "{byte:02x}")?;
+    }
+    Ok(observed)
+}
+
 struct Arm {
     concurrency: std::num::NonZeroUsize,
     prefix: bool,
@@ -66,39 +132,8 @@ struct Arm {
 }
 
 impl Arm {
-    fn run(&self, f: &Fixture, layout: &Layout, client: &Client, round: usize) -> Result<()> {
-        let mut target = json!({
-            "resolved_by": "catalog", "authority": "local", "profile": "direct-s3",
-            "binding_id": "sales", "generation": 1, "table_uuid": f.table_uuid,
-            "ref": "main", "field_ids": [f.field], "snapshot_id": layout.pin.to_string()
-        });
-        let selection = json!({"kind": "exact"});
-        let request = RunRequest::decode(&serde_json::to_vec(&json!({
-            "version":1,"selection":selection,"inputs":{"sales":target}
-        }))?)?;
-        target["schema_id"] = json!(0);
-        target["metadata_identity"] =
-            json!({"kind":"manifest_list_sha256","value":layout.list_sha256});
-        let record = RunRecord::decode(&serde_json::to_vec(&json!({
-            "version":1,"installation":"trial","run_id":format!("read-{round}"),
-            "intent_sha256":request.intent_sha256(),"selection":selection,"inputs":{"sales":target}
-        }))?)?;
-        let run_id = format!("read-{round}");
-        let run = RecordedRun {
-            request: &request,
-            record: &record,
-            run_id: &run_id,
-            alias: "sales",
-        };
-        let enrollment = RunEnrollment {
-            installation: "trial",
-            authority: "local",
-            profile: "direct-s3",
-            binding_id: "sales",
-            generation: 1,
-            reference: "main",
-            table_uuid: f.table_uuid,
-        };
+    /// The limits of one read, with the caches this arm measures.
+    fn options(&self) -> RunReadOptions {
         let mut options = RunReadOptions::from(RunReadLimits {
             max_outstanding_batches: 1,
             max_retained_bytes: 128 << 20,
@@ -110,6 +145,20 @@ impl Arm {
         if let Some(cache) = &self.data {
             options = options.with_reader_cache(cache);
         }
+        options
+    }
+
+    fn run(&self, f: &Fixture, layout: &Layout, client: &Client, round: usize) -> Result<()> {
+        let (request, record) = recorded_run(f, layout, round)?;
+        let run_id = format!("read-{round}");
+        let run = RecordedRun {
+            request: &request,
+            record: &record,
+            run_id: &run_id,
+            alias: "sales",
+        };
+        let enrollment = enrollment(f);
+        let options = self.options();
         let meter = S3RequestMeter::default();
         let table = S3PublishedTable::new(f.root.clone(), &client.endpoint, "garage".to_string())?
             .with_catalog_identity(&["fixture", "sales"])
@@ -140,32 +189,12 @@ impl Arm {
         let before = meter.snapshot();
         let metadata = origin_snapshot();
         let metadata_bytes = metadata.whole_bytes + metadata.range_bytes + metadata.stream_bytes;
-        let mut digest = Context::new(&SHA256);
-        let mut rows = 0u64;
-        let mut block = Vec::new();
-        while let Some(batch) = stream.next_batch()? {
-            let column = batch
-                .record_batch()
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or("expected Int64")?;
-            block.clear();
-            for value in column {
-                block.push(u8::from(value.is_some()));
-                block.extend_from_slice(&value.unwrap_or_default().to_le_bytes());
-            }
-            digest.update(&block);
-            rows += column.len() as u64;
-        }
+        let (digest, rows) = digest_rows(&mut stream)?;
         drop(stream);
         let elapsed = now.elapsed();
         let total = meter.snapshot();
         let origin = origin_snapshot();
-        let mut observed = String::new();
-        for byte in digest.finish().as_ref() {
-            write!(observed, "{byte:02x}")?;
-        }
+        let observed = hex(digest)?;
         if observed != f.digest || rows != f.rows || resolutions != 1 || grants < 2 {
             return Err(
                 "incorrect projected values, missing resolution or missing grant checks".into(),
