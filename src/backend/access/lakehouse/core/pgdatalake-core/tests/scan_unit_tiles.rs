@@ -142,6 +142,8 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
         assert_eq!(boundaries.len(), ends.len());
     }
 
+    replay_dispatches(claims, &trusted, &ends);
+
     // Every split covers the same ordinals exactly once, in reverse dispatch
     // order. Coverage alone cannot detect a split inside a tile.
     for cut in 1..trusted.tasks {
@@ -173,4 +175,76 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
             );
         }
     }
+}
+
+// Each unit inherits the same locally trusted tiles.unit before minting.
+fn replay_dispatches(claims: &ScanUnitClaims, trusted: &TrustedInventory<'_>, ends: &[u64]) {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Assignment {
+        partition: String,
+        start: String,
+        end: String,
+        epoch: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Case {
+        id: String,
+        units: Vec<Assignment>,
+        coverage: String,
+        tiled: String,
+        ends_read: usize,
+    }
+
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("fixtures/scan-unit-dispatch-v1.json")).unwrap();
+    let mut replayed = Vec::new();
+    for case in cases {
+        let units: Vec<_> = case
+            .units
+            .into_iter()
+            .map(|unit| {
+                ScanUnit::new(ScanUnitClaims {
+                    partition: unit.partition.parse().unwrap(),
+                    start: unit.start.parse().unwrap(),
+                    end: unit.end.parse().unwrap(),
+                    epoch: unit.epoch.map_or(claims.epoch, |s| s.parse().unwrap()),
+                    ..claims.clone()
+                })
+                .unwrap()
+            })
+            .collect();
+        let coverage = check_coverage(trusted.tasks, &units);
+        assert_eq!(
+            coverage.err().map_or("ok", ScanUnitRefusal::code),
+            case.coverage,
+            "{}",
+            case.id
+        );
+        let mut boundaries = ends.iter().copied();
+        let tiled = check_tiled_coverage(trusted, &units, &mut boundaries);
+        assert_eq!(
+            tiled.err().map_or("ok", ScanUnitRefusal::code),
+            case.tiled,
+            "{}",
+            case.id
+        );
+        assert_eq!(ends.len() - boundaries.len(), case.ends_read, "{}", case.id);
+        replayed.push(case.id);
+    }
+    assert_eq!(
+        replayed,
+        [
+            "reverse_aligned",
+            "interior_gap",
+            "missing_suffix",
+            "overlap",
+            "repeated_interval",
+            "duplicate_partition",
+            "mixed_epochs",
+            "inside_tile",
+        ]
+    );
 }

@@ -1025,6 +1025,10 @@ Host limits and planning policy stay local.
 typed columns and physical row count after projection. Live indices
 still control access. No new public output, 06l fact or 08d gate.
 
+**2026-12-31 · Dispatch cases.** Compare the [F2 checks][grant06o]
+with local planner ends. The host still owns submission, scheduling
+and costing. No executor is enabled.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

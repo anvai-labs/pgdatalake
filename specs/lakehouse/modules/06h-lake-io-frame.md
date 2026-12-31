@@ -1019,6 +1019,14 @@ of synthetic tile ends read from task zero. Even the successful
 prefix leaves the next end unread. This test has no live grant
 check, planner, dispatcher or object access.
 
+**2026-12-31 · F2 dispatch sets.** Replay
+`scan-unit-dispatch-v1.json` against the 14-file example.
+Recompute the inventory and all 11 tile ends. A reversed but
+aligned assignment consumes every end. Reject gaps, overlaps,
+reused partitions and mixed epochs before taking any end.
+Splitting at task three passes coverage and fails alignment on
+the second end. These are local checks before dispatch.
+
 **2026-12-29 · F2 tile boundaries.** The Rust test
 `scan_unit_tiles` reads the `tiles` case in `scan-unit-v1.json`.
 The generator uses 14 files in ordinal order, each at sequence 1,

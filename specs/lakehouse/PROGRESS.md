@@ -405,6 +405,10 @@ drops its top-level Arrow schema reference when taking the columns.
 The host still uses plan names and a separate live index. Real
 budgeted helpers remain disabled.
 
+2026-12-31 UTC · Eight [dispatch cases](modules/06h-lake-io-frame.md#reader-vectors)
+compare coverage with the planner's tile boundaries. Complete
+coverage alone can still split one tile.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
