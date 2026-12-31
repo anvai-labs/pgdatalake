@@ -563,6 +563,17 @@ no completed observation. Reopen and check batches of two and
 three rows, completion only at end of stream and no remaining
 charges. This does not exercise C Stream or cross-major delivery.
 
+**2026-12-31 · Empty inventory and zero-column rows.** Give
+two recorded Rust streams the same admission owner with one stream
+slot, zero batch slots and zero bytes. Project no fields in either
+case. The empty manifest list needs only the metadata and list
+requests. Require completion with no row group or file open work.
+The nonempty inventory must refuse delivery for lack of a batch
+slot even though it requests zero bytes. It has no completed
+observation. In both cases check released charges before dropping
+the stream. Repeat the terminal pull with no new grant check or
+request. Reopen the empty inventory after the refusal.
+
 **2026-12-31 · Metadata ownership.** A clone of Arrow
 `Metadata` can keep the original map alive after the last
 field or schema expires. Test the field ID map after the
@@ -1070,6 +1081,22 @@ host with synthetic approval.
 `scan-unit-statement-v1.json` to replay both scans above. The
 assignments reuse the dispatch example's unsigned decimal strings.
 Check byte equality with both source archives.
+
+**2026-12-31 · Dispatch without the planner.** Keep the two
+dispatch and statement inputs in the contracts crate. Its isolated
+test fixes the expected claims, 14-file inventory digest and all
+eleven recorded ends. Check every refusal, number of ends consumed
+and statement dispatch outcome with those facts. The core test
+independently reconstructs the inventory and computes the ends
+with the planner. Both call the same test module. This adds no
+dependency or execution capability. The
+[kit paths](reader-conformance.md) remain unchanged.
+
+**2026-12-31 · Single source for replay.** In each source
+archive, require exactly one crate test fixture for each portable
+JSON input and the seed generator. Check its expected location as
+well as byte equality with the kit. A stale copy at the previous
+path could otherwise feed a different test after a later update.
 
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for

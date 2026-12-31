@@ -353,8 +353,8 @@ class Distribution(unittest.TestCase):
                     ("anvai-io-contracts", "scan_unit_v1.py"),
                     ("anvai-io-contracts", "scan-unit-refusals-v1.json"),
                     ("anvai-io-contracts", "scan-unit-checks-v1.json"),
-                    ("pgdatalake-core", "scan-unit-dispatch-v1.json"),
-                    ("pgdatalake-core", "scan-unit-statement-v1.json"),
+                    ("anvai-io-contracts", "scan-unit-dispatch-v1.json"),
+                    ("anvai-io-contracts", "scan-unit-statement-v1.json"),
                     ("pgdatalake-core", "scan-unit-host-v1.json"),
                     ("pgdatalake-core", "scan-unit-bindings-v1.json"),
                     ("pgdatalake-core", "reader-f5-ledger-v1.json"),
@@ -373,6 +373,9 @@ class Distribution(unittest.TestCase):
                     with self.subTest(name=name, component=component):
                         self.assertIn(f"`{name}`", guide)
                         source = f"{kit.LAKE}/core/{crate}/tests/fixtures/{name}"
+                        copies = [path for path in bundle.namelist()
+                                  if path.endswith(f"/tests/fixtures/{name}")]
+                        self.assertEqual(copies, [source])
                         self.assertEqual((inputs / name).read_bytes(), bundle.read(source))
         self.assertFalse((self.dest / kit.LAKE).exists())
 
