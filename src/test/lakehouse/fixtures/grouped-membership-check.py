@@ -76,16 +76,16 @@ class Catalog(dict):
             }).encode())
 
 
-def membership(key="device", value="source_id"):
+def membership(key="device", value="source_id", *, table="signals", outer="AND serial_id >= 100"):
     return f"""
         WITH pairs AS (
             SELECT b.{key}
-            FROM signals a, signals b
+            FROM {table} a, {table} b
             WHERE b.{value} <> a.{value} AND b.{key} = a.{key})
-        SELECT count(*) FROM signals
+        SELECT count(*) FROM {table}
         WHERE {key} IN (SELECT {key} FROM pairs)
           AND {key} IN (SELECT {key} FROM pairs)
-          AND serial_id >= 100
+          {outer}
     """
 
 
@@ -380,6 +380,35 @@ def check(sql, endpoint, ddl, calls, objects, *, fork):
     print("grouped membership matched the oracle on pinned and current tables and declined unsafe consumers")
 
 
+def check_reader_vector(sql, db, root, objects):
+    # Keep this separate from managed imports and the planner's cost controls.
+    path = (Path(__file__).resolve().parents[3] /
+            "backend/access/lakehouse/core/pgdatalake-core/tests/fixtures/membership-batches.json")
+    vector = json.loads(path.read_text())
+    rows = [row for batch in vector["batches"] for row in batch]
+    assert vector["columns"] == ["serial_id", "device", "source_id"]
+    db.execute("CREATE TABLE probes(serial_id integer, device integer, source_id bigint)")
+    db.executemany("INSERT INTO probes VALUES (?, ?, ?)", rows)
+    files, ddl = stock.iceberg("membership", db, root, ("probes",))
+    objects.update(files)
+    sql(ddl)
+
+    # The rewrite accepts aggregate consumers only. Count separately at
+    # every outer identity, including duplicates and nonqualifying keys.
+    stmt = membership(table="probes", outer="")
+    probes = [stmt + f" AND serial_id = {row[0]}" for row in rows]
+    for mode in ("off", "force"):
+        prefix = f"SET search_path=remote; SET lakehouse.grouped_membership={mode}; "
+        plan = sql(prefix + "EXPLAIN (COSTS OFF, VERBOSE) " + probes[0])
+        assert ("Filter: (count(DISTINCT" in plan) == (mode == "force"), plan
+        counts = sql(prefix + ";".join(probes)).splitlines()
+        assert all(n in ("0", "1") for n in counts), counts
+        matches = [row for row, n in zip(rows, counts, strict=True) if n == "1"]
+        assert [row[0] for row in matches] == vector["outer_ids"], matches
+        assert sorted({row[1] for row in matches}) == vector["qualifying_keys"], matches
+    print("shared Reader vector matched both SQL plans on membership keys and outer identities")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bindir", type=Path, required=True)
@@ -410,6 +439,7 @@ def main():
                 return
             check(sql, endpoint, ddl, calls, objects,
                   fork=args.module.name == "lakehouse.so" and int(sql("SHOW server_version_num")) >= 200000)
+            check_reader_vector(sql, db, Path(tmp) / "parity", objects)
 
 
 if __name__ == "__main__":

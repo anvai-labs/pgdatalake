@@ -10,7 +10,8 @@ the wider selector remain gated.
 The [shared Arrow reduction](modules/06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 now runs in the Anvai Lake I/O test build only. Direct Parquet and
 delete-filtered Arrow batches exercise the same reducer. Today's
-PostgreSQL executor still groups the rows.
+PostgreSQL executor still groups the rows. A shared fixture checks keys
+and outer identities on the fork and loaded stock FDW.
 
 ## Direct Parquet membership regression
 

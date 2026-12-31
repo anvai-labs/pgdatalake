@@ -1,5 +1,10 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Offline parity](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
+compares the same membership keys and outer identities in the Rust
+test build and PostgreSQL SQL plans. The adapter still runs its
+ordinary executor.
+
 2026-12-31 · [Arrow producer tests](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 now exercise the shared reducer in the core test build on independent
 Parquet and delete-filtered inputs. The earlier proposal below describes

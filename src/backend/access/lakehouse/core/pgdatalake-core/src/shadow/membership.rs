@@ -196,3 +196,4 @@ fn reduce_checked(
 
 mod cases;
 mod direct;
+mod parity;

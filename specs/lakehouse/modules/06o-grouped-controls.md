@@ -39,6 +39,15 @@ Drop the scratch table first and fund the position capacity through
 last use, including early stop. A malformed selection or interruption
 is an error even if the budget would have refused the reduction.
 
+**Offline parity.** One [input](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/fixtures/membership-batches.json)
+defines 13 rows, three batch boundaries and the expected keys and
+outer row identities. The [Rust check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/parity.rs)
+combines reduced batches. The [PostgreSQL check](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+uses the same rows in a synthetic Iceberg table, with the self-join
+and the grouped plan. Both must preserve all seven matching outer
+rows, including a null discriminator. Only Rust uses the specified
+batch boundaries. Live PostgreSQL shadow integration remains open.
+
 **Production boundary.** Today PostgreSQL chooses the relational
 rewrite and performs the grouping. The direct Parquet regression groups
 in the caller. Neither executes a grouped kernel in Anvai Lake I/O.
