@@ -524,6 +524,10 @@ from an unsupported version with an extra member.
 checks the equality delete kind and key separately from the digest.
 The two FFI interruption cases clear old diagnostics before probing.
 
+2026-12-31 UTC · The [helper parity check](modules/06m-scan-helpers.md) compares
+Linux task IDs to a serial baseline after each timeout and checks
+that the backend can start its full grant again.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

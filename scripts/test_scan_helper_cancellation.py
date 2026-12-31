@@ -1,0 +1,93 @@
+"""Exercise the parity fixture's cancellation checks without PostgreSQL."""
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+FIXTURES = Path(__file__).resolve().parents[1] / "src/test/lakehouse/fixtures"
+with patch.object(sys, "path", [str(FIXTURES), *sys.path]):
+    import scan_helper_checks as checks
+
+
+IDLE = ["41", "43"]
+EXTRA = IDLE + ["44"]
+QUERY = "EXPLAIN (ANALYZE) SELECT score FROM events"
+TIMEOUT = "SET statement_timeout = '300ms'"
+RESET = "RESET statement_timeout"
+
+
+class Cancellation(unittest.TestCase):
+    def exercise(self, observations, grants=(2, 2), vanished=False):
+        events = []
+        grants = iter(grants)
+        observations = iter(observations)
+        enabled = True
+
+        def run(sql, state="00000"):
+            nonlocal enabled
+            if sql == "SELECT pg_backend_pid()":
+                return ["41"]
+            if sql.startswith("SET lakehouse.scan_helpers"):
+                enabled = sql.endswith(" = 2")
+            if sql == QUERY and enabled:
+                events.append("grant")
+                return ["Lakehouse Helpers Requested: 2",
+                        f"Lakehouse Helpers Started: {next(grants)}"]
+            if "pg_sleep" in sql:
+                self.assertTrue(enabled)
+                events.append(state)
+            else:
+                events.append(sql)
+            return []
+
+        def listdir(path):
+            self.assertEqual(str(path), "/proc/41/task")
+            events.append("tasks")
+            return next(observations)
+
+        def status(path):
+            tid = path.parent.name
+            if vanished and tid == "44":
+                raise ProcessLookupError
+            return f"Name:\ttask-{tid}\nState:\tS (sleeping)\nSigBlk:\t00000000000000ab\n"
+
+        with patch.object(checks.os, "listdir", listdir), patch.object(Path, "read_text", status):
+            checks.check_cancellation(run, QUERY, 2, 2)
+        return events
+
+    def test_serial_baseline_then_immediate_checks_and_grants(self):
+        events = self.exercise([IDLE, IDLE[::-1], IDLE, IDLE])
+        self.assertEqual(events, [
+            "SET lakehouse.scan_helpers = 0", QUERY, "SET lakehouse.scan_helpers = 2", "tasks",
+            TIMEOUT, "57014", RESET, "tasks", "tasks", "grant",
+            TIMEOUT, "57014", RESET, "tasks", "grant",
+        ])
+
+    def test_extra_task_after_first_timeout(self):
+        with self.assertRaises(AssertionError) as error:
+            self.exercise([IDLE, EXTRA, EXTRA, EXTRA])
+        for part in ("iteration=1", "sample=1", "baseline_count=2", "observed_count=3",
+                     "added=[44]", "removed=[]", "leader=41", "task-43", "task-44", "SigBlk=0xab"):
+            self.assertIn(part, str(error.exception))
+
+    def test_disappearing_task_still_counts(self):
+        with self.assertRaisesRegex(AssertionError, r"sample=1.*added=\[44\].*ProcessLookupError"):
+            self.exercise([IDLE, EXTRA, IDLE, IDLE], vanished=True)
+
+    def test_missing_task_on_second_sample(self):
+        with self.assertRaisesRegex(AssertionError, r"iteration=1 sample=2.*removed=\[43\]"):
+            self.exercise([IDLE, IDLE, ["41"], IDLE])
+
+    def test_equal_count_replacement_on_second_timeout(self):
+        with self.assertRaisesRegex(AssertionError, r"iteration=2.*added=\[44\] removed=\[43\]"):
+            self.exercise([IDLE, IDLE, IDLE, ["41", "44"]])
+
+    def test_full_grant_required_after_each_timeout(self):
+        for iteration, grants in enumerate(((1, 2), (2, 1)), 1):
+            with self.subTest(iteration=iteration):
+                with self.assertRaisesRegex(AssertionError, f"iteration={iteration}.*expected=2 started=1"):
+                    self.exercise([IDLE] * 4, grants)
+
+
+if __name__ == "__main__":
+    unittest.main()

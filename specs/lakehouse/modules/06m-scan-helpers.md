@@ -99,7 +99,7 @@ A `SELECT` of every column without a filter is not a `LakehouseManagedScan`.
 It has neither parallel workers nor helpers.
 
 The [parity fixture](../../../src/test/lakehouse/fixtures/scan-helper-parity-check.py)
-proves that helpers started before it compares anything. It covers every
+checks helper starts on analyzed plans. It covers every
 column type, the text fallback, position deletes, pushed predicates, rescans,
 `LIMIT`, suspended and closed cursors, cancellation, an aborted transaction,
 `COPY TO PROGRAM`, joins, a pass that begins again without its bounds, a
@@ -108,6 +108,19 @@ every reason above except `capture-bound table` and `bound read`.
 The [parallel fixture](../../../src/test/lakehouse/fixtures/managed-parallel-check.py)
 holds a cursor open over uncommitted updates, across rescans and savepoint
 rollbacks. Helpers decline until the last update is rolled back, then start.
+
+**2026-12-31 · Cancellation observations.** In one backend warm
+the scan with helpers off and record its Linux task IDs. Restore
+the helper request before the first timeout. For both 300 ms
+timeouts require SQLSTATE `57014`, reset the timeout and compare
+task IDs immediately with the idle set, twice on the first pass.
+Report added and missing IDs, names and blocked signal masks where
+available, even when counts agree. Fail on the first mismatch.
+A task can disappear while its status is being read. Keep its ID
+in the comparison. After each pass require the full expected grant
+in a new analyzed scan. These checks measure recovery. They cannot
+identify a changed task as a helper or establish that a helper was
+running at the instant of cancellation.
 
 ## Foreign scans on helpers · 2026-12-22
 

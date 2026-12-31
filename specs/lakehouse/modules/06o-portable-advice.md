@@ -1149,6 +1149,10 @@ The supported version and decision to execute stay unchanged.
 inspects the equality delete metadata. The [F6 test][hold06o]
 requires fresh caller diagnostics for each interruption.
 
+**2026-12-31 · Helper cancellation.** The [parity fixture](06m-scan-helpers.md)
+takes its idle sample before the first timeout. It checks task
+membership and a fresh helper grant after each timeout.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
