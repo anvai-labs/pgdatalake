@@ -27,7 +27,7 @@ fn expected(
         &[InventoryDelete {
             file: InventoryFile {
                 path: &format!("{ROOT}/{DELETE}"),
-                size: Some(objects[DELETE].len() as i64),
+                size: Some(i64::try_from(objects[DELETE].len()).unwrap()),
                 sequence_number: 2,
             },
             content_offset: None,
