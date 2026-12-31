@@ -599,6 +599,10 @@ second cut leaves the dispatch list empty.
 require 47 unique cases and count the actual decoder checks. A typo
 in a target can no longer silently drop a case.
 
+2026-12-31 UTC · The [recorded retry][sequence06p] requires a new approval
+for a new epoch. Changing even the unassigned file's sequence
+prevents payload reads.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

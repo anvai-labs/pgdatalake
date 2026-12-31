@@ -1218,6 +1218,10 @@ scans. An ID repair alone lets it send all four units.
 exercise 42 requests and 46 records. Empty lists, duplicate names and
 unknown targets fail before qualification.
 
+**2026-12-31 · Retry approval.** The [test host][tiles06o] checks the
+approved bytes and live epoch before observation. A fresh approval
+still needs the inventory check before preparation.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

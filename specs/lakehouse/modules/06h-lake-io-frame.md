@@ -1043,6 +1043,18 @@ verify the four sends in input order. Then move the second scan's
 cut inside a tile and verify zero sends again. This exercises a
 minting host in tests only.
 
+**2026-12-31 · Remint on retry.** Use the current and new
+attempts from `scan-unit-host-v1.json` on fresh recorded plans.
+Reapprove the first assignment with only its epoch changed.
+Require the same keys 11 and 12 and reads of the delete and first
+data file only after planning. Pairing either approved unit with
+the other epoch fails at the live check. Pairing the new bytes
+with the old approval fails before that check. None of these
+refusals reaches observation. With a fresh approval over an
+inventory that changes the other file's sequence, require planning
+but no tile iteration or payload reads. This remains one test
+host with synthetic approval.
+
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal
