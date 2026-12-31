@@ -9,6 +9,7 @@ mod funding;
 mod grants;
 mod hosted;
 mod identity;
+mod issued;
 mod links;
 mod oracle;
 mod peers;
@@ -485,7 +486,7 @@ impl Owner {
         if !Arc::ptr_eq(&plan.revision, &self.revision) {
             return Err(Error::Stale);
         }
-        if plan.cancellation.cancelled() {
+        if !plan.cancellation.try_commit() {
             return Err(Error::Cancelled);
         }
         self.touch(plan.scope);

@@ -99,6 +99,17 @@ impl Owner {
         self.authorize_scope(scope).ok()?;
         let file = self.files.get(&scope)?;
         self.check_fence(scope, &file.binding).ok()?;
+        self.pin_file(scope, file, start, end, fail)
+    }
+
+    fn pin_file(
+        &self,
+        scope: u8,
+        file: &File,
+        start: u64,
+        end: u64,
+        fail: Option<Allocation>,
+    ) -> Option<CopyPin> {
         if start >= end || end > file.binding.len {
             return None;
         }
@@ -134,27 +145,59 @@ impl Owner {
         })
     }
 
-    fn check_copy(&self, pin: &CopyPin) -> Option<()> {
-        if pin.cancellation.cancelled() {
-            return None;
+    // The typed dispatch checks its pinned identity even on a cold miss.
+    // Resolve the directory once and share the same copy funding path.
+    pub(super) fn access_bound(
+        &mut self,
+        scope: u8,
+        binding: &Binding,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<CopyPin>, Error> {
+        self.authorized(scope, binding)?;
+        let Some(file) = self.files.get(&scope) else {
+            return Ok(None);
+        };
+        if file.binding != *binding {
+            return Err(Error::Denied);
         }
+        let pin = self.pin_file(scope, file, start, end, None);
+        if pin.is_some() {
+            self.touch(scope);
+        }
+        Ok(pin)
+    }
+
+    fn check_copy(&self, pin: &CopyPin) -> Option<()> {
         self.authorized(pin.scope, &pin.binding).ok()?;
         (Arc::ptr_eq(&self.epoch, &pin.epoch) && self.grants.generation(pin.scope) == pin.grant)
             .then_some(())
     }
 
-    pub(super) fn prepare(&self, mut pin: CopyPin) -> Option<Prepared> {
+    pub(super) fn prepare(&self, pin: CopyPin) -> Option<Prepared> {
+        self.prepare_with(pin, |_| {})
+    }
+
+    pub(super) fn prepare_with(
+        &self,
+        mut pin: CopyPin,
+        mut after_part: impl FnMut(usize),
+    ) -> Option<Prepared> {
         self.check_copy(&pin)?;
         for (payload, range) in &pin.parts {
+            if pin.cancellation.cancelled() {
+                return None;
+            }
             pin.output
                 .extend_from_slice(&payload.body.bytes[range.clone()]);
+            after_part(pin.output.len());
         }
         Some(Prepared(pin))
     }
 
     pub(super) fn finish(&self, Prepared(pin): Prepared) -> Option<Vec<u8>> {
         self.check_copy(&pin)?;
-        Some(pin.output)
+        pin.cancellation.try_commit().then_some(pin.output)
     }
 
     pub(super) fn deliver(&self, pin: CopyPin) -> Option<Vec<u8>> {
