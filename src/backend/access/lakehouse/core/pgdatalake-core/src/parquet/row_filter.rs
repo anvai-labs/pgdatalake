@@ -545,8 +545,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_mask_agrees_with_comparing_each_value() {
+    fn integers_agree() {
         let small = [
             Some(i32::MIN),
             Some(-1),
@@ -591,6 +590,9 @@ mod tests {
             &[1 << 53, (1 << 53) + 1, i64::MIN, i64::MAX],
             |n| json!(n),
         );
+    }
+
+    fn dates_agree() {
         let days = [
             Some(i32::MIN),
             Some(-1),
@@ -605,10 +607,13 @@ mod tests {
             &[i32::MIN, -1, 0, 10_957, i32::MAX],
             |day| json!({ "date": day }),
         );
-        // A timestamp column in each unit the host can meet. `Host` is what the
-        // host makes of a stored value, in microseconds: it multiplies seconds
-        // and milliseconds and cuts nanoseconds toward zero.
-        let columns: Vec<MomentColumn> = vec![
+    }
+
+    /// A timestamp column in each unit the host can meet. `Host` is what the
+    /// host makes of a stored value, in microseconds: it multiplies seconds
+    /// and milliseconds and cuts nanoseconds toward zero.
+    fn moment_columns() -> Vec<MomentColumn> {
+        vec![
             (
                 Arc::new(TimestampSecondArray::from(vec![
                     Some(-1),
@@ -692,7 +697,10 @@ mod tests {
                 vec![Some(-1_999), None, Some(1)],
                 |v| v / 1_000,
             ),
-        ];
+        ]
+    }
+
+    fn moments_agree() {
         let literals = [
             i64::MIN,
             -2_000,
@@ -705,7 +713,7 @@ mod tests {
             1_000,
             i64::MAX,
         ];
-        for (column, stored, host) in columns {
+        for (column, stored, host) in moment_columns() {
             let hosts: Vec<Option<Host>> =
                 stored.iter().map(|v| v.map(|v| Host(host(v)))).collect();
             check(
@@ -715,6 +723,9 @@ mod tests {
                 |moment: &Host| json!({ "timestamp": moment.0 }),
             );
         }
+    }
+
+    fn booleans_agree() {
         let flags = [Some(true), None, Some(false), Some(true), Some(false), None];
         check(
             &(Arc::new(BooleanArray::from(flags.to_vec())) as ArrayRef),
@@ -722,6 +733,9 @@ mod tests {
             &[true, false],
             |b| json!(b),
         );
+    }
+
+    fn decimals_agree() {
         // A decimal column counts hundredths. `Unscaled` is a value as unscaled
         // digits on that scale, and each constant is written on it.
         let stored = [
@@ -767,6 +781,9 @@ mod tests {
         );
         let batch = RecordBatch::try_from_iter([("c", column.clone())]).unwrap();
         assert_eq!(filter.keeps(&batch, &[0]), None);
+    }
+
+    fn texts_agree() {
         // A blank at either end, the case, and a difference in the last of many
         // characters all decide.
         let long_a = "ab".repeat(40_000) + "a";
@@ -843,6 +860,16 @@ mod tests {
             Some(usize::MAX)
         );
         assert_eq!(Rule::add_text_bytes(usize::MAX - 9, &base, &["a"]), None);
+    }
+
+    #[test]
+    fn a_mask_agrees_with_comparing_each_value() {
+        integers_agree();
+        dates_agree();
+        moments_agree();
+        booleans_agree();
+        decimals_agree();
+        texts_agree();
     }
 
     #[test]
