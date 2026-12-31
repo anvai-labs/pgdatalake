@@ -2241,6 +2241,13 @@ remains SeaweedFS until the compose-swap slice lands.
 
 ## Superseded
 
+2026-12-31 · Entry 4 required a positive snapshot pin on every foreign
+input. This excluded ordinary catalog-current tables even when the
+producer can obtain both values from a single authorized scan. For
+that case the owner reopened admission. Keep the pin requirement for
+bound servers, paired evidence and the managed shadow. The earlier
+catalog-current EXPLAIN comparison records the old behavior.
+
 2026-12-27. The [shadow assessment](#shadow-aggregation-decision) proposed
 follow-up measurements of statement lifetimes, cache states and resource
 use. Those proposals are frozen because the diagnostic did not change

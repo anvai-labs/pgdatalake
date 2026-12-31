@@ -5,7 +5,8 @@ keeps just enough distinct values per key in each visible producer batch.
 Kernel tests, adapter shadow checks and serving approval remain open.
 
 2026-12-31 · [Catalog-current membership](06o-grouped-controls.md#catalog-current-foreign-membership)
-extends only PostgreSQL's existing positive membership proof. One scan
+supersedes the [earlier pin requirement](../19-query-shape-taxonomy-and-cost-model.md#superseded)
+for ordinary foreign tables in the PostgreSQL membership proof. One scan
 supplies the producer. Paired evidence still requires a pin. No new
 reader advice, managed execution or preference changes.
 
