@@ -175,12 +175,13 @@ mod tests {
 /// `value`, a count of bytes or rows in this process, as the `i64` that a
 /// manifest, a catalog or the host records. `quantity` names it in the
 /// error, which only a count of 2^63 or more can meet.
+#[cfg(feature = "host-integration")]
 pub(crate) fn recorded(value: usize, quantity: &str) -> Result<i64, StorageError> {
     i64::try_from(value)
         .map_err(|_| StorageError::Decode(format!("{quantity} exceeds a signed 64-bit count")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host-integration"))]
 mod recorded_tests {
     use super::recorded;
 

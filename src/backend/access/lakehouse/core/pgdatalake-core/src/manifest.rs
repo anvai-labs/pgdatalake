@@ -1169,6 +1169,7 @@ mod tests {
 
     /// The encoders write the low 32 bits of a number that is past the
     /// `int` of the schema: a file count of a list, a key of a column map.
+    #[cfg(feature = "host-integration")]
     #[test]
     fn an_encoded_int_past_32_bits_keeps_its_low_bits() {
         use apache_avro::types::Value;
