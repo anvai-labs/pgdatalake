@@ -586,3 +586,88 @@ returns all 18 expected rows. The earlier generation change occurs
 later, on a demanded column read, with a different SQLSTATE.
 
 These local checks leave live provider and deployment gates open.
+
+## Retired pins and footer priority
+
+**2026-12-31 UTC · PM14.** Under pressure a full-mode reader could
+still size a decoded index and clone its offsets when no eligible
+eviction could make room. The [directory](ADR-parquet-metadata.md#one-retention-budget)
+now rules out those misses before sizing. The decoder still validates
+the offsets and binds the current predicate. A match still requires
+the acquired bytes, identity and a confirmed resident entry.
+
+### Pinned SF10 comparison
+
+Run both earlier `--same-build` commands without timing, once with
+`--broader` and once without it, on each installed fork. The baseline
+used `2fdcb0fb2e97136f5dc65c487df8d8f439d75e45`. The second build
+included the directory and page changes in this slice. Their binary
+fingerprints in the [same convention](#postgresql-comparison) were
+`362f23d71ac7dac25f6750a4fc8da8a29779faaf3aa980095c5f1a1409bdccbc`
+and `b505870da162f58a336b02be6972ffe8f7bee5440358dcabf1a705c05c0d0ab4`.
+
+Each build ran 120 waves with 300 client executions. Results, requests,
+body bytes and retention counters matched across builds. The two
+matrices together used 6,060 storage GETs for 117,283,400 body bytes
+per build. Each had zero HEADs and LISTs. The [loopback recorder](../../scripts/perf/parquet_descriptor_probes.py)
+now checks each warm and diagnostic wave before reporting it. For
+each of the eight snapshot files it requires as many successful
+conditional first-byte reads as clients. It checks the validator,
+range, length and response body. This is a count per path across a
+wave. It cannot identify which client made a request. Earlier JSON
+records still supply only aggregate counts.
+
+The only work counter differences were in the 256 KiB full-mode
+diagnostic. All five readers across the one- and four-client waves
+had the same counts. Six resident footers cost 32,772 bytes of the
+34,078-byte allowance, leaving less than the fixed 2,048-byte entry
+charge for an index. Per reader, sizing attempts fell from 72 to 8
+and copied offset locations from 512 to zero. Both builds still took
+72 lookup locks, parsed eight footers, evicted eight entries and
+built 512 page statistics records.
+
+### Reading while a pin is retired
+
+Use the [cursor test](../../scripts/perf/test_parquet_descriptor_pressure.py)
+with the two environment variables from [resize and recovery](#resize-and-recovery).
+Warm one backend, fetch one row and lower the block budget to the
+smallest whole KiB whose 13% allowance covers the pin plus 1,024 bytes.
+Read the projection again before draining the suspended cursor. Then
+repeat at the same limit after release, restore 32 MiB and rewarm.
+Each build completed 24 queries across the four cases, including the
+suspended scans. The table shows per-scan work for the intervening
+query, measured by differencing backend counters around that query.
+
+| Projection | Mode | Block KiB | Retired bytes | Sizing attempts before → after | Offset copies before → after |
+|---|---|---:|---:|---:|---:|
+| Sales | footer | 128 | 15,966 | 8 → 0 | 0 → 0 |
+| Sales | full | 128 | 15,966 | 56 → 0 | 613 → 0 |
+| Returns | footer | 50 | 5,532 | 8 → 0 | 0 → 0 |
+| Returns | full | 50 | 5,532 | 40 → 0 | 256 → 0 |
+
+Each intervening scan still parsed eight footers and made ten
+one-byte GETs, including the eight conditional Parquet probes.
+It admitted nothing. After release both builds admitted eight footers
+and retained one at the same limit. The rebuilt reader sized only
+those eight candidates and copied no offsets. Both returned eight
+footer hits on the final warm scan.
+
+### Mode restoration and failures
+
+The [transaction test](../../scripts/perf/test_parquet_descriptor_transition.py)
+rotates off → shadow → footer → full → off one step at a time on
+both projections. Each case changes the setting locally with the
+cursor suspended, scans twice, drains the cursor, commits and scans
+twice more. All 48 queries returned the expected typed rows. Retired
+pins stayed charged separately from the temporary directory. Commit
+restored the session setting.
+
+The [FDW fixture](../../src/test/lakehouse/fixtures/fdw-file-open-admission-check.py)
+now also denies a demanded column range after a successful conditional
+probe. On the local fork all four modes reported SQLSTATE 22000 for
+HTTP 403 and LD001 for HTTP 404 at that stage. Each session reacquired
+the failed range on the next statement and returned all 18 rows.
+
+These checks collected no timings or bills. They cannot quantify
+lock wait, latency, throughput or savings. Deployment evidence remains
+open. Keep reuse off by default and the 13% ceiling.

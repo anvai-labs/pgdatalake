@@ -28,6 +28,7 @@ import pyarrow.parquet as pq
 from aws_cost import RunCost
 from pinned_receipt import set_block_cache, set_range_cache
 
+from parquet_descriptor_probes import ProbeRecorder
 from parquet_descriptor_workloads import PINS, WORKLOADS, prepare
 from parquet_descriptor_summary import FULL_PAIR, LAYOUTS, MODES, SAME_LAYOUTS, SAME_MODES, block_kb, order
 
@@ -222,7 +223,7 @@ def scan(conn, barrier, query, expected, timed, same):
                 rss=proc.memory_info().rss)
 
 
-def series(host, clients, mode, layout, rnd, events, query, expected, timed, build, evidence):
+def series(host, clients, mode, layout, rnd, events, query, expected, timed, build, evidence, recorder):
     with ExitStack() as stack:
         connections = []
         controls = {}
@@ -256,9 +257,13 @@ def series(host, clients, mode, layout, rnd, events, query, expected, timed, bui
                 for conn in connections:
                     conn.execute("SET lakehouse.read_profile=on")
             offset = len(events)
+            if recorder is not None:
+                recorder.clear()
             barrier = Barrier(clients)
             jobs = [pool.submit(scan, conn, barrier, query, expected, measure, bool(build)) for conn in connections]
             samples = [job.result() for job in jobs]
+            if recorder is not None and turn:
+                recorder.check(clients)
             timing = {}
             if measure:
                 span = max(s["end"] for s in samples) - min(s["start"] for s in samples)
@@ -341,8 +346,9 @@ def run(args, cost):
                 metadata, objects, query, expected, pin = inputs(args.source, directory, layout)
             events = []
             catalog, origin = origins(metadata, objects, events)
+            recorder = ProbeRecorder(origin, objects) if args.same_build else None
             endpoint = stack.enter_context(fixture.recorder(catalog))
-            storage = stack.enter_context(fixture.recorder(origin))
+            storage = stack.enter_context(fixture.recorder(recorder or origin))
             if args.baseline:
                 base, _ = start(stack, args.baseline, endpoint, storage, pin)
             candidate, build = start(stack, args.candidate, endpoint, storage, pin,
@@ -359,7 +365,8 @@ def run(args, cost):
                         status = "failed"
                         try:
                             series(base if mode in ("baseline", "previous_full") else candidate,
-                                   clients, mode, layout, rnd, events, query, expected, args.timed, build, evidence)
+                                   clients, mode, layout, rnd, events, query, expected, args.timed, build,
+                                   evidence, recorder)
                             status = "ok"
                         finally:
                             if cost:

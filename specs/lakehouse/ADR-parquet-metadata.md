@@ -226,8 +226,21 @@ lock as a resize or mode change. Keep the configured mode in the
 directory. The hint can only decline work. A lookup that proceeds
 still checks capacity and mode under the lock. On a miss use the
 existing cost formula with zero decoded bytes as a lower bound.
-If that already exceeds the ceiling, skip publication and its heap
-walk. Continue the ordinary parse and decode in every case of refusal.
+Compare that cost with the most room an eviction could make. Subtract
+outstanding charges from the ceiling after excluding potentially
+reclaimable bytes. For a footer these are all resident bytes. For an
+optional section they are only resident section bytes. Track that
+subtotal under the same lock on insertion, eviction, retirement and
+reset. Never count a retired pin as reclaimable. If all 4,096 slots
+hold footers, a new section also has no possible slot.
+
+This constant-time check deliberately treats pinned residents as
+potential victims. Only the later admission walk knows which are
+idle. If the lower bound cannot fit, skip sizing and publication.
+On this path the decoder takes ownership of a validated offset index
+without a clone. Check column bounds independently. A later lookup
+can observe a released pin or larger budget. Continue the ordinary
+parse and decode in every case of refusal.
 
 A candidate lookup first takes a temporary reference without updating recency.
 Compare the exact bytes outside the lock. Reacquire the lock and
