@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Vector comparisons](06o-grouped-controls.md#simd-for-ordered-membership)
+pack adjacent differences in the shared Reader test build. Host
+eligibility, selection order and funding stay unchanged.
+
 2026-12-31 · [Adaptive results](06o-grouped-controls.md#adaptive-synthetic-result)
 show lower medians than full grouping on four reduced inputs. Four
 others passed through with overlapping timing ranges. No serving gate

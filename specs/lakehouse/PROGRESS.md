@@ -1,5 +1,11 @@
 # Lakehouse progress and release gates
 
+## SIMD for ordered membership
+
+2026-12-31 · [Packed comparisons](modules/06o-grouped-controls.md#simd-for-ordered-membership)
+target the ordered path in the Reader test build. The original adaptive
+algorithm remains the control. No host serves the experiment.
+
 ## Adaptive Arrow membership
 
 2026-12-31 · The [Reader experiment](modules/06o-grouped-controls.md#adaptive-arrow-membership)

@@ -148,7 +148,7 @@ fn cancellation_after_admission_never_returns_partial_positions() {
         let input = batch(&rows, true, false);
         let budget = ReadBudget::for_test(CREDIT);
         let token = ReadCancellation::default();
-        let cancelled = reduce_checked(&input, 1, 0, None, &budget, || {
+        let cancelled = reduce_checked::<false>(&input, 1, 0, None, &budget, || {
             if budget.free() < CREDIT {
                 token.cancel();
             }

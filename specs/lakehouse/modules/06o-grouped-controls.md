@@ -286,6 +286,33 @@ GET, HEAD or LIST requests, object storage or network transfer.
 Compilation and provisioning outside the process are unpriced.
 No provider cost or per-arm savings claim follows.
 
+## SIMD for ordered membership
+
+The [ordered path](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/adaptive.rs)
+compares eight adjacent pairs in parallel. Two overlapping vectors hold
+rows 0–7 and 1–8. Each block advances eight rows so it carries the last
+row into the next block. Compare both signed columns at their own physical
+widths. For each column one bit marks each unequal pair. Use only the
+remaining pairs for a short final block. No load can cross the slice end.
+
+Select the CPU implementation once per admitted run batch with the safe
+API of `fearless_simd`, already in the lockfile and now also a direct
+test dependency. Inline the ordered walk into the selected target so the
+vector operations can use its instructions. Targets without supported
+vectors can use the library fallback. No target-specific flags, new ABI
+or changes to the production dependencies are required.
+
+The control keeps the byte flags of #907. Both encodings share the
+same walk, checking every key transition for monotonicity before
+accepting any selection. A key transition starts a new run even when
+the value also changes. Otherwise only the first unequal value matters.
+The small-range table and pass-through decisions stay unchanged.
+
+Compare all 256 eight-bit patterns at baseline and detected CPU levels.
+The [position tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/simd_cases.rs)
+exercise slices, both directions, all width pairs, differences above bit
+31, late reversals, insufficient credit and cancellation during a scan.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership
