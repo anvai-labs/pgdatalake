@@ -5,6 +5,7 @@ use anvai_io_contracts::predicate::bind_typed_pruning;
 use anvai_io_contracts::scan_unit::{ScanUnitRefusal as Refusal, SealedScanUnit};
 
 mod pruning;
+mod retry;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

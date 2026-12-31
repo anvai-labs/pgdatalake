@@ -1,17 +1,89 @@
 use pgdatalake_core::catalog::run_input::{RunInputError, RunRecord, RunRequest, SnapshotPin};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const REQUEST: &str = include_str!("fixtures/run-request-v1.json");
 const RECORD: &str = include_str!("fixtures/run-input-v1.json");
 const CASES: &str = include_str!("fixtures/run-wire-cases-v1.json");
 
+fn wire_cases() -> Vec<Value> {
+    serde_json::from_str(CASES).unwrap()
+}
+
 #[test]
 fn both_languages_replay_the_same_wire_inputs() {
-    let cases: Vec<Value> = serde_json::from_str(CASES).unwrap();
+    replay_wire_cases(&wire_cases());
+}
+
+#[test]
+#[should_panic(expected = "unknown wire target")]
+fn misspelled_targets_cannot_skip_a_wire_case() {
+    let mut cases = wire_cases();
+    cases[0]["target"] = json!("requests");
+    replay_wire_cases(&cases);
+}
+
+#[test]
+#[should_panic(expected = "incomplete wire replay")]
+fn empty_wire_cases_cannot_pass() {
+    replay_wire_cases(&[]);
+}
+
+#[test]
+#[should_panic(expected = "incomplete wire replay")]
+fn both_targets_must_be_exercised() {
+    let mut cases = wire_cases();
+    cases[0]["target"] = json!("request");
+    replay_wire_cases(&cases);
+}
+
+#[test]
+#[should_panic(expected = "duplicate wire case")]
+fn duplicate_wire_cases_cannot_replace_a_control() {
+    let mut cases = wire_cases();
+    cases[1] = cases[0].clone();
+    replay_wire_cases(&cases);
+}
+
+#[test]
+#[should_panic(expected = "incomplete wire replay")]
+fn swapping_targets_cannot_preserve_coverage_by_count() {
+    let mut cases = wire_cases();
+    for case in &mut cases {
+        match case["name"].as_str().unwrap() {
+            "valid pin null" => case["target"] = json!("record"),
+            "duplicate witness value" => case["target"] = json!("both"),
+            _ => {}
+        }
+    }
+    replay_wire_cases(&cases);
+}
+
+fn replay_wire_cases(cases: &[Value]) {
+    let mut names = BTreeSet::new();
+    let mut replays = BTreeMap::new();
     for c in cases {
+        let id = c["name"].as_str().unwrap();
+        assert!(!id.trim().is_empty(), "missing wire case name");
+        assert!(names.insert(id), "duplicate wire case: {id}");
+        let target = c["target"].as_str().unwrap();
+        assert!(
+            matches!(target, "both" | "request" | "record"),
+            "unknown wire target: {c}"
+        );
+        // Only these six v1 cases are specific to one decoder.
+        let expected = match id {
+            "extra record-only field in request" => "request",
+            "release without immutable revision"
+            | "schema zero"
+            | "duplicate witness value"
+            | "explicit null schema"
+            | "negative zero integer" => "record",
+            _ => "both",
+        };
+        assert_eq!(target, expected, "incomplete wire replay: {id}");
         for (name, base) in [("request", REQUEST), ("record", RECORD)] {
-            if c["target"] != "both" && c["target"] != name {
+            if target != "both" && target != name {
                 continue;
             }
             let from = c["before"].as_str().unwrap();
@@ -23,8 +95,16 @@ fn both_languages_replay_the_same_wire_inputs() {
                 RunRecord::decode(raw.as_bytes()).is_ok()
             };
             assert_eq!(accepted, c["accept"].as_bool().unwrap(), "{name}: {c}");
+            *replays.entry(name).or_insert(0) += 1;
         }
     }
+    // The 47 v1 cases include 41 that must exercise both decoders.
+    assert_eq!(names.len(), 47, "incomplete wire replay");
+    assert_eq!(
+        replays,
+        BTreeMap::from([("request", 42), ("record", 46)]),
+        "incomplete wire replay"
+    );
 }
 
 #[test]

@@ -570,6 +570,74 @@ fn funded_stream_refusal_and_cancellation_never_publish() {
 }
 
 #[test]
+fn count_only_stream_and_batch_release_independently() {
+    use crate::published_reader::ReaderAdmission;
+
+    let mut f = verified_fixture(false, 1 << 20);
+    f.fields.clear();
+    let owner = ReaderAdmission::new(1, 1, 0);
+    f.admission = Some(owner.clone());
+    let usage = || {
+        (
+            owner.active_streams(),
+            owner.retained_batches(),
+            owner.retained_bytes(),
+        )
+    };
+    for stream_first in [true, false] {
+        let mut held = None;
+        f.with_stream(
+            f.key,
+            &f.token,
+            &S3RequestMeter::default(),
+            || grant(true),
+            |stream| {
+                let batch = stream.next_batch()?.unwrap();
+                assert_eq!(batch.record_batch().num_columns(), 0);
+                assert_eq!(batch.record_batch().num_rows(), 2);
+                // With no buffers, only the retained wrapper carries the slot.
+                held = Some(batch.clone());
+                drop(batch);
+                assert_eq!(usage(), (1, 1, 0));
+                if !stream_first {
+                    drop(held.take());
+                    assert_eq!(usage(), (1, 0, 0));
+                }
+                assert!(stream.completed_observation().is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+        if stream_first {
+            assert_eq!(usage(), (0, 1, 0));
+            let batch = held.unwrap();
+            assert_eq!(batch.record_batch().num_rows(), 2);
+        }
+        assert_eq!(usage(), (0, 0, 0));
+    }
+
+    f.with_stream(
+        f.key,
+        &f.token,
+        &S3RequestMeter::default(),
+        || grant(true),
+        |stream| {
+            for rows in [2, 3] {
+                let batch = stream.next_batch()?.unwrap();
+                assert_eq!(batch.record_batch().num_columns(), 0);
+                assert_eq!(batch.record_batch().num_rows(), rows);
+                assert!(stream.completed_observation().is_none());
+            }
+            assert!(stream.next_batch()?.is_none());
+            assert!(stream.completed_observation().is_some());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(usage(), (0, 0, 0));
+}
+
+#[test]
 fn funded_recorded_stream_release_follows_last_buffer() {
     use crate::published_reader::ReaderAdmission;
     use std::sync::Arc;

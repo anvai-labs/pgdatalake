@@ -553,6 +553,16 @@ policy to the Reader.
   output and a reserved host copy. Check cancellation after funding and
   before delivery. No new caller setting or downstream pin follows.
 
+**2026-12-31 · Count-only stream lifetime.** Read the native
+recorded fixture with no projected fields, one stream slot, one
+batch slot and no byte credit. Keep a clone of the retained wrapper
+after dropping the original. Closing the partial stream first
+leaves a two-row batch and only the batch charge. Dropping both
+wrappers first leaves only the stream charge. Partial reads have
+no completed observation. Reopen and check batches of two and
+three rows, completion only at end of stream and no remaining
+charges. This does not exercise C Stream or cross-major delivery.
+
 **2026-12-31 · Metadata ownership.** A clone of Arrow
 `Metadata` can keep the original map alive after the last
 field or schema expires. Test the field ID map after the
@@ -1025,6 +1035,41 @@ during delivery in the [replay guide](reader-conformance.md).
 Require the guide in the Reader ZIP to name every portable input
 on the distribution test's independent list. Continue to compare
 the bytes against both source archives.
+
+**2026-12-31 · Independent seed replay.** Ship the existing
+standard library generator alongside `scan-unit-v1.json` in the
+[Reader kit](reader-conformance.md). Run it separately from each
+unpacked archive. Compare every byte and check the signed snapshot
+limits. This checks representation only. Consumers still need an
+independent source of authority.
+
+**2026-12-31 · Two scans in one statement.** Check two orders
+of the same projected fields against the same trusted inventory.
+Each scan must cover the planner tiles by itself. Combining the
+projections into one coverage check must fail with `mixed_units`.
+The synthetic host also rejects a partition ID shared across
+scans. Dispatch only after both checks pass. Change one ID and
+verify the four sends in input order. Then move the second scan's
+cut inside a tile and verify zero sends again. This exercises a
+minting host in tests only.
+
+**2026-12-31 · Remint on retry.** Use the current and new
+attempts from `scan-unit-host-v1.json` on fresh recorded plans.
+Reapprove the first assignment with only its epoch changed.
+Require the same keys 11 and 12 and reads of the delete and first
+data file only after planning. Pairing either approved unit with
+the other epoch fails at the live check. Pairing the new bytes
+with the old approval fails before that check. None of these
+refusals reaches observation. With a fresh approval over an
+inventory that changes the other file's sequence, require planning
+but no tile iteration or payload reads. This remains one test
+host with synthetic approval.
+
+**2026-12-31 · Portable statement replay.** Use the
+[kit instructions](reader-conformance.md) and
+`scan-unit-statement-v1.json` to replay both scans above. The
+assignments reuse the dispatch example's unsigned decimal strings.
+Check byte equality with both source archives.
 
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
 pairs the original ScanUnit v1 example with eighteen cases for

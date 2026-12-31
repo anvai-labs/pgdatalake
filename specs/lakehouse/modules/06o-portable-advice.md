@@ -1207,6 +1207,33 @@ Only denial and generation change force renewed probes.
 in a separate Cargo invocation so other members cannot supply
 missing dependency features.
 
+**2026-12-31 · Independent seed replay.** Each archive regenerates the
+[ScanUnit vectors][tiles06o] byte for byte with the same Python script.
+
+**2026-12-31 · Statement coverage.** A [synthetic host][tiles06o]
+checks tile boundaries per scan and partition IDs across the two
+scans. An ID repair alone lets it send all four units.
+
+**2026-12-31 · Run input coverage.** Both [wire replays](01d-run-input-foundation.md#implementation-order-and-promotion)
+exercise 42 requests and 46 records. Empty lists, duplicate names and
+unknown targets fail before qualification.
+
+**2026-12-31 · Retry approval.** The [test host][tiles06o] checks the
+approved bytes and live epoch before observation. A fresh approval
+still needs the inventory check before preparation.
+
+**2026-12-31 · Two-scan example.** All three archives carry the same
+[statement inputs][tiles06o] and instructions for the ID repair
+and invalid cut.
+
+**2026-12-31 · Run input targets.** Pin the six single-decoder
+exceptions by name in both [test suites](01d-run-input-foundation.md#implementation-order-and-promotion).
+Every other case must reach both decoders.
+
+**2026-12-31 · Count-only delivery.** A [retained batch](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+can outlive a Rust stream with no buffers. Release the wrapper
+or the stream first and verify both slot counts.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

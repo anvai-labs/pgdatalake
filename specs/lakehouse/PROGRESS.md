@@ -588,6 +588,32 @@ reads through a second view of the same cache.
 now runs by itself from the unpacked workspace in Rust CI. This
 checks the features available without the rest of the workspace.
 
+2026-12-31 UTC · The [Reader kit][sequence06p] now reproduces the ScanUnit
+seed, including both signed snapshot limits, without the Rust workspace.
+
+2026-12-31 UTC · The [statement test][sequence06p] validates both sides of a
+self-join before sending a unit. Either a repeated ID or a bad
+second cut leaves the dispatch list empty.
+
+2026-12-31 UTC · The [run wire suites](modules/01d-run-input-foundation.md#implementation-order-and-promotion)
+require 47 unique cases and count the actual decoder checks. A typo
+in a target can no longer silently drop a case.
+
+2026-12-31 UTC · The [recorded retry][sequence06p] requires a new approval
+for a new epoch. Changing even the unassigned file's sequence
+prevents payload reads.
+
+2026-12-31 UTC · The [kit][sequence06p] carries nineteen portable crate
+JSON inputs. Replay the same two scans from each archive.
+
+2026-12-31 UTC · The [run input tests](modules/01d-run-input-foundation.md#implementation-order-and-promotion)
+reject a swapped target even when the request and record totals
+are unchanged.
+
+2026-12-31 UTC · The [native stream test](modules/06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21)
+keeps a zero-byte batch slot until the last wrapper drops.
+It checks both release orders and a fresh read to completion.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

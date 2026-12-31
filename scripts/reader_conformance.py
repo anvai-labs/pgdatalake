@@ -25,9 +25,11 @@ PORT_VECTORS = {
     f"{LAKE}/core/{crate}/tests/fixtures/{name}": f"{VECTORS}/{name}"
     for crate, name in (
         ("anvai-io-contracts", "scan-unit-v1.json"),
+        ("anvai-io-contracts", "scan_unit_v1.py"),
         ("anvai-io-contracts", "scan-unit-refusals-v1.json"),
         ("anvai-io-contracts", "scan-unit-checks-v1.json"),
         ("pgdatalake-core", "scan-unit-dispatch-v1.json"),
+        ("pgdatalake-core", "scan-unit-statement-v1.json"),
         ("pgdatalake-core", "scan-unit-host-v1.json"),
         ("pgdatalake-core", "scan-unit-bindings-v1.json"),
         ("pgdatalake-core", "reader-f5-ledger-v1.json"),
