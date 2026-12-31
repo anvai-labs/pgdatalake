@@ -117,6 +117,7 @@ impl BlockCache {
         let mut inner = self.lock();
         assert!(percent <= 100 && inner.metadata.charged() == 0);
         inner.metadata_percent = percent;
+        self.refresh_descriptor_mode(&inner);
     }
 
     /// Change the payload budget without replacing the cache that live
@@ -124,9 +125,10 @@ impl BlockCache {
     pub fn set_max_bytes(&self, max_bytes: u64) {
         let mut inner = self.lock();
         inner.max_bytes = max_bytes;
+        self.refresh_descriptor_mode(&inner);
         // A disabled directory must also fence unpublished misses. It
         // can be empty while another reader is parsing its first footer.
-        if inner.metadata_limit() == 0 || inner.metadata.charged() > inner.metadata_limit() {
+        if inner.descriptor_disabled() || inner.metadata.charged() > inner.metadata_limit() {
             let retired = inner.metadata.clear();
             drop(inner);
             drop(retired);

@@ -118,8 +118,12 @@ directory epoch. Optional lookups still key by section. Each page
 predicate needs the column type and freshly validated page statistics
 only. Share the type descriptor and leave chunk locations and encoding
 metadata with the physical column. Rebuild the selection for every
-predicate. The decoder still gets its own offset vectors and private
-page index.
+predicate. Move the validated page row ranges into the current window
+plan. On an ineligible open move the decoded offsets directly. When
+all groups are excluded, reuse the existing physical metadata with
+the current Arrow options. Only the first surviving group requires
+allocating the private offset matrix and attaching it to a copy of
+the file metadata.
 
 ## Concurrent readers and writes
 
@@ -216,7 +220,16 @@ and a capacity reduction that no longer fits retires the directory.
 Concurrent misses parse independently and publish once. No waiter
 depends on another backend, and no process shares Rust pointers.
 
-A lookup first takes a temporary reference without updating recency.
+The existing atomic mode check can also decline a lookup when the
+allowance is below the fixed entry charge. Refresh it under the same
+lock as a resize or mode change. Keep the configured mode in the
+directory. The hint can only decline work. A lookup that proceeds
+still checks capacity and mode under the lock. On a miss use the
+existing cost formula with zero decoded bytes as a lower bound.
+If that already exceeds the ceiling, skip publication and its heap
+walk. Continue the ordinary parse and decode in every case of refusal.
+
+A candidate lookup first takes a temporary reference without updating recency.
 Compare the exact bytes outside the lock. Reacquire the lock and
 use reference identity to confirm and promote that entry in one
 map operation. A replacement under the same key cannot pass this

@@ -499,3 +499,90 @@ Keep serving off by default and retain the 13% ceiling. Deployment
 still needs representative workload and pressure evidence, live
 provider write races and failures, and actual execution costs. These
 checks leave the consumer and host gates unchanged.
+
+## Resize and recovery
+
+**2026-12-31 UTC.** Untimed correctness checks on Linux. The source pins,
+row oracles and isolated PostgreSQL fork setup are those of the
+[broader comparison](#broader-local-qualification). No new timing samples
+or cost estimates. To include the local integration tests, supply both
+variables and install the same Python dependencies as for that comparison.
+
+```sh
+PARQUET_FORK_BIN="$PREFIX/bin" SF10_ROOT="$SF10" \
+  python3 -B -m unittest discover -s scripts/perf -p 'test_parquet_descriptor*.py' -v
+```
+
+Each projection runs in all four modes. Count validation by file path,
+successful one-byte response and matching conditional request. Catalog
+and other object requests do not qualify as data-file validation.
+
+- [Live cursor](../../scripts/perf/test_parquet_descriptor_pressure.py).
+  Warm the backend, fetch one row, then shrink the block cap from
+  32 MiB to 8 KiB. The 13% allowance falls to 1,064 bytes. Existing
+  pins in footer and full stay charged until release. The cursor
+  returns the exact multiset. The next scan still checks all eight
+  files and parses eight footers. It performs no descriptor identity
+  builds, lookup lock acquisitions, sizing attempts, parser input
+  copies for retention or offset location copies. After regrowth the
+  first scan parses again. The next scan hits eight footers in footer
+  and full. Every repeat validates each file.
+- [Tracked budget](../../scripts/perf/test_parquet_descriptor_budget.py).
+  Under a 64 MiB owner cap, the active backend holds execution credit
+  and returns it on completion. The ordinary budgeted read bypasses
+  descriptors in every mode. Reloading a zero owner limit in the
+  private cluster makes the next statement fail with SQLSTATE 53400
+  before a Parquet GET. Restoring the limit lets that session read
+  the complete result again.
+- [Prepared execution](../../scripts/perf/test_parquet_descriptor_rebind.py).
+  After a cold query, reuse a generic plan with low, high, absent and
+  repeated low bounds. All 32 executions matched the source oracle,
+  including duplicate and NULL values. Every execution revalidated
+  all eight files. The host still owns parameter binding and SQL.
+
+The [8 KiB counters](../../scripts/perf/parquet_descriptor_resize_20261231.csv)
+compare two local binaries from this development cycle using the same
+binary fingerprint convention as above. Each row covers the entire
+scan immediately after draining the resized cursor. Subtract the
+backend counters just before that scan from those just after it.
+Both builds returned identical typed rows and made ten one-byte
+storage GETs per scan, eight for Parquet data files. This cursor
+sequence differs from the earlier three-wave comparison.
+
+| Mode | Earlier identity builds | Earlier lookup locks | Earlier sizing attempts | Earlier offset locations copied |
+|---|---:|---:|---:|---:|
+| off, both inputs | 0 | 0 | 0 | 0 |
+| shadow or footer, both inputs | 8 | 8 | 8 | 0 |
+| full, sales | 8 | 56 | 56 | 613 |
+| full, returns | 8 | 40 | 40 | 256 |
+
+All four counters were zero in the rebuilt binary at this limit.
+Retention input copies were already zero. These are work counts.
+They provide no estimate of latency, contention or cost savings.
+At the earlier 32 MiB and 256 KiB settings, 120 untimed waves
+matched the corresponding first archived rounds on results, provider
+requests, bytes and per-reader diagnostics. The same-build replay
+checks individual counters, request consistency and finite timing
+samples before summarizing. Cold range boundaries may vary. Each
+successful cold scan needs a body for each of eight files. Every
+nonempty GET other than a one-byte probe contributes at least two
+bytes. Failure injection runs separately. Warm and diagnostic totals
+must match off and include at least eight one-byte GETs per reader
+in aggregate. The cursor fixture checks conditional headers and paths
+directly. Only full mode can record optional index hits. With reuse
+off, admissions, evictions and retained charges must all be zero.
+
+The Linux owner test also runs two threads in one process with private
+directories and capacity for a single retained footer. One reader gets
+the grant. Both hold 512 KiB of execution credit concurrently, decode
+the same three Arrow values and release all owner records. This tests
+the shared descriptor API separately from budgeted PostgreSQL scans.
+
+The FDW admission fixture now withholds one object at the mandatory
+probe through the end of the failing statement. All four modes return
+SQLSTATE 58030 for HTTP 403 or 412 at this stage and LD001 for HTTP
+404. On restoration each session acquires the object again and
+returns all 18 expected rows. The earlier generation change occurs
+later, on a demanded column read, with a different SQLSTATE.
+
+These local checks leave live provider and deployment gates open.

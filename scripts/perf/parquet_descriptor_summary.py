@@ -1,6 +1,7 @@
 """Tabulate complete cold/warm workloads and their untimed descriptor checks."""
 import csv
 import json
+import math
 import re
 from statistics import median
 import sys
@@ -17,10 +18,62 @@ PROJECTIONS = {
     "returns_disjunction": dict(columns=1, distinct_rows=721, null_rows=0),
 }
 TIMINGS = ("first_ms", "complete_ms", "wave_ms", "cpu_ms", "rss")
+FILES_PER_READER = 8
+OPTIONAL_HITS = {"column_hits", "offset_hits", "bloom_hits"}
 
 
 def block_kb(layout):
     return 256 if layout == "constrained" else 32 * 1024
+
+
+def check_counters(values, required):
+    if (not isinstance(values, dict) or not required <= values.keys()
+            or any(type(n) is not int or n < 0 for n in values.values())):
+        raise ValueError("missing or invalid descriptor counters")
+
+
+def check_wave(wave, off, timed):
+    counts = wave["counts"]
+    if counts["catalog"] < wave["clients"]:
+        raise ValueError("missing catalog requests")
+    probes, size = wave.get("probes"), wave.get("bytes")
+    if (type(probes) is not int or type(size) is not int
+            or not 0 <= probes <= min(counts["GET"], size)
+            or (probes == counts["GET"] and size != probes)):
+        raise ValueError("inconsistent GET, probe or body totals")
+    # In a successful fixture run each non-probe GET has a nonempty
+    # body of at least two bytes. Failed requests are separate controls.
+    bodies = counts["GET"] - probes
+    if size - probes < 2 * bodies:
+        raise ValueError("too few bytes for non-probe GETs")
+    files = FILES_PER_READER * wave["clients"]
+    if wave["turn"]:
+        # Off is also subject to zero TTL. Agreement alone cannot detect
+        # missing validation across every arm of a comparison.
+        if probes < files:
+            raise ValueError("missing warm validation probes")
+        if any(wave[k] != off.get(k) for k in ("counts", "probes", "bytes")):
+            raise ValueError("warm request totals differ from off")
+    elif bodies < files:
+        raise ValueError("missing cold file reads")
+    if timed and not wave["diagnostic"]:
+        if (any(type(wave.get(k)) not in (int, float) or not math.isfinite(wave[k])
+                or wave[k] <= 0 for k in TIMINGS)
+                or not wave["first_ms"] <= wave["complete_ms"] <= wave["wave_ms"]):
+            raise ValueError("invalid wave measurements")
+    for work, held in zip(wave["work"], wave["memory"]):
+        if not OPTIONAL_HITS <= work.keys() or "admissions" not in work:
+            raise ValueError("missing index or admission counters")
+        if wave["mode"] != "full" and any(work[k] for k in OPTIONAL_HITS):
+            raise ValueError("optional index hits outside full mode")
+        # With no live pins, even retired entries must have released their charge.
+        entries = held.get("entries")
+        if (held.get("resident") != held["charged"] or entries is None
+                or bool(entries) != bool(held["charged"])
+                or entries > 4096 or entries * 2048 > held["charged"]):
+            raise ValueError("inconsistent descriptor retention")
+        if wave["mode"] == "off" and (entries or work["admissions"] or work["evictions"]):
+            raise ValueError("descriptor activity with reuse disabled")
 
 
 def check_controls(wave, build):
@@ -30,20 +83,27 @@ def check_controls(wave, build):
             or not re.fullmatch("[0-9a-f]{64}", build)
             or wave.get("ttl_sec") != 0 or wave.get("block_kb") != block_kb(wave["layout"])):
         raise ValueError("unexpected build, validation age or cache budget")
-    if set(wave["counts"]) != {"catalog", "HEAD", "GET", "LIST"}:
+    requests = {"catalog", "HEAD", "GET", "LIST"}
+    check_counters(wave.get("counts"), requests)
+    if wave["counts"].keys() != requests:
         raise ValueError("unexpected request coverage")
     if wave["turn"] != 2:
         if wave.get("work") != [] or wave.get("memory") != []:
             raise ValueError("unexpected reader diagnostic")
         return
-    if any(len(wave[key]) != wave["clients"] for key in ("work", "memory")):
+    if any(not isinstance(wave.get(key), list) or len(wave[key]) != wave["clients"]
+           for key in ("work", "memory")):
         raise ValueError("missing per-client diagnostic")
     for work, held in zip(wave["work"], wave["memory"]):
-        if (work["opens"] != 8 or work["hits"] + work["parses"] != 8
+        check_counters(work, {"opens", "hits", "parses", "parsed", "matches", "evictions"})
+        check_counters(held, {"charged", "pinned"})
+        if (work["opens"] != FILES_PER_READER or work["hits"] + work["parses"] != work["opens"]
                 or work["parsed"] != work["parses"]
-                or (not pressure and mode == "shadow" and work["matches"] != 8)
+                or work["matches"] > work["opens"]
+                or (mode != "shadow" and work["matches"] != work["hits"])
+                or (not pressure and mode == "shadow" and work["matches"] != work["opens"])
                 or (mode in ("off", "shadow") and work["hits"])
-                or (not pressure and mode in ("footer", "full") and work["hits"] != 8)):
+                or (not pressure and mode in ("footer", "full") and work["hits"] != work["opens"])):
             raise ValueError("unexpected warm footer coverage")
         if held["pinned"] or held["charged"] > wave["block_kb"] * 1024 * 13 // 100:
             raise ValueError("unexpected descriptor retention")
@@ -88,14 +148,16 @@ def summarize(records):
         raise ValueError("incomplete or out-of-order comparison")
     if same:
         build = next(iter(waves.values())).get("build")
-        for wave in waves.values():
+        for (layout, clients, _, rnd, turn), wave in waves.items():
             check_controls(wave, build)
+            check_wave(wave, waves[layout, clients, "off", rnd, turn], timed)
             if broader:
-                layout = wave["layout"]
                 if (wave.get("source_sha256") != PINS[layout]
                         or any(type(wave.get(key)) is not int or wave[key] != value
                                for key, value in PROJECTIONS[layout].items())):
                     raise ValueError(f"unexpected source or projection for {layout}")
+        if len({frozenset(w) for wave in waves.values() for w in wave["work"]}) != 1:
+            raise ValueError("inconsistent same-build reader counters")
     for layout in layouts:
         rows = ROW_COUNTS.get(layout, 256 if layout in ("pressure", "dense") else 266)
         for clients in (1, 4):

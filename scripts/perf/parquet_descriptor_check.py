@@ -8,7 +8,7 @@ JSON lines hold one synchronized query wave each. No external endpoint.
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import hashlib
 from importlib import import_module
 import json
@@ -115,7 +115,8 @@ def origins(metadata, objects, events):
     return catalog, storage
 
 
-def start(stack, bindir, endpoint, storage, pin, *, identify=False, columns="score bigint"):
+def start(stack, bindir, endpoint, storage, pin, *, identify=False, columns="score bigint",
+          memory_budget=False):
     lib = Path(subprocess.check_output([bindir / "pg_config", "--pkglibdir"], text=True).strip())
     build = None
     if identify:
@@ -123,7 +124,7 @@ def start(stack, bindir, endpoint, storage, pin, *, identify=False, columns="sco
         for binary in (bindir / "postgres", lib / "lakehouse.so"):
             digest.update(hashlib.sha256(binary.read_bytes()).digest())
         build = digest.hexdigest()
-    sql = stack.enter_context(fixture.cluster(bindir, lib / "lakehouse.so", 2))
+    sql = stack.enter_context(fixture.cluster(bindir, lib / "lakehouse.so", 2, memory_budget=memory_budget))
     sql(f"""
         CREATE EXTENSION lakehouse;
         CREATE SERVER source FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS (
@@ -134,6 +135,54 @@ def start(stack, bindir, endpoint, storage, pin, *, identify=False, columns="sco
             OPTIONS (table 'ns.events', snapshot_id '{pin}');
     """)
     return sql("SHOW unix_socket_directories"), build
+
+
+@contextmanager
+def local_session(layout, *, memory_budget=False, reads=None):
+    """Run one pinned SF10 projection in an isolated, untimed fork cluster."""
+    with ExitStack() as stack:
+        source = Path(os.environ["SF10_ROOT"]) / "web_sales/data.parquet"
+        directory = Path(stack.enter_context(TemporaryDirectory()))
+        metadata, objects, query, expected, pin, columns, _ = prepare(
+            source, directory, layout, embedded, ROOT)
+        catalog, origin = origins(metadata, objects, [])
+        endpoint = stack.enter_context(fixture.recorder(catalog))
+        probes = []
+        paths = {path for path in objects if path.endswith(".parquet")}
+
+        def observe(method, path, headers):
+            result = origin(method, path, headers)
+            if path in paths and method == "GET":
+                if reads is not None:
+                    reads.append((path, bool(headers.get("If-Match")), result[0]))
+                if result[0] == 206 and headers.get("Range") == "bytes=0-0" and headers.get("If-Match"):
+                    probes.append(path)
+            return result
+
+        storage = stack.enter_context(fixture.recorder(observe))
+        host, _ = start(stack, Path(os.environ["PARQUET_FORK_BIN"]), endpoint, storage, pin,
+                        columns=columns, memory_budget=memory_budget)
+        yield host, query, expected, paths, probes
+
+
+def configure_reader(conn, capacity_kb):
+    with conn.cursor() as cur:
+        set_block_cache(cur, capacity_kb)
+        set_range_cache(cur, 16 * 1024, 0)
+    conn.execute("""
+        SET max_parallel_workers_per_gather=0;
+        SET lakehouse.instance_cache=off;
+        SET lakehouse.skip_file_head=on;
+        SET lakehouse.file_open_concurrency=1;
+        SET lakehouse.stats_source=dynamic;
+        SET statement_timeout='30s';
+    """)
+
+
+def configure_local(conn, mode):
+    configure_reader(conn, 32 * 1024)
+    conn.execute("SELECT set_config('lakehouse.parquet_metadata_cache', %s, false)", (mode,))
+    conn.execute("SET lakehouse.parquet_validation_ttl_sec=0; SET lakehouse.read_profile=on")
 
 
 def scan(conn, barrier, query, expected, timed, same):
@@ -180,17 +229,7 @@ def series(host, clients, mode, layout, rnd, events, query, expected, timed, bui
         for _ in range(clients):
             conn = stack.enter_context(psycopg.connect(host=host, port=5432, user="postgres",
                                                        dbname="postgres", autocommit=True, options=""))
-            with conn.cursor() as cur:
-                set_block_cache(cur, block_kb(layout))
-                set_range_cache(cur, 16 * 1024, 0)
-            conn.execute("""
-                SET max_parallel_workers_per_gather=0;
-                SET lakehouse.instance_cache=off;
-                SET lakehouse.skip_file_head=on;
-                SET lakehouse.file_open_concurrency=1;
-                SET lakehouse.stats_source=dynamic;
-                SET statement_timeout='30s';
-            """)
+            configure_reader(conn, block_kb(layout))
             if mode != "baseline":
                 setting = "full" if mode == "previous_full" else mode
                 conn.execute("SELECT set_config('lakehouse.parquet_metadata_cache', %s, false)", (setting,))

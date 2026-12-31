@@ -1,0 +1,17 @@
+build,fingerprint,layout,mode,block_kb,rows,distinct,null_rows,parquet_probes,storage_gets,storage_bytes,charged,opens,parsed,hits,identities,lookup_locks,sizing_attempts,input_copy_bytes,offset_locations_copied,predicate_groups,page_columns_built,decoder_group_copies
+before,d26c773585dadd9b883be8b220e67557a4e0f84ad6a885e482dafa964d147839,sales_ship_date,off,8,1354,1352,1,8,10,10,0,8,8,0,0,0,0,0,0,8,128,32
+before,d26c773585dadd9b883be8b220e67557a4e0f84ad6a885e482dafa964d147839,sales_ship_date,shadow,8,1354,1352,1,8,10,10,0,8,8,0,8,8,8,0,0,8,128,32
+before,d26c773585dadd9b883be8b220e67557a4e0f84ad6a885e482dafa964d147839,sales_ship_date,footer,8,1354,1352,1,8,10,10,0,8,8,0,8,8,8,0,0,8,128,32
+before,d26c773585dadd9b883be8b220e67557a4e0f84ad6a885e482dafa964d147839,sales_ship_date,full,8,1354,1352,1,8,10,10,0,8,8,0,8,56,56,0,613,8,128,32
+before,d26c773585dadd9b883be8b220e67557a4e0f84ad6a885e482dafa964d147839,returns_disjunction,off,8,1230,721,0,8,10,10,0,8,8,0,0,0,0,0,0,16,256,32
+before,d26c773585dadd9b883be8b220e67557a4e0f84ad6a885e482dafa964d147839,returns_disjunction,shadow,8,1230,721,0,8,10,10,0,8,8,0,8,8,8,0,0,16,256,32
+before,d26c773585dadd9b883be8b220e67557a4e0f84ad6a885e482dafa964d147839,returns_disjunction,footer,8,1230,721,0,8,10,10,0,8,8,0,8,8,8,0,0,16,256,32
+before,d26c773585dadd9b883be8b220e67557a4e0f84ad6a885e482dafa964d147839,returns_disjunction,full,8,1230,721,0,8,10,10,0,8,8,0,8,40,40,0,256,16,256,32
+after,1ff1cbc052260bcf3afc59ceaff5e2250cb9f22f82fc3367181ebf746e91f334,sales_ship_date,off,8,1354,1352,1,8,10,10,0,8,8,0,0,0,0,0,0,8,128,32
+after,1ff1cbc052260bcf3afc59ceaff5e2250cb9f22f82fc3367181ebf746e91f334,sales_ship_date,shadow,8,1354,1352,1,8,10,10,0,8,8,0,0,0,0,0,0,8,128,32
+after,1ff1cbc052260bcf3afc59ceaff5e2250cb9f22f82fc3367181ebf746e91f334,sales_ship_date,footer,8,1354,1352,1,8,10,10,0,8,8,0,0,0,0,0,0,8,128,32
+after,1ff1cbc052260bcf3afc59ceaff5e2250cb9f22f82fc3367181ebf746e91f334,sales_ship_date,full,8,1354,1352,1,8,10,10,0,8,8,0,0,0,0,0,0,8,128,32
+after,1ff1cbc052260bcf3afc59ceaff5e2250cb9f22f82fc3367181ebf746e91f334,returns_disjunction,off,8,1230,721,0,8,10,10,0,8,8,0,0,0,0,0,0,16,256,32
+after,1ff1cbc052260bcf3afc59ceaff5e2250cb9f22f82fc3367181ebf746e91f334,returns_disjunction,shadow,8,1230,721,0,8,10,10,0,8,8,0,0,0,0,0,0,16,256,32
+after,1ff1cbc052260bcf3afc59ceaff5e2250cb9f22f82fc3367181ebf746e91f334,returns_disjunction,footer,8,1230,721,0,8,10,10,0,8,8,0,0,0,0,0,0,16,256,32
+after,1ff1cbc052260bcf3afc59ceaff5e2250cb9f22f82fc3367181ebf746e91f334,returns_disjunction,full,8,1230,721,0,8,10,10,0,8,8,0,0,0,0,0,0,16,256,32

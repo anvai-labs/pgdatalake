@@ -106,6 +106,8 @@ impl OpenIdentity {
     }
 }
 
+const ENTRY_OVERHEAD: usize = 2048;
+
 impl Key {
     fn cost(&self, bytes: usize, heap: usize) -> Option<u64> {
         let scope = match &self.identity.scope {
@@ -117,7 +119,7 @@ impl Key {
         u64::try_from(
             heap.checked_add(bytes)?
                 .checked_add(scope)?
-                .checked_add(2048)?,
+                .checked_add(ENTRY_OVERHEAD)?,
         )
         .ok()
     }
@@ -291,7 +293,27 @@ pub(crate) enum Lookup {
     Parse,
 }
 
+impl super::CacheInner {
+    // A ceiling below the fixed charge cannot fund any descriptor.
+    // Treat it like zero, including the fence for in-flight misses.
+    pub(super) fn descriptor_disabled(&self) -> bool {
+        self.metadata_limit() < ENTRY_OVERHEAD as u64
+    }
+}
+
 impl BlockCache {
+    /// Update the fast rejection hint while holding the directory lock.
+    /// The configured mode survives resizing. Admission is still locked.
+    pub(super) fn refresh_descriptor_mode(&self, inner: &super::CacheInner) {
+        let effective = if inner.descriptor_disabled() {
+            MetadataMode::Off
+        } else {
+            inner.metadata.mode
+        };
+        self.descriptor_mode
+            .store(effective as u8, Ordering::Relaxed);
+    }
+
     pub(crate) fn retain_sections(&self) -> bool {
         super::enabled() && self.descriptor_mode.load(Ordering::Relaxed) == MetadataMode::Full as u8
     }
@@ -302,7 +324,7 @@ impl BlockCache {
         if inner.metadata.mode != mode {
             let retired = inner.metadata.clear();
             inner.metadata.mode = mode;
-            self.descriptor_mode.store(mode as u8, Ordering::Relaxed);
+            self.refresh_descriptor_mode(&inner);
             drop(inner);
             drop(retired);
             front::flush_if_due();
@@ -357,7 +379,8 @@ impl BlockCache {
         };
         let mut inner = self.lock();
         observe_metadata(|work| work.lookup_locks += 1);
-        if inner.metadata_limit() == 0 {
+        let cap = inner.metadata_limit();
+        if cap == 0 {
             return Lookup::Parse;
         }
         let d = &mut inner.metadata;
@@ -367,6 +390,12 @@ impl BlockCache {
         }
         let key = Key { identity, section };
         let Some(entry) = d.map(&key).peek(&key).cloned() else {
+            // Even an empty decoded object needs the exact input and
+            // directory overhead. Skip sizing the parse if that alone
+            // cannot fit. A later open observes any increase in capacity.
+            if key.cost(bytes.len(), 0).is_none_or(|minimum| minimum > cap) {
+                return Lookup::Parse;
+            }
             return Lookup::Load(Miss {
                 key,
                 epoch: d.epoch,
