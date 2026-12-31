@@ -385,10 +385,13 @@ mod provider_ancestry {
         assert_eq!(ManagedV3PartitionLayout::for_enrollment(&table, 2), None);
     }
 
-    #[test]
-    fn refresh_checks_the_statement_cut_before_comparing_work() {
-        use super::refresh::{Decision, Inputs, OwnWrites};
-        use super::refresh_work::{Assessment, Profile};
+    /// The pieces of `refresh_checks_the_statement_cut_before_comparing_work`:
+    /// its fixtures, and each group of statements it compares with the first.
+    mod refresh_cut {
+        use super::super::refresh::{Decision, Identity, Inputs, OwnWrites};
+        use super::super::refresh_replay;
+        use super::super::refresh_work::{Assessment, Profile};
+        use super::*;
         use anvai_io_contracts::{
             run_input::{RunInput, SnapshotPin},
             scan_evidence::{Coverage, EvidenceScope, ScanEvidenceV1, ScanFacts},
@@ -396,18 +399,487 @@ mod provider_ancestry {
         use anvai_io_plan::work::{Amount, Work};
         use serde_json::json;
 
-        let scope = lineage();
-        let mut table = metadata(&scope);
-        for snapshot in &mut table.snapshots {
-            snapshot.schema_id = Some(0);
+        /// The lineage's table with one schema of two required fields.
+        pub(super) fn table(scope: &ManagedReadScope) -> TableMetadata {
+            let mut table = metadata(scope);
+            for snapshot in &mut table.snapshots {
+                snapshot.schema_id = Some(0);
+            }
+            table.schemas = serde_json::from_value(json!([{
+                "type":"struct", "schema-id":0, "fields":[
+                    {"id":1,"name":"customer","type":"long","required":true},
+                    {"id":2,"name":"item","type":"int","required":true}
+                ]
+            }]))
+            .unwrap();
+            table
         }
-        table.schemas = serde_json::from_value(json!([{
-            "type":"struct", "schema-id":0, "fields":[
-                {"id":1,"name":"customer","type":"long","required":true},
-                {"id":2,"name":"item","type":"int","required":true}
-            ]
-        }]))
-        .unwrap();
+
+        /// The scope of the evidence: the fixture's input, pinned at `BASE`.
+        pub(super) fn target(scope: &ManagedReadScope) -> EvidenceScope {
+            let fixture: serde_json::Value =
+                serde_json::from_str(include_str!("../../tests/fixtures/run-input-v1.json"))
+                    .unwrap();
+            let mut input: RunInput =
+                serde_json::from_value(fixture["inputs"]["orders"].clone()).unwrap();
+            input.table_uuid = scope.table_uuid;
+            input.snapshot_id = SnapshotPin::Id(BASE);
+            input.field_ids = vec![1, 2];
+            input.schema_id = Some(0);
+            EvidenceScope {
+                input,
+                predicate: None,
+                inventory: [1; 32],
+                visibility: [2; 32],
+                conditions: [3; 32],
+            }
+        }
+
+        pub(super) fn record(s: &EvidenceScope, coverage: Coverage) -> ScanEvidenceV1 {
+            ScanEvidenceV1::new(s.clone(), coverage, ScanFacts::default()).unwrap()
+        }
+
+        pub(super) fn segment(id: i64) -> SealedPendingMember {
+            SealedPendingMember {
+                segment_id: id,
+                row_count: 2,
+                payload_digest: [7; 32],
+            }
+        }
+
+        fn cost(n: u64) -> Profile {
+            Profile {
+                first: Work {
+                    requests: Amount::Known(n),
+                    fetched_bytes: Amount::Known(n),
+                    decoded_rows: Amount::Known(n),
+                    ..Work::default()
+                },
+                repeat: Work::default(),
+                peak_bytes: Some(1),
+            }
+        }
+
+        pub(super) fn costs() -> Assessment {
+            Assessment {
+                uses: Some(1),
+                memory_limit: 1,
+                baseline: cost(8),
+                reuse: cost(1),
+                partial: cost(2),
+                rebuild: cost(4),
+            }
+        }
+
+        /// The first statement, the identity its refresh left and what the
+        /// later statements are compared against.
+        #[derive(Clone, Copy)]
+        pub(super) struct Case<'a> {
+            pub scope: &'a ManagedReadScope,
+            pub table: &'a TableMetadata,
+            pub ancestry: &'a ManagedAncestry<'a>,
+            pub candidates: &'a [ManagedPinCandidate<'a>; 2],
+            pub target: &'a EvidenceScope,
+            pub costs: &'a Assessment,
+            pub request: Inputs<'a>,
+            pub prior: &'a Identity,
+        }
+
+        impl Case<'_> {
+            /// What a statement may do with what `previous` left.
+            fn decide(&self, r: Inputs<'_>, previous: &Identity) -> Option<Decision> {
+                self.ancestry
+                    .shadow_refresh(r, Some(previous), self.costs)
+                    .map(|(_, action)| action)
+            }
+
+            pub(super) fn refuses_a_statement_whose_inputs_differ(&self) {
+                let Case {
+                    candidates,
+                    target,
+                    request,
+                    ..
+                } = *self;
+                let check = |r: Inputs<'_>| self.decide(r, self.prior);
+                assert_eq!(check(request), Some(Decision::Reuse));
+                for writes in [OwnWrites::Present, OwnWrites::Unknown] {
+                    assert_eq!(
+                        check(Inputs {
+                            own_writes: writes,
+                            ..request
+                        }),
+                        None
+                    );
+                }
+                assert_eq!(
+                    check(Inputs {
+                        verified: None,
+                        ..request
+                    }),
+                    None
+                );
+                assert_eq!(
+                    check(Inputs {
+                        overlay: &[],
+                        ..request
+                    }),
+                    None
+                );
+                assert_eq!(
+                    check(Inputs {
+                        overlay: &[segment(FIRST), segment(FIRST)],
+                        ..request
+                    }),
+                    None
+                );
+                assert_eq!(
+                    check(Inputs {
+                        published: &record(target, Coverage::Partial),
+                        ..request
+                    }),
+                    None
+                );
+                let mut conflict = segment(FIRST);
+                conflict.payload_digest[0] ^= 1;
+                assert_eq!(
+                    check(Inputs {
+                        overlay: &[conflict],
+                        ..request
+                    }),
+                    None
+                );
+
+                // Two claims about the same immutable pin cannot silently
+                // transfer a staged contribution into that pin.
+                let inconsistent = ManagedPinCandidate {
+                    membership: PinMembership::Complete(&[FIRST]),
+                    ..candidates[1]
+                };
+                assert_eq!(
+                    check(Inputs {
+                        candidates: &[inconsistent],
+                        overlay: &[],
+                        ..request
+                    }),
+                    None
+                );
+                for invalidate in [
+                    |s: &mut EvidenceScope| s.input.schema_id = Some(8),
+                    |s: &mut EvidenceScope| s.input.field_ids = vec![1, 1],
+                    |s: &mut EvidenceScope| s.input.field_ids = vec![1, 3],
+                    |s: &mut EvidenceScope| s.predicate = Some([1; 32]),
+                    |s: &mut EvidenceScope| s.input.table_uuid = Uuid::from_u128(88),
+                ] {
+                    let mut invalid = target.clone();
+                    invalidate(&mut invalid);
+                    let fresh = record(&invalid, Coverage::Complete);
+                    assert_eq!(
+                        check(Inputs {
+                            published: &fresh,
+                            verified: Some(&invalid),
+                            ..request
+                        }),
+                        None
+                    );
+                }
+            }
+
+            pub(super) fn refreshes_a_changed_overlay_in_part(&self) {
+                let Case {
+                    ancestry,
+                    costs,
+                    request,
+                    ..
+                } = *self;
+                let check = |r: Inputs<'_>| self.decide(r, self.prior);
+                // A different statement sees only the other staged contribution.
+                let next = Inputs {
+                    visible: &[retained(SECOND)],
+                    overlay: &[segment(SECOND)],
+                    ..request
+                };
+                let delta = check(next).unwrap();
+                assert_eq!(
+                    delta,
+                    Decision::Partial {
+                        remove: vec![FIRST],
+                        load: vec![SECOND]
+                    }
+                );
+                // Apply the change to retained contributions, then compare with
+                // an independent count of the complete next statement input.
+                let base_rows = [(7, 1), (7, 2)];
+                let staged =
+                    BTreeMap::from([(FIRST, [(7, 1), (8, 2)]), (SECOND, [(7, 2), (7, 2)])]);
+                let mut pieces = BTreeMap::from([(FIRST, staged[&FIRST])]);
+                if let Decision::Partial { remove, load } = delta {
+                    for id in remove {
+                        pieces.remove(&id).unwrap();
+                    }
+                    for id in load {
+                        assert!(pieces.insert(id, staged[&id]).is_none());
+                    }
+                }
+                let mut counts = BTreeMap::new();
+                for key in base_rows.iter().chain(pieces.values().flatten()) {
+                    *counts.entry(*key).or_insert(0) += 1;
+                }
+                assert_eq!(counts, BTreeMap::from([((7, 1), 1), ((7, 2), 3)]));
+
+                // Segment order is immaterial, but each seal must occur once.
+                let other = SECOND + 1;
+                let expanded = Inputs {
+                    visible: &[retained(other), retained(FIRST)],
+                    overlay: &[segment(other), segment(FIRST)],
+                    ..request
+                };
+                assert_eq!(
+                    check(expanded),
+                    Some(Decision::Partial {
+                        remove: vec![],
+                        load: vec![other]
+                    })
+                );
+                assert_eq!(
+                    check(Inputs {
+                        overlay: &[segment(FIRST), segment(FIRST)],
+                        ..expanded
+                    }),
+                    None
+                );
+                let (combined, _) = ancestry.shadow_refresh(expanded, None, costs).unwrap();
+                refresh_replay::check(ancestry, expanded, &combined, costs);
+                let reordered = Inputs {
+                    overlay: &[segment(FIRST), segment(other)],
+                    ..expanded
+                };
+                assert_eq!(
+                    ancestry
+                        .shadow_refresh(reordered, Some(&combined), costs)
+                        .unwrap()
+                        .1,
+                    Decision::Reuse
+                );
+            }
+
+            /// Returns the identity the promoted head leaves without an overlay.
+            pub(super) fn never_counts_a_promoted_segment_twice(&self) -> Identity {
+                let Case {
+                    ancestry,
+                    candidates,
+                    target,
+                    costs,
+                    request,
+                    ..
+                } = *self;
+                let check = |r: Inputs<'_>| self.decide(r, self.prior);
+                // A new head now covers both segments. Never double count them.
+                let promoted = Inputs {
+                    visible: &[retained(SECOND), retained(FIRST)],
+                    ..request
+                };
+                assert_eq!(check(promoted), None);
+                let mut latest = target.clone();
+                latest.input.snapshot_id = SnapshotPin::Id(HEAD);
+                let current = record(&latest, Coverage::Complete);
+                let moved = Inputs {
+                    verified: Some(&latest),
+                    published: &current,
+                    ..promoted
+                };
+                assert_eq!(check(moved), None);
+                assert_eq!(
+                    check(Inputs {
+                        overlay: &[],
+                        ..moved
+                    }),
+                    Some(Decision::Rebuild)
+                );
+                let (published, _) = ancestry
+                    .shadow_refresh(
+                        Inputs {
+                            overlay: &[],
+                            ..moved
+                        },
+                        None,
+                        costs,
+                    )
+                    .unwrap();
+                let fallback = |r: Inputs<'_>| self.decide(r, &published);
+                assert_eq!(fallback(request), Some(Decision::Rebuild));
+                let reordered_head = ManagedPinCandidate {
+                    membership: PinMembership::Complete(&[SECOND, FIRST]),
+                    ..candidates[0]
+                };
+                assert_eq!(
+                    check(Inputs {
+                        candidates: &[reordered_head, candidates[1]],
+                        ..request
+                    }),
+                    Some(Decision::Reuse)
+                );
+                let ids = (1..=16_385).collect::<Vec<i64>>();
+                for (count, expected) in [(16_384, Some(Decision::Rebuild)), (16_385, None)] {
+                    let large = ManagedPinCandidate {
+                        membership: PinMembership::Complete(&ids[..count]),
+                        ..candidates[0]
+                    };
+                    let result = ancestry
+                        .shadow_refresh(
+                            Inputs {
+                                candidates: &[large, candidates[1]],
+                                ..request
+                            },
+                            None,
+                            costs,
+                        )
+                        .map(|(_, choice)| choice);
+                    assert_eq!(result, expected);
+                }
+
+                published
+            }
+
+            pub(super) fn agrees_across_skipped_pins(&self) {
+                let Case {
+                    scope,
+                    table,
+                    ancestry,
+                    candidates,
+                    costs,
+                    request,
+                    ..
+                } = *self;
+                // Complete claims must also agree across skipped, distinct pins.
+                // Both statements see only FIRST, so each selects the empty BASE.
+                let mut chain = table.clone();
+                chain.snapshots[0].parent_snapshot_id = Some(SIBLING);
+                let longer = ManagedAncestry::certify(scope, BASE, observe(scope, &chain)).unwrap();
+                let mut prefix = chain.clone();
+                prefix.current_snapshot_id = Some(SIBLING);
+                prefix.refs.get_mut("main").unwrap().snapshot_id = SIBLING;
+                let shorter =
+                    ManagedAncestry::certify(scope, BASE, observe(scope, &prefix)).unwrap();
+                let (head, _) = longer.shadow_refresh(request, None, costs).unwrap();
+                let mut comparisons = Vec::new();
+                for member in [SECOND, SECOND + 1] {
+                    let mid = ManagedPinCandidate {
+                        pin: SIBLING,
+                        membership: PinMembership::Complete(&[member]),
+                        scope,
+                    };
+                    let middle = Inputs {
+                        candidates: &[mid, candidates[1]],
+                        ..request
+                    };
+                    for view in [&longer, &shorter] {
+                        let (prior_mid, _) = view.shadow_refresh(middle, None, costs).unwrap();
+                        comparisons.push(
+                            view.shadow_refresh(middle, Some(&head), costs)
+                                .map(|(_, choice)| choice),
+                        );
+                        comparisons.push(
+                            longer
+                                .shadow_refresh(request, Some(&prior_mid), costs)
+                                .map(|(_, choice)| choice),
+                        );
+                    }
+                }
+                assert_eq!(
+                    comparisons,
+                    [
+                        Some(Decision::Reuse),
+                        Some(Decision::Reuse),
+                        Some(Decision::Reuse),
+                        Some(Decision::Reuse),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ]
+                );
+                // HEAD cannot acquire a different parent in the same lineage.
+                assert_eq!(
+                    ancestry
+                        .shadow_refresh(request, Some(&head), costs)
+                        .map(|(_, choice)| choice),
+                    None
+                );
+            }
+
+            pub(super) fn permits_no_comparison_over_a_disputed_pin(&self, published: &Identity) {
+                let Case {
+                    scope,
+                    table,
+                    candidates,
+                    target,
+                    costs,
+                    request,
+                    prior,
+                    ..
+                } = *self;
+                let check = |r: Inputs<'_>| self.decide(r, self.prior);
+                let fallback = |r: Inputs<'_>| self.decide(r, published);
+                // The disputed pin is skipped now, and may also have been skipped
+                // by the earlier statement. Neither case permits a comparison.
+                let disputed = ManagedPinCandidate {
+                    membership: PinMembership::Complete(&[SECOND]),
+                    ..candidates[0]
+                };
+                let skipped = Inputs {
+                    candidates: &[disputed, candidates[1]],
+                    ..request
+                };
+                let mut malformed = table.clone();
+                let mut other_schema = malformed.schemas[0].clone();
+                other_schema.fields[0].r#type = IcebergType::String;
+                malformed.schemas.push(other_schema);
+                let mut results = vec![fallback(skipped), check(skipped)];
+                for _ in 0..2 {
+                    let ambiguous =
+                        ManagedAncestry::certify(scope, BASE, observe(scope, &malformed)).unwrap();
+                    results.push(
+                        ambiguous
+                            .shadow_refresh(request, Some(prior), costs)
+                            .map(|(_, action)| action),
+                    );
+                    malformed.schemas.reverse();
+                }
+                assert_eq!(results, [None, None, None, None]);
+                for change in [
+                    |s: &mut EvidenceScope| s.inventory[0] ^= 1,
+                    |s: &mut EvidenceScope| s.input.field_ids.reverse(),
+                    |s: &mut EvidenceScope| s.visibility[0] ^= 1,
+                    |s: &mut EvidenceScope| s.conditions[0] ^= 1,
+                    |s: &mut EvidenceScope| s.input.generation += 1,
+                ] {
+                    let mut changed = target.clone();
+                    change(&mut changed);
+                    let stale = Inputs {
+                        verified: Some(&changed),
+                        ..request
+                    };
+                    assert_eq!(check(stale), None);
+                    assert_eq!(
+                        check(Inputs {
+                            published: &record(&changed, Coverage::Complete),
+                            ..stale
+                        }),
+                        Some(Decision::Rebuild)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_checks_the_statement_cut_before_comparing_work() {
+        use super::refresh::{Decision, Inputs, OwnWrites};
+        use anvai_io_contracts::scan_evidence::Coverage;
+        use refresh_cut::{record, segment, Case};
+
+        let scope = lineage();
+        let table = refresh_cut::table(&scope);
         let ancestry = ManagedAncestry::certify(&scope, BASE, observe(&scope, &table)).unwrap();
         let candidates = [
             ManagedPinCandidate {
@@ -421,48 +893,9 @@ mod provider_ancestry {
                 membership: PinMembership::Complete(&[]),
             },
         ];
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/run-input-v1.json")).unwrap();
-        let mut input: RunInput =
-            serde_json::from_value(fixture["inputs"]["orders"].clone()).unwrap();
-        input.table_uuid = scope.table_uuid;
-        input.snapshot_id = SnapshotPin::Id(BASE);
-        input.field_ids = vec![1, 2];
-        input.schema_id = Some(0);
-        let target = EvidenceScope {
-            input,
-            predicate: None,
-            inventory: [1; 32],
-            visibility: [2; 32],
-            conditions: [3; 32],
-        };
-        let record = |s: &EvidenceScope, coverage| {
-            ScanEvidenceV1::new(s.clone(), coverage, ScanFacts::default()).unwrap()
-        };
+        let target = refresh_cut::target(&scope);
         let observed = record(&target, Coverage::Complete);
-        let segment = |id| SealedPendingMember {
-            segment_id: id,
-            row_count: 2,
-            payload_digest: [7; 32],
-        };
-        let cost = |n| Profile {
-            first: Work {
-                requests: Amount::Known(n),
-                fetched_bytes: Amount::Known(n),
-                decoded_rows: Amount::Known(n),
-                ..Work::default()
-            },
-            repeat: Work::default(),
-            peak_bytes: Some(1),
-        };
-        let costs = &Assessment {
-            uses: Some(1),
-            memory_limit: 1,
-            baseline: cost(8),
-            reuse: cost(1),
-            partial: cost(2),
-            rebuild: cost(4),
-        };
+        let costs = &refresh_cut::costs();
         let overlay = [segment(FIRST)];
         let request = Inputs {
             candidates: &candidates,
@@ -474,331 +907,21 @@ mod provider_ancestry {
         };
         let (prior, action) = ancestry.shadow_refresh(request, None, costs).unwrap();
         assert_eq!(action, Decision::Rebuild);
-        let check = |r: Inputs<'_>| {
-            ancestry
-                .shadow_refresh(r, Some(&prior), costs)
-                .map(|(_, action)| action)
+        let case = Case {
+            scope: &scope,
+            table: &table,
+            ancestry: &ancestry,
+            candidates: &candidates,
+            target: &target,
+            costs,
+            request,
+            prior: &prior,
         };
-        assert_eq!(check(request), Some(Decision::Reuse));
-        for writes in [OwnWrites::Present, OwnWrites::Unknown] {
-            assert_eq!(
-                check(Inputs {
-                    own_writes: writes,
-                    ..request
-                }),
-                None
-            );
-        }
-        assert_eq!(
-            check(Inputs {
-                verified: None,
-                ..request
-            }),
-            None
-        );
-        assert_eq!(
-            check(Inputs {
-                overlay: &[],
-                ..request
-            }),
-            None
-        );
-        assert_eq!(
-            check(Inputs {
-                overlay: &[segment(FIRST), segment(FIRST)],
-                ..request
-            }),
-            None
-        );
-        assert_eq!(
-            check(Inputs {
-                published: &record(&target, Coverage::Partial),
-                ..request
-            }),
-            None
-        );
-        let mut conflict = segment(FIRST);
-        conflict.payload_digest[0] ^= 1;
-        assert_eq!(
-            check(Inputs {
-                overlay: &[conflict],
-                ..request
-            }),
-            None
-        );
-
-        // Two claims about the same immutable pin cannot silently
-        // transfer a staged contribution into that pin.
-        let inconsistent = ManagedPinCandidate {
-            membership: PinMembership::Complete(&[FIRST]),
-            ..candidates[1]
-        };
-        assert_eq!(
-            check(Inputs {
-                candidates: &[inconsistent],
-                overlay: &[],
-                ..request
-            }),
-            None
-        );
-        for invalidate in [
-            |s: &mut EvidenceScope| s.input.schema_id = Some(8),
-            |s: &mut EvidenceScope| s.input.field_ids = vec![1, 1],
-            |s: &mut EvidenceScope| s.input.field_ids = vec![1, 3],
-            |s: &mut EvidenceScope| s.predicate = Some([1; 32]),
-            |s: &mut EvidenceScope| s.input.table_uuid = Uuid::from_u128(88),
-        ] {
-            let mut invalid = target.clone();
-            invalidate(&mut invalid);
-            let fresh = record(&invalid, Coverage::Complete);
-            assert_eq!(
-                check(Inputs {
-                    published: &fresh,
-                    verified: Some(&invalid),
-                    ..request
-                }),
-                None
-            );
-        }
-        // A different statement sees only the other staged contribution.
-        let next = Inputs {
-            visible: &[retained(SECOND)],
-            overlay: &[segment(SECOND)],
-            ..request
-        };
-        let delta = check(next).unwrap();
-        assert_eq!(
-            delta,
-            Decision::Partial {
-                remove: vec![FIRST],
-                load: vec![SECOND]
-            }
-        );
-        // Apply the change to retained contributions, then compare with
-        // an independent count of the complete next statement input.
-        let base_rows = [(7, 1), (7, 2)];
-        let staged = BTreeMap::from([(FIRST, [(7, 1), (8, 2)]), (SECOND, [(7, 2), (7, 2)])]);
-        let mut pieces = BTreeMap::from([(FIRST, staged[&FIRST])]);
-        if let Decision::Partial { remove, load } = delta {
-            for id in remove {
-                pieces.remove(&id).unwrap();
-            }
-            for id in load {
-                assert!(pieces.insert(id, staged[&id]).is_none());
-            }
-        }
-        let mut counts = BTreeMap::new();
-        for key in base_rows.iter().chain(pieces.values().flatten()) {
-            *counts.entry(*key).or_insert(0) += 1;
-        }
-        assert_eq!(counts, BTreeMap::from([((7, 1), 1), ((7, 2), 3)]));
-
-        // Segment order is immaterial, but each seal must occur once.
-        let other = SECOND + 1;
-        let expanded = Inputs {
-            visible: &[retained(other), retained(FIRST)],
-            overlay: &[segment(other), segment(FIRST)],
-            ..request
-        };
-        assert_eq!(
-            check(expanded),
-            Some(Decision::Partial {
-                remove: vec![],
-                load: vec![other]
-            })
-        );
-        assert_eq!(
-            check(Inputs {
-                overlay: &[segment(FIRST), segment(FIRST)],
-                ..expanded
-            }),
-            None
-        );
-        let (combined, _) = ancestry.shadow_refresh(expanded, None, costs).unwrap();
-        super::refresh_replay::check(&ancestry, expanded, &combined, costs);
-        let reordered = Inputs {
-            overlay: &[segment(FIRST), segment(other)],
-            ..expanded
-        };
-        assert_eq!(
-            ancestry
-                .shadow_refresh(reordered, Some(&combined), costs)
-                .unwrap()
-                .1,
-            Decision::Reuse
-        );
-
-        // A new head now covers both segments. Never double count them.
-        let promoted = Inputs {
-            visible: &[retained(SECOND), retained(FIRST)],
-            ..request
-        };
-        assert_eq!(check(promoted), None);
-        let mut latest = target.clone();
-        latest.input.snapshot_id = SnapshotPin::Id(HEAD);
-        let current = record(&latest, Coverage::Complete);
-        let moved = Inputs {
-            verified: Some(&latest),
-            published: &current,
-            ..promoted
-        };
-        assert_eq!(check(moved), None);
-        assert_eq!(
-            check(Inputs {
-                overlay: &[],
-                ..moved
-            }),
-            Some(Decision::Rebuild)
-        );
-        let (published, _) = ancestry
-            .shadow_refresh(
-                Inputs {
-                    overlay: &[],
-                    ..moved
-                },
-                None,
-                costs,
-            )
-            .unwrap();
-        let fallback = |r: Inputs<'_>| {
-            ancestry
-                .shadow_refresh(r, Some(&published), costs)
-                .map(|(_, action)| action)
-        };
-        assert_eq!(fallback(request), Some(Decision::Rebuild));
-        let reordered_head = ManagedPinCandidate {
-            membership: PinMembership::Complete(&[SECOND, FIRST]),
-            ..candidates[0]
-        };
-        assert_eq!(
-            check(Inputs {
-                candidates: &[reordered_head, candidates[1]],
-                ..request
-            }),
-            Some(Decision::Reuse)
-        );
-        let ids = (1..=16_385).collect::<Vec<i64>>();
-        for (count, expected) in [(16_384, Some(Decision::Rebuild)), (16_385, None)] {
-            let large = ManagedPinCandidate {
-                membership: PinMembership::Complete(&ids[..count]),
-                ..candidates[0]
-            };
-            let result = ancestry
-                .shadow_refresh(
-                    Inputs {
-                        candidates: &[large, candidates[1]],
-                        ..request
-                    },
-                    None,
-                    costs,
-                )
-                .map(|(_, choice)| choice);
-            assert_eq!(result, expected);
-        }
-
-        // Complete claims must also agree across skipped, distinct pins.
-        // Both statements see only FIRST, so each selects the empty BASE.
-        let mut chain = table.clone();
-        chain.snapshots[0].parent_snapshot_id = Some(SIBLING);
-        let longer = ManagedAncestry::certify(&scope, BASE, observe(&scope, &chain)).unwrap();
-        let mut prefix = chain.clone();
-        prefix.current_snapshot_id = Some(SIBLING);
-        prefix.refs.get_mut("main").unwrap().snapshot_id = SIBLING;
-        let shorter = ManagedAncestry::certify(&scope, BASE, observe(&scope, &prefix)).unwrap();
-        let (head, _) = longer.shadow_refresh(request, None, costs).unwrap();
-        let mut comparisons = Vec::new();
-        for member in [SECOND, SECOND + 1] {
-            let mid = ManagedPinCandidate {
-                pin: SIBLING,
-                membership: PinMembership::Complete(&[member]),
-                scope: &scope,
-            };
-            let middle = Inputs {
-                candidates: &[mid, candidates[1]],
-                ..request
-            };
-            for view in [&longer, &shorter] {
-                let (prior_mid, _) = view.shadow_refresh(middle, None, costs).unwrap();
-                comparisons.push(
-                    view.shadow_refresh(middle, Some(&head), costs)
-                        .map(|(_, choice)| choice),
-                );
-                comparisons.push(
-                    longer
-                        .shadow_refresh(request, Some(&prior_mid), costs)
-                        .map(|(_, choice)| choice),
-                );
-            }
-        }
-        assert_eq!(
-            comparisons,
-            [
-                Some(Decision::Reuse),
-                Some(Decision::Reuse),
-                Some(Decision::Reuse),
-                Some(Decision::Reuse),
-                None,
-                None,
-                None,
-                None,
-            ]
-        );
-        // HEAD cannot acquire a different parent in the same lineage.
-        assert_eq!(
-            ancestry
-                .shadow_refresh(request, Some(&head), costs)
-                .map(|(_, choice)| choice),
-            None
-        );
-
-        // The disputed pin is skipped now, and may also have been skipped
-        // by the earlier statement. Neither case permits a comparison.
-        let disputed = ManagedPinCandidate {
-            membership: PinMembership::Complete(&[SECOND]),
-            ..candidates[0]
-        };
-        let skipped = Inputs {
-            candidates: &[disputed, candidates[1]],
-            ..request
-        };
-        let mut malformed = table.clone();
-        let mut other_schema = malformed.schemas[0].clone();
-        other_schema.fields[0].r#type = IcebergType::String;
-        malformed.schemas.push(other_schema);
-        let mut results = vec![fallback(skipped), check(skipped)];
-        for _ in 0..2 {
-            let ambiguous =
-                ManagedAncestry::certify(&scope, BASE, observe(&scope, &malformed)).unwrap();
-            results.push(
-                ambiguous
-                    .shadow_refresh(request, Some(&prior), costs)
-                    .map(|(_, action)| action),
-            );
-            malformed.schemas.reverse();
-        }
-        assert_eq!(results, [None, None, None, None]);
-        for change in [
-            |s: &mut EvidenceScope| s.inventory[0] ^= 1,
-            |s: &mut EvidenceScope| s.input.field_ids.reverse(),
-            |s: &mut EvidenceScope| s.visibility[0] ^= 1,
-            |s: &mut EvidenceScope| s.conditions[0] ^= 1,
-            |s: &mut EvidenceScope| s.input.generation += 1,
-        ] {
-            let mut changed = target.clone();
-            change(&mut changed);
-            let stale = Inputs {
-                verified: Some(&changed),
-                ..request
-            };
-            assert_eq!(check(stale), None);
-            assert_eq!(
-                check(Inputs {
-                    published: &record(&changed, Coverage::Complete),
-                    ..stale
-                }),
-                Some(Decision::Rebuild)
-            );
-        }
+        case.refuses_a_statement_whose_inputs_differ();
+        case.refreshes_a_changed_overlay_in_part();
+        let published = case.never_counts_a_promoted_segment_twice();
+        case.agrees_across_skipped_pins();
+        case.permits_no_comparison_over_a_disputed_pin(&published);
     }
 
     #[test]
