@@ -746,9 +746,9 @@ pub(crate) fn transport_schema<I: Copy + Into<i64>>(
             IcebergType::Date => DataType::Date32,
             // Validate the original u32 values before narrowing either one.
             IcebergType::Decimal { precision, scale }
-                if (1..=38).contains(&precision) && scale <= precision =>
+                if let Some(decimal) = decimal128(precision, scale) =>
             {
-                DataType::Decimal128(precision as u8, scale as i8)
+                decimal
             }
             _ => {
                 return Err(VisibleReadError::Unsupported(format!(
@@ -765,6 +765,17 @@ pub(crate) fn transport_schema<I: Copy + Into<i64>>(
         ));
     }
     Ok(Arc::new(Schema::new(fields)))
+}
+
+/// The Arrow type of a decimal that Arrow's 128 bits hold.
+fn decimal128(precision: u32, scale: u32) -> Option<DataType> {
+    if !(1..=38).contains(&precision) || scale > precision {
+        return None;
+    }
+    Some(DataType::Decimal128(
+        u8::try_from(precision).ok()?,
+        i8::try_from(scale).ok()?,
+    ))
 }
 
 #[cfg(test)]

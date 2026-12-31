@@ -16,8 +16,36 @@ pub(crate) fn arrow_type(ty: &IcebergType) -> Option<DataType> {
         IT::Time => DataType::Time64(TimeUnit::Microsecond),
         IT::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
         IT::Timestamptz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-        IT::Decimal { precision, scale } => DataType::Decimal128(*precision as u8, *scale as i8),
+        // The low eight bits of each, whatever the metadata declares.
+        IT::Decimal { precision, scale } => {
+            let [precision, ..] = precision.to_le_bytes();
+            let [scale, ..] = scale.to_le_bytes();
+            DataType::Decimal128(precision, scale.cast_signed())
+        }
         IT::Uuid => DataType::FixedSizeBinary(16),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A decimal whose precision or scale is past what Arrow holds is not
+    /// refused here: each number keeps its low eight bits.
+    #[test]
+    fn a_decimal_past_eight_bits_keeps_its_low_bits() {
+        let decimal = |precision, scale| arrow_type(&IcebergType::Decimal { precision, scale });
+        assert_eq!(decimal(38, 10), Some(DataType::Decimal128(38, 10)));
+        assert_eq!(decimal(255, 127), Some(DataType::Decimal128(255, 127)));
+        assert_eq!(decimal(300, 5), Some(DataType::Decimal128(44, 5)));
+        assert_eq!(decimal(256, 0), Some(DataType::Decimal128(0, 0)));
+        assert_eq!(decimal(38, 128), Some(DataType::Decimal128(38, -128)));
+        assert_eq!(decimal(38, 200), Some(DataType::Decimal128(38, -56)));
+        assert_eq!(decimal(38, 256), Some(DataType::Decimal128(38, 0)));
+        assert_eq!(
+            decimal(u32::MAX, u32::MAX),
+            Some(DataType::Decimal128(255, -1))
+        );
+    }
 }
