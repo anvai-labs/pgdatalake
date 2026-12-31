@@ -396,6 +396,10 @@ The same applies to a count-only batch slot.
 add 21 portable evidence, inventory and interval cases. The replay
 checks the first refusal and how many tile ends it reads.
 
+2026-12-31 UTC · Two [F5 scenarios][ftile06p] now specify the input
+capacities, key order, output peak and separate host charges. The
+Rust replay compares buffer addresses before and after retention.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

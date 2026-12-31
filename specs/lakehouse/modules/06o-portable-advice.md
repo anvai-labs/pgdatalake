@@ -1017,6 +1017,10 @@ host limits, 06l facts, preferences and 08d gates unchanged.
 inventory facts fixed while the record changes. Its synthetic tile
 ends add no planning evidence or host execution support.
 
+**2026-12-31 · Retained output.** The [F5 sort and copy][hold06o]
+distinguish shared input storage from a separately funded host copy.
+Host limits and planning policy stay local.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

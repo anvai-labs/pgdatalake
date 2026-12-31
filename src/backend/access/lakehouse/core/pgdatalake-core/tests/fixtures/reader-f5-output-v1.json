@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "sort": {
+    "input_keys": [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+    "input_capacity_bytes": [512, 480, 448, 416, 384, 352, 320, 288, 256, 224, 192, 160, 128, 96, 64, 32],
+    "sorted_keys": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+    "host_capacity_bytes": 8704,
+    "peak_reader_bytes": 4352
+  },
+  "copy": {
+    "input_keys": [42, 43],
+    "input_capacity_bytes": 16,
+    "slice_index": 0,
+    "copied_key": 42,
+    "host_capacity_bytes": 32,
+    "copy_reservation_bytes": 16,
+    "peak_reader_bytes": 32
+  }
+}

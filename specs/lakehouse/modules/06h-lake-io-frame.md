@@ -564,6 +564,17 @@ rows. After dropping that batch, check the metadata survives
 alone and disappears with its last clone. Payload credit does
 not cover this separate lifetime. Keep host schema limits.
 
+**2026-12-31 · F5 sort and copy.** Replay
+`reader-f5-output-v1.json` with 16 one-key batches. Verify the
+original buffer addresses on retention. Sorting holds 4,352
+bytes in Reader charges plus an equal host charge for the same
+storage. The next byte must fail. Separately keep a slice of
+one 16-byte input and retain a second. A third plan still has
+a batch slot but no host funds. Refuse it and the attempted copy
+reservation. Drop the second input, reserve 16 bytes for the copy,
+then copy the key. Only that reservation survives the last slice.
+These peaks cover the stated charges, not process memory.
+
 ## Group 3 contracts crate, first part (2026-12-22)
 
 [anvai-io-contracts](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/lib.rs)

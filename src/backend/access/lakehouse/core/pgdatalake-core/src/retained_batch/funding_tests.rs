@@ -31,35 +31,75 @@ fn funding(used: Arc<AtomicUsize>, limit: usize) -> impl Fn(NonZeroUsize) -> Opt
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputVector {
+    version: u8,
+    sort: SortVector,
+    copy: CopyVector,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SortVector {
+    input_keys: [i64; 16],
+    input_capacity_bytes: [usize; 16],
+    sorted_keys: [i64; 16],
+    host_capacity_bytes: usize,
+    peak_reader_bytes: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyVector {
+    input_keys: [i64; 2],
+    input_capacity_bytes: usize,
+    slice_index: usize,
+    copied_key: i64,
+    host_capacity_bytes: usize,
+    copy_reservation_bytes: NonZeroUsize,
+    peak_reader_bytes: usize,
+}
+
+fn output_vector() -> OutputVector {
+    let json = include_str!("../../tests/fixtures/reader-f5-output-v1.json");
+    assert!(json.trim_start().starts_with('{'));
+    let vector: OutputVector = serde_json::from_str(json).unwrap();
+    assert_eq!(vector.version, 1);
+    vector
+}
+
+fn input(keys: &[i64], capacity: usize) -> RecordBatch {
+    let mut values = Vec::with_capacity(capacity / size_of::<i64>());
+    values.extend_from_slice(keys);
+    let array = Int64Array::from(values);
+    // Measure before wrapping the Arrow buffer in the Reader's lease.
+    assert_eq!(array.values().inner().capacity(), capacity);
+    RecordBatch::try_from_iter([("k", Arc::new(array) as ArrayRef)]).unwrap()
+}
+
 #[test]
 fn statement_peak_bounds_double_charging_for_a_sort_that_keeps_reader_batches() {
-    // One key per batch lets this host sort the inputs in place. Measure
-    // backing capacities before the Reader wraps the Arrow buffers.
-    let inputs: Vec<_> = (1..=16)
-        .rev()
-        .map(|key| {
-            let mut values = Vec::with_capacity(key * 4);
-            values.push(i64::try_from(key).unwrap());
-            let array = Int64Array::from(values);
-            let capacity = array.values().inner().capacity();
-            let column = Arc::new(array) as ArrayRef;
-            let batch = RecordBatch::try_from_iter([("k", column)]).unwrap();
-            (batch, capacity)
-        })
-        .collect();
-    let total: usize = inputs.iter().map(|(_, capacity)| capacity).sum();
+    let v = output_vector().sort;
+    let total: usize = v.input_capacity_bytes.iter().sum();
+    assert_eq!(v.host_capacity_bytes, 2 * total);
+    assert!(v.input_keys.windows(2).all(|pair| pair[0] > pair[1]));
     let used = Arc::new(AtomicUsize::new(0));
-    let reserve = funding(used.clone(), 2 * total);
-    let owner = ReaderAdmission::funded(1, inputs.len(), total, reserve.clone());
-    let mut budget = RetainedBatchBudget::new(inputs.len(), total);
+    let reserve = funding(used.clone(), v.host_capacity_bytes);
+    let owner = ReaderAdmission::funded(1, v.input_keys.len(), total, reserve.clone());
+    let mut budget = RetainedBatchBudget::new(v.input_keys.len(), total);
     budget.attach(&owner);
 
-    // The sort reserves each input separately from the same host envelope.
+    // The sort keeps each original allocation and charges it a second time.
     let mut sort = Vec::new();
-    for (batch, capacity) in inputs {
+    for (key, capacity) in v.input_keys.into_iter().zip(v.input_capacity_bytes) {
+        let batch = input(&[key], capacity);
+        let original = batch.column(0).to_data().buffers()[0].as_ptr();
         let retained = budget.retain(batch).unwrap();
         let lease = reserve(capacity.try_into().unwrap()).unwrap();
-        sort.push((retained.record_batch().clone(), lease));
+        let alias = retained.record_batch().clone();
+        assert_eq!(alias.column(0).to_data().buffers()[0].as_ptr(), original);
+        sort.push((alias, lease));
     }
     drop(budget);
     let key = |(batch, _): &(RecordBatch, Lease)| {
@@ -71,47 +111,70 @@ fn statement_peak_bounds_double_charging_for_a_sort_that_keeps_reader_batches() 
             .value(0)
     };
     sort.sort_unstable_by_key(key);
-    assert!(sort.iter().map(key).eq(1..=16));
+    assert!(sort.iter().map(key).eq(v.sorted_keys));
     assert_eq!(owner.retained_batches(), sort.len());
     assert_eq!(owner.retained_bytes(), total);
-    assert_eq!(used.load(SeqCst), 2 * total);
+    assert_eq!(used.load(SeqCst), v.host_capacity_bytes);
     assert!(reserve(NonZeroUsize::MIN).is_none());
+    assert_eq!(used.load(SeqCst), v.host_capacity_bytes);
 
     drop(sort);
     assert_eq!(owner.retained_batches(), 0);
     assert_eq!(owner.retained_bytes(), 0);
     assert_eq!(used.load(SeqCst), 0);
     // Report the statement bound even after the sort has released its inputs.
-    assert_eq!(owner.peak_retained_bytes(), total);
+    assert_eq!(owner.peak_retained_bytes(), v.peak_reader_bytes);
+    assert_eq!(v.peak_reader_bytes, total);
 }
 
 #[test]
 fn funded_slice_and_host_copy_have_independent_lifetimes() {
-    let batch = sample();
-    let n = batch.column(0).to_data().buffers()[0].capacity();
+    let v = output_vector().copy;
+    let n = v.input_capacity_bytes;
     let used = Arc::new(AtomicUsize::new(0));
-    let reserve = funding(used.clone(), 2 * n);
+    let reserve = funding(used.clone(), v.host_capacity_bytes);
     let owner = ReaderAdmission::funded(2, 3, usize::MAX, reserve.clone());
-    let first = plan(&owner).retain(batch).unwrap();
-    let slice = first.record_batch().column(0).slice(0, 1);
+    let first = plan(&owner).retain(input(&v.input_keys, n)).unwrap();
+    let slice = first.record_batch().column(0).slice(v.slice_index, 1);
     drop(first);
     assert_eq!(used.load(SeqCst), n);
-    let second = plan(&owner.clone()).retain(sample()).unwrap();
-    assert_eq!(owner.peak_retained_bytes(), 2 * n);
-    assert!(reserve(n.try_into().unwrap()).is_none());
+    let second = plan(&owner.clone())
+        .retain(input(&v.input_keys, n))
+        .unwrap();
+    // A third plan has a Reader slot but no room in the host envelope.
+    let third = plan(&owner);
+    assert!(matches!(
+        third.retain(input(&v.input_keys, n)),
+        Err(RetainedBatchError::HostUnavailable)
+    ));
+    assert_eq!(third.stats(), VisibleBatchStats::default());
+    drop(third);
+    assert_eq!(
+        (owner.retained_batches(), owner.retained_bytes()),
+        (2, 2 * n)
+    );
+    assert_eq!(owner.peak_retained_bytes(), v.peak_reader_bytes);
+    assert!(reserve(v.copy_reservation_bytes).is_none());
+    assert_eq!(used.load(SeqCst), 2 * n);
     drop(second);
-    let copy_lease = reserve(n.try_into().unwrap()).unwrap();
-    let copy = slice
+
+    // Reserve before copying, with the original still charged through its slice.
+    let copy_lease = reserve(v.copy_reservation_bytes).unwrap();
+    assert_eq!(used.load(SeqCst), n + v.copy_reservation_bytes.get());
+    let values = slice
         .as_any()
         .downcast_ref::<Int64Array>()
         .unwrap()
-        .values()
-        .to_vec();
-    assert_eq!(used.load(SeqCst), 2 * n);
+        .values();
+    let copy = values.to_vec();
+    assert_ne!(copy.as_ptr(), values.as_ptr());
+    assert!(copy.capacity() * size_of::<i64>() <= v.copy_reservation_bytes.get());
+    assert_eq!(used.load(SeqCst), v.host_capacity_bytes);
+    assert_eq!((owner.retained_batches(), owner.retained_bytes()), (1, n));
     drop(owner);
     std::thread::spawn(move || drop(slice)).join().unwrap();
-    assert_eq!(used.load(SeqCst), n);
-    assert_eq!(copy, [42]);
+    assert_eq!(used.load(SeqCst), v.copy_reservation_bytes.get());
+    assert_eq!(copy, [v.copied_key]);
     drop(copy);
     drop(copy_lease);
     assert_eq!(used.load(SeqCst), 0);
