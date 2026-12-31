@@ -18,6 +18,8 @@ mod fanout;
 mod partial;
 #[path = "origin/restart.rs"]
 mod restart;
+#[path = "origin/timeout.rs"]
+mod timeout;
 
 // Binding numbers stand for the fixture's exact path and strong validator.
 fn object(file: Binding) -> (String, Vec<u8>) {
@@ -28,12 +30,22 @@ fn object(file: Binding) -> (String, Vec<u8>) {
 }
 
 fn handle(origin: &Origin, file: Binding, key: &str, tag: &str) -> StorageIo {
-    let (mut io, s3) = recorded_handle(origin, file.len);
+    let (io, s3) = recorded_handle(origin, file.len);
+    bind(io, &s3, file, key, tag)
+}
+
+fn bind(
+    mut io: StorageIo,
+    s3: &crate::storage::S3Options,
+    file: Binding,
+    key: &str,
+    tag: &str,
+) -> StorageIo {
     let probe = ValidationProbe::from_prefix(file.len > 2048);
     let uri = format!("s3://fixture/{key}");
     bind_embedded(
         &mut io,
-        &s3,
+        s3,
         key,
         (uuid::Uuid::from_u128(1), 1, 1),
         &RecordedData {

@@ -913,6 +913,66 @@ clock and decision messages are synthetic. The sockets carry real
 file bytes only after the last approval. This does not install a
 new host protocol or evaluate catalog policy.
 
+### Reader routes and bypass
+
+**2026-12-31 · C2t, partitioned controls.** The
+[opener tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests/routes.rs)
+read a three-row Parquet file through `PreparedReadPlan::open_task`.
+Keep credentials and file constant. Capture a catalog route on the
+plan, detach it from the thread and observe the first range request.
+
+```text
+  Mapping       4          4           5          4          5
+  Route      private     bypass     private    private    private
+  First GET    data       data        data      probe      probe
+  Entries        1          1           2          2          2
+```
+
+Data begins with an unconditional multi-byte range. Each return
+uses just one conditional byte. An empty address selects the instance
+route without a usable owner. It cannot borrow the private hit.
+This test supplies mapping numbers, without a running PostgreSQL host.
+
+1. The [adapter](../../../src/backend/access/lakehouse/instance_cache.c)
+   excludes bound origins and requires a mapping and static storage
+   options before attaching a catalog client. Owner selection has
+   additional platform, process, configuration and leader checks.
+2. [Plan eligibility](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_binding/read_task.rs)
+   looks for **any** qualifying Parquet task. A static grant, skipped
+   file HEAD and shared statement authority are prerequisites. Test
+   single-task negatives with HEAD enabled, vended credentials and
+   local or foreign-bucket paths. The last two replace the task path
+   after planning to isolate the opener. All read successfully and
+   leave the private pool empty. The eligible control retains a file.
+3. Each data open still needs the [same statement handle](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/authority.rs)
+   to bind that host route. Recorded embedded leases have a separate
+   gate. Delete loading bypasses this data binding. The host still
+   resolves the approved files, roles, policy, protected results and
+   revocation rules. Neither a qualifying sibling nor catalog membership
+   authorizes a file.
+
+Run `cargo test -p pgdatalake-core --lib ranges_tests::routes`.
+These controls establish no linked serving or SQL policy behavior.
+
+### A stalled conditional body
+
+**2026-12-31 · C2t, test build.** The
+[deadline test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/timeout.rs)
+uses the [partial response relay](#a-conditional-response-cut-short)
+but holds the connection open. Observe one HTTP 206 and forward only
+two bytes. After the headers arrive, pause the Tokio clock. The same
+future must still be pending one virtual second before the configured
+request deadline measured from dispatch. Advance through it and
+require a provider HTTP error within the guard while still connected.
+
+Exercise four-byte data and a 2,048-byte validation probe with a warm
+peer in both retention modes. Require one attempt, no completed range
+or validation, no owner mutation and no peer substitution. Retry with
+a fresh conditional request. Only matching linked retention then saves
+four bytes. Run `cargo test -p pgdatalake-core --lib issued::origin::timeout`.
+This distinguishes a stalled response from an early EOF. It supplies
+no latency measurement, provider billing estimate or positive-age proof.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
