@@ -1824,6 +1824,15 @@ makes three. Check both edges, a second alternative and a NULL.
 The host still applies residuals. Compiled storage still needs
 bounds before budgeted helpers can run.
 
+**2026-12-31 · Repeated integer keys.** After sorting and
+deduplicating an OR group, request a trim of the retained lookup.
+Eight or fewer distinct keys still become separate comparisons.
+Test both sides of the threshold in one nested OR with 1,024
+alternatives per column. Check the retained vector capacity,
+reordered projection, NULLs and a late unprojected alternative
+in both Rust profiles. This leaves compilation scratch and rule
+funding open.
+
 **2026-12-31 · Filter text on a funded helper.** Before compiling
 the final Arrow filter, reserve local execution credit for the UTF-8
 contents of projected text comparisons. Count the base, join and

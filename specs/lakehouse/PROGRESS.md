@@ -355,6 +355,10 @@ slice keeps both buffers charged.
 ScanUnit and F5/F6 inputs directly from the same crate fixtures
 as the workspace and stock builds.
 
+2026-12-31 UTC · The shared [Arrow filter][pred06p] trims duplicate
+integer key storage after sorting. In the test 1,024 alternatives
+retain nine distinct keys.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

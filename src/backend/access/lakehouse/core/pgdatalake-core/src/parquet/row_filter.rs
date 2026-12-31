@@ -300,6 +300,8 @@ impl Rule {
             keys.sort_unstable();
             keys.dedup();
             if keys.len() > FEW {
+                // Retain slots only for the distinct keys in this lookup.
+                keys.shrink_to_fit();
                 parts.push(Self::Integers { column, keys });
             } else {
                 parts.extend(keys.into_iter().map(|key| {
@@ -922,6 +924,60 @@ mod tests {
         };
         terms.push(leaf(Op::Eq, "outside", json!(3)));
         assert!(RowFilter::compile(&predicate, &projection).is_empty());
+    }
+
+    #[test]
+    fn duplicate_integer_alternatives_retain_only_distinct_keys() {
+        use ScanPredicate as P;
+
+        let repeated = |field: &str, distinct: i64| {
+            P::Or(
+                (0..1024)
+                    .rev()
+                    .map(|n| leaf(Op::Eq, field, json!(n % distinct)))
+                    .collect(),
+            )
+        };
+        let either = P::Or(vec![repeated("a", 9), repeated("b", 8)]);
+        let projection = ["b", "a"];
+        let filter = RowFilter::compile(&either, &projection);
+        let [Rule::Any(parts)] = filter.rules.as_slice() else {
+            panic!("expected grouped alternatives");
+        };
+        assert_eq!(parts.len(), 9);
+        assert_eq!(parts.capacity(), parts.len());
+        let [Rule::Integers { column: 1, keys }, comparisons @ ..] = parts.as_slice() else {
+            panic!("expected one lookup followed by eight comparisons");
+        };
+        assert_eq!(keys, &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(keys.capacity(), keys.len());
+        for part in comparisons {
+            assert!(matches!(
+                part,
+                Rule::Compare(Condition {
+                    column: 0,
+                    op: Op::Eq,
+                    ..
+                })
+            ));
+        }
+
+        let a = Int64Array::from(vec![Some(8), Some(9), Some(9), None, Some(9)]);
+        let b = Int32Array::from(vec![Some(8), Some(7), Some(8), Some(8), None]);
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(a) as ArrayRef),
+            ("b", Arc::new(b) as ArrayRef),
+        ])
+        .unwrap();
+        let mask = filter.keeps(&batch, &[1, 0]).unwrap();
+        assert_eq!(
+            mask.iter().collect::<Vec<_>>(),
+            [true, true, false, true, true]
+        );
+
+        // An unknown final alternative leaves the entire OR to the host.
+        let unknown = P::Or(vec![either, leaf(Op::Eq, "outside", json!(9))]);
+        assert!(RowFilter::compile(&unknown, &projection).is_empty());
     }
 
     #[test]

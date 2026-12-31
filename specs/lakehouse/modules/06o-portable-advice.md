@@ -949,6 +949,10 @@ No change to host admission, 06l evidence, preferences or 08d gates.
 the same ScanUnit, admission and cancellation examples as both
 source archives. No new 06l facts, preferences or 08d qualification.
 
+**2026-12-31 · Integer alternatives.** [Arrow filters][pred06o] trim
+the lookup after removing repeated integer keys. Keep the host
+residual, 06l evidence, preferences and 08d gates unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference
