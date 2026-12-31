@@ -1157,6 +1157,10 @@ membership and a fresh helper grant after each timeout.
 checks a storage denial after one of three pending opens receives
 a grant. It verifies full range recovery and retries all files.
 
+**2026-12-31 · Cancellation during delivery.** A successful grant
+that also cancels the read must discard the pending batch. The
+[local test][hold06o] checks both leases and retries each binding.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

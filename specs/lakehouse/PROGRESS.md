@@ -532,6 +532,10 @@ that the backend can start its full grant again.
 range on the second file, verifies failure attribution and reuses
 all range capacity before dropping the first batch.
 
+2026-12-31 UTC · The [recorded Reader test][ftile06p] cancels in the delivery
+grant on both bindings and checks the pending lease separately
+from the slice that the caller already owns.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

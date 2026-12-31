@@ -1604,6 +1604,20 @@ range credits have returned. The slice must still read as 12 and
 keep the whole batch charged until its release on the other thread.
 A fresh attempt checks both generations and returns all five keys.
 
+**2026-12-31 · Cancellation in the delivery grant.** In
+`reader-f5-f6-delivery-v1.json` reuse the two-slot case on the
+direct and REST bindings. Observe each funding lease separately.
+Keep the first slice and cancel when the live grant callback sees
+both leases. Return a valid grant. The caller must get an
+interruption and no completion. Only the retained slice may keep
+its lease. Repeat the pull twice from inside the host runtime.
+Require the same error without a fresh grant or more requests.
+
+Check that stream and range capacity is back while the slice
+still reads as 12. Drop the slice, verify the last lease has
+gone and retry on the same owner with a fresh token for all five
+keys. This covers the embedded Rust fixture.
+
 **2026-12-30 · Finite stage cancellation.** Stop a two-worker stage
 while the second tile waits for a range reply. Cancel the stage or
 drop it, both with and without a one-value text slice from the first
