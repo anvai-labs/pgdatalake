@@ -135,6 +135,7 @@ specs/lakehouse/…` reference.
 | table AM reloptions tests | `src/test/modules/dummy_table_am/`, `src/test/modules/Makefile`, `src/test/modules/meson.build` | A test table access method, and its registration. |
 | build | `Makefile`, `meson_options.txt`, `src/backend/access/meson.build` | The lakehouse make targets, the `datalake` build option and the lakehouse subdirectory. |
 | error codes | `src/backend/utils/errcodes.txt` | Register the Lakehouse retention class ([retention, "Proof and loss"](modules/retention.md#proof-and-loss)): `LD001` `retention_lost` for a required object that is absent, whose version differs, or whose version precondition the provider definitively refused, and `LD000` `retention_unproved` for an object a cut opens without the version proof it must give. |
+| parallel rescan bound | `src/backend/executor/execParallel.c`, `src/backend/executor/nodeGather.c`, `src/backend/executor/nodeGatherMerge.c`, `src/include/executor/execParallel.h`, `src/test/regress/sql/select_parallel.sql`, `src/test/regress/expected/select_parallel.out` | Carry the [upstream fix](https://postgr.es/m/2701c83e33f3fe66320291fb5d1b74ca2cb90bd7.camel@j-davis.com) for wrong rows when a parallel subquery repeats with another `LIMIT`: each rescan passes its workers the current tuple bound. Remove the entry with the sync that brings the fix. |
 
 An entry is a file, or a directory ending in `/`, and the table must match
 the tree in both directions. The table keeps its plain form: the header line
