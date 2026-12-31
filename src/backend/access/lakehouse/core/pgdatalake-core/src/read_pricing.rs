@@ -644,6 +644,48 @@ mod tests {
         );
     }
 
+    /// The Azure Data Lake profile prices its own endpoint only: neither the
+    /// Blob endpoint nor `OneLake` borrows it.
+    fn assert_azure_is_priced_by_family_and_endpoint(catalog: &PriceCatalog) {
+        let azure = PricingScope {
+            provider: StorageProvider::AzureBlob,
+            region: "eastus".into(),
+            storage_class: "hot".into(),
+            route: "same-region-direct".into(),
+            variant: "adls-gen2-hns-lrs".into(),
+            storage_family: Some(StorageFamily::AzureDataLake),
+        };
+        assert_eq!(
+            catalog.quote_location(
+                "abfss://files@account.dfs.core.windows.net/table",
+                Some(VerifiedPricing::Cloud(&azure)),
+                Some(&BTreeMap::from([(StorageMeter::IterativeRead, 10_000)]))
+            ),
+            PriceQuote::Priced {
+                tariff: catalog.provenance(&azure).unwrap(),
+                api_usd: 0.065,
+                retrieval_usd: 0.0,
+                transfer_usd: 0.0
+            }
+        );
+        assert_eq!(
+            catalog.quote_location(
+                "wasbs://files@account.blob.core.windows.net/table",
+                Some(VerifiedPricing::Cloud(&azure)),
+                Some(&BTreeMap::from([(StorageMeter::Read, 10_000)]))
+            ),
+            PriceQuote::Unpriced
+        );
+        assert_eq!(
+            catalog.quote_location(
+                "abfss://workspace@onelake.dfs.fabric.microsoft.com/item",
+                Some(VerifiedPricing::Cloud(&azure)),
+                Some(&BTreeMap::new())
+            ),
+            PriceQuote::Unpriced
+        );
+    }
+
     #[test]
     fn default_price_profiles_require_exact_verified_cloud_scope() {
         let catalog = PriceCatalog::default();
@@ -735,43 +777,7 @@ mod tests {
                 transfer_usd: 0.0
             }
         );
-        let azure = PricingScope {
-            provider: StorageProvider::AzureBlob,
-            region: "eastus".into(),
-            storage_class: "hot".into(),
-            route: "same-region-direct".into(),
-            variant: "adls-gen2-hns-lrs".into(),
-            storage_family: Some(StorageFamily::AzureDataLake),
-        };
-        assert_eq!(
-            catalog.quote_location(
-                "abfss://files@account.dfs.core.windows.net/table",
-                Some(VerifiedPricing::Cloud(&azure)),
-                Some(&BTreeMap::from([(StorageMeter::IterativeRead, 10_000)]))
-            ),
-            PriceQuote::Priced {
-                tariff: catalog.provenance(&azure).unwrap(),
-                api_usd: 0.065,
-                retrieval_usd: 0.0,
-                transfer_usd: 0.0
-            }
-        );
-        assert_eq!(
-            catalog.quote_location(
-                "wasbs://files@account.blob.core.windows.net/table",
-                Some(VerifiedPricing::Cloud(&azure)),
-                Some(&BTreeMap::from([(StorageMeter::Read, 10_000)]))
-            ),
-            PriceQuote::Unpriced
-        );
-        assert_eq!(
-            catalog.quote_location(
-                "abfss://workspace@onelake.dfs.fabric.microsoft.com/item",
-                Some(VerifiedPricing::Cloud(&azure)),
-                Some(&BTreeMap::new())
-            ),
-            PriceQuote::Unpriced
-        );
+        assert_azure_is_priced_by_family_and_endpoint(&catalog);
     }
 
     #[test]
