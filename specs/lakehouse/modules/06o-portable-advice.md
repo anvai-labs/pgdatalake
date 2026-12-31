@@ -1,5 +1,10 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Sorted rewrite](08-sort-aware-rewrite.md#implemented-operator-slice)
+writes files whose bounds let the existing file and group pruning leave more
+out. The declared order is not a scan fact here: no reader uses it, and the
+06l input, the preferences wire and the 08d gates are unchanged.
+
 2026-12-31 · [Arrow membership proposal](06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
 keeps just enough distinct values per key in each visible producer batch.
 Kernel tests, adapter shadow checks and serving approval remain open.

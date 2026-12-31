@@ -17,6 +17,17 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **New: `rewrite_data_files` takes `strategy => 'sort'`.** It rewrites the
+  selected files in the table's default Iceberg sort order, so that filters on
+  the first key can skip files and row groups. The order must consist of plain
+  `int` or `long` columns. The sort uses `maintenance_work_mem` and spills up to
+  `temp_file_limit`; if that is not enough it stops with `53400` and changes
+  nothing. It takes files of all sizes by default, so a run after a small
+  append can rewrite the whole table. Tables with row security, partitions or
+  deletes are refused as before.
+- **A binpack in flight now also fails with `40001`** when the table's default
+  sort order changes before it commits.
+
 - **The release candidates `v0.1.0-rc.1` and `v0.1.0-rc.2` lack the fix of
   the next entry** ([#884](https://github.com/anvai-labs/pgdatalake/pull/884)).
   So does every build of a commit that does not hold #884. On either

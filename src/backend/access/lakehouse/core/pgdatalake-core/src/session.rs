@@ -90,6 +90,9 @@ pub(crate) enum CommitIntent<'a> {
         operation: &'a str,
         input_bytes: i64,
         output_digest: &'a str,
+        /// The default sort order the outputs follow. A sorted rewrite may
+        /// keep or raise the file count, which a binpack must lower.
+        sort_order: Option<i64>,
     },
 }
 
@@ -920,14 +923,20 @@ impl CatalogClient {
         deleted: &[crate::snapshot_write::DeletedDataFile],
         intent: CommitIntent<'_>,
     ) -> Result<AppendOutcome, crate::storage::StorageError> {
-        use crate::catalog::commit::TableUpdate;
+        use crate::catalog::commit::{TableRequirement, TableUpdate};
         use crate::catalog::rest::RestError;
         use crate::storage::StorageError;
 
         let (retries, marker, reserved) = match intent {
             CommitIntent::Write(c) => (c.retries, c.marker, c.reserved),
-            CommitIntent::Replace { .. } => {
-                if deleted.len() <= new_files.len() || new_files.is_empty() {
+            CommitIntent::Replace { sort_order, .. } => {
+                if sort_order.is_some() {
+                    if deleted.is_empty() || new_files.is_empty() {
+                        return Err(StorageError::Config(
+                            "a sorted rewrite needs inputs and outputs".into(),
+                        ));
+                    }
+                } else if deleted.len() <= new_files.len() || new_files.is_empty() {
                     return Err(StorageError::Config(
                         "binpack must reduce the file count".into(),
                     ));
@@ -1001,7 +1010,16 @@ impl CatalogClient {
                     },
                     TableUpdate::advance_main(md, snapshot_id),
                 ];
-                let requirements = Self::write_requirements(st, md, parent);
+                let mut requirements = Self::write_requirements(st, md, parent);
+                if let CommitIntent::Replace {
+                    sort_order: Some(id),
+                    ..
+                } = intent
+                {
+                    requirements.push(TableRequirement::AssertDefaultSortOrderId {
+                        default_sort_order_id: id,
+                    });
+                }
                 Ok((requirements, updates))
             },
             if deleted.is_empty() && reserved.is_none() {
@@ -2220,7 +2238,8 @@ mod tests {
             ..Default::default()
         };
         let replace = |new: &[crate::snapshot_write::NewDataFile],
-                       deleted: &[crate::snapshot_write::DeletedDataFile]| {
+                       deleted: &[crate::snapshot_write::DeletedDataFile],
+                       sort_order: Option<i64>| {
             client.commit_files(
                 &state,
                 &["ns"],
@@ -2232,6 +2251,7 @@ mod tests {
                     operation: "binpack",
                     input_bytes: 8192,
                     output_digest: "00",
+                    sort_order,
                 },
             )
         };
@@ -2243,17 +2263,25 @@ mod tests {
             (std::slice::from_ref(&output), &sources[..1]),
             (&[][..], &sources[..]),
         ] {
-            let refused = replace(new, deleted);
+            let refused = replace(new, deleted, None);
             assert!(
                 matches!(&refused, Err(StorageError::Config(m)) if m == "binpack must reduce the file count"),
                 "{refused:?}"
             );
         }
-        let refused = replace(std::slice::from_ref(&output), &sources);
+        // A sort may keep the file count, but not come out empty.
+        let refused = replace(&[], &sources, Some(1));
         assert!(
-            matches!(&refused, Err(StorageError::Conflict(m)) if m == "replacement base changed"),
+            matches!(&refused, Err(StorageError::Config(m)) if m.contains("inputs and outputs")),
             "{refused:?}"
         );
+        for (deleted, sort_order) in [(&sources[..], None), (&sources[..1], Some(1))] {
+            let refused = replace(std::slice::from_ref(&output), deleted, sort_order);
+            assert!(
+                matches!(&refused, Err(StorageError::Conflict(m)) if m == "replacement base changed"),
+                "{refused:?}"
+            );
+        }
         server.unblock();
         assert_eq!(worker.join().unwrap(), 0);
     }

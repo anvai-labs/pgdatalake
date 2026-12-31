@@ -5798,6 +5798,8 @@ mod tests {
             properties: BTreeMap::new(),
             partition_specs: vec![],
             default_partition_spec_id: None,
+            sort_orders: vec![],
+            default_sort_order_id: None,
             refs: BTreeMap::new(),
         };
 
@@ -6258,6 +6260,8 @@ mod tests {
             properties: BTreeMap::new(),
             partition_specs: vec![],
             default_partition_spec_id: None,
+            sort_orders: vec![],
+            default_sort_order_id: None,
             refs: BTreeMap::new(),
         };
         let pred = predicate_from_json(&serde_json::json!({"op": "lt", "field": "id", "value": 5}))
@@ -6498,6 +6502,8 @@ mod prune_i64_tests {
             properties: BTreeMap::default(),
             partition_specs: vec![],
             default_partition_spec_id: Some(0),
+            sort_orders: vec![],
+            default_sort_order_id: None,
             refs: BTreeMap::default(),
         }
     }
@@ -7295,6 +7301,8 @@ mod eq_delete_binding_tests {
             properties: BTreeMap::default(),
             partition_specs: vec![],
             default_partition_spec_id: Some(0),
+            sort_orders: vec![],
+            default_sort_order_id: None,
             refs: BTreeMap::default(),
         }
     }

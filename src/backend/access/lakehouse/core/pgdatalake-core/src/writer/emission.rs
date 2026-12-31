@@ -92,8 +92,8 @@ impl Emission {
         Ok(())
     }
 
-    pub(crate) fn push(&mut self, row: &[CellValue]) -> Result<Option<Encoded>, String> {
-        // Conservative Arrow slot budget, including validity and offsets.
+    /// Conservative Arrow slot budget, including validity and offsets.
+    fn row_bytes(&self, row: &[CellValue]) -> Result<usize, String> {
         let bytes = row
             .iter()
             .zip(&self.batch.columns)
@@ -110,6 +110,36 @@ impl Emission {
         if bytes > 128 << 20 {
             return Err("row exceeds 128 MiB writer admission limit".into());
         }
+        Ok(bytes)
+    }
+
+    /// Take one row on its way to a sort instead of the encoder, and give
+    /// back the batch that it completes.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn stage(
+        &mut self,
+        row: &[CellValue],
+        limit: usize,
+    ) -> Result<Option<arrow::record_batch::RecordBatch>, String> {
+        self.raw += self.row_bytes(row)?;
+        self.batch.push(row).map_err(|e| e.to_string())?;
+        if self.raw < limit && self.batch.num_rows() < 8192 {
+            return Ok(None);
+        }
+        self.staged().map(Some)
+    }
+
+    /// The rows staged since the last batch, under the encoder's schema.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn staged(&mut self) -> Result<arrow::record_batch::RecordBatch, String> {
+        self.raw = 0;
+        self.batch
+            .take_batch(&self.required_ids)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn push(&mut self, row: &[CellValue]) -> Result<Option<Encoded>, String> {
+        let bytes = self.row_bytes(row)?;
         let mut closed = None;
         if self.raw > 0 && self.raw + bytes > self.policy.group_bytes() {
             closed = self.group()?;

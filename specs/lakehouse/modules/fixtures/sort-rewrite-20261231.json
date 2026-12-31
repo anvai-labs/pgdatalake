@@ -1,0 +1,1157 @@
+{
+ "assertions": "on",
+ "queries": {
+  "all rows": "true",
+  "one scope": "scope = 500",
+  "one scope, tenth of its sequence": "scope = 500 AND seq < 120000",
+  "ten scopes": "scope BETWEEN 500 AND 509"
+ },
+ "repeats": 5,
+ "shapes": {
+  "overlapping": {
+   "binpack": {
+    "layout": {
+     "files": 2,
+     "files_with_scope_500_in_range": 2,
+     "groups": 60,
+     "groups_with_scope_500_in_range": 12
+    },
+    "pyiceberg": {
+     "files": 2,
+     "files_planned_for_scope_500": 2,
+     "rows": 1176,
+     "sort_order_id": null
+    },
+    "reads": {
+     "all rows": {
+      "median_ms": 776.68,
+      "ms": [
+       769.45,
+       772.39,
+       776.68,
+       778.36,
+       778.64
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 48202300,
+       "range_gets": 87,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 46941,
+       "whole_gets": 15
+      },
+      "rows": 1200000.0,
+      "scan": {
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg scan tasks": 2
+      }
+     },
+     "one scope": {
+      "median_ms": 135.12,
+      "ms": [
+       133.56,
+       135.07,
+       135.12,
+       135.4,
+       136.32
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 9534304,
+       "range_gets": 42,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 46941,
+       "whole_gets": 15
+      },
+      "rows": 1176.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 201134,
+       "Iceberg Arrow mask rows rejected": 199958,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 48,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg rows skipped by filter columns": 30674,
+       "Iceberg scan tasks": 2
+      }
+     },
+     "one scope, tenth of its sequence": {
+      "median_ms": 47.92,
+      "ms": [
+       46.65,
+       47.49,
+       47.92,
+       49.24,
+       58.47
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 1483808,
+       "range_gets": 28,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 46941,
+       "whole_gets": 15
+      },
+      "rows": 124.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 21024,
+       "Iceberg Arrow mask rows rejected": 20900,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg files pruned": 1,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 42,
+       "Iceberg row groups pruned": 40,
+       "Iceberg rows (parquet metadata)": 840000,
+       "Iceberg rows skipped by filter columns": 10784,
+       "Iceberg scan tasks": 1
+      }
+     },
+     "ten scopes": {
+      "median_ms": 138.96,
+      "ms": [
+       137.94,
+       138.9,
+       138.96,
+       141.92,
+       144.42
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 9534304,
+       "range_gets": 42,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 46941,
+       "whole_gets": 15
+      },
+      "rows": 11668.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 203005,
+       "Iceberg Arrow mask rows rejected": 191337,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 48,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg rows skipped by filter columns": 28803,
+       "Iceberg scan tasks": 2
+      }
+     }
+    },
+    "rewrite": {
+     "backend_rss_first": 40779776,
+     "backend_rss_peak": 58327040,
+     "bytes_in": 48277440,
+     "bytes_out": 48270872,
+     "bytes_retained_after": 96676852,
+     "bytes_retained_before": 48359039,
+     "data_bytes_written": 48270872,
+     "files_in": 12,
+     "files_out": 2,
+     "maintenance_work_mem": "64MB",
+     "metadata_bytes_written": 46941,
+     "metadata_objects_written": 15,
+     "seconds": 2.34,
+     "temporary_bytes_peak": 33789687
+    }
+   },
+   "rows": 1200000,
+   "sort": {
+    "layout": {
+     "files": 2,
+     "files_with_scope_500_in_range": 1,
+     "groups": 60,
+     "groups_with_scope_500_in_range": 1
+    },
+    "pyiceberg": {
+     "files": 2,
+     "files_planned_for_scope_500": 1,
+     "rows": 1176,
+     "sort_order_id": 1
+    },
+    "reads": {
+     "all rows": {
+      "median_ms": 779.79,
+      "ms": [
+       769.04,
+       778.41,
+       779.79,
+       782.05,
+       783.19
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 48666259,
+       "range_gets": 87,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 47213,
+       "whole_gets": 15
+      },
+      "rows": 1200000.0,
+      "scan": {
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg scan tasks": 2
+      }
+     },
+     "one scope": {
+      "median_ms": 36.09,
+      "ms": [
+       35.19,
+       35.45,
+       36.09,
+       37.39,
+       38.99
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 679178,
+       "range_gets": 27,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 47213,
+       "whole_gets": 15
+      },
+      "rows": 1176.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 2048,
+       "Iceberg Arrow mask rows rejected": 872,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg files pruned": 1,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 41,
+       "Iceberg row groups pruned": 40,
+       "Iceberg rows (parquet metadata)": 820000,
+       "Iceberg rows skipped by filter columns": 12832,
+       "Iceberg scan tasks": 1
+      }
+     },
+     "one scope, tenth of its sequence": {
+      "median_ms": 35.85,
+      "ms": [
+       35.33,
+       35.85,
+       35.85,
+       36.33,
+       36.58
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 679178,
+       "range_gets": 27,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 47213,
+       "whole_gets": 15
+      },
+      "rows": 124.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 1024,
+       "Iceberg Arrow mask rows rejected": 900,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg files pruned": 1,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 41,
+       "Iceberg row groups pruned": 40,
+       "Iceberg rows (parquet metadata)": 820000,
+       "Iceberg rows skipped by filter columns": 13856,
+       "Iceberg scan tasks": 1
+      }
+     },
+     "ten scopes": {
+      "median_ms": 41.2,
+      "ms": [
+       39.22,
+       41.03,
+       41.2,
+       41.43,
+       43.15
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 833511,
+       "range_gets": 28,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 47213,
+       "whole_gets": 15
+      },
+      "rows": 11668.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 12288,
+       "Iceberg Arrow mask rows rejected": 620,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg files pruned": 1,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 41,
+       "Iceberg row groups pruned": 40,
+       "Iceberg rows (parquet metadata)": 820000,
+       "Iceberg rows skipped by filter columns": 2592,
+       "Iceberg scan tasks": 1
+      }
+     }
+    },
+    "rewrite": {
+     "backend_rss_first": 40353792,
+     "backend_rss_peak": 120274944,
+     "bytes_in": 48277440,
+     "bytes_out": 48695609,
+     "bytes_retained_after": 145421802,
+     "bytes_retained_before": 96678980,
+     "data_bytes_written": 48695609,
+     "files_in": 12,
+     "files_out": 2,
+     "maintenance_work_mem": "64MB",
+     "metadata_bytes_written": 47213,
+     "metadata_objects_written": 15,
+     "seconds": 2.42,
+     "temporary_bytes_peak": 129356709
+    }
+   },
+   "source": {
+    "layout": {
+     "files": 12,
+     "files_with_scope_500_in_range": 12,
+     "groups": 60,
+     "groups_with_scope_500_in_range": 12
+    },
+    "reads": {
+     "all rows": {
+      "median_ms": 752.84,
+      "ms": [
+       747.79,
+       749.24,
+       752.84,
+       753.01,
+       773.04
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 48224833,
+       "range_gets": 106,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 44002,
+       "whole_gets": 14
+      },
+      "rows": 1200000.0,
+      "scan": {
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 14,
+       "Iceberg files examined": 12,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg scan tasks": 12
+      }
+     },
+     "one scope": {
+      "median_ms": 148.23,
+      "ms": [
+       142.19,
+       146.31,
+       148.23,
+       148.97,
+       149.55
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 9664064,
+       "range_gets": 70,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 44002,
+       "whole_gets": 14
+      },
+      "rows": 1176.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 2096,
+       "Iceberg Arrow mask rows rejected": 920,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 14,
+       "Iceberg files examined": 12,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 48,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg rows skipped by filter columns": 229712,
+       "Iceberg scan tasks": 12
+      }
+     },
+     "one scope, tenth of its sequence": {
+      "median_ms": 46.48,
+      "ms": [
+       45.16,
+       46.13,
+       46.48,
+       46.93,
+       47.24
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 1468706,
+       "range_gets": 30,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 44002,
+       "whole_gets": 14
+      },
+      "rows": 124.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 1044,
+       "Iceberg Arrow mask rows rejected": 920,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 14,
+       "Iceberg files examined": 12,
+       "Iceberg files pruned": 10,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 10,
+       "Iceberg row groups pruned": 8,
+       "Iceberg rows (parquet metadata)": 200000,
+       "Iceberg rows skipped by filter columns": 30764,
+       "Iceberg scan tasks": 2
+      }
+     },
+     "ten scopes": {
+      "median_ms": 147.62,
+      "ms": [
+       144.66,
+       147.37,
+       147.62,
+       149.85,
+       151.11
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 9664064,
+       "range_gets": 70,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 44002,
+       "whole_gets": 14
+      },
+      "rows": 11668.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 12797,
+       "Iceberg Arrow mask rows rejected": 1129,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 14,
+       "Iceberg files examined": 12,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 48,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg rows skipped by filter columns": 219011,
+       "Iceberg scan tasks": 12
+      }
+     }
+    }
+   }
+  },
+  "shuffled": {
+   "after_changes": {
+    "concentrated": {
+     "reads_after": {
+      "one scope": {
+       "median_ms": 40.93,
+       "ms": [
+        40.5,
+        40.75,
+        40.93,
+        40.99,
+        41.12
+       ],
+       "origin": {
+        "head_gets": 0,
+        "range_bytes": 1636991,
+        "range_gets": 19,
+        "stream_bytes": 0,
+        "stream_gets": 0,
+        "whole_bytes": 14588,
+        "whole_gets": 5
+       },
+       "rows": 21176.0,
+       "scan": {
+        "Iceberg Arrow mask rows examined": 34880,
+        "Iceberg Arrow mask rows rejected": 13704,
+        "Iceberg cache fetched bytes": 0,
+        "Iceberg cache hits": 0,
+        "Iceberg cache misses": 5,
+        "Iceberg files examined": 2,
+        "Iceberg files pruned": 1,
+        "Iceberg rescan calls": 0,
+        "Iceberg row groups examined": 41,
+        "Iceberg row groups pruned": 39,
+        "Iceberg rows (parquet metadata)": 820000,
+        "Iceberg scan tasks": 1
+       }
+      }
+     },
+     "reads_before": {
+      "one scope": {
+       "median_ms": 38.16,
+       "ms": [
+        36.17,
+        36.78,
+        38.16,
+        38.35,
+        39.66
+       ],
+       "origin": {
+        "head_gets": 0,
+        "range_bytes": 1477142,
+        "range_gets": 18,
+        "stream_bytes": 0,
+        "stream_gets": 0,
+        "whole_bytes": 10955,
+        "whole_gets": 4
+       },
+       "rows": 21176.0,
+       "scan": {
+        "Iceberg Arrow mask rows examined": 22048,
+        "Iceberg Arrow mask rows rejected": 872,
+        "Iceberg cache fetched bytes": 0,
+        "Iceberg cache hits": 0,
+        "Iceberg cache misses": 4,
+        "Iceberg files examined": 3,
+        "Iceberg files pruned": 1,
+        "Iceberg rescan calls": 0,
+        "Iceberg row groups examined": 42,
+        "Iceberg row groups pruned": 40,
+        "Iceberg rows (parquet metadata)": 840000,
+        "Iceberg rows skipped by filter columns": 12832,
+        "Iceberg scan tasks": 2
+       }
+      }
+     },
+     "rewrite": {
+      "backend_rss_first": 41304064,
+      "backend_rss_peak": 140967936,
+      "bytes_in": 49493588,
+      "bytes_out": 49499953,
+      "bytes_retained_after": 198847562,
+      "bytes_retained_before": 149333021,
+      "data_bytes_written": 49499953,
+      "files_in": 3,
+      "files_out": 2,
+      "maintenance_work_mem": "64MB",
+      "metadata_bytes_written": 14588,
+      "metadata_objects_written": 5,
+      "seconds": 2.53,
+      "temporary_bytes_peak": 130949842
+     },
+     "rows": 20000
+    },
+    "dispersed": {
+     "reads_after": {
+      "one scope": {
+       "median_ms": 39.79,
+       "ms": [
+        38.47,
+        39.52,
+        39.79,
+        40.2,
+        41.24
+       ],
+       "origin": {
+        "head_gets": 0,
+        "range_bytes": 1645279,
+        "range_gets": 19,
+        "stream_bytes": 0,
+        "stream_gets": 0,
+        "whole_bytes": 14958,
+        "whole_gets": 5
+       },
+       "rows": 21196.0,
+       "scan": {
+        "Iceberg Arrow mask rows examined": 24640,
+        "Iceberg Arrow mask rows rejected": 3444,
+        "Iceberg cache fetched bytes": 0,
+        "Iceberg cache hits": 0,
+        "Iceberg cache misses": 5,
+        "Iceberg files examined": 2,
+        "Iceberg files pruned": 1,
+        "Iceberg rescan calls": 0,
+        "Iceberg row groups examined": 41,
+        "Iceberg row groups pruned": 39,
+        "Iceberg rows (parquet metadata)": 820000,
+        "Iceberg scan tasks": 1
+       }
+      }
+     },
+     "reads_before": {
+      "one scope": {
+       "median_ms": 46.85,
+       "ms": [
+        46.01,
+        46.84,
+        46.85,
+        47.55,
+        47.93
+       ],
+       "origin": {
+        "head_gets": 0,
+        "range_bytes": 2437936,
+        "range_gets": 20,
+        "stream_bytes": 0,
+        "stream_gets": 0,
+        "whole_bytes": 11292,
+        "whole_gets": 4
+       },
+       "rows": 21196.0,
+       "scan": {
+        "Iceberg Arrow mask rows examined": 34900,
+        "Iceberg Arrow mask rows rejected": 13704,
+        "Iceberg cache fetched bytes": 0,
+        "Iceberg cache hits": 0,
+        "Iceberg cache misses": 4,
+        "Iceberg files examined": 3,
+        "Iceberg files pruned": 1,
+        "Iceberg rescan calls": 0,
+        "Iceberg row groups examined": 42,
+        "Iceberg row groups pruned": 39,
+        "Iceberg rows (parquet metadata)": 840000,
+        "Iceberg rows skipped by filter columns": 19980,
+        "Iceberg scan tasks": 2
+       }
+      }
+     },
+     "rewrite": {
+      "backend_rss_first": 42729472,
+      "backend_rss_peak": 137363456,
+      "bytes_in": 50300903,
+      "bytes_out": 50261941,
+      "bytes_retained_after": 249933083,
+      "bytes_retained_before": 199656184,
+      "data_bytes_written": 50261941,
+      "files_in": 3,
+      "files_out": 2,
+      "maintenance_work_mem": "64MB",
+      "metadata_bytes_written": 14958,
+      "metadata_objects_written": 5,
+      "seconds": 2.48,
+      "temporary_bytes_peak": 132540840
+     },
+     "rows": 20000
+    }
+   },
+   "binpack": {
+    "layout": {
+     "files": 2,
+     "files_with_scope_500_in_range": 2,
+     "groups": 60,
+     "groups_with_scope_500_in_range": 60
+    },
+    "pyiceberg": {
+     "files": 2,
+     "files_planned_for_scope_500": 2,
+     "rows": 1176,
+     "sort_order_id": null
+    },
+    "reads": {
+     "all rows": {
+      "median_ms": 744.19,
+      "ms": [
+       741.87,
+       742.88,
+       744.19,
+       749.44,
+       749.64
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 48195759,
+       "range_gets": 87,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 46962,
+       "whole_gets": 15
+      },
+      "rows": 1200000.0,
+      "scan": {
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg scan tasks": 2
+      }
+     },
+     "one scope": {
+      "median_ms": 525.76,
+      "ms": [
+       524.07,
+       525.39,
+       525.76,
+       527.9,
+       530.92
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 49823853,
+       "range_gets": 92,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 46962,
+       "whole_gets": 15
+      },
+      "rows": 1176.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 1178993,
+       "Iceberg Arrow mask rows rejected": 1177817,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg rows skipped by filter columns": 19983,
+       "Iceberg scan tasks": 2
+      }
+     },
+     "one scope, tenth of its sequence": {
+      "median_ms": 111.21,
+      "ms": [
+       109.78,
+       110.17,
+       111.21,
+       111.89,
+       115.0
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 8314768,
+       "range_gets": 38,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 46962,
+       "whole_gets": 15
+      },
+      "rows": 124.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 198976,
+       "Iceberg Arrow mask rows rejected": 198852,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg files pruned": 1,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 40,
+       "Iceberg row groups pruned": 30,
+       "Iceberg rows (parquet metadata)": 800000,
+       "Iceberg scan tasks": 1
+      }
+     },
+     "ten scopes": {
+      "median_ms": 534.3,
+      "ms": [
+       530.12,
+       532.87,
+       534.3,
+       535.83,
+       536.47
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 49823853,
+       "range_gets": 92,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 46962,
+       "whole_gets": 15
+      },
+      "rows": 11668.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 1200000,
+       "Iceberg Arrow mask rows rejected": 1188332,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg scan tasks": 2
+      }
+     }
+    },
+    "rewrite": {
+     "backend_rss_first": 41631744,
+     "backend_rss_peak": 55328768,
+     "bytes_in": 49830424,
+     "bytes_out": 49823846,
+     "bytes_retained_after": 99782753,
+     "bytes_retained_before": 49911945,
+     "data_bytes_written": 49823846,
+     "files_in": 12,
+     "files_out": 2,
+     "maintenance_work_mem": "64MB",
+     "metadata_bytes_written": 46962,
+     "metadata_objects_written": 15,
+     "seconds": 2.19,
+     "temporary_bytes_peak": 33210953
+    }
+   },
+   "rows": 1200000,
+   "sort": {
+    "layout": {
+     "files": 2,
+     "files_with_scope_500_in_range": 1,
+     "groups": 60,
+     "groups_with_scope_500_in_range": 1
+    },
+    "pyiceberg": {
+     "files": 2,
+     "files_planned_for_scope_500": 1,
+     "rows": 1176,
+     "sort_order_id": 1
+    },
+    "reads": {
+     "all rows": {
+      "median_ms": 751.82,
+      "ms": [
+       748.46,
+       748.97,
+       751.82,
+       753.41,
+       755.83
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 48666259,
+       "range_gets": 87,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 47238,
+       "whole_gets": 15
+      },
+      "rows": 1200000.0,
+      "scan": {
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg scan tasks": 2
+      }
+     },
+     "one scope": {
+      "median_ms": 32.93,
+      "ms": [
+       32.18,
+       32.4,
+       32.93,
+       33.52,
+       35.19
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 679178,
+       "range_gets": 27,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 47238,
+       "whole_gets": 15
+      },
+      "rows": 1176.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 2048,
+       "Iceberg Arrow mask rows rejected": 872,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg files pruned": 1,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 41,
+       "Iceberg row groups pruned": 40,
+       "Iceberg rows (parquet metadata)": 820000,
+       "Iceberg rows skipped by filter columns": 12832,
+       "Iceberg scan tasks": 1
+      }
+     },
+     "one scope, tenth of its sequence": {
+      "median_ms": 33.12,
+      "ms": [
+       32.25,
+       32.53,
+       33.12,
+       33.13,
+       34.07
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 679178,
+       "range_gets": 27,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 47238,
+       "whole_gets": 15
+      },
+      "rows": 124.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 1024,
+       "Iceberg Arrow mask rows rejected": 900,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg files pruned": 1,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 41,
+       "Iceberg row groups pruned": 40,
+       "Iceberg rows (parquet metadata)": 820000,
+       "Iceberg rows skipped by filter columns": 13856,
+       "Iceberg scan tasks": 1
+      }
+     },
+     "ten scopes": {
+      "median_ms": 37.99,
+      "ms": [
+       37.54,
+       37.58,
+       37.99,
+       38.05,
+       38.59
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 833511,
+       "range_gets": 28,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 47238,
+       "whole_gets": 15
+      },
+      "rows": 11668.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 12288,
+       "Iceberg Arrow mask rows rejected": 620,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 15,
+       "Iceberg files examined": 2,
+       "Iceberg files pruned": 1,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 41,
+       "Iceberg row groups pruned": 40,
+       "Iceberg rows (parquet metadata)": 820000,
+       "Iceberg rows skipped by filter columns": 2592,
+       "Iceberg scan tasks": 1
+      }
+     }
+    },
+    "rewrite": {
+     "backend_rss_first": 38846464,
+     "backend_rss_peak": 123322368,
+     "bytes_in": 49830424,
+     "bytes_out": 48695609,
+     "bytes_retained_after": 148527707,
+     "bytes_retained_before": 99784860,
+     "data_bytes_written": 48695609,
+     "files_in": 12,
+     "files_out": 2,
+     "maintenance_work_mem": "64MB",
+     "metadata_bytes_written": 47238,
+     "metadata_objects_written": 15,
+     "seconds": 2.62,
+     "temporary_bytes_peak": 129356709
+    }
+   },
+   "source": {
+    "layout": {
+     "files": 12,
+     "files_with_scope_500_in_range": 12,
+     "groups": 60,
+     "groups_with_scope_500_in_range": 60
+    },
+    "reads": {
+     "all rows": {
+      "median_ms": 765.97,
+      "ms": [
+       752.88,
+       759.01,
+       765.97,
+       766.23,
+       766.36
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 48219382,
+       "range_gets": 106,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 43982,
+       "whole_gets": 14
+      },
+      "rows": 1200000.0,
+      "scan": {
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 14,
+       "Iceberg files examined": 12,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg scan tasks": 12
+      }
+     },
+     "one scope": {
+      "median_ms": 541.81,
+      "ms": [
+       526.61,
+       537.7,
+       541.81,
+       554.43,
+       557.44
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 49830390,
+       "range_gets": 120,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 43982,
+       "whole_gets": 14
+      },
+      "rows": 1176.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 979209,
+       "Iceberg Arrow mask rows rejected": 978033,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 14,
+       "Iceberg files examined": 12,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg rows skipped by filter columns": 219767,
+       "Iceberg scan tasks": 12
+      }
+     },
+     "one scope, tenth of its sequence": {
+      "median_ms": 118.4,
+      "ms": [
+       115.83,
+       116.8,
+       118.4,
+       192.72,
+       260.41
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 8290100,
+       "range_gets": 40,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 43982,
+       "whole_gets": 14
+      },
+      "rows": 124.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 178979,
+       "Iceberg Arrow mask rows rejected": 178855,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 14,
+       "Iceberg files examined": 12,
+       "Iceberg files pruned": 10,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 10,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 200000,
+       "Iceberg rows skipped by filter columns": 19997,
+       "Iceberg scan tasks": 2
+      }
+     },
+     "ten scopes": {
+      "median_ms": 559.64,
+      "ms": [
+       557.65,
+       558.84,
+       559.64,
+       559.92,
+       561.04
+      ],
+      "origin": {
+       "head_gets": 0,
+       "range_bytes": 49830390,
+       "range_gets": 120,
+       "stream_bytes": 0,
+       "stream_gets": 0,
+       "whole_bytes": 43982,
+       "whole_gets": 14
+      },
+      "rows": 11668.0,
+      "scan": {
+       "Iceberg Arrow mask rows examined": 1200000,
+       "Iceberg Arrow mask rows rejected": 1188332,
+       "Iceberg cache fetched bytes": 0,
+       "Iceberg cache hits": 0,
+       "Iceberg cache misses": 14,
+       "Iceberg files examined": 12,
+       "Iceberg rescan calls": 0,
+       "Iceberg row groups examined": 60,
+       "Iceberg row groups pruned": 0,
+       "Iceberg rows (parquet metadata)": 1200000,
+       "Iceberg scan tasks": 12
+      }
+     }
+    }
+   }
+  }
+ }
+}

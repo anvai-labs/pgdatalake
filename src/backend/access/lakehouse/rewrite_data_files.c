@@ -17,6 +17,7 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/guc.h"
 #include "utils/jsonb.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
@@ -207,6 +208,18 @@ check_rewrite_result(int32 rc, const char *errbuf)
 				(errcode(ERRCODE_T_R_STATEMENT_COMPLETION_UNKNOWN),
 				 errmsg("lakehouse rewrite commit outcome is unknown"),
 				 errhint("Retry with the identical source snapshot and settings to reconcile the replacement.")));
+	/* The core sends its own fixed text with these two, without remote data. */
+	if (rc == -4)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("lakehouse sorted rewrite exceeds its resources"),
+				 errdetail_internal("%s", errbuf),
+				 errhint("Raise maintenance_work_mem or temp_file_limit, or select fewer files with max_input_file_bytes.")));
+	if (rc == -5)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("lakehouse cannot rewrite in the table's sort order"),
+				 errdetail_internal("%s", errbuf)));
 	if (rc != 0)
 		ereport(ERROR,
 				(errcode(lakehouse_rows_error_sqlstate(errbuf,
@@ -230,6 +243,7 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 	bool		staged = false;
 	bool		dry_run;
 	bool		exact;
+	bool		sort;
 	LakehouseOptions opts;
 	char	   *policy;
 	char	   *schema;
@@ -240,16 +254,18 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 
 	PreventInTransactionBlock(standalone_rewrite(fcinfo), "lakehouse.rewrite_data_files");
 	PreventCommandIfReadOnly("lakehouse.rewrite_data_files");
+	sort = !PG_ARGISNULL(6) && strcmp(text_to_cstring(PG_GETARG_TEXT_PP(6)), "sort") == 0;
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_GETARG_INT64(1) <= 0 ||
-		PG_ARGISNULL(3) || PG_GETARG_INT32(3) < 2 ||
+		PG_ARGISNULL(3) || PG_GETARG_INT32(3) < (sort ? 1 : 2) ||
 		PG_ARGISNULL(4) || PG_GETARG_INT64(4) < 0 ||
 		(!PG_ARGISNULL(5) && PG_GETARG_INT64(5) <= 0) ||
-		PG_ARGISNULL(6) || strcmp(text_to_cstring(PG_GETARG_TEXT_PP(6)), "binpack") != 0 ||
+		PG_ARGISNULL(6) ||
+		(!sort && strcmp(text_to_cstring(PG_GETARG_TEXT_PP(6)), "binpack") != 0) ||
 		PG_ARGISNULL(7) || PG_ARGISNULL(8))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("invalid lakehouse file rewrite arguments"),
-				 errhint("Specify a table, positive snapshot, binpack strategy and at least two input files.")));
+				 errhint("Specify a table, a positive snapshot and the strategy binpack, with at least two input files, or sort.")));
 	relid = PG_GETARG_OID(0);
 	source = PG_GETARG_INT64(1);
 	dry_run = PG_GETARG_BOOL(7);
@@ -340,7 +356,10 @@ pg_lakehouse_rewrite_data_files(PG_FUNCTION_ARGS)
 					 errmsg("invalid lakehouse rewrite writer policy")));
 		lakehouse_write_notices(ws, false);
 		rc = pg_datalake_rewrite_prepare(ws, source, base, PG_GETARG_INT32(3),
-										 PG_GETARG_INT64(4), max_input, dry_run, exact,
+										 PG_GETARG_INT64(4), max_input,
+										 sort ? (int64) maintenance_work_mem * 1024 : 0,
+										 temp_file_limit < 0 ? -1 : (int64) temp_file_limit * 1024,
+										 dry_run, exact,
 										 result, sizeof(result), errbuf, sizeof(errbuf));
 		CHECK_FOR_INTERRUPTS();
 		check_rewrite_result(rc, errbuf);

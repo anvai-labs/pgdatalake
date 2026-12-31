@@ -2,6 +2,10 @@
 
 **Proposed · 2026-12-31.** [ADR](../ADR-sort-aware-rewrite.md) · [Outstanding work](../TD-sort-aware-rewrite.md)
 
+**Status.** The operator slice is implemented for unpartitioned, delete-free
+v2 tables without row security, on the fork and as a foreign table. The
+protected consumer gate is open. See [what it does](#implemented-operator-slice).
+
 ## Prerequisites and boundaries
 
 1. Reuse [pinned binpack](08-pinned-binpack.md) for owner admission,
@@ -66,6 +70,49 @@
 | Durable replacement | Compare binpack and sorted rewrite from the same pin. Inject catalog movement, lost acknowledgement, interrupted publish, and restore. Retain readable old files and exact output identity. Reconcile stale pointers and replay without double publication. |
 | Protected consumer | Prove invoker RLS, revocation, disjoint missing file refusal and exact delete/replay reconciliation on the qualified governed path. Restore catalog, objects and current authority together. Track omissions rather than reporting partial results. |
 | Cost and latency | Compare unsorted, binpack and sorted outputs at equal schema and codec. Measure groups and pages skipped, footer requests, payload bytes, CPU/RSS, spill, read and write amplification, manifest churn, and retained bytes under concentrated and dispersed changes. Show measured benefit after rewrite. |
+
+## Implemented operator slice
+
+```sql
+SELECT * FROM lakehouse.rewrite_data_files(
+  'sales.orders', snapshot_id => 123456789, strategy => 'sort',
+  min_input_files => 1, dry_run => false);
+```
+
+- **Order.** The table's default Iceberg sort order at the pin: identity
+  transforms on top-level `int` and `long` columns, each direction and NULL
+  place. Any other or no order is `0A000` before the first upload.
+- **Selection.** Files of every size unless `max_input_file_bytes` says
+  otherwise. `min_input_files` may be 1 and keeps its default of three. The
+  output may hold as many files as the input or more. Files outside the
+  selection stay, so only the selected range is in order.
+- **No second pass.** The status is `noop` when the rows arrived in order,
+  every selected file carries the order ID and the files are about as full as
+  the target allows. The rows decide the first point, never the declaration.
+- **Limits.** Memory is `maintenance_work_mem` and spill is `temp_file_limit`,
+  with at most 64 runs and one merge. The encoder's group and output spools have
+  their own limits. A sort that needs more is `53400` before the first upload.
+  Runtime ends with a cancel or `statement_timeout`. Runs are unlinked files.
+- **Truth.** The sorter orders encoded keys. The encoder compares the typed
+  values again, across groups and files, and fails on a row out of place. Only
+  then do the footer's `sorting_columns` and the manifest's `sort_order_id`
+  stand. The output digest binds paths, counts, order ID and first-key bounds.
+- **Publication.** As for binpack, with `assert-default-sort-order-id` added
+  for both strategies. The full comparison of the typed base now sees sort
+  orders, so a changed default order refuses a binpack in flight as well.
+- **Restore.** After `main` moves back, a foreign table can be rewritten again.
+  A managed table whose local cut names the abandoned child stays readable and
+  refuses with `40001` until its owner reconciles it.
+
+| Gate | State |
+| --- | --- |
+| Shared Arrow comparator and merge | Rust tests in `anvai-io-writer`, without PostgreSQL |
+| Native metadata truth | `sort-rewrite-check.py` with PyArrow and Avro. PyIceberg reads and plans the output in the [receipt](fixtures/sort-rewrite-20261231.md). Iceberg Java: open |
+| Durable replacement | The same fixture: moved catalog, lost reply, commit that never arrived, replay and restore of `main`. A crash of the server during publication: open |
+| Protected consumer | Open. Tables with row security refuse every mode |
+| Cost and latency | [Receipt](fixtures/sort-rewrite-20261231.md) on one machine with synthetic rows. CPU time and a real workload: open |
+
+## Hand-back
 
 Hand back exact source and artifact digests, config, schema and field IDs,
 reproduction commands, raw results, review verdict and known exclusions.

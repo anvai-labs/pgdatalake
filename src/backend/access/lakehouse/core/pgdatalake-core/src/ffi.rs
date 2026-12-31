@@ -5508,6 +5508,7 @@ fn store_encoded(
         null_value_counts: wf.null_value_counts,
         lower_bounds: wf.lower_bounds,
         upper_bounds: wf.upper_bounds,
+        sort_order_id: None,
     });
     ws.flushed_subids.push(ws.buffer_subid);
     ws.notices.unfiltered(encoded.unfiltered, ws.buffer_subid);

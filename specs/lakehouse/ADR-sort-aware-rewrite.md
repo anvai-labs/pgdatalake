@@ -17,8 +17,12 @@ pruning evidence for a clustered equality or range predicate.
 
 Add an explicit opt-in sorted replacement operation alongside pinned
 binpack. Resolve the Iceberg sort order at the source pin and freeze
-typed field IDs, comparator, null ordering, direction, geometry, and
-budget in the operation identity. Sort or merge bounded streams before
+typed field IDs, comparator, null ordering, direction and geometry in
+the operation identity. Keep the memory and spill budget out of it. Ties
+keep their arrival order, so a budget decides whether the sort finishes
+and never what it writes, and a retry may raise it. (Amended on
+2026-12-31 with the implementation. The first text froze the budget too.)
+Sort or merge bounded streams before
 using the existing Anvai Lake I/O Writer. Keep shared Arrow processing
 format-neutral and let the PostgreSQL adapter retain permissions and
 publication. Prove the output ordering across groups and file boundaries.

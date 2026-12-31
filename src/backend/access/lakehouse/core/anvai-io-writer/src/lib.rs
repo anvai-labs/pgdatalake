@@ -10,7 +10,9 @@ pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, Di
 pub use bloom::FILTERING_WRITER;
 pub use direct::{emit_parquet_set, emit_parquet_spools};
 mod metrics;
+mod order;
 mod policy;
+mod sort;
 mod stream;
 use anvai_io_plan::parquet::BLOOM_FILTER_MIN_PAYLOAD;
 use arrow::{
@@ -18,16 +20,20 @@ use arrow::{
     record_batch::RecordBatch,
 };
 pub use metrics::ColumnStats;
+pub use order::SortField;
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowRowGroupWriterFactory};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 pub use policy::{inventory_target, WritePolicy};
+pub use sort::{Probe, SortLimits, Sorted, Sorter, SORT_LIMIT};
 use std::collections::BTreeMap;
 use std::fs::File;
 pub use stream::{emit_batches, emit_parquet};
 #[cfg(test)]
 mod bloom_tests;
+#[cfg(test)]
+mod sort_tests;
 #[cfg(test)]
 mod tests;
 
@@ -130,6 +136,8 @@ pub struct Encoded {
     /// Columns that ask for a Bloom filter and have none in this file, although
     /// they hold enough for a reader to ask for it.
     pub unfiltered: Vec<String>,
+    /// Every row was checked against the order that the footer declares.
+    pub sorted: bool,
 }
 
 fn field_id(field: &arrow::datatypes::Field) -> Option<i64> {
@@ -149,6 +157,7 @@ pub struct GroupWriter {
     policy: WritePolicy,
     previous: Option<(usize, usize)>,
     open: Option<OpenFile>,
+    order: Option<order::Observer>,
     failed: bool,
 }
 
@@ -164,6 +173,26 @@ impl GroupWriter {
     /// column that is absent or of a type without Bloom filters.
     pub fn new(schema: SchemaRef, policy: WritePolicy) -> Result<Self, String> {
         Self::for_target(schema, policy, Target::Iceberg)
+    }
+
+    /// As [`GroupWriter::new`], for rows that arrive in `order`. Each row group
+    /// declares the order in its footer entry. Rows that break it, within a
+    /// group or across groups and files, fail the write, so that no file ever
+    /// closes with a false declaration.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`GroupWriter::new`] does, and when `order` is empty or names
+    /// anything but distinct integer columns of the schema.
+    pub fn sorted(
+        schema: SchemaRef,
+        policy: WritePolicy,
+        order: &[SortField],
+    ) -> Result<Self, String> {
+        let keys = order::bind(&schema, order)?;
+        let mut writer = Self::new(schema, policy)?;
+        writer.order = Some(order::Observer::new(keys));
+        Ok(writer)
     }
 
     fn for_target(schema: SchemaRef, policy: WritePolicy, target: Target) -> Result<Self, String> {
@@ -209,6 +238,7 @@ impl GroupWriter {
             policy,
             previous: None,
             open: None,
+            order: None,
             failed: false,
         })
     }
@@ -264,10 +294,18 @@ impl GroupWriter {
 
     /// Encode one complete group.
     fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
+        let mut declared = None;
+        if let Some(order) = &mut self.order {
+            if !order.follows(batch)? {
+                return Err("rows do not follow the declared sort order".into());
+            }
+            declared = Some(order::sorting_columns(&order.keys)?);
+        }
         if self.open.is_none() {
             let props = WriterProperties::builder()
                 .set_compression(self.policy.codec)
-                .set_max_row_group_row_count(Some(self.policy.group_rows));
+                .set_max_row_group_row_count(Some(self.policy.group_rows))
+                .set_sorting_columns(declared);
             let props = self.policy.blooms.configure(&self.schema, props)?.build();
             let file = tempfile::tempfile().map_err(|e| format!("Parquet spool: {e}"))?;
             let writer = ArrowWriter::try_new(
@@ -355,6 +393,7 @@ impl GroupWriter {
             rows: f.rows,
             stats: f.stats,
             unfiltered,
+            sorted: self.order.is_some(),
         })
     }
 

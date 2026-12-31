@@ -10,5 +10,12 @@
 | 4 | Governed maintenance and deletion semantics require a separate admission contract. | Prove retained policies, grant withdrawal, missing-object refusal, current tombstones and restore on the exact consumer path. Requires steps 1–3. |
 | 5 | Cost and scheduling require workload evidence. | Compare concentrated and distributed churn, reads, rewrites, retained bytes and recovery. Qualify opt-in scheduling separately. Requires steps 1–4 before governed rollout. |
 
+**2026-12-31.** The [operator slice](modules/08-sort-aware-rewrite.md#implemented-operator-slice)
+covers steps 1 to 3 on tables without row security, except for Iceberg Java
+and a server crash during publication. Steps 4 and 5 are open. New debt: a
+sort takes every selected file, so a small append can rewrite the whole table
+([measured](modules/fixtures/sort-rewrite-20261231.md)). Selecting only files
+whose key ranges overlap needs its own design.
+
 Partition transforms, manifest file exclusion, dictionary-only pruning,
 ordered SQL execution and cross-engine shipping are independent follow-ups.

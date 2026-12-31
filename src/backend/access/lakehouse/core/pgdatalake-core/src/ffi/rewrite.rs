@@ -2,7 +2,7 @@
 //! Only a fresh write handle can be prepared, then consumed once.
 use super::{panic_message, set_err, store_encoded, WriteSession};
 use crate::catalog::{
-    metadata::{FormatVersion, TableMetadata},
+    metadata::{FormatVersion, IcebergType, TableMetadata},
     publication::{certified_transport_carrier, hex_digest, sha256, REWRITE_KEY, REWRITE_OUTPUTS},
 };
 use crate::parquet::{
@@ -12,6 +12,7 @@ use crate::session::{AppendOutcome, CommitIntent};
 use crate::snapshot_write::DeletedDataFile;
 use crate::storage::{ReadInterrupt, StorageError};
 use crate::writer::emission::Encoded;
+use anvai_io_writer::{SortField, SortLimits, Sorter, SORT_LIMIT};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_char;
 
@@ -29,6 +30,71 @@ fn unknown() -> StorageError {
 /// The outcome of a commit whose result was lost on the way back.
 fn unknown_after(what: &str) -> StorageError {
     StorageError::CommitStateUnknown(format!("{what}; verify replacement before retrying"))
+}
+
+/// Starts a refusal of the table's sort order, which SQL reports as such.
+const SORT_ORDER: &str = "unsupported sort order: ";
+/// Temporary runs of one sort, each an open file.
+const SORT_RUNS: usize = 64;
+
+/// The table's default order at the pin, as far as this writer sorts by it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Order {
+    pub(super) id: i32,
+    pub(super) fields: Vec<SortField>,
+}
+
+/// Resolve the order that a sorted rewrite would give the files. Anything
+/// this writer cannot compare exactly as Iceberg does is refused.
+pub(super) fn sort_order(md: &TableMetadata) -> Result<Order> {
+    let refuse = |what: &str| StorageError::Config(format!("{SORT_ORDER}{what}"));
+    let id = md
+        .default_sort_order_id
+        .ok_or_else(|| refuse("the table has no default sort order"))?;
+    let mut named = md.sort_orders.iter().filter(|o| o.order_id == id);
+    let (Some(order), None) = (named.next(), named.next()) else {
+        return Err(refuse(
+            "the default order is missing, unreadable or ambiguous",
+        ));
+    };
+    let schema = md.current_schema().ok_or_else(conflict)?;
+    let mut fields = Vec::<SortField>::with_capacity(order.fields.len());
+    for key in &order.fields {
+        if key.transform != "identity" {
+            return Err(refuse("only identity transforms are sorted"));
+        }
+        let integer = schema.fields.iter().any(|f| {
+            f.id == key.source_id && matches!(f.r#type, IcebergType::Int | IcebergType::Long)
+        });
+        if !integer {
+            return Err(refuse("only top-level int and long columns are sorted"));
+        }
+        if fields.iter().any(|f| f.field_id == key.source_id) {
+            return Err(refuse("a column is named twice"));
+        }
+        let descending = match key.direction.as_str() {
+            "asc" => false,
+            "desc" => true,
+            _ => return Err(refuse("unknown direction")),
+        };
+        let nulls_first = match key.null_order.as_str() {
+            "nulls-first" => true,
+            "nulls-last" => false,
+            _ => return Err(refuse("unknown null order")),
+        };
+        fields.push(SortField {
+            field_id: key.source_id,
+            descending,
+            nulls_first,
+        });
+    }
+    Ok(Order {
+        id: i32::try_from(id)
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| refuse("the order ID is out of range"))?,
+        fields,
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -61,14 +127,45 @@ struct Report {
 
 type FileSet = BTreeMap<String, (i64, i64)>;
 
-fn output_digest(files: &FileSet) -> Result<String> {
+/// One live or new file, as far as a replacement proves it.
+struct Output {
+    path: String,
+    counts: (i64, i64),
+    sort_order: Option<i32>,
+    /// Bounds of every column, of which a sort binds those of its first key.
+    lower: BTreeMap<i64, Vec<u8>>,
+    upper: BTreeMap<i64, Vec<u8>>,
+}
+
+fn output_digest(files: &[Output], order: Option<&Order>) -> Result<String> {
     // BTreeMap fixes the order independently of manifest grouping.
-    let bytes = serde_json::to_vec(files).map_err(|e| invalid(&e.to_string()))?;
+    let bytes = if let Some(order) = order {
+        let first = order.fields.first().ok_or_else(conflict)?.field_id;
+        let files = files
+            .iter()
+            .map(|f| {
+                if f.sort_order != Some(order.id) {
+                    return Err(conflict());
+                }
+                let range = (f.lower.get(&first), f.upper.get(&first));
+                Ok((&f.path, (f.counts, order.id, range)))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        serde_json::to_vec(&files)
+    } else {
+        let files = files
+            .iter()
+            .map(|f| (&f.path, f.counts))
+            .collect::<BTreeMap<_, _>>();
+        serde_json::to_vec(&files)
+    }
+    .map_err(|e| invalid(&e.to_string()))?;
     Ok(hex_digest(sha256(&bytes)))
 }
 
 pub(super) struct Prepared {
     base: std::sync::Arc<TableMetadata>,
+    order: Option<Order>,
     retained: FileSet,
     outputs: Option<String>,
     report: Report,
@@ -171,22 +268,23 @@ impl Prepared {
         {
             return Err(conflict());
         }
-        let mut outputs = live_files(
+        let live = live_files(
             ws,
             md,
             current.snapshot_id,
             Some((&self.retained, sequence)),
-        )?
-        .into_iter()
-        .map(|f| (f.file_path, (f.record_count, f.file_size_in_bytes)))
-        .collect::<FileSet>();
+        )?;
+        let mut outputs = live
+            .iter()
+            .map(|f| (f.path.clone(), f.counts))
+            .collect::<FileSet>();
         for (path, counts) in &self.retained {
             if outputs.remove(path).as_ref() != Some(counts) {
                 return Err(conflict());
             }
         }
         if outputs.is_empty()
-            || outputs.len() >= self.deleted.len()
+            || (self.order.is_none() && outputs.len() >= self.deleted.len())
             || self
                 .deleted
                 .iter()
@@ -194,7 +292,11 @@ impl Prepared {
         {
             return Err(conflict());
         }
-        let digest = output_digest(&outputs)?;
+        let added = live
+            .into_iter()
+            .filter(|f| outputs.contains_key(&f.path))
+            .collect::<Vec<_>>();
+        let digest = output_digest(&added, self.order.as_ref())?;
         if summary.get(REWRITE_OUTPUTS) != Some(&digest)
             || self
                 .outputs
@@ -208,14 +310,7 @@ impl Prepared {
             .iter()
             .try_fold(0_i64, |n, f| n.checked_add(f.record_count))
             .ok_or_else(conflict)?;
-        let added = outputs
-            .values()
-            .try_fold(0_i64, |n, &(count, _)| n.checked_add(count))
-            .ok_or_else(conflict)?;
-        let bytes = outputs
-            .values()
-            .try_fold(0_i64, |n, &(_, size)| n.checked_add(size))
-            .ok_or_else(conflict)?;
+        let (added, bytes) = totals(&outputs).ok_or_else(conflict)?;
         if rows != added
             || (self.outputs.is_some() && (r.files_out != outputs.len() || r.bytes_out != bytes))
         {
@@ -245,7 +340,14 @@ impl Prepared {
 }
 
 impl Report {
-    fn emit(&mut self, ws: &mut WriteSession, file: Encoded, dry: bool) -> Result<()> {
+    fn emit(
+        &mut self,
+        ws: &mut WriteSession,
+        file: Encoded,
+        order: Option<&Order>,
+        dry: bool,
+    ) -> Result<()> {
+        let sorted = file.sorted;
         self.files_out += 1;
         self.bytes_out = i64::try_from(file.bytes)
             .ok()
@@ -253,6 +355,10 @@ impl Report {
             .ok_or_else(|| invalid("output overflow"))?;
         if !dry {
             store_encoded(ws, file).map_err(StorageError::Config)?;
+            // Only the encoder's own check of the rows makes this claim.
+            if let (true, Some(order), Some(stored)) = (sorted, order, ws.flushed.last_mut()) {
+                stored.sort_order_id = Some(order.id);
+            }
         }
         Ok(())
     }
@@ -264,81 +370,155 @@ impl Report {
         inputs: &[DeletedDataFile],
         dry: bool,
     ) -> Result<()> {
-        let names = ws
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect::<Vec<_>>();
-        let projection = names.iter().map(String::as_str).collect::<Vec<_>>();
-        let fields = &md.current_schema().ok_or_else(conflict)?.fields;
-        // The physical root IDs are authoritative even for empty inputs.
-        // A producer's embedded Arrow schema can be stale after evolution.
-        let by_name: IcebergFields = fields
-            .iter()
-            .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
-            .collect();
-        let binding = ScopedFields {
-            fields: &by_name,
-            mode: ScopedFieldMode::Evolved,
-            absent: &NO_ABSENT_FIELDS,
-        };
-        let required = names
-            .iter()
-            .map(|n| fields.iter().any(|f| f.name == *n && f.required))
-            .collect::<Vec<_>>();
-        let mut cells = Vec::with_capacity(names.len());
-        let mut total = 0i64;
-        for input in inputs {
-            let (io, key) = crate::scan::open_for(&input.file_path, Some(&ws.state.s3))?;
-            let io = match ws.io.read_interrupt() {
-                Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
-                _ => io,
-            };
-            let stated = io.stat_len(&key)?;
-            // A negative size in the manifest matches no object.
-            let size = u64::try_from(input.file_size_in_bytes)
-                .ok()
-                .filter(|size| *size == stated)
-                .ok_or_else(conflict)?;
-            let mut rows = ParquetRows::open_for_rewrite(&io, &key, size, &projection, binding)?;
-            let mut count = 0;
-            while rows.advance()? {
-                if count % 1024 == 0 {
-                    if let Some(probe) = ws.io.read_interrupt() {
-                        probe.check()?;
-                    }
-                }
-                cells.clear();
-                for (idx, not_null) in required.iter().enumerate() {
-                    let v = rows.rewrite_value(idx)?;
-                    if *not_null && matches!(v, CellValue::Null) {
-                        return Err(invalid("missing required value"));
-                    }
-                    cells.push(v);
-                }
-                if let Some(file) = ws.writer.push(&cells).map_err(StorageError::Config)? {
-                    self.emit(ws, file, dry)?;
-                }
-                count += 1;
+        let total = decode(ws, md, inputs, |ws, cells| {
+            if let Some(file) = ws.writer.push(cells).map_err(StorageError::Config)? {
+                self.emit(ws, file, None, dry)?;
             }
-            if count != input.record_count {
-                return Err(conflict());
-            }
-            total = total
-                .checked_add(count)
-                .ok_or_else(|| invalid("record count overflow"))?;
-        }
+            Ok(())
+        })?;
         if let Some(file) = ws.writer.finish().map_err(StorageError::Config)? {
-            self.emit(ws, file, dry)?;
+            self.emit(ws, file, None, dry)?;
         }
-        if !dry
-            && (ws.flushed.len() != self.files_out
-                || ws.flushed.iter().map(|f| f.record_count).sum::<i64>() != total)
-        {
-            return Err(invalid("replacement row count changed"));
-        }
-        Ok(())
+        check_total(ws, self.files_out, total, dry)
     }
+
+    /// Encode the inputs in the table's order. Nothing is uploaded before
+    /// every input has been read. Says whether there is anything to replace.
+    fn encode_sorted(
+        &mut self,
+        ws: &mut WriteSession,
+        md: &TableMetadata,
+        inputs: &[DeletedDataFile],
+        (order, declared): (&Order, bool),
+        limits: SortLimits,
+        dry: bool,
+    ) -> Result<bool> {
+        let _credit = crate::memory::front::ExecutionPermit::take(limits.memory_bytes as u64)?;
+        let interrupt = ws.io.read_interrupt().cloned();
+        let probe = || match &interrupt {
+            Some(interrupt) => interrupt.check().map_err(|e| e.to_string()),
+            None => Ok(()),
+        };
+        let schema = ws.writer.staged().map_err(StorageError::Config)?.schema();
+        let mut sorter =
+            Sorter::new(schema, &order.fields, limits, &probe).map_err(StorageError::Config)?;
+        let batch_bytes = limits.memory_bytes / 16;
+        let total = decode(ws, md, inputs, |ws, cells| {
+            match ws.writer.stage(cells, batch_bytes) {
+                Ok(Some(batch)) => sorter.push(batch),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            }
+            .map_err(StorageError::Config)
+        })?;
+        let rest = ws.writer.staged().map_err(StorageError::Config)?;
+        sorter.push(rest).map_err(StorageError::Config)?;
+        // The writer closes a file at about its target. Files that are in
+        // order, say so and are not small gain nothing from another pass.
+        let half = (ws.writer.policy.target_bytes() as u64 / 2).max(1);
+        let most = self.bytes_in.cast_unsigned() / half + 1;
+        if sorter.arrived_sorted() && declared && inputs.len() as u64 <= most {
+            return Ok(false);
+        }
+        let ordered = sorter.finish().map_err(StorageError::Config)?;
+        let policy = ws.writer.policy.clone();
+        let mut failed = None;
+        let emitted = ordered.emit(policy, |file| {
+            self.emit(ws, file, Some(order), dry).map_err(|e| {
+                let text = e.to_string();
+                failed = Some(e);
+                text
+            })
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        emitted.map_err(StorageError::Config)?;
+        check_total(ws, self.files_out, total, dry)?;
+        Ok(true)
+    }
+}
+
+fn check_total(ws: &WriteSession, files: usize, total: i64, dry: bool) -> Result<()> {
+    if !dry
+        && (ws.flushed.len() != files
+            || ws.flushed.iter().map(|f| f.record_count).sum::<i64>() != total)
+    {
+        return Err(invalid("replacement row count changed"));
+    }
+    Ok(())
+}
+
+/// Read every row of the inputs in the current schema and count them.
+fn decode(
+    ws: &mut WriteSession,
+    md: &TableMetadata,
+    inputs: &[DeletedDataFile],
+    mut take: impl FnMut(&mut WriteSession, &[CellValue]) -> Result<()>,
+) -> Result<i64> {
+    let names = ws
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect::<Vec<_>>();
+    let projection = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let fields = &md.current_schema().ok_or_else(conflict)?.fields;
+    // The physical root IDs are authoritative even for empty inputs.
+    // A producer's embedded Arrow schema can be stale after evolution.
+    let by_name: IcebergFields = fields
+        .iter()
+        .map(|f| (f.name.clone(), (f.id, f.r#type.clone())))
+        .collect();
+    let binding = ScopedFields {
+        fields: &by_name,
+        mode: ScopedFieldMode::Evolved,
+        absent: &NO_ABSENT_FIELDS,
+    };
+    let required = names
+        .iter()
+        .map(|n| fields.iter().any(|f| f.name == *n && f.required))
+        .collect::<Vec<_>>();
+    let mut cells = Vec::with_capacity(names.len());
+    let mut total = 0i64;
+    for input in inputs {
+        let (io, key) = crate::scan::open_for(&input.file_path, Some(&ws.state.s3))?;
+        let io = match ws.io.read_interrupt() {
+            Some(ReadInterrupt::Probe(probe)) => io.with_read_interrupt(Some(*probe)),
+            _ => io,
+        };
+        let stated = io.stat_len(&key)?;
+        // A negative size in the manifest matches no object.
+        let size = u64::try_from(input.file_size_in_bytes)
+            .ok()
+            .filter(|size| *size == stated)
+            .ok_or_else(conflict)?;
+        let mut rows = ParquetRows::open_for_rewrite(&io, &key, size, &projection, binding)?;
+        let mut count = 0;
+        while rows.advance()? {
+            if count % 1024 == 0 {
+                if let Some(probe) = ws.io.read_interrupt() {
+                    probe.check()?;
+                }
+            }
+            cells.clear();
+            for (idx, not_null) in required.iter().enumerate() {
+                let v = rows.rewrite_value(idx)?;
+                if *not_null && matches!(v, CellValue::Null) {
+                    return Err(invalid("missing required value"));
+                }
+                cells.push(v);
+            }
+            take(ws, &cells)?;
+            count += 1;
+        }
+        if count != input.record_count {
+            return Err(conflict());
+        }
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| invalid("record count overflow"))?;
+    }
+    Ok(total)
 }
 
 fn live_files(
@@ -346,7 +526,7 @@ fn live_files(
     md: &TableMetadata,
     source: i64,
     child: Option<(&FileSet, i64)>,
-) -> Result<Vec<DeletedDataFile>> {
+) -> Result<Vec<Output>> {
     let mut files = Vec::new();
     let plan = crate::scan::plan_snapshot(
         md,
@@ -386,13 +566,55 @@ fn live_files(
         {
             return Err(invalid("unsupported or duplicate rewrite input"));
         }
-        files.push(DeletedDataFile {
-            file_path: file.file_path,
-            record_count: file.record_count,
-            file_size_in_bytes: file.file_size_in_bytes,
+        files.push(Output {
+            path: file.file_path,
+            counts: (file.record_count, file.file_size_in_bytes),
+            sort_order: file.sort_order_id,
+            lower: file.lower_bounds,
+            upper: file.upper_bounds,
         });
     }
     Ok(files)
+}
+
+/// Rows and bytes of these files.
+fn totals(files: &FileSet) -> Option<(i64, i64)> {
+    files
+        .values()
+        .try_fold((0_i64, 0_i64), |(rows, bytes), &(count, size)| {
+            Some((rows.checked_add(count)?, bytes.checked_add(size)?))
+        })
+}
+
+fn operation_id(
+    ws: &WriteSession,
+    md: &TableMetadata,
+    parent: &crate::catalog::metadata::Snapshot,
+    limits: &Limits,
+    order: Option<&Order>,
+) -> Result<String> {
+    let identity = (
+        if order.is_some() {
+            "sort/v1"
+        } else {
+            "binpack/v1"
+        },
+        md.table_uuid,
+        parent.snapshot_id,
+        parent,
+        md.current_schema(),
+        md.partition_spec(ws.state.partition_spec_id),
+        ws.writer.policy.identity(),
+        limits,
+    );
+    // The sort limits stay out: they decide whether the sort can finish and
+    // never what it writes, so a retry may raise them.
+    let identity = match order {
+        Some(order) => serde_json::to_vec(&(identity, order)),
+        None => serde_json::to_vec(&identity),
+    }
+    .map_err(|e| invalid(&e.to_string()))?;
+    Ok(hex_digest(sha256(&identity)))
 }
 
 fn prepare(
@@ -400,6 +622,7 @@ fn prepare(
     source: i64,
     local_base: i64,
     limits: &Limits,
+    sort: Option<SortLimits>,
     dry: bool,
     exact: bool,
 ) -> Result<Prepared> {
@@ -408,19 +631,9 @@ fn prepare(
         return Err(conflict());
     }
     let parent = md.snapshot(source).ok_or_else(conflict)?;
-    let identity = serde_json::to_vec(&(
-        "binpack/v1",
-        md.table_uuid,
-        source,
-        parent,
-        md.current_schema(),
-        md.partition_spec(ws.state.partition_spec_id),
-        ws.writer.policy.identity(),
-        limits,
-    ))
-    .map_err(|e| invalid(&e.to_string()))?;
+    let order = sort.map(|_| sort_order(&md)).transpose()?;
     let mut report = Report {
-        operation_id: hex_digest(sha256(&identity)),
+        operation_id: operation_id(ws, &md, parent, limits, order.as_ref())?,
         source_snapshot: source,
         new_snapshot: None,
         files_in: 0,
@@ -440,15 +653,22 @@ fn prepare(
     }
     let mut retained = FileSet::new();
     let mut deleted = Vec::new();
+    let mut declared = true;
     for file in live_files(ws, &md, source, None)? {
-        if limits.select(file.file_size_in_bytes) {
+        let (record_count, file_size_in_bytes) = file.counts;
+        if limits.select(file_size_in_bytes) {
             report.bytes_in = report
                 .bytes_in
-                .checked_add(file.file_size_in_bytes)
+                .checked_add(file_size_in_bytes)
                 .ok_or_else(|| invalid("input overflow"))?;
-            deleted.push(file);
+            declared &= file.sort_order == order.as_ref().map(|o| o.id);
+            deleted.push(DeletedDataFile {
+                file_path: file.path,
+                record_count,
+                file_size_in_bytes,
+            });
         } else {
-            retained.insert(file.file_path, (file.record_count, file.file_size_in_bytes));
+            retained.insert(file.path, file.counts);
         }
     }
     report.files_in = deleted.len();
@@ -468,14 +688,20 @@ fn prepare(
             )
             .map_err(|_| invalid("output overflow"))?;
         } else {
-            report.encode(ws, &md, &deleted, dry)?;
-            if report.files_out > 0 && report.files_out < report.files_in {
+            let replaces = if let (Some(sort), Some(order)) = (sort, &order) {
+                report.encode_sorted(ws, &md, &deleted, (order, declared), sort, dry)?
+            } else {
+                report.encode(ws, &md, &deleted, dry)?;
+                report.files_out < report.files_in
+            };
+            if report.files_out > 0 && replaces {
                 report.status = if dry { "exact" } else { "prepared" };
             }
         }
     }
     let mut prepared = Prepared {
         base: md.clone(),
+        order,
         retained,
         report,
         deleted,
@@ -502,9 +728,15 @@ fn commit(ws: &mut WriteSession, mut prepared: Prepared) -> Result<Report> {
         let outputs = ws
             .flushed
             .iter()
-            .map(|f| (f.file_path.clone(), (f.record_count, f.file_size_in_bytes)))
-            .collect::<FileSet>();
-        let digest = output_digest(&outputs)?;
+            .map(|f| Output {
+                path: f.file_path.clone(),
+                counts: (f.record_count, f.file_size_in_bytes),
+                sort_order: f.sort_order_id,
+                lower: f.lower_bounds.clone(),
+                upper: f.upper_bounds.clone(),
+            })
+            .collect::<Vec<_>>();
+        let digest = output_digest(&outputs, prepared.order.as_ref())?;
         let outcome = ws.client.commit_files(
             &ws.state,
             &namespaces,
@@ -516,6 +748,7 @@ fn commit(ws: &mut WriteSession, mut prepared: Prepared) -> Result<Report> {
                 operation: &prepared.report.operation_id,
                 input_bytes: prepared.report.bytes_in,
                 output_digest: &digest,
+                sort_order: prepared.order.as_ref().map(|o| i64::from(o.id)),
             },
         )?;
         let AppendOutcome::Committed(_, id) = outcome else {
@@ -558,19 +791,25 @@ unsafe fn reply(
     match outcome {
         Ok(()) => 0,
         Err(e) => {
+            let (code, text) = match &e {
+                StorageError::CommitStateUnknown(_) => (-3, e.to_string()),
+                StorageError::Conflict(_) => (-2, e.to_string()),
+                // These two are fixed texts of the sort, fit for SQL as they are.
+                StorageError::Config(m) if m.starts_with(SORT_LIMIT) => (-4, m.clone()),
+                StorageError::Config(m) if m.starts_with(SORT_ORDER) => (-5, m.clone()),
+                _ => (-1, e.to_string()),
+            };
             unsafe {
-                set_err(err, err_len, &e.to_string());
+                set_err(err, err_len, &text);
             }
-            match e {
-                StorageError::CommitStateUnknown(_) => -3,
-                StorageError::Conflict(_) => -2,
-                _ => -1,
-            }
+            code
         }
     }
 }
 
-/// Plan or encode one replacement. A dry run never arms commit.
+/// Plan or encode one replacement. A dry run never arms commit. A positive
+/// `sort_memory` selects the sorted rewrite and bounds its memory in bytes;
+/// `sort_spill` then bounds its temporary files, unless it is negative.
 ///
 /// # Safety
 /// The caller owns a fresh write handle and valid, disjoint output buffers
@@ -583,6 +822,8 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
     min_files: i32,
     min_bytes: i64,
     max_file: i64,
+    sort_memory: i64,
+    sort_spill: i64,
     dry: bool,
     exact: bool,
     result: *mut c_char,
@@ -598,7 +839,8 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
                 || ws.file_seq != 0
                 || ws.writer.num_rows() != 0
                 || source <= 0
-                || min_files < 2
+                || min_files < if sort_memory > 0 { 1 } else { 2 }
+                || sort_memory < 0
                 || min_bytes < 0
                 || max_file < 0
             {
@@ -607,14 +849,25 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
             let limits = Limits {
                 min_files,
                 min_bytes,
-                max_file: if max_file == 0 {
+                max_file: if max_file == 0 && sort_memory > 0 {
+                    // Large files overlap as much as small ones do.
+                    i64::MAX
+                } else if max_file == 0 {
                     // A resolved policy targets at most 4 GiB.
                     crate::num::recorded(ws.writer.policy.target_bytes(), "target file size")? / 4
                 } else {
                     max_file
                 },
             };
-            let prepared = prepare(ws, source, local_base, &limits, dry, exact)?;
+            let sort = usize::try_from(sort_memory)
+                .ok()
+                .filter(|&memory| memory > 0)
+                .map(|memory_bytes| SortLimits {
+                    memory_bytes,
+                    spill_bytes: u64::try_from(sort_spill).unwrap_or(u64::MAX),
+                    runs: SORT_RUNS,
+                });
+            let prepared = prepare(ws, source, local_base, &limits, sort, dry, exact)?;
             let json =
                 serde_json::to_string(&prepared.report).map_err(|e| invalid(&e.to_string()))?;
             if !dry {
@@ -673,5 +926,41 @@ mod reply_tests {
         assert_eq!(run(unknown_after, 2048, &long), -3);
         assert_eq!(run(invalid, 2048, &long), -1);
         assert_eq!(run(unknown_after, 16, "{}"), -1, "nothing was sent yet");
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn a_sorted_receipt_binds_the_order_and_the_range() {
+        let field = SortField {
+            field_id: 1,
+            descending: false,
+            nulls_first: true,
+        };
+        let order = Order {
+            id: 4,
+            fields: vec![field],
+        };
+        let file = |sort_order, low: u8| Output {
+            path: "a".into(),
+            counts: (3, 9),
+            sort_order,
+            lower: BTreeMap::from([(1, vec![low]), (2, vec![7])]),
+            upper: BTreeMap::from([(1, vec![8])]),
+        };
+        let digest = output_digest(&[file(Some(4), 1)], Some(&order)).unwrap();
+        let moved = output_digest(&[file(Some(4), 2)], Some(&order)).unwrap();
+        assert_ne!(digest, moved);
+        for claim in [None, Some(3)] {
+            assert!(output_digest(&[file(claim, 1)], Some(&order)).is_err());
+        }
+        // A binpack receipt is the one that earlier versions wrote.
+        assert_eq!(
+            output_digest(&[file(None, 1)], None).unwrap(),
+            hex_digest(sha256(br#"{"a":[3,9]}"#))
+        );
     }
 }
