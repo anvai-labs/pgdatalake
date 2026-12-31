@@ -437,8 +437,10 @@ impl Report {
     }
 }
 
-/// Whether a rewrite would cut about the same files. The writer closes a file
-/// at about its target, and only the last one can be much smaller.
+/// Whether a rewrite would cut about the same files. The writer closes most
+/// files at about the target. It closes one early at its limit of column
+/// chunks, and one row can exceed the target. Such files are not recognized,
+/// so a call on them rewrites them again.
 fn packed(inputs: &[DeletedDataFile], target: usize) -> bool {
     let target = i64::try_from(target).unwrap_or(i64::MAX);
     let sizes = || inputs.iter().map(|f| f.file_size_in_bytes);

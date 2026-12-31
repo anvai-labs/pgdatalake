@@ -342,7 +342,7 @@ fn sort_orders<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<SortOrde
     let mut orders = orders
         .into_iter()
         .filter_map(|order| serde_json::from_value::<SortOrder>(order).ok())
-        .filter(|order| !order.fields.is_empty() && seen[&Some(order.order_id)] == 1)
+        .filter(|order| !order.fields.is_empty() && seen.get(&Some(order.order_id)) == Some(&1))
         .collect::<Vec<_>>();
     orders.sort_by_key(|order| order.order_id);
     Ok(orders)

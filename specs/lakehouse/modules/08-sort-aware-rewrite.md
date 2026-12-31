@@ -81,7 +81,8 @@ SELECT * FROM lakehouse.rewrite_data_files(
 
 - **Order.** The table's default Iceberg sort order at the pin: identity
   transforms on top-level `int` and `long` columns, each direction and NULL
-  place. Any other or no order is `0A000` before the first upload.
+  place. Any other or no order is `0A000` before the first upload, or `40001`
+  if the pin is no longer the current snapshot.
 - **Selection.** Files of every size unless `max_input_file_bytes` says
   otherwise. `min_input_files` may be 1 and keeps its default of three. The
   output may hold as many files as the input or more. Files outside the
@@ -89,7 +90,10 @@ SELECT * FROM lakehouse.rewrite_data_files(
 - **No second pass.** The status is `noop` when the rows arrived in order,
   every selected file carries the order ID, at most one is smaller than half of
   the target and none is larger than twice the target. The rows decide the first
-  point, never the declaration.
+  point, never the declaration. A changed codec, group size or Bloom setting is
+  no reason for another pass. Some tables never reach `noop`: files that the
+  writer closed early at its limit of 32,768 column chunks, or that hold one row
+  far above the target, are rewritten by every call.
 - **Limits.** Memory is `maintenance_work_mem` and spill is `temp_file_limit`,
   with at most 64 runs and one merge. The encoder's group and output spools have
   their own limits. A sort that needs more is `53400` before the first upload.

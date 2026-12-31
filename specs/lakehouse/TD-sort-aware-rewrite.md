@@ -15,7 +15,9 @@ covers steps 1 to 3 on tables without row security, except for Iceberg Java
 and a server crash during publication. Steps 4 and 5 are open. New debt: a
 sort takes every selected file, so a small append can rewrite the whole table
 ([measured](modules/fixtures/sort-rewrite-20261231.md)). Selecting only files
-whose key ranges overlap needs its own design.
+whose key ranges overlap needs its own design. A repeated sort of very wide
+tables or rows never becomes a `noop`. Both need an answer before step 5
+schedules this operation.
 
 Partition transforms, manifest file exclusion, dictionary-only pruning,
 ordered SQL execution and cross-engine shipping are independent follow-ups.

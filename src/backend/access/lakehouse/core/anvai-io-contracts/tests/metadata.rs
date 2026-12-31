@@ -150,6 +150,18 @@ fn sort_orders_compare_by_meaning_and_never_fail_a_read() {
         let ids = twice.sort_orders.iter().map(|o| o.order_id);
         assert_eq!(ids.collect::<Vec<_>>(), [1], "{other}");
     }
+    // Entries of any other shape are left out too.
+    for entry in [
+        r#"[4,[["identity",1,"asc","nulls-first"]]]"#,
+        "null",
+        "7",
+        "{}",
+    ] {
+        let md = with(&format!(
+            r#","sort-orders":[{entry}],"default-sort-order-id":4"#
+        ));
+        assert!(md.sort_orders.is_empty(), "{entry}");
+    }
     // An order of a later format is no reason to refuse a scan.
     let odd = with(
         r#","sort-orders":[{"order-id":3,"fields":[{"source-ids":[1,2]}]}],"default-sort-order-id":3"#,

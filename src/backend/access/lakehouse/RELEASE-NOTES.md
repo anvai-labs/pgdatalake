@@ -26,7 +26,8 @@ The [stock README](stock/README.md) describes the packages.
   append can rewrite the whole table. Tables with row security, partitions or
   deletes are refused as before.
 - **A binpack now also fails with `40001`** if the table's default sort order
-  changed between its plan and its last look at the catalog.
+  changes while the call runs, up to its last look at the catalog. A change
+  between a dry run and the later call does not matter.
 
 - **The release candidates `v0.1.0-rc.1` and `v0.1.0-rc.2` lack the fix of
   the next entry** ([#884](https://github.com/anvai-labs/pgdatalake/pull/884)).
