@@ -421,6 +421,10 @@ cursor through the last partial batch.
 tests nine refusals against a loopback request recorder. Two fresh
 plans read the first authorized tile with deletes applied.
 
+2026-12-31 UTC · The [Reader kit](modules/reader-conformance.md)
+now ships ten portable inputs. Check every file byte for byte
+against both source archives.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

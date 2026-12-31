@@ -1041,6 +1041,10 @@ without changing visibility, costing or scheduling.
 synthetic authority answers and replays one approved tile with the
 existing plan API. This adds no execution profile or planning fact.
 
+**2026-12-31 · Reader examples.** The [kit](reader-conformance.md)
+adds record checks, dispatch, local authority, output funding
+and nested pulls. No new 06l input, preference or 08d qualification.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

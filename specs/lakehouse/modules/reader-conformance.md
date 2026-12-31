@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries five JSON examples under `specs/lakehouse/modules/fixtures`.
+carries ten JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -36,6 +36,43 @@ checks the tagged message and tag bytes and uses `accept` to
 return success or `invalid_tag`. Compare `calls` with the host
 call count and `result` with `ok` or the stable refusal code.
 The case `id` identifies the check. No tag algorithm is specified.
+
+For `scan-unit-checks-v1.json`, apply each pair in `replace`
+in order to a fresh copy of the same seed text. Require one match
+per pair. Accept the tag for `reader-a`. Use the seed's original
+table, pin, metadata witness, inventory digest and three tasks as
+trusted facts. The `evidence` value names a top-level hex digest
+in the seed file or is null for none. Check evidence before the
+inventory. Feed synthetic `ends` from task zero and compare both
+`result` and the number `consumed`.
+
+For `scan-unit-dispatch-v1.json`, start each assignment from
+`tiles.unit` in the seed file. Replace the indicated decimal
+strings, keeping the epoch when omitted. Compare `coverage`
+without tile checks, then `tiled` with the 14-file inventory and
+its planner ends. Check how many ends the latter reads against
+`ends_read`.
+
+For `scan-unit-host-v1.json`, use the workspace test
+`replay_assignment_before_delete_loading`. It mints the first
+of two one-file assignments for statement `read`, attempt 1,
+generation 1 and expiry 1 ms. The test host remembers the exact
+message for tag byte 1. The case ID selects an edit when present.
+Widen the end to two, append field 11 to projection 17 or change
+the tag byte to two. Supply the case's enrollment, current epoch,
+clock in milliseconds, grant state and generation. Compare the
+refusal code or `ok` and the number of live checks after opening.
+Use the loopback recorder and compare `first_keys` on two fresh
+plans. The test host supplies these decisions only for the fixture.
+
+For `reader-f5-output-v1.json`, run the sort and copy cases in
+[retained output funding](06h-lake-io-frame.md#f5-retained-output-funding-2026-12-21).
+Use the original capacities before slicing and charge the host
+copy before allocating it. Compare the keys and Reader peaks
+independently of host reservations. For `reader-f6-nested-v1.json`,
+use the [F6 publication](06h-lake-io-frame.md#port-fixtures-in-the-workspace)
+and repeat the specified pulls inside and then outside Tokio
+on each binding. Reopen to check the original retry keys.
 
 ## Prepare one source candidate
 
