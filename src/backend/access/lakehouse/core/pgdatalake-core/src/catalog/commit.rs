@@ -184,8 +184,10 @@ impl PreparedPublication {
     /// # Errors
     ///
     /// Returns [`RestError::Http`] when the catalog's route prefix changed
-    /// since preparation, when the request cannot be built or authorized, or
-    /// when the catalog refuses it with any status not named below. Returns
+    /// since preparation, when the request cannot be built, or when the
+    /// catalog refuses it with any status not named below. Returns the
+    /// authorizer's own error unchanged when it refuses the request; both
+    /// authorizers of this crate return [`RestError::Http`]. Returns
     /// [`RestError::Conflict`] for a 409 whose type says that nothing was
     /// applied. Returns [`RestError::CommitStateUnknown`] when the outcome is
     /// not known: the request was sent without a reply, the reply is another
@@ -341,9 +343,12 @@ pub trait CommitCatalog {
     /// # Errors
     ///
     /// Returns [`RestError::Conflict`] when `base` is not the table of
-    /// `identity`, has no verified head on a `main` branch, or is not the base
-    /// `snapshot` was written for (parent, schema, sequence number, a new
-    /// positive ID, an append without a first row ID). Returns
+    /// `identity`, when its write head does not resolve
+    /// ([`TableMetadata::write_head`]) or is not the snapshot of a `main`
+    /// branch, or when `base` is not the base `snapshot` was written for
+    /// (parent, schema, sequence number, a new positive ID, an append without
+    /// a first row ID). A table with no snapshot and no ref is accepted, with
+    /// no expected parent. Returns
     /// [`RestError::Decode`] when `base` is not a v2 table with a known schema
     /// and an unpartitioned default spec, when the manifest list lies outside
     /// the table's metadata location, or when the request exceeds 64 KiB.
@@ -368,8 +373,11 @@ pub trait CommitCatalog {
     /// # Errors
     ///
     /// Returns [`RestError::Conflict`] when `base` is not the table of
-    /// `identity` or has no verified head on a `main` branch, or when `carrier`
-    /// is not an append of the current schema with the claim's input digest and
+    /// `identity`, when its write head does not resolve
+    /// ([`TableMetadata::write_head`]) or is not the snapshot of a `main`
+    /// branch (a table with no snapshot and no ref passes this check), or when
+    /// `carrier` is not an append of the current schema with a positive ID, a
+    /// sequence number, the claim's input digest and
     /// a manifest list inside the table's metadata location. Returns
     /// [`RestError::Decode`] when `base` is not a v2 table with a known schema
     /// and an unpartitioned default spec, or when the request exceeds 64 KiB.
@@ -393,8 +401,9 @@ pub trait CommitCatalog {
     /// is not known: the request was sent without a reply, the reply is another
     /// 409, a redirection, a 408 or a server error, or its body does not
     /// decode. Returns [`RestError::Http`] when the request cannot be
-    /// serialized, built or authorized, or when the catalog refuses it with any
-    /// other status.
+    /// serialized or built, or when the catalog refuses it with any other
+    /// status. Returns the authorizer's own error unchanged when it refuses the
+    /// request; both authorizers of this crate return [`RestError::Http`].
     fn commit_table(
         &self,
         namespace: &[&str],

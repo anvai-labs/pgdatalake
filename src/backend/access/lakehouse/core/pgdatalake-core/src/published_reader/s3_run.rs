@@ -184,9 +184,13 @@ impl S3PublishedTable {
     /// record is not the assignment of this request, run and enrollment, when
     /// the current grant has another generation, or when the metadata that
     /// `resolve_metadata` names is of another table or publication. Returns the
-    /// error of `authorize` or `resolve_metadata` unchanged, and
-    /// `VisibleReadError::Storage` when the metadata or a manifest cannot be
-    /// read or decoded.
+    /// error of `authorize` or `resolve_metadata` unchanged. A metadata file, a
+    /// manifest list or a manifest that cannot be read or decoded is not a
+    /// `VisibleReadError::Storage`: it surfaces as
+    /// `VisibleReadError::Unavailable`, `VisibleReadError::PermissionDenied` or
+    /// `VisibleReadError::BindingChanged`, as the read status of the failure
+    /// converts. Returns `VisibleReadError::Storage` when the read is cancelled
+    /// or a delete object cannot be read or decoded.
     pub fn open<'a>(
         &self,
         enrollment: &RunEnrollment<'_>,

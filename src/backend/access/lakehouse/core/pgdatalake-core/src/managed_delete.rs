@@ -58,10 +58,13 @@ fn conflict(message: &str) -> VisibleReadError {
 /// Returns `VisibleReadError::Unsupported` when `captured` holds no position or
 /// more than 65536, when the table is not Iceberg v3, when the target file is
 /// partitioned, or when the parent snapshot has delete files that are not
-/// deletion vectors. Returns a `StorageError::Conflict` when the table, its
-/// `main` head, its schema or its default partition spec is no longer what
-/// `captured` recorded, when the captured file is absent at the parent, or when
-/// a captured position is out of bounds, repeated or already deleted. Returns
+/// deletion vectors. Returns a `StorageError::Conflict` when the table or its
+/// `main` head is no longer what `captured` recorded, when the current schema
+/// is not the schema of the parent snapshot, when the default partition spec
+/// is missing or undeclared, when the captured file is absent at the parent
+/// with its data sequence or has a negative partition spec ID, when the file
+/// already has a deletion vector with an older data sequence, or when a
+/// captured position is out of bounds, repeated or already deleted. Returns
 /// the error of the cancellation check, of the catalog observation and of each
 /// storage read unchanged, and a `StorageError::Decode` for a record count or a
 /// prior deletion vector that does not fit the data file.

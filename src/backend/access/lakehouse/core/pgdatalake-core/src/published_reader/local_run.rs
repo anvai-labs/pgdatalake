@@ -75,9 +75,13 @@ impl LocalRunBinding<'_> {
     /// of this request, run and enrollment, when its digest is not
     /// `metadata_sha256`, when the stored metadata, its table UUID or its root
     /// differs, or when the current grant has another generation. Returns the
-    /// error of `authorize` or `acquire` unchanged, and
-    /// `VisibleReadError::Storage` when the metadata or a manifest cannot be
-    /// read or decoded.
+    /// error of `authorize` or `acquire` unchanged. A metadata file, a manifest
+    /// list or a manifest that cannot be read or decoded is not a
+    /// `VisibleReadError::Storage`: it surfaces as
+    /// `VisibleReadError::Unavailable`, `VisibleReadError::PermissionDenied` or
+    /// `VisibleReadError::BindingChanged`, as the read status of the failure
+    /// converts. Returns `VisibleReadError::Storage` when the read is cancelled
+    /// or a delete object cannot be read or decoded.
     pub fn open_with_table<'a>(
         enrollment: &RunEnrollment<'_>,
         run: RecordedRun<'_>,

@@ -461,9 +461,10 @@ impl CatalogClient {
     ///
     /// # Errors
     ///
-    /// Fails as [`Self::commit_append_marked`] does. Without a marker the
-    /// outcomes that name an operation cannot occur; one of them would be a
-    /// `StorageError::Config`.
+    /// Fails as [`Self::commit_append_marked`] does for a commit without a
+    /// marker: `StorageError::CertifiedTarget` is never returned. Without a
+    /// marker the outcomes that name an operation cannot occur either; one of
+    /// them would be a `StorageError::Config`.
     pub fn commit_append(
         &self,
         st: &TableWriteState,
@@ -502,10 +503,12 @@ impl CatalogClient {
     /// # Errors
     ///
     /// Returns `StorageError::Conflict` when the fresh metadata is not the
-    /// table `st` was opened on, has no resolvable write head, or differs
-    /// between the catalog's copy and the stored copy, and
-    /// `StorageError::Config` when the table cannot be loaded. Returns the
-    /// storage error unchanged when the stored metadata cannot be read.
+    /// table `st` was opened on (another UUID or location) or has no
+    /// resolvable write head, and `StorageError::Config` when the catalog
+    /// cannot load the table. The metadata is the copy in the catalog's
+    /// answer; only when the answer carries none is the stored copy read, and
+    /// then its storage error is returned unchanged when it cannot be opened,
+    /// read or decoded. The two copies are not compared here.
     pub fn ledger_carriers(
         &self,
         st: &TableWriteState,
@@ -682,7 +685,8 @@ impl CatalogClient {
     /// commit after the retries of `commit`. Returns
     /// `StorageError::CommitStateUnknown` when the catalog's answer does not
     /// show whether the commit landed, and `StorageError::CertifiedTarget` when
-    /// a snapshot stamped by the bound transport is on `main`. Returns
+    /// `commit` carries a marker and a snapshot stamped by the bound transport
+    /// is on `main`; without a marker that check is not made. Returns
     /// `StorageError::Config` for every other catalog error and for a manifest
     /// that cannot be read, built or written. Returns the storage error
     /// unchanged when the table's location cannot be opened.

@@ -75,8 +75,10 @@ pub struct ManifestListEntry {
 /// # Errors
 ///
 /// Returns `StorageError::Decode` when `bytes` are not an Avro container, when
-/// the embedded schema does not have the shape of a manifest list, or when an
-/// entry lacks a required field or holds a value out of range.
+/// its `format-version` header is not 1, 2 or 3, when the embedded schema does
+/// not have the shape of a manifest list, or when an entry is not a record,
+/// lacks a required field or holds a field of another type. No value is
+/// checked for range here.
 pub fn parse_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestListEntry>, StorageError> {
     parse_manifest_list_impl(bytes, None, false, false)
 }

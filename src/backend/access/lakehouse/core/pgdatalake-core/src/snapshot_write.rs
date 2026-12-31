@@ -233,9 +233,14 @@ pub struct WrittenSnapshot {
 ///
 /// # Errors
 ///
-/// Returns `StorageError::Config` when `new_files` is empty, when the sequence
-/// number overflows, or when a manifest or the manifest list cannot be encoded.
-/// Returns the storage error unchanged when one of them cannot be written.
+/// Returns `StorageError::Config` when `new_files` and `params.deleted_files`
+/// are both empty (a commit that only deletes is accepted), when the sequence
+/// number overflows, when a deletion finds a carried manifest outside
+/// `location`, when an append cannot find, read or count a carried manifest
+/// that lacks its counts, when the snapshot totals cannot be computed, or when
+/// a manifest or the manifest list cannot be encoded. Returns the storage
+/// error unchanged when `location` does not parse, when a deletion cannot read
+/// or decode a carried manifest, or when a new object cannot be written.
 pub fn write_snapshot(
     io: &StorageIo,
     location: &str,

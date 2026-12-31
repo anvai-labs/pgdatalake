@@ -53,7 +53,9 @@ impl ReleasePin<'_> {
     ///
     /// Returns every error of [`Self::check_request`] for `request`. Returns
     /// [`RunInputError::InvalidWire`] when `record` or `manifest` is longer
-    /// than 1 MiB or does not decode and validate, and
+    /// than 1 MiB or is not a valid record or manifest,
+    /// [`RunInputError::UnsupportedVersion`] when either carries a version
+    /// other than 1, and
     /// [`RunInputError::ReleaseMismatch`] when the signature is not 64 bytes,
     /// when the manifest's digest is not the pinned one, when the signature
     /// does not verify under the pinned key, or when the record differs from

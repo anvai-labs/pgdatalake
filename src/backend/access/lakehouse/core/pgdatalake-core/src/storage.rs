@@ -1245,8 +1245,12 @@ impl StorageIo {
     ///
     /// # Errors
     ///
-    /// Fails as [`Self::get_bytes`] does; a range beyond the object's end is a
-    /// `StorageError::Http`.
+    /// Fails as [`Self::get_bytes`] does. A range that starts at or past the
+    /// object's end, or an empty one, is an error of the provider
+    /// (`StorageError::Http` unless the provider reports one of the kinds
+    /// above). A range that starts inside the object and runs past its end is
+    /// not an error on a handle without a data lease: the provider clips it to
+    /// the object's end and the shorter body is returned.
     pub fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, StorageError> {
         self.get_range_in_window(key, offset, len, None)
     }

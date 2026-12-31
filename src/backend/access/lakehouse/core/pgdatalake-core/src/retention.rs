@@ -250,11 +250,13 @@ impl ManifestFacts {
 /// # Errors
 ///
 /// Returns `StorageError::Config` when the metadata exceeds
-/// `limits.metadata_bytes` or names more than `limits.objects` objects. Returns
-/// `StorageError::Decode` when the metadata does not decode, when a path it
-/// names is not a plainly spelled object under the table's location, when a
-/// manifest names a partition spec the metadata lacks, or when a manifest does
-/// not decode or disagrees with the length and counts its list declares.
+/// `limits.metadata_bytes` or names more than `limits.objects` objects, or when
+/// the table's location or a path the metadata names is not a location
+/// [`parse_location`] accepts. Returns `StorageError::Decode` when the metadata
+/// does not decode, when a path it names parses and is not a plainly spelled
+/// object under the table's location, when a manifest names a partition spec
+/// the metadata lacks, or when a manifest list or a manifest does not decode,
+/// or a manifest disagrees with the length and counts its list declares.
 /// Returns the error of `fetch` unchanged.
 pub fn reachable_objects(
     metadata_bytes: &[u8],
@@ -354,9 +356,12 @@ pub fn reachable_objects(
 ///
 /// # Errors
 ///
-/// Returns `StorageError::Decode` for each refusal named above, and the storage
-/// error unchanged when `location` does not parse, the handle cannot be opened,
-/// or the listing fails or is interrupted.
+/// Returns `StorageError::Decode` when `location` is a whole bucket, is not
+/// plain or is an HTTP location, and when a listed key is one a manifest could
+/// spell differently. Returns `StorageError::Config` when the listing holds
+/// more than `limit` objects. Returns the storage error unchanged when
+/// `location` does not parse, the handle cannot be opened, or the listing fails
+/// or is interrupted.
 pub fn list_table_objects(
     location: &str,
     s3: Option<&S3Options>,
@@ -448,9 +453,12 @@ fn list_under(
 ///
 /// # Errors
 ///
-/// Returns `StorageError::Decode` when the location of `reachable` or the URI
-/// of a listed object is not in the canonical spelling, or is not an object
-/// under that location.
+/// Returns `StorageError::Decode` when the location of `reachable` is a whole
+/// bucket, is not plain or is an HTTP location (it is brought to its canonical
+/// spelling, never compared with one), and when the URI of a listed object is
+/// not in the canonical spelling or is not an object under that location.
+/// Returns `StorageError::Config` when the location or such a URI is not a
+/// location [`parse_location`] accepts.
 pub fn orphan_candidates(
     reachable: &Reachable,
     listed: &[TableObject],

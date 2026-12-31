@@ -351,7 +351,9 @@ impl PublishedTable {
     /// `VisibleReadError::Unsupported` when the join key is not in the
     /// projection, or when a build event names an unknown partition or follows
     /// the completion of its partition, `VisibleReadError::Unavailable` when
-    /// the events end before every partition completed, and an error of the
+    /// the events end before every partition completed, a
+    /// `StorageError::Config` in `VisibleReadError::Storage` when the join key
+    /// is not a `long` field of the selected schema, and an error of the
     /// events unchanged.
     pub fn prepare_partitioned_integer_join(
         &self,
@@ -419,16 +421,20 @@ impl PublishedTable {
     /// Returns `VisibleReadError::Unsupported` when called inside an entered
     /// Tokio runtime, when the request has no batch slot, or when the table or
     /// the projection is outside the bound read profile. Returns
-    /// `VisibleReadError::PermissionDenied` when the catalog or the store
-    /// refuses the credentials, `VisibleReadError::CatalogNotFound` when the
+    /// `VisibleReadError::PermissionDenied` when the catalog refuses the
+    /// request, or the store refuses the read of the metadata, the manifest
+    /// list or a manifest, `VisibleReadError::CatalogNotFound` when the
     /// catalog has no such table, `VisibleReadError::BindingChanged` when the
     /// table's UUID or location is not the enrolled one, and
     /// `VisibleReadError::PinUnavailable` when the requested snapshot is absent
-    /// from the table. Returns `VisibleReadError::Unavailable` when the catalog
-    /// cannot be observed, `VisibleReadError::Storage` when a metadata,
-    /// manifest or delete object cannot be read or decoded or the read is
-    /// cancelled, and `VisibleReadError::Resource` when the retention budget
-    /// refuses the plan.
+    /// from the table. Returns `VisibleReadError::Unavailable` for every other
+    /// failure to observe the catalog or to read or decode the metadata, the
+    /// manifest list or a manifest. Returns `VisibleReadError::Storage` when
+    /// the read is cancelled (`StorageError::ReadInterrupted`), when a delete
+    /// object cannot be read or decoded, whatever the reason, or when the
+    /// hints cannot be applied to the plan. Does not return
+    /// `VisibleReadError::Resource`: the retention budget is created here and
+    /// first charged when a stream retains a batch.
     pub fn prepare_pruned(
         &self,
         namespace: &[&str],

@@ -22,7 +22,13 @@ impl ReaderIoRuntime {
     /// # Errors
     ///
     /// Returns the I/O error of the runtime's construction, for instance when
-    /// the operating system refuses its driver or a worker thread.
+    /// the operating system refuses its I/O driver.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the operating system refuses a worker thread of a
+    /// multi-thread builder: the pinned tokio panics there and does not return
+    /// the error.
     pub fn build(builder: &mut Builder) -> std::io::Result<Self> {
         let runtime = builder.enable_io().enable_time().build()?;
         Ok(Self(Arc::new(Owner {
