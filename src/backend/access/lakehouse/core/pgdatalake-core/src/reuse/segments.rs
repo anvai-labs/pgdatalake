@@ -347,7 +347,7 @@ fn segment_options() -> OpenOptions {
     {
         use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
         options.mode(0o600);
     }
     options
@@ -474,7 +474,7 @@ fn parse_name(name: &str) -> Option<(Id, u32)> {
     for (slot, pair) in id.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
-        *slot = (high * 16 + low) as u8;
+        *slot = u8::try_from(high * 16 + low).ok()?;
     }
     (segment_name(&id, chain) == name).then_some((id, chain))
 }
@@ -484,7 +484,7 @@ fn parts<'a>(resident: &'a Resident, coverage: &BTreeMap<u64, u64>) -> Vec<(u64,
     let mut parts = Vec::new();
     for (&base, bytes) in &resident.blocks {
         for gap in uncovered(coverage, base, base + bytes.len() as u64, |size| {
-            *size as usize
+            usize::try_from(*size).unwrap_or(usize::MAX)
         }) {
             let from = usize::try_from(gap.start - base).unwrap();
             let to = usize::try_from(gap.end - base).unwrap();
@@ -1214,7 +1214,9 @@ impl Store {
                 }
                 let (_, file) = opened.as_mut().expect("segment file opened");
                 let len = len as usize;
-                let requested = (cursor - offset) as usize..(stop - offset) as usize;
+                // Both lie within the span, whose size is a `u32`.
+                let requested = usize::try_from(cursor - offset).map_err(io::Error::other)?
+                    ..usize::try_from(stop - offset).map_err(io::Error::other)?;
                 read_span(
                     file,
                     position,
@@ -1483,7 +1485,10 @@ impl Store {
             header[..8].copy_from_slice(&MAGIC);
             header[8..40].copy_from_slice(id);
             header[40..48].copy_from_slice(&resident.len.to_be_bytes());
-            header[48..50].copy_from_slice(&(resident.tag.len() as u16).to_be_bytes());
+            // The header has no room for a tag whose length passes a `u16`:
+            // the copy below it would not fit either.
+            let tag_length = u16::try_from(resident.tag.len()).unwrap_or(u16::MAX);
+            header[48..50].copy_from_slice(&tag_length.to_be_bytes());
             header[50..50 + resident.tag.len()].copy_from_slice(resident.tag.as_bytes());
             match file.write_all(&header) {
                 Ok(()) => tail = HEADER as u64,
@@ -1494,6 +1499,14 @@ impl Store {
             if failed.is_some() {
                 break;
             }
+            // A part is a chunk of at most MAX_BLOCK bytes.
+            let size = match u32::try_from(part.len()) {
+                Ok(size) => size,
+                Err(error) => {
+                    failed = Some(io::Error::other(error));
+                    break;
+                }
+            };
             let write = file
                 .seek(SeekFrom::Start(tail))
                 .and_then(|_| file.write_all(part));
@@ -1506,13 +1519,13 @@ impl Store {
                 *offset,
                 Span {
                     position: tail,
-                    size: part.len() as u32,
+                    size,
                     hash,
                 },
             );
             records.extend_from_slice(&offset.to_be_bytes());
             records.extend_from_slice(&tail.to_be_bytes());
-            records.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            records.extend_from_slice(&size.to_be_bytes());
             records.extend_from_slice(&0u32.to_be_bytes());
             records.extend_from_slice(&hash);
             tail += part.len() as u64;

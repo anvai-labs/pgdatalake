@@ -811,7 +811,8 @@ pub(crate) mod local {
         if header.len() > HEADER {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        stream.write_all(&(header.len() as u16).to_be_bytes())?;
+        let count = u16::try_from(header.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        stream.write_all(&count.to_be_bytes())?;
         stream.write_all(&header)?;
         if request.op == Operation::Publish {
             let mut admitted = [0];
@@ -1130,8 +1131,11 @@ pub(crate) mod local {
                         if tier == super::Tier::Disk {
                             owner.promote(*id, *length, tag, *start, &data);
                         }
-                        let size = data.len() as u32 + u32::from(tiered);
                         let result = (|| {
+                            // At most MAX_BODY, as the request's size is.
+                            let size = u32::try_from(data.len())
+                                .map_err(|_| io::ErrorKind::InvalidData)?
+                                + u32::from(tiered);
                             stream.write_all(&size.to_be_bytes())?;
                             stream.write_all(&data)?;
                             if tiered {
@@ -1154,6 +1158,8 @@ pub(crate) mod local {
                 // retain are retention, carried by its file until the file
                 // dies. A publish that cannot be funded is dropped:
                 // retention is optional.
+                // At most MAX_BODY, checked above.
+                let expected = usize::try_from(*size).map_err(|_| io::ErrorKind::InvalidData)?;
                 let body = owner.fund(Class::Execution, *size);
                 if matches!(body, Funding::Refused) {
                     return stream.write_all(&[0]);
@@ -1162,7 +1168,7 @@ pub(crate) mod local {
                     owner.settle(body);
                     return Err(error);
                 }
-                let mut bytes = vec![0; *size as usize];
+                let mut bytes = vec![0; expected];
                 let read = stream.read_exact(&mut bytes);
                 if let Err(error) = read {
                     drop(bytes);
@@ -1202,7 +1208,8 @@ pub(crate) mod local {
             }
         }
         .unwrap_or_default();
-        stream.write_all(&(result.len() as u32).to_be_bytes())?;
+        let count = u32::try_from(result.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        stream.write_all(&count.to_be_bytes())?;
         stream.write_all(&result)
     }
 

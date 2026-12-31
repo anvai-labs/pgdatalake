@@ -1114,15 +1114,17 @@ impl Lease {
                 gap
             };
             let missing = gap.end - gap.start;
+            let capacity = usize::try_from(size).ok()?;
+            let hole = usize::try_from(missing).ok()?;
             let scratch = match window {
                 Some(window) => Some(window.claim_local(missing)?),
                 None if crate::memory::front::enabled() => return None,
                 None => None,
             };
-            let mut output = Vec::with_capacity(size as usize);
+            let mut output = Vec::with_capacity(capacity);
             file.append_covered(start, gap.start, &mut output)?;
             let at = output.len();
-            output.resize(at + missing as usize, 0);
+            output.resize(at + hole, 0);
             file.append_covered(gap.end, end, &mut output)?;
             Some((
                 PartialRange {

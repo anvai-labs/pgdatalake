@@ -41,11 +41,14 @@ impl Pool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut used = Capacity { slots: 0, bytes: 0 };
         for (_, len) in children.iter().take(free.slots) {
-            if *len <= 0 || *len as u64 > free.bytes - used.bytes {
+            let Ok(len) = u64::try_from(*len) else {
+                break;
+            };
+            if len == 0 || len > free.bytes - used.bytes {
                 break;
             }
             used.slots += 1;
-            used.bytes += *len as u64;
+            used.bytes += len;
         }
         if used.slots < 2 {
             return None;

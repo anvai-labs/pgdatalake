@@ -321,7 +321,9 @@ impl Record {
                 return Ok(None);
             }
             let stop = end.min(start + span.size as u64);
-            let requested = (cursor - start) as usize..(stop - start) as usize;
+            // Both lie within the span, whose size is a `usize`.
+            let requested = usize::try_from(cursor - start).map_err(io::Error::other)?
+                ..usize::try_from(stop - start).map_err(io::Error::other)?;
             let hash = read_span(
                 spool,
                 span.position,
