@@ -591,6 +591,10 @@ struct Span {
     hash: [u8; 32],
 }
 
+/// The offset, position, size and hash of the last complete slot of a
+/// segment.
+type NewestSlot = (u64, u64, u32, [u8; 32]);
+
 impl Store {
     pub(super) fn open(cfg: &Config, space: Arc<dyn Space>) -> Store {
         Self::with_intervals(cfg, space, WARN_INTERVAL, BACKOFF)
@@ -659,6 +663,61 @@ impl Store {
             .map(|mount| mount.cap)
     }
 
+    /// The base of a mount is a directory of the owner of the data directory,
+    /// and no symbolic link; a missing one is made. A refusal is the kind and
+    /// the text of its warning.
+    fn check_base(&self, dir: &Path) -> Result<(), (&'static str, String)> {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err((
+                        "symlink",
+                        format!(
+                            "{}: a symbolic link is not a cache directory; refusing it",
+                            dir.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err((
+                        "notdir",
+                        format!("{}: not a directory; refusing it", dir.display()),
+                    ));
+                }
+                #[cfg(unix)]
+                if let Some(owner) = self.owner {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.uid() != owner {
+                        return Err((
+                            "owner",
+                            format!(
+                                "{}: owned by another user than the data directory; refusing it",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Only the last component: a mistyped parent must not gain
+                // directories on the root volume.
+                if let Err(error) = create_dir(dir) {
+                    return Err((
+                        "create",
+                        format!("{}: cannot create it: {error}", dir.display()),
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err((
+                    "stat",
+                    format!("{}: cannot stat it: {error}", dir.display()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Bring one mount up: directory, marker, survey, limit and index. A
     /// failed retry of a mount in backoff stays in backoff.
     fn adopt(&mut self, i: usize) {
@@ -673,63 +732,9 @@ impl Store {
             }
             store.warn(i, kind, text);
         };
-        match fs::symlink_metadata(&dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    failure(
-                        self,
-                        "symlink",
-                        format!(
-                            "{}: a symbolic link is not a cache directory; refusing it",
-                            dir.display()
-                        ),
-                    );
-                    return;
-                }
-                if !meta.is_dir() {
-                    failure(
-                        self,
-                        "notdir",
-                        format!("{}: not a directory; refusing it", dir.display()),
-                    );
-                    return;
-                }
-                #[cfg(unix)]
-                if let Some(owner) = self.owner {
-                    use std::os::unix::fs::MetadataExt;
-                    if meta.uid() != owner {
-                        failure(
-                            self,
-                            "owner",
-                            format!(
-                                "{}: owned by another user than the data directory; refusing it",
-                                dir.display()
-                            ),
-                        );
-                        return;
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Only the last component: a mistyped parent must not gain
-                // directories on the root volume.
-                if let Err(error) = create_dir(&dir) {
-                    failure(
-                        self,
-                        "create",
-                        format!("{}: cannot create it: {error}", dir.display()),
-                    );
-                    return;
-                }
-            }
-            Err(error) => {
-                failure(
-                    self,
-                    "stat",
-                    format!("{}: cannot stat it: {error}", dir.display()),
-                );
-                return;
-            }
+        if let Err((kind, text)) = self.check_base(&dir) {
+            failure(self, kind, text);
+            return;
         }
         let report = match self.space.survey(&dir) {
             Ok(report) => report,
@@ -956,6 +961,75 @@ impl Store {
         }
     }
 
+    /// The spans a segment's slots record, as far as their payloads reach,
+    /// with the end of the last one and the newest slot.
+    fn recorded_spans(
+        slots: &[u8; SLOTS * SLOT],
+        file_len: u64,
+        len: u64,
+    ) -> (BTreeMap<u64, Span>, u64, Option<NewestSlot>) {
+        let mut spans = BTreeMap::new();
+        let mut end = HEADER as u64;
+        // The last slot is the only one a crash can tear inside its hash: a
+        // payload is on disk before its slot is written.
+        let mut newest: Option<(u64, u64, u32, [u8; 32])> = None;
+        for slot in slots.as_chunks::<SLOT>().0 {
+            if slot.iter().all(|byte| *byte == 0) {
+                break;
+            }
+            let offset = u64::from_be_bytes(slot[0..8].try_into().unwrap());
+            let position = u64::from_be_bytes(slot[8..16].try_into().unwrap());
+            let size = u32::from_be_bytes(slot[16..20].try_into().unwrap());
+            // A record counts only once its payload is on disk.
+            let complete = size != 0
+                && size as usize <= MAX_BLOCK
+                && position == end
+                && u64::from(size) <= file_len.saturating_sub(position)
+                && u64::from(size) <= len.saturating_sub(offset)
+                && !spans.contains_key(&offset);
+            if !complete {
+                break;
+            }
+            let hash: [u8; 32] = slot[24..56].try_into().unwrap();
+            newest = Some((offset, position, size, hash));
+            spans.insert(
+                offset,
+                Span {
+                    position,
+                    size,
+                    hash,
+                },
+            );
+            end = end.max(position + u64::from(size));
+        }
+        (spans, end, newest)
+    }
+
+    /// Why a recovered segment of another generation than the indexed
+    /// object must go, if it must; else the indexed generation is dropped.
+    fn outranked(
+        &mut self,
+        id: &Id,
+        len: u64,
+        tag: &str,
+        mtime: SystemTime,
+    ) -> Option<&'static str> {
+        if let Some(object) = self.objects.get(id) {
+            if object.len != len || object.tag.as_ref() != tag {
+                // Live writes outrank recovered files. A cold restart keeps
+                // the most recently written generation across mounts.
+                if object.recovered_at.is_none_or(|known| known >= mtime) {
+                    return Some("an older generation");
+                }
+                self.drop_object(id);
+                if self.objects.contains_key(id) {
+                    return Some("a competing generation is still indexed");
+                }
+            }
+        }
+        None
+    }
+
     /// Read one segment back. A torn tail is cut; an incomplete file goes.
     fn load(
         &mut self,
@@ -997,40 +1071,7 @@ impl Store {
             self.bad(i, &path, "unreadable validator");
             return;
         };
-        let mut spans = BTreeMap::new();
-        let mut end = HEADER as u64;
-        // The last slot is the only one a crash can tear inside its hash: a
-        // payload is on disk before its slot is written.
-        let mut newest: Option<(u64, u64, u32, [u8; 32])> = None;
-        for slot in slots.as_chunks::<SLOT>().0 {
-            if slot.iter().all(|byte| *byte == 0) {
-                break;
-            }
-            let offset = u64::from_be_bytes(slot[0..8].try_into().unwrap());
-            let position = u64::from_be_bytes(slot[8..16].try_into().unwrap());
-            let size = u32::from_be_bytes(slot[16..20].try_into().unwrap());
-            // A record counts only once its payload is on disk.
-            let complete = size != 0
-                && size as usize <= MAX_BLOCK
-                && position == end
-                && u64::from(size) <= file_len.saturating_sub(position)
-                && u64::from(size) <= len.saturating_sub(offset)
-                && !spans.contains_key(&offset);
-            if !complete {
-                break;
-            }
-            let hash: [u8; 32] = slot[24..56].try_into().unwrap();
-            newest = Some((offset, position, size, hash));
-            spans.insert(
-                offset,
-                Span {
-                    position,
-                    size,
-                    hash,
-                },
-            );
-            end = end.max(position + u64::from(size));
-        }
+        let (mut spans, mut end, newest) = Self::recorded_spans(&slots, file_len, len);
         if let Some((offset, position, size, hash)) = newest {
             // One read per file settles whether the last slot was torn.
             let size = size as usize;
@@ -1062,20 +1103,9 @@ impl Store {
             }
         }
         drop(file);
-        if let Some(object) = self.objects.get(&id) {
-            if object.len != len || object.tag.as_ref() != tag {
-                // Live writes outrank recovered files. A cold restart keeps
-                // the most recently written generation across mounts.
-                if object.recovered_at.is_none_or(|known| known >= mtime) {
-                    self.bad(i, &path, "an older generation");
-                    return;
-                }
-                self.drop_object(&id);
-                if self.objects.contains_key(&id) {
-                    self.bad(i, &path, "a competing generation is still indexed");
-                    return;
-                }
-            }
+        if let Some(reason) = self.outranked(&id, len, tag, mtime) {
+            self.bad(i, &path, reason);
+            return;
         }
         let tick = Recency::Restored(mtime);
         if !self.make_recovery_room(i, end, spans.len(), tick) {
@@ -1252,6 +1282,44 @@ impl Store {
         Some(result)
     }
 
+    /// Evicts on mount `m` until `charge` more bytes fit under its limit.
+    /// False, with a warning, when they cannot.
+    fn fit_under_limit(&mut self, m: usize, id: &Id, charge: u64) -> bool {
+        // Eviction cannot help when the charge alone passes the limit.
+        if charge > self.mounts[m].cap {
+            self.warn(
+                m,
+                "limit",
+                format!(
+                    "{}: the limit {} bytes cannot hold {} bytes; not caching",
+                    self.mounts[m].home.display(),
+                    self.mounts[m].cap,
+                    charge
+                ),
+            );
+            return false;
+        }
+        while self.mounts[m].used + charge > self.mounts[m].cap {
+            if self.evict(m, Some(id)).is_none() {
+                break;
+            }
+        }
+        if self.mounts[m].used + charge > self.mounts[m].cap {
+            self.warn(
+                m,
+                "limit",
+                format!(
+                    "{}: the limit {} bytes cannot hold {} bytes; not caching",
+                    self.mounts[m].home.display(),
+                    self.mounts[m].cap,
+                    charge
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
     pub(super) fn spill(&mut self, id: Id, resident: &Resident) {
         if self.mounts.is_empty() || resident.tag.len() > TAG_MAX {
             return;
@@ -1300,36 +1368,7 @@ impl Store {
                 self.no_room(m, report.available);
                 continue;
             }
-            // Eviction cannot help when the charge alone passes the limit.
-            if charge > self.mounts[m].cap {
-                self.warn(
-                    m,
-                    "limit",
-                    format!(
-                        "{}: the limit {} bytes cannot hold {} bytes; not caching",
-                        self.mounts[m].home.display(),
-                        self.mounts[m].cap,
-                        charge
-                    ),
-                );
-                continue;
-            }
-            while self.mounts[m].used + charge > self.mounts[m].cap {
-                if self.evict(m, Some(&id)).is_none() {
-                    break;
-                }
-            }
-            if self.mounts[m].used + charge > self.mounts[m].cap {
-                self.warn(
-                    m,
-                    "limit",
-                    format!(
-                        "{}: the limit {} bytes cannot hold {} bytes; not caching",
-                        self.mounts[m].home.display(),
-                        self.mounts[m].cap,
-                        charge
-                    ),
-                );
+            if !self.fit_under_limit(m, &id, charge) {
                 continue;
             }
             if self.spans + parts.len() > MAX_INDEX_SPANS && !self.make_room(parts.len(), &id) {
@@ -1447,6 +1486,67 @@ impl Store {
         }
     }
 
+    /// The header of a new segment: the object, its length and its tag.
+    fn segment_header(id: &Id, resident: &Resident) -> Vec<u8> {
+        let mut header = vec![0u8; HEADER];
+        header[..8].copy_from_slice(&MAGIC);
+        header[8..40].copy_from_slice(id);
+        header[40..48].copy_from_slice(&resident.len.to_be_bytes());
+        // The header has no room for a tag whose length passes a `u16`:
+        // the copy below it would not fit either.
+        let tag_length = u16::try_from(resident.tag.len()).unwrap_or(u16::MAX);
+        header[48..50].copy_from_slice(&tag_length.to_be_bytes());
+        header[50..50 + resident.tag.len()].copy_from_slice(resident.tag.as_bytes());
+        header
+    }
+
+    /// Enters the spans just written into the index, under an object that
+    /// is live from now on.
+    fn index_written(
+        &mut self,
+        key: SegKey,
+        m: usize,
+        path: PathBuf,
+        mut spans: BTreeMap<u64, Span>,
+        tail: u64,
+        resident: &Resident,
+    ) {
+        let (id, chain) = (&key.0, key.1);
+        self.spans += spans.len();
+        match self.segments.entry(key) {
+            btree_map::Entry::Occupied(entry) => {
+                let segment = entry.into_mut();
+                segment.spans.append(&mut spans);
+                segment.tail = tail;
+            }
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(Segment {
+                    mount: m,
+                    chain,
+                    path,
+                    spans,
+                    tail,
+                    tick: Recency::Live(0),
+                });
+                self.objects
+                    .entry(*id)
+                    .or_insert_with(|| Object {
+                        len: resident.len,
+                        tag: resident.tag.clone(),
+                        segments: Vec::new(),
+                        recovered_at: None,
+                    })
+                    .segments
+                    .push(key);
+            }
+        }
+        self.objects
+            .get_mut(id)
+            .expect("indexed segment has an object")
+            .recovered_at = None;
+        self.touch(&key);
+    }
+
     /// Write one segment's worth of parts. Slots follow their payloads, so a
     /// torn write leaves unindexed bytes and never a span without bytes.
     fn write(
@@ -1481,15 +1581,7 @@ impl Store {
         let mut records = Vec::with_capacity(taken * SLOT);
         let mut failed = None;
         if fresh {
-            let mut header = vec![0u8; HEADER];
-            header[..8].copy_from_slice(&MAGIC);
-            header[8..40].copy_from_slice(id);
-            header[40..48].copy_from_slice(&resident.len.to_be_bytes());
-            // The header has no room for a tag whose length passes a `u16`:
-            // the copy below it would not fit either.
-            let tag_length = u16::try_from(resident.tag.len()).unwrap_or(u16::MAX);
-            header[48..50].copy_from_slice(&tag_length.to_be_bytes());
-            header[50..50 + resident.tag.len()].copy_from_slice(resident.tag.as_bytes());
+            let header = Self::segment_header(id, resident);
             match file.write_all(&header) {
                 Ok(()) => tail = HEADER as u64,
                 Err(error) => failed = Some(error),
@@ -1548,39 +1640,7 @@ impl Store {
             return None;
         }
         let grown = tail - before;
-        self.spans += spans.len();
-        match self.segments.entry(key) {
-            btree_map::Entry::Occupied(entry) => {
-                let segment = entry.into_mut();
-                segment.spans.append(&mut spans);
-                segment.tail = tail;
-            }
-            btree_map::Entry::Vacant(entry) => {
-                entry.insert(Segment {
-                    mount: m,
-                    chain,
-                    path,
-                    spans,
-                    tail,
-                    tick: Recency::Live(0),
-                });
-                self.objects
-                    .entry(*id)
-                    .or_insert_with(|| Object {
-                        len: resident.len,
-                        tag: resident.tag.clone(),
-                        segments: Vec::new(),
-                        recovered_at: None,
-                    })
-                    .segments
-                    .push(key);
-            }
-        }
-        self.objects
-            .get_mut(id)
-            .expect("indexed segment has an object")
-            .recovered_at = None;
-        self.touch(&key);
+        self.index_written(key, m, path, spans, tail, resident);
         self.mounts[m].used += grown;
         Some(taken)
     }
@@ -2876,6 +2936,44 @@ mod tests {
         assert!(drain(&mut store)
             .iter()
             .any(|w| w.contains("not cache segments")));
+    }
+
+    /// What `adopt` asks of a base before it surveys it: a file is refused
+    /// and left alone, and only the last component of a missing path is made.
+    #[test]
+    fn a_base_that_is_no_directory_is_refused_and_no_parent_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let space = Arc::new(FakeSpace::default());
+        let bytes = [4u8; 64];
+        let file = tmp.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        let mut store = open(&[(&file, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &bytes));
+        let warnings = drain(&mut store);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("not a directory; refusing it")),
+            "{warnings:?}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"x");
+        drop(store);
+
+        let orphan = tmp.path().join("absent").join("leaf");
+        let mut store = open(&[(&orphan, Limit::Whole)], space.clone());
+        store.spill(id(1), &whole(1, &bytes));
+        let warnings = drain(&mut store);
+        assert!(
+            warnings.iter().any(|w| w.contains("cannot create it: ")),
+            "{warnings:?}"
+        );
+        assert!(!tmp.path().join("absent").exists(), "a parent was made");
+        drop(store);
+
+        let leaf = tmp.path().join("leaf");
+        let mut store = open(&[(&leaf, Limit::Whole)], space);
+        store.spill(id(1), &whole(1, &bytes));
+        assert!(path(&leaf, 1, 0).exists());
     }
 
     #[test]
