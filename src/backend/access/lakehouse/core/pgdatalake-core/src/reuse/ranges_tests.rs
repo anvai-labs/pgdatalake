@@ -4,7 +4,7 @@ use crate::reuse::test_origin::{self, Answer, Origin, DATA, METADATA};
 #[cfg(feature = "host-integration")]
 use crate::storage::Location;
 
-const KEY: &str = "table/data/a1.parquet";
+pub(super) const KEY: &str = "table/data/a1.parquet";
 
 #[cfg(feature = "host-integration")]
 fn source() -> Origin {
@@ -959,7 +959,7 @@ fn disk_promotion_attributes_only_the_first_read_to_disk() {
 }
 
 #[cfg(feature = "host-integration")]
-fn recorded_handle(origin: &Origin, len: u64) -> (StorageIo, S3Options) {
+pub(super) fn recorded_handle(origin: &Origin, len: u64) -> (StorageIo, S3Options) {
     let s3 = S3Options {
         endpoint: Some(origin.endpoint.clone()),
         region: Some("us-east-1".into()),

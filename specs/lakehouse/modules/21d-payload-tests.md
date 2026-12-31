@@ -740,6 +740,36 @@ does not send file bytes on the auxiliary sockets or install a live
 authorization protocol. A check of liveness alone cannot serialize
 revocation with delivery. Keep the combined interruption test open.
 
+### Conditional HTTP requests with independent grants
+
+**2026-12-31 · C2q, A5 and A7.** The
+[loopback test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin.rs)
+opens the embedded Reader with a required strong validator for a
+16-byte fixture object. Set its retention capacity and validation
+age to zero. The driver associates the successful response with an
+independently issued synthetic registration. It selects the real
+lease probe only when that registration has retained its own range.
+
+| Independent opening | No retention | Separate retention | Linked retention |
+|---|---|---|---|
+| First reader | GET bytes 4–7 | GET bytes 4–7 | GET bytes 4–7 |
+| Second reader | GET bytes 4–7 | GET bytes 4–7 | GET bytes 4–7 |
+| Second reader again | GET bytes 4–7 | GET byte 0 | GET byte 0 |
+
+Require one GET to the exact path with the original `If-Match` on
+each attempt. Test both first and repeat demand for the second
+reader. Reject 403, 404, a 200 full body, missing or weak tags,
+a malformed signed range and a same-length replacement returning
+412. Compare Reader error variants, status and requested interval.
+Failure must not change the experimental books, directory revision
+or recency. Only linked retention saves four payload bytes.
+
+Run `cargo test -p pgdatalake-core --lib issued::origin` with host
+integration. The test supplies the grants, identities and connection
+between Reader results and the experimental owner. It does not
+qualify live catalog access, provider timeouts, positive-age sharing,
+the serving path or any wrapper.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
