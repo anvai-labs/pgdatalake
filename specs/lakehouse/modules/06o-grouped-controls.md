@@ -1,5 +1,19 @@
 # 06o · Grouped PostgreSQL observations
 
+## Standalone Parquet membership
+
+The [five-table check](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/q99_direct.rs)
+opens six synthetic Parquet files by length and digest. One order gains
+its second warehouse in the next file. Another has warehouse IDs that
+differ only above bit 31. Full grouping and adaptive selection agree on
+the keys and on two orders, 28,830 cents of shipping and −27 cents of
+profit. Null warehouses can still contribute to the outer sums. Both
+date boundaries and duplicate address matches count.
+
+The test host evaluates the joins over decoded batches. This checks Q99
+semantics independently of the PostgreSQL adapters. It grants no access
+to the underlying files of an Iceberg table.
+
 ## Catalog-current foreign membership
 
 2026-12-31 · The [PostgreSQL membership regression](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)

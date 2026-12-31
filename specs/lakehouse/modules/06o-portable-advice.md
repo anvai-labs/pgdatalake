@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Direct membership](06o-grouped-controls.md#standalone-parquet-membership)
+checks the five-table result across pinned Parquet files in the Reader
+test build. The host retains joins and exact sums.
+
 2026-12-31 · [SIMD results](06o-grouped-controls.md#simd-synthetic-result)
 show lower medians for both ordered shapes at two batch sizes. Only
 clustered input at 8,192 rows separated the ordered timing ranges.
