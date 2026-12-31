@@ -436,8 +436,12 @@ fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
     let v = helper_vector();
     let server = owner(v.ledger_capacity_bytes);
     let client = super::super::owner_client().unwrap();
+    // An extra connection is visible even if it changes no balance.
+    let (initial, start) = server.memory_trace();
     assert_eq!(client.register(), Some(super::Budget::On));
-    let idle = server.memory();
+    let (idle, registered) = server.memory_trace();
+    assert_eq!(initial, idle);
+    assert_eq!(registered, start + 2); // Registration and status.
     let backend = std::thread::current().id();
     let (send, recv) = std::sync::mpsc::channel();
     let mut funded = None;
@@ -474,20 +478,25 @@ fn scan_helpers_use_one_backend_grant_before_spawn_and_never_call_the_owner() {
         },
         |worker| {
             assert_eq!(std::thread::current().id(), backend);
-            let before = server.memory();
+            let (before, accepted) = server.memory_trace();
             assert_eq!(before["execution_bytes"], v.execution_bytes, "before spawn");
             assert_eq!(before["records"], 1);
             assert_eq!(before["holders"][0]["pid"], std::process::id());
             assert_eq!(before["retention_bytes"], 0);
             assert_eq!(before["refused"], 0);
-            assert!(funded.replace(before).is_none());
+            assert!(funded.replace((before, accepted)).is_none());
             std::thread::Builder::new().spawn(worker)
         },
     )
     .unwrap();
     assert!(pool.next().unwrap().is_none());
     assert_ne!(recv.try_recv().unwrap(), backend);
-    assert_eq!(server.memory(), funded.unwrap());
+    let (before, at_spawn) = funded.unwrap();
+    let (after, at_join) = server.memory_trace();
+    assert_eq!(after, before);
+    // A helper contacting the owner would add at least one connection
+    // beyond the caller's own status request, even with a net zero debit.
+    assert_eq!(at_join, at_spawn + 1);
     assert_eq!(super::super::ledger().pending_count(), 1);
     flush_all();
     assert!(!super::super::ledger().has_pending());

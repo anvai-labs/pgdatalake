@@ -1080,6 +1080,10 @@ is gone after stop. No visibility or scheduling changes.
 actual slot and byte reuse before the delayed response. The host
 retains file grant and cancellation policy.
 
+**2026-12-31 · Owner contact.** The [F5 tests][hold06o] compare
+socket activity and balances on the local test owner. No new
+telemetry, production counter or worker permission follows.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

@@ -60,6 +60,7 @@ fn counting_store(word: &mut [u8; 8], value: u64) {
 pub(crate) struct Server {
     path: String,
     stop: Arc<AtomicBool>,
+    counts: std::sync::mpsc::Sender<std::sync::mpsc::Sender<usize>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -93,6 +94,7 @@ impl Server {
         let _ = std::fs::remove_file(&path);
         let stop = Arc::new(AtomicBool::new(false));
         let (started, ready) = std::sync::mpsc::channel();
+        let (counts, queries) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<usize>>();
         let thread = {
             let path = path.clone();
             let stop = Arc::clone(&stop);
@@ -104,8 +106,14 @@ impl Server {
                 super::local::start_with_table(&path, 4096, &config, table, epoch, limits).unwrap();
                 // The socket path exists before listen and table attachment.
                 let _ = started.send(());
+                let mut accepted = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    if !super::local::tick() {
+                    if let Ok(reply) = queries.try_recv() {
+                        let _ = reply.send(accepted);
+                    }
+                    if super::local::tick() {
+                        accepted += 1;
+                    } else {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -117,6 +125,7 @@ impl Server {
         let server = Server {
             path,
             stop,
+            counts,
             thread: Some(thread),
         };
         ready
@@ -136,6 +145,16 @@ impl Server {
     fn status(&self) -> serde_json::Value {
         let doc = super::local::status(&self.path).unwrap();
         serde_json::from_slice(&doc).unwrap()
+    }
+
+    // A synchronous status request fences earlier connections. Ask the
+    // owner thread for its count between ticks, so the tick that sent
+    // the status reply has also returned. The count includes that reply.
+    fn memory_trace(&self) -> (serde_json::Value, usize) {
+        let memory = self.memory();
+        let (reply, count) = std::sync::mpsc::channel();
+        self.counts.send(reply).unwrap();
+        (memory, count.recv_timeout(Duration::from_secs(4)).unwrap())
     }
 
     fn memory(&self) -> serde_json::Value {
@@ -700,7 +719,13 @@ fn retained_output_stays_outside_the_instance_ledger() {
     // Exercise the owned reader's output budget on the very thread that
     // can charge this owner. Start after decode, outside any input credit.
     let check_output = || {
-        let before = server.memory();
+        let (before, mut count) = server.memory_trace();
+        let mut check_unchanged = || {
+            let (after, accepted) = server.memory_trace();
+            count += 1; // Only the status connection in memory_trace.
+            assert_eq!(after, before);
+            assert_eq!(accepted, count);
+        };
         let mut keys = Vec::with_capacity(v.input_capacity_bytes / size_of::<i64>());
         keys.extend_from_slice(&v.input_keys);
         let values = Arc::new(Int64Array::from(keys)) as ArrayRef;
@@ -713,7 +738,7 @@ fn retained_output_stays_outside_the_instance_ledger() {
         let output = budget.retain(batch).unwrap();
         assert_eq!(owner.retained_batches(), 1);
         assert_eq!(owner.retained_bytes(), bytes);
-        assert_eq!(server.memory(), before);
+        check_unchanged();
 
         let slice = output.record_batch().column(0).slice(v.slice_index, 1);
         drop((output, budget));
@@ -721,13 +746,13 @@ fn retained_output_stays_outside_the_instance_ledger() {
         assert_eq!(keys.values().as_ref(), &[v.slice_key]);
         assert_eq!(owner.retained_batches(), 1);
         assert_eq!(owner.retained_bytes(), bytes);
-        assert_eq!(server.memory(), before);
+        check_unchanged();
         std::thread::spawn(move || drop(slice)).join().unwrap();
         flush_all();
         assert_eq!(owner.retained_batches(), 0);
         assert_eq!(owner.retained_bytes(), 0);
         assert_eq!(owner.peak_retained_bytes(), bytes);
-        assert_eq!(server.memory(), before);
+        check_unchanged();
     };
 
     // A full ledger exposes a refused charge even if the caller ignores

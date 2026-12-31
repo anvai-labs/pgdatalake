@@ -839,6 +839,18 @@ without polling again or sending another request. Check that
 stop releases the pool and a new begin still sees interruption.
 This verifies handle behavior. Range credit has its own test.
 
+**2026-12-31 · Count owner connections.** Have the Linux
+test owner count each accepted socket, including status reads.
+After a synchronous status reply, get the count on a separate
+test channel between service calls. Verify that registration
+and another status read add two connections even with unchanged
+balances. Between the pre-spawn check and the post-join check
+require only the latter status connection. Require the same
+between consecutive checks of retained output, including the
+last cross-thread drop, on both idle and full ledgers. This
+observes connections to this owner, not failed local attempts
+or calls to other services.
+
 ### Caller column views in funded pools (S4i)
 
 Before starting a funded pool, set aside part of its execution grant for
