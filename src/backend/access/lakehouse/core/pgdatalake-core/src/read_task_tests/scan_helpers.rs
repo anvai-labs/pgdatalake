@@ -696,6 +696,25 @@ fn a_held_open_keeps_its_grant_until_the_caller_cancels_and_joins() {
     assert!(pool.next().unwrap().is_none());
 }
 
+/// Reads a pool to its end, opening whatever it asks for, and returns each
+/// batch's file and live row count in file order.
+fn drained_files(retry: &mut crate::scan_helpers::ScanPool) -> Vec<(u64, usize)> {
+    use crate::scan_helpers::Pull;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let expired = || std::time::Instant::now() > deadline;
+    let mut files = Vec::new();
+    loop {
+        match retry.next_interruptible(expired).unwrap() {
+            Pull::Open(ask) => retry.open(ask, expired).unwrap(),
+            Pull::Batch(batch) => files.push((batch.file, batch.live_idx.len())),
+            Pull::End => break,
+        }
+    }
+    files.sort_unstable();
+    files
+}
+
 #[test]
 fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens() {
     use crate::published_reader::RangeAdmission;
@@ -785,17 +804,7 @@ fn cancelling_a_partial_grant_returns_the_held_range_and_retires_pending_opens()
     for file in [LOOKAHEAD, LAST] {
         assert_eq!(object_requests(&fixture, 0, file), []);
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let expired = || std::time::Instant::now() > deadline;
-    let mut files = Vec::new();
-    loop {
-        match retry.next_interruptible(expired).unwrap() {
-            Pull::Open(ask) => retry.open(ask, expired).unwrap(),
-            Pull::Batch(batch) => files.push((batch.file, batch.live_idx.len())),
-            Pull::End => break,
-        }
-    }
-    files.sort_unstable();
+    let files = drained_files(&mut retry);
     assert_eq!(files, [(0, 2), (1, 3), (2, 3), (3, 3)]);
     let after = owner.stats();
     assert!(after.admitted > stopped.admitted);

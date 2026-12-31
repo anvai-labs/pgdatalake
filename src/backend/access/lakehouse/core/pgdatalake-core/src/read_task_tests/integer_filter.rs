@@ -290,6 +290,39 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
     assert_eq!(stream.completed_observation(), None);
 }
 
+/// Pruning terms, whether they bind, the files selected, the row groups
+/// pruned and the rows read.
+type CoverageCase = (Vec<IntegerPredicate>, Option<bool>, usize, u64, usize);
+
+/// The cases of the coverage test; statistics prune only when the files
+/// carry `metrics`.
+fn coverage_cases(metrics: bool) -> [CoverageCase; 5] {
+    let impossible = bound(Op::Gt, i64::MAX);
+    let bad = IntegerPredicate {
+        field_id: 999,
+        ..impossible.clone()
+    };
+    [
+        (vec![], None, 2, 0, 5),
+        (vec![bound(Op::Ge, i64::MIN)], Some(true), 2, 0, 5),
+        (vec![impossible.clone(), bad], Some(false), 2, 0, 5),
+        (
+            vec![bound(Op::Gt, 20)],
+            Some(true),
+            if metrics { 1 } else { 2 },
+            u64::from(!metrics),
+            3,
+        ),
+        (
+            vec![impossible.clone()],
+            Some(true),
+            if metrics { 0 } else { 2 },
+            if metrics { 0 } else { 2 },
+            0,
+        ),
+    ]
+}
+
 #[test]
 fn only_authorized_eof_reports_recorded_file_and_group_coverage() {
     use crate::published_reader::run::{RecordedRun, RunAccess, RunReadLimits};
@@ -329,29 +362,7 @@ fn only_authorized_eof_reports_recorded_file_and_group_coverage() {
                 .unwrap()
         };
         let impossible = bound(Op::Gt, i64::MAX);
-        let bad = IntegerPredicate {
-            field_id: 999,
-            ..impossible.clone()
-        };
-        for (terms, bound, selected, pruned, row_count) in [
-            (vec![], None, 2, 0, 5),
-            (vec![bound(Op::Ge, i64::MIN)], Some(true), 2, 0, 5),
-            (vec![impossible.clone(), bad], Some(false), 2, 0, 5),
-            (
-                vec![bound(Op::Gt, 20)],
-                Some(true),
-                if metrics { 1 } else { 2 },
-                u64::from(!metrics),
-                3,
-            ),
-            (
-                vec![impossible.clone()],
-                Some(true),
-                if metrics { 0 } else { 2 },
-                if metrics { 0 } else { 2 },
-                0,
-            ),
-        ] {
+        for (terms, bound, selected, pruned, row_count) in coverage_cases(metrics) {
             let mut stream = open(terms, ReadCancellation::default());
             let mut rows = 0;
             assert_eq!(stream.completed_observation(), None);

@@ -12,8 +12,9 @@ enum Layout {
     Denied,
 }
 
-fn probe(layout: Layout, test: IntegerCondition) -> (usize, usize, usize, usize) {
-    let mut objects = fixture_objects(Some(7));
+/// Four row groups of one `prefix` column, the third holding the one 777,
+/// with the Bloom filters the layout asks for.
+fn bloom_file(layout: Layout) -> Vec<u8> {
     let field = Field::new("prefix", DataType::Int64, true).with_metadata(
         std::collections::HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_owned(), "17".to_owned())]),
     );
@@ -49,7 +50,12 @@ fn probe(layout: Layout, test: IntegerCondition) -> (usize, usize, usize, usize)
             .unwrap();
         writer.flush().unwrap();
     }
-    let mut data = writer.into_inner().unwrap();
+    writer.into_inner().unwrap()
+}
+
+fn probe(layout: Layout, test: IntegerCondition) -> (usize, usize, usize, usize) {
+    let mut objects = fixture_objects(Some(7));
+    let mut data = bloom_file(layout);
     let builder =
         ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&data)).unwrap();
     let offset = builder
