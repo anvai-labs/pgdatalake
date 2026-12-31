@@ -13,6 +13,7 @@ use super::group_ranges::ContinuedGroups;
 use super::row_filter::RowFilter;
 use super::row_positions::SelectedRows;
 use super::{BatchReader, RangedReader, StorageError, WindowBudget};
+use crate::num::addressable;
 use crate::storage::RowDemand;
 use anvai_io_plan::parquet::filter_first::{looking_on_pays, selection_pays};
 use arrow::array::{ArrayRef, BooleanArray};
@@ -357,12 +358,14 @@ impl FilterFirst {
                 0
             };
             self.skip(skipped);
-            let behind = (skipped != 0).then(|| {
-                RowSelection::from(vec![
-                    RowSelector::skip(skipped as usize),
-                    RowSelector::select((part.count - skipped) as usize),
-                ])
-            });
+            let behind = if skipped == 0 {
+                None
+            } else {
+                Some(RowSelection::from(vec![
+                    RowSelector::skip(addressable(skipped, "Parquet rows to skip")?),
+                    RowSelector::select(addressable(part.count - skipped, "Parquet rows to read")?),
+                ]))
+            };
             let mut others = self.decoder(part.index, &self.others, behind)?;
             let mut read = skipped;
             let second = loop {

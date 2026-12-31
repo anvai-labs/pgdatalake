@@ -152,7 +152,7 @@ impl Manifest {
         let mut bytes = vec![0; MAX_MANIFEST];
         let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
         serde_json::to_writer(&mut writer, self).map_err(|_| invalid())?;
-        let size = writer.position() as usize;
+        let size = usize::try_from(writer.position()).map_err(|_| invalid())?;
         bytes.truncate(size);
         Ok(bytes)
     }

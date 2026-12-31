@@ -440,7 +440,11 @@ impl<'a> Question<'a> {
                 Bytes::from(ranged.fetch(span, ParquetRangePath::Coalesced)?),
             ),
         };
-        let cut = |at: &Range<u64>| &bytes[(at.start - start) as usize..(at.end - start) as usize];
+        let cut = |at: &Range<u64>| {
+            let held =
+                usize::try_from(at.start - start).ok()?..usize::try_from(at.end - start).ok()?;
+            Some(&bytes[held])
+        };
         Ok(self.decide(ranged, options, &wanted, ceiling, cut))
     }
 
@@ -491,7 +495,7 @@ impl<'a> Question<'a> {
         options: ArrowReaderOptions,
         wanted: &Wanted,
         ceiling: u64,
-        cut: impl Fn(&Range<u64>) -> &'b [u8],
+        cut: impl Fn(&Range<u64>) -> Option<&'b [u8]>,
     ) -> Option<PageChoice> {
         let (md, leaves) = (self.md, &self.leaves);
         let mut decoder_index = None;
@@ -512,7 +516,7 @@ impl<'a> Question<'a> {
             let mut places = BTreeMap::new();
             let mut pages = BTreeMap::new();
             for (&(_, leaf), at) in wanted.places.range((number, 0)..(number + 1, 0)) {
-                if !declares_what_it_holds(cut(at)) {
+                if !declares_what_it_holds(cut(at)?) {
                     return None;
                 }
                 let section = |kind, start| Section {
@@ -529,11 +533,11 @@ impl<'a> Question<'a> {
                 // only to decline retention. Always run the same decoder.
                 let retain = ranged.cache.retain_sections()
                     && ranged.descriptor_scope()
-                    && !cut(at).starts_with(&[0x19, 0x1c]);
+                    && !cut(at)?.starts_with(&[0x19, 0x1c]);
                 let (places_of, rows) = if retain {
                     ranged.section(
                         section(Kind::Offset, at.start),
-                        cut(at),
+                        cut(at)?,
                         |input| decode_offset_index(input).ok().map(Physical::Offset),
                         |physical| {
                             let Physical::Offset(places) = physical else {
@@ -547,7 +551,7 @@ impl<'a> Question<'a> {
                         },
                     )?
                 } else {
-                    let places = decode_offset_index(cut(at)).ok()?;
+                    let places = decode_offset_index(cut(at)?).ok()?;
                     let rows = page_rows(&places, column, count)?;
                     (places, rows)
                 };
@@ -556,7 +560,7 @@ impl<'a> Question<'a> {
                     let found = if retain && rows.len() > 1 {
                         ranged.section(
                             section(Kind::Column(ty), at.start),
-                            cut(at),
+                            cut(at)?,
                             |input| decode_column_index(input, ty).ok().map(Physical::Column),
                             |physical| {
                                 let Physical::Column(index) = physical else {
@@ -566,7 +570,7 @@ impl<'a> Question<'a> {
                             },
                         )
                     } else {
-                        decode_column_index(cut(at), ty)
+                        decode_column_index(cut(at)?, ty)
                             .ok()
                             .and_then(|index| column_pages(&index, &rows, column))
                     };
@@ -593,10 +597,13 @@ impl<'a> Question<'a> {
             for rows in split(&columns, &rows, ceiling, &mut target)? {
                 let rows = rows
                     .into_iter()
-                    .map(|run| run.start as usize..run.end as usize);
+                    .map(|run| {
+                        Some(usize::try_from(run.start).ok()?..usize::try_from(run.end).ok()?)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
                 windows.push(Window {
                     group: number,
-                    selection: RowSelection::from_consecutive_ranges(rows, count_of),
+                    selection: RowSelection::from_consecutive_ranges(rows.into_iter(), count_of),
                 });
             }
             runs.extend(rows.iter().map(|run| first + run.start..first + run.end));
