@@ -61,7 +61,7 @@ impl Column {
             Kind::Int64 => DataType::Int64,
             Kind::Date32 => DataType::Date32,
             Kind::Utf8 => DataType::Utf8,
-            Kind::Decimal128(p, s) if (1..=38).contains(&p) && s >= 0 && s as u8 <= p => {
+            Kind::Decimal128(p, s) if (1..=38).contains(&p) && s >= 0 && s.unsigned_abs() <= p => {
                 DataType::Decimal128(p, s)
             }
             Kind::Decimal128(..) => return Err(invalid()),

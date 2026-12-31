@@ -123,7 +123,8 @@ impl SelectedRows {
             StorageError::Decode("Parquet reader exceeded the selected rows".into())
         })?;
         let start = run.start;
-        let count = (run.end - start).min(batch.num_rows() as u64) as usize;
+        let rows = batch.num_rows();
+        let count = usize::try_from(run.end - start).map_or(rows, |left| left.min(rows));
         run.start += count as u64;
         if run.start == run.end {
             self.runs.pop_front();

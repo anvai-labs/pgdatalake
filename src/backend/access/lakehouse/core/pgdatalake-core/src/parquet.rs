@@ -229,11 +229,11 @@ impl TouchingPair {
 
     fn complete(&self, mut prefix: Vec<u8>) {
         let mut suffix = self.bytes.lock().unwrap();
-        let length = (self.range.end - self.range.start) as usize;
-        if suffix.len() != length {
+        let length = self.range.end - self.range.start;
+        if suffix.len() as u64 != length {
             // The range collector already validated the exact prefix length.
             prefix.extend_from_slice(&suffix);
-            debug_assert_eq!(prefix.len(), length);
+            debug_assert_eq!(prefix.len() as u64, length);
             *suffix = prefix.into_boxed_slice();
         }
     }
@@ -517,13 +517,19 @@ impl ReadWindow {
     fn intersection(&self, range: Range<u64>) -> Option<(u64, Bytes)> {
         let start = self.start.max(range.start);
         let end = self.end().min(range.end);
-        (start < end).then(|| {
-            (
-                start,
-                self.bytes
-                    .slice((start - self.start) as usize..(end - self.start) as usize),
-            )
-        })
+        if start >= end {
+            return None;
+        }
+        // Both offsets lie within the held bytes.
+        let held =
+            usize::try_from(start - self.start).ok()?..usize::try_from(end - self.start).ok()?;
+        Some((start, self.bytes.slice(held)))
+    }
+
+    /// The held bytes from `position` on, when the window reaches it.
+    fn held_from(&self, position: u64) -> Option<&[u8]> {
+        let offset = usize::try_from(position.checked_sub(self.start)?).ok()?;
+        self.bytes.get(offset..)
     }
 }
 
@@ -1156,18 +1162,19 @@ impl RangedReader {
                     prev_end,
                 } => {
                     let slot = windows.slot(Some(chunk_end), budget.slots);
-                    let window = match slot.as_ref() {
-                        Some(w)
-                            if w.end() == prev_end && cursor >= w.start && cursor < prev_end =>
-                        {
-                            let prefix = &w.bytes[(cursor - w.start) as usize..];
+                    let prefix = slot
+                        .as_ref()
+                        .filter(|w| w.end() == prev_end && cursor < prev_end)
+                        .and_then(|w| w.held_from(cursor));
+                    let window = match prefix {
+                        Some(prefix) => {
                             let bytes = Bytes::from(prepend_range(data, prefix).into_boxed_slice());
                             ReadWindow {
                                 start: cursor,
                                 bytes,
                             }
                         }
-                        _ => ReadWindow {
+                        None => ReadWindow {
                             start: prev_end,
                             bytes: Bytes::from(data.into_boxed_slice()),
                         },
@@ -1802,9 +1809,9 @@ impl ChunkReader for RangedReader {
                     assembled.extend_from_slice(&prefix);
                     let mut current_window = next;
                     loop {
-                        let take = (end - (start + assembled.len() as u64))
-                            .min(current_window.bytes.len() as u64)
-                            as usize;
+                        let left = end - (start + assembled.len() as u64);
+                        let held = current_window.bytes.len();
+                        let take = usize::try_from(left).map_or(held, |left| left.min(held));
                         assembled.extend_from_slice(&current_window.bytes[..take]);
                         let covered = start + assembled.len() as u64;
                         if covered >= end {
@@ -4214,7 +4221,8 @@ impl ParquetRows {
             });
         if let Some(last_position) = last_position {
             let record_count = builder.metadata().file_metadata().num_rows();
-            if record_count < 0 || last_position >= record_count as u64 {
+            let record_count = u64::try_from(record_count).ok();
+            if record_count.is_none_or(|count| last_position >= count) {
                 return Err(StorageError::Decode(
                     "delete position exceeds the Parquet row count".into(),
                 ));
@@ -5889,10 +5897,11 @@ fn compact_visible_strings<'a>(
     let bytes = values.clone().flatten().try_fold(0_i32, |total, value| {
         total.checked_add(i32::try_from(value.len()).ok()?)
     });
+    let bytes = bytes.and_then(|bytes| usize::try_from(bytes).ok());
     let bytes = bytes.ok_or_else(|| {
         StorageError::Decode("visible string values exceed the Arrow UTF-8 offset range".into())
     })?;
-    let mut builder = arrow::array::StringBuilder::with_capacity(values.len(), bytes as usize);
+    let mut builder = arrow::array::StringBuilder::with_capacity(values.len(), bytes);
     for value in values {
         builder.append_option(value);
     }
@@ -6095,7 +6104,7 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
 /// Exact UTF-8 length, including sign, leading zero and decimal point.
 pub(crate) fn decimal128_len(v: i128, scale: i8) -> usize {
     let digits = v.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
-    let scale = scale.max(0) as usize;
+    let scale = usize::from(scale.max(0).unsigned_abs());
     digits.max(scale + 1) + usize::from(scale > 0) + usize::from(v < 0)
 }
 
@@ -6104,7 +6113,7 @@ pub(crate) fn decimal128_len(v: i128, scale: i8) -> usize {
 pub(crate) fn format_decimal128(v: i128, scale: i8) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(decimal128_len(v, scale));
-    let scale = scale.max(0) as usize;
+    let scale = usize::from(scale.max(0).unsigned_abs());
     let width = scale + 1;
     if v < 0 {
         result.push('-');
