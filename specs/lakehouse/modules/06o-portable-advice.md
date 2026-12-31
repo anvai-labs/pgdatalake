@@ -923,6 +923,10 @@ or 08d gates.
 core's direct edges to the two checked local roots. No change
 to 06l evidence, preferences or 08d gates.
 
+**2026-12-31 · Partial returns.** The [F5 host][hold06o] can spend
+only what the host returned after a partial grant reduction.
+No change to 06l evidence, preferences or 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

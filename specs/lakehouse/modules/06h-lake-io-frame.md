@@ -1447,6 +1447,15 @@ the peaks are two requests and eight bytes. Otherwise they are one
 request and five bytes. Recover all slots and bytes. This checks the
 Rust admission component in both profiles without a transport.
 
+**2026-12-31 · F5 partial returns.** Fill the Rust host's
+60-byte pool using the F5 fixture. A worker offers 11 bytes of
+retention back. The test host takes whole ten-byte pages, so the
+worker still holds 20 bytes. For each class in turn refuse 11,
+accept 10 and drop the new credit. Check all balances, output slots
+and the 21-byte output peak. Release the worker and recover the
+entire pool after final drop. This grant policy belongs to the
+test host.
+
 These cases leave the other admission and runtime checks in place.
 Passing them qualifies neither PostgreSQL helpers nor a release.
 

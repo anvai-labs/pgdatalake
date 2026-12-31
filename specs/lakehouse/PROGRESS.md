@@ -331,6 +331,10 @@ batch discard. Host admission stays closed for budgeted helpers.
 requires the packaged core to depend directly on the checked
 local contracts and planning crates.
 
+2026-12-31 UTC · The [F5 test][ftile06p] offers 11 bytes and gets
+10 back. All three classes check refusal and recovery while
+the worker holds the remaining credit.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
