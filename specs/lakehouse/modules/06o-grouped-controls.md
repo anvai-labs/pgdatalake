@@ -1,5 +1,18 @@
 # 06o · Grouped PostgreSQL observations
 
+## Pinned PostgreSQL controls
+
+The [ordered Iceberg fixture](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+feeds one snapshot to both PostgreSQL adapters. It adds two full batches
+of repeated orders to the original edge cases. Each adapter agrees
+with DuckDB on 130 orders, 4,114.00 shipping and −2,030.00 profit.
+
+For the original SQL, automatic foreign grouping reads 2,059 producer
+rows and returns 131 keys. Managed logs the same cost choice but retains
+the 16,392 pairs under its observation gate. Supplying the grouped SQL
+explicitly gives both adapters the same producer counts. None of these
+four checks enables Arrow selection in the server.
+
 ## Producer selection before conversion
 
 The [test cursor](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/membership_batch.rs)

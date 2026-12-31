@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · [Pinned PostgreSQL controls](06o-grouped-controls.md#pinned-postgresql-controls)
+compare the original query and an explicit grouped producer through
+both adapters. Managed auto remains observational in the fork.
+
 2026-12-31 · [Producer selection](06o-grouped-controls.md#producer-selection-before-conversion)
 now exercises the final live positions before typed conversion in the
 Reader test build. An independent outer cursor retains every visible row.
