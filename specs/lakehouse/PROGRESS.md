@@ -1,5 +1,21 @@
 # Lakehouse progress and release gates
 
+## Catalog-current membership
+
+2026-12-31 · [PostgreSQL membership](modules/06o-grouped-controls.md#catalog-current-foreign-membership)
+can group a single current foreign producer on the fork and loaded stock
+FDW. Costing and visibility stay in PostgreSQL. Managed execution and
+the wider selector remain gated.
+
+The [shared Arrow reduction](modules/06o-grouped-controls.md#proposed-arrow-reduction-for-positive-membership)
+is a design proposal. Today's PostgreSQL executor still groups the rows.
+
+## Direct Parquet membership regression
+
+2026-12-31 · The [file regression](modules/02f-file-reader-dispatch.md#current-read-support)
+now checks membership and outer row identities for bare and field-ID
+Parquet in CI. No new file profile or serving adapter is enabled.
+
 ## Isolated range lifetimes
 
 2026-12-30 · [C1b through C2c](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)

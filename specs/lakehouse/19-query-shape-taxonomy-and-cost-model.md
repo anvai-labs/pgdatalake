@@ -1284,20 +1284,35 @@ Preserve both permission records, replace unused payloads by typed NULLs
 and leave all consumer predicates intact.
 
 **Admission.** Require one nonrecursive CTE with default materialization,
-at least two references and exactly two aliases of the same pinned
+at least two references and exactly two aliases of the same
 lakehouse foreign table. Its only predicates are `a.k = b.k` and
 `a.v <> b.v` in either order or direction. The output starts with the
 key and can include the compared values. The key and value independently
 support int4 or int8. Every reference must be accounted for by a direct
 positive membership test or the equality intersection above. Require
-flat pinned foreign inputs throughout, supported local comparisons and
+flat foreign inputs throughout, supported local comparisons and
 a single aggregate result row using count(*), count of distinct keys
 or numeric sums of columns. A bare count wrapper is transparent.
 Decline volatile expressions, payload readers, negative membership,
 explicit materialization directives, security barriers, row security,
 virtual columns, inherited children, sampling, time travel overrides
-and unpinned sources. Check execution privileges before costing or
+and malformed pins. Check execution privileges before costing or
 rewriting. Track role and function grant dependencies on prepared plans.
+
+**Visibility.** Accept a positive table pin or, for ordinary unbound
+foreign tables, an absent pin. The latter selects the current table at
+execution. The two producer aliases share a relation, selector and
+invoker. One physical scan supplies both values to the grouped producer.
+Keep both permission records. A prepared plan stores no current snapshot
+and reopens the producer on execution. Independent outer scans retain
+their own visibility rules. This does not guarantee that separate opens
+across a concurrent publish see the same snapshot. The rewrite requires
+no cache hit. A bound server still requires a pin. Any managed input
+keeps the whole candidate in the pinned shadow described below.
+
+A current producer uses column marginals only. Never reuse a paired
+summary without the producer pin, even when a different input is pinned.
+The separate grouping path estimator retains its pin requirement.
 
 **Selection.** The shared planner hook applies legal alternatives before
 calling the next planner once. In `auto`, use the current planning cycle's
@@ -1403,8 +1418,8 @@ this interval. Rig startup and shutdown, billed GET, HEAD and LIST
 attempts, and the complete deployment cost remain unmeasured.
 In a separate check on the 103 analyzed, catalog-current SF10 statements,
 EXPLAIN plans with costs omitted agreed between off and auto for all 103
-in each statistics mode. The default considers only the pinned membership
-shape above. Paired-statistics collection and the experimental empty-set
+in each statistics mode. At the time of that check, the default
+considered only the pinned membership shape. Paired-statistics collection and the experimental empty-set
 guard are separate.
 [Fork samples, snapshot IDs and cost scope](modules/fixtures/sf10-membership-default.json).
 
@@ -2225,6 +2240,13 @@ remains SeaweedFS until the compose-swap slice lands.
 - No per-query online learning: the loop is batch retrain from telemetry, receipt-gated.
 
 ## Superseded
+
+2026-12-31 · Entry 4 required a positive snapshot pin on every foreign
+input. This excluded ordinary catalog-current tables even when the
+producer can obtain both values from a single authorized scan. For
+that case the owner reopened admission. Keep the pin requirement for
+bound servers, paired evidence and the managed shadow. The earlier
+catalog-current EXPLAIN comparison records the old behavior.
 
 2026-12-27. The [shadow assessment](#shadow-aggregation-decision) proposed
 follow-up measurements of statement lifetimes, cache states and resource

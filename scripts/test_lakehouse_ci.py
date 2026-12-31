@@ -244,6 +244,7 @@ class Qualification(unittest.TestCase):
         self.assertNotIn("--example recorded_stream_fixture", stock)
         self.assertIn("R1_TEST_DSN=", stock)
         self.assertIn("scripts/qualification/test_stock_reference.py", stock)
+        self.assertIn("src/test/lakehouse/fixtures/direct-parquet-check.py", stock)
         self.assertIn("scripts/perf/test_stock_results.py", stock)
         self.assertIn("scripts/perf/tpcds/queries99/*.sql", filters["native"])
         self.assertIn("scripts/perf/stock_results.py", filters["native"])

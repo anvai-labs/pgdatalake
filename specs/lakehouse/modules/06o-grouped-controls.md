@@ -1,5 +1,81 @@
 # 06o · Grouped PostgreSQL observations
 
+## Catalog-current foreign membership
+
+2026-12-31 · The [PostgreSQL membership regression](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
+checks the [single producer](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
+on renamed tables and mixed bindings. With reuse off, one producer and
+one outer scan open the catalog twice instead of three times. A generic
+plan observes a later publish on its next execution. Both statistics
+modes group the dense case and decline the unique key. Scoped current
+inputs still decline even under force. The managed shadow stays pinned.
+
+## Proposed Arrow reduction for positive membership
+
+**Design only · 2026-12-31.** Today PostgreSQL chooses the relational
+rewrite and performs the grouping. The direct Parquet regression groups
+in the caller. Neither executes a grouped kernel in Anvai Lake I/O.
+Move the repeated work below slot conversion using the
+[shared Arrow boundary](../01-architecture.md#shared-arrow-boundary).
+
+```text
+host proof and cost     authorized Iceberg scan or direct file inventory
+          |                                      |
+          |                           deletes and exact predicates
+          |                                      |
+          +-- typed request --> Anvai Lake I/O, one visible Arrow batch
+                                                 |
+                               select up to two distinct values per key
+                                                 |
+                              original batch and ordered live positions
+                                                 |
+                          host combines batches and tests distinct > 1
+```
+
+**Host contract.** Request this reduction only on the producer of a
+positive membership test equivalent to two distinct non-null integer
+values per non-null key. Bind field identities and independent signed
+32- or 64-bit widths to one authorized execution. Keep permission,
+visibility, SQL equivalence, cost, scheduling and final combination in
+the host. Require exact comparisons, projection and conversion. Decline
+unresolved filters, row security, observable errors, ordering, payloads,
+multiplicity and exact distinct counts. Never reduce outer rows or use
+a pruning domain as an exact answer.
+
+**Shared operation.** Consume typed arrays and the exact live positions
+after deletes and filtering. For each key retain the first non-null
+value and the first unequal non-null value. Skip null keys. Return a
+subsequence of the original live positions in input order, borrowing
+the batch until the caller advances. Compact Arrow callers may gather
+the selected rows. The PostgreSQL adapter could refine its live
+positions before converting slots. No per-row host calls, new file
+reader, preference field or PostgreSQL type in the kernel.
+
+**Why this composes.** If any batch has two values for a key, those
+two alone prove membership. Otherwise each batch preserves every
+distinct non-null value for that key. For example, batches containing
+`[7, 7, NULL]` and `[9, 9]` must pass both 7 and 9 to the final test.
+Dropping locally unqualified keys loses that match. The proof holds
+across files, workers and any mixture of reduced and original batches.
+A consumer must see all required inputs complete before deciding absence.
+
+**Bound and fallback.** Reserve execution bytes for the per-batch map
+and selection before allocation. On refusal, unsuitable cardinality or
+no reduction, forward the original visible batch. Never publish a
+partial selection, reopen a moving head or retain state across batches.
+Propagate cancellation, authorization, data and read errors. Release
+all scratch on every exit.
+
+**Gates.** First compare an independent pair oracle with the shared
+kernel over direct Parquet and visible Iceberg batches. Include deletes,
+slices, nulls, wide keys, arbitrary partition boundaries, skew, empty
+inputs, cap refusal, early stop and error cleanup. Next shadow the
+PostgreSQL producer and compare keys and final rows. Measure retained
+positions, conversions avoided, peak bytes and CPU on dense and sparse
+data before requesting serving approval. The [scalar observer](06q-postgres-batch-aggregates.md#serial-observer)
+remains separate. Each adapter needs its own adoption and qualification.
+No runtime, ABI, release or wider grouped experiment is enabled here.
+
 ## Pinned membership in shadow
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership
