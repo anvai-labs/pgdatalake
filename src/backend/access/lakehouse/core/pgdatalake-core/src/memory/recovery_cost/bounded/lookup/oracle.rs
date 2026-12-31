@@ -2,7 +2,7 @@
 //! are measured. The host owns admission, publication and acknowledgements.
 use super::*;
 use crate::memory::host::table_bytes;
-use crate::memory::host::tests::{plain, Host, HostError, Liveness};
+use crate::memory::host::tests::{plain, Host, HostError};
 
 fn without_growth<T>(operation: impl FnOnce() -> T) -> T {
     let (value, sample) = measure(operation);
@@ -29,6 +29,15 @@ fn release(host: &mut Host<'_>, index: &mut Lookup, holder: Holder, id: Reservat
 fn compare(host: &Host<'_>, index: &Lookup) {
     without_growth(|| {
         assert_eq!(index.len(), host.records());
+        assert_eq!(index.usage, host.usage());
+        assert_eq!(index.debt(host.limits()), host.debt());
+        assert_eq!(
+            index.retention_slots,
+            host.by_id
+                .values()
+                .filter(|row| row.class == Class::Retention)
+                .count()
+        );
         assert_eq!(index.len(), host.by_key.len());
         assert_eq!(index.len(), host.by_id.len());
         assert_eq!(index.free, host.free);
