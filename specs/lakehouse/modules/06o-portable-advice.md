@@ -171,7 +171,7 @@ retain an enabled and disabled control.
 | SP3 | SP2 | FDW fork and stock parity, managed published and mixed cuts, protected v2 and v3 fallback | Local subset, see adapter checks below |
 | SP4 | SP2, SP3 | Type and expression matrix including regex, NaN, overflow, NULLs and error order | Local fallback checks, wider acceleration open |
 | SP5 | SP3, SP4 | Separate file, group, page, column and Arrow evidence, including missing data and concurrency | Local page, group and Bloom controls, protected masks disabled |
-| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe locally tested, 1,000 pairs and managed-cut proof open |
+| SP6 | SP2, 08d | Completed build, sparse and range fallback, paired keys, byte and work budgets | 16 KiB retained values per probe. Single-build FDW pairs through 1,000 in local I/O controls. Managed-cut proof open |
 | SP7 | SP3–SP6 | Reproducible cost, recovery, fast CI and independent review per candidate | Local paired hint dry run, measured comparison open |
 | SP8 | SP2–SP5, 06l | [Shared Arrow evidence](06r-scan-predicates.md#shared-arrow-filtering-and-evidence), execution switch parity, delete and open-file controls | Fork and stock 19 controls passed |
 | SP9 | SP6, SP8 | Same-column integer OR membership under one Bloom cost gate, preserving disjunction semantics | Extractor and writer Bloom controls passed |
@@ -234,9 +234,20 @@ retain an enabled and disabled control.
   complete bounded union. Exercise a hit in the last chunk, all misses,
   mixed columns, unsupported alternatives and overflow.
 
-- SP6. The 16 KiB candidate initially fetched file 02 at 65 observations
+- SP6. [Paired file checks](02d-embedded-published-reader.md#join-observation-cost-control)
+  on the fork now skip both crossed files at 257 and 999 observations.
+  Probe GETs fell from 15 to six there and to nine at the first late
+  match at 1,000. At 1,001 the range fallback still returns both matches
+  (four rows) with 15 GETs. Only a sole direct serial FDW build can use
+  the wider pair buffers. The independent scalar limits below still apply.
+  A separate gap control exposed a missing 22003 when projected numeric
+  matched its decimal declaration but the file exceeded that precision.
+  A time outside the day likewise hid 22008. Both scalar and paired
+  exclusions now require a conversion covering the full physical domain.
+  Unprojected decimals and times still permit the paired file check.
+- SP6 history. The original 16 KiB candidate initially fetched file 02 at 65 observations
   on the FDW and file 03 on a plain managed probe. On the fork and stock
-  19, both skip those files through 256 observations and reopen them at
+  19, both skipped those files through 256 observations and reopened them at
   257. The paired case keeps file 03 excluded by its second scalar range,
   even on overflow. Files 02 and 04 distinguish paired coverage from
   ranges. The fork cut controls retain all rows and install no join
@@ -297,10 +308,10 @@ retain an enabled and disabled control.
   an inner join with a uniqueness step. The bounded position interval now
   exercises a single hash semi join build on the fork and stock 19. Both
   observed two scalar keys per row and opened file 02 in each case.
-  This verifies range fallback. The [join cost control](02d-embedded-published-reader.md#join-observation-cost-control)
+  This verified the old range fallback. The [join cost control](02d-embedded-published-reader.md#join-observation-cost-control)
   records the 256-observation change against the 64-observation build.
-  Require new measured cost and separately accounted memory before
-  increasing the cap again.
+  The paired extension above adds a separate cost comparison and
+  accounts for memory at the new limit.
 - SP7. Keep the recovery, reserved performance comparison, release tests
   and review gates open. Do not infer a deployment decision from local I/O.
 

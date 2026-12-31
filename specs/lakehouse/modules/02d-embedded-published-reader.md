@@ -501,6 +501,18 @@ an Iceberg int to smallint can overflow, and an Iceberg string can contain
 a NUL that PostgreSQL text rejects. Unprojected columns need no conversion.
 This check governs the additional exclusions inside the range.
 
+For sparse sets and pairs, require both a lossless logical mapping and
+a conversion that accepts the full physical domain. Admit signed integers,
+floating point, Boolean and decimal into unconstrained numeric under the
+usual type matrix. Any other projected type keeps the range fallback.
+A matching schema alone cannot prove these conversions. The coefficient
+10,000 in decimal(4,2) becomes 100.00 and raises 22003 in numeric(4,2).
+A time of 90,000,000,000 microseconds becomes 25:00:00 and raises 22008.
+Only a proof about those actual values could
+justify skipping the conversion. The [decimal batch check](06r-scan-predicates.md#decimal-batch-validation)
+runs after decoding, too late to establish this for an unread file.
+Unprojected fields do not participate in the proof.
+
 The export `pg_datalake_join_add_keys` installs set coverage without
 evaluating host input functions. Its caller must prove every projected probe
 column converts losslessly, or install a range with
@@ -1140,8 +1152,9 @@ target before expanding eligibility. See the
 ### Finite semi join keys
 
 These bounds are [dynamic and conditional](03c-managed-rls.md#static-and-dynamic-bounds).
-For serial FDW and plain managed probes, retain at most 256 non-NULL
-observations per eligible integer column. Check the actual open scan
+For serial FDW and plain managed probes, scalar membership uses at most
+256 non-NULL observations per eligible integer column. The single direct
+FDW pair below can use additional capacity only for file checks. Check the actual open scan
 projection, including any widening. Keep ranges if a conversion could
 fail. Capture-bound cuts, staged state and protected reads remain
 ineligible for runtime join pruning. Extending it to a cut requires a
@@ -1149,9 +1162,9 @@ separate proof of pin, overlay, locator, authorization and error parity.
 
 | Resource | Limit and rationale |
 | --- | --- |
-| Retained C values | 256 × 8 bytes per integer slot, at most eight slots per probe. Two keys use 4 KiB. The 16 KiB maximum excludes allocator overhead, Rust summaries, installed predicates and PostgreSQL hash state. |
-| Paired file checks | Borrow the same arrays. Limit a task window to the lesser of 128 tasks and 8,192 divided by pair count, rounded down. At 256 pairs this gives 32 tasks. Scoped lookahead consumes only the remaining tasks within that window. |
-| Larger builds | Observation 257 restores range coverage even for duplicates. The exact join still runs. No timing optimum is implied. |
+| Retained C values | Either 256 × 8 bytes per integer slot across up to eight slots, or 1,000 × 2 × 8 bytes for the sole paired build. The 16 KiB maximum excludes allocator overhead, Rust summaries, installed predicates and PostgreSQL hash state. |
+| Paired file checks | Borrow the same arrays. Limit a task window to the lesser of 128 tasks and 8,192 divided by pair count, rounded down. At 256 pairs this gives 32 tasks. At 1,000 pairs it gives eight. Scoped lookahead consumes only the remaining tasks within that window. |
+| Larger builds | Observation 257 restores scalar ranges. Observation 1,001 retires pairing. Duplicates count. The exact join still runs. No timing optimum is implied. |
 
 Superseded 2026-12-30. The previous 64-observation limit from #397
 used 512 bytes per slot and at most 4 KiB per probe. The new budget
@@ -1175,32 +1188,31 @@ change to runtime collection or permission to optimize NOT IN.
 A separate direct serial FDW control uses two crossed pairs followed
 by 997 distinct misses and two late matches. Use a bounded position
 interval so the planner selects a hash semi join. Require one build
-loop and two observed scalar keys per row. At 999, 1,000 and 1,001
-observations, the probe must still open file 02 under range fallback
-and return 0, 2 and 4 rows respectively. A future larger collector
-needs a new file expectation for the disjoint 999 case and must retain
-both matches on overflow.
+loop and two observed scalar keys per row. File 02 is disjoint at 999,
+then required at 1,000. File 04 remains disjoint through 1,000.
+On observation 1,001 restore both files. Return 0, 2 and 4 rows respectively.
 
 Use a [file-only check](06r-scan-predicates.md#composite-file-coverage) for direct serial FDW hash semi joins
 on two signed integer columns. Borrow the two existing observation arrays
 only after successful build EOF. If either key was NULL anywhere, even
 equal array lengths cannot establish row alignment. Decline pairing for
 that build. Require the exact projection proof, both complete arrays,
-a single eligible join and no rescan. Compare at most 256 observations
+a single eligible join and no rescan. Compare at most 1,000 observations
 per candidate file in the existing cancellation window. Keep files
 with incomplete or invalid bounds. Avoid pair expansion into a Boolean tree and extra executions of
 the inner query. Keep paired pruning exclusive to direct serial FDW joins.
 
-A future tuple collector must use complete build rows, discard tuples
-with any NULL under strict equality, and bound work as well as retained
-bytes. Cap distinct tuples at the lesser of 1,000 and the remaining
-byte budget divided by accounted bytes per tuple. Two 64-bit values
-alone need 16,000 bytes at 1,000 pairs before any bookkeeping. This
-exceeds the 4 KiB share of two slots. Do not borrow other slots
-without a grant covering all participating keys. On overflow or
-incomplete input discard the exact set, retain only independently
-proved ranges or a full scan,
-and recheck every match. Do not widen the live cap without cost evidence.
+*(Superseded 2026-12-31 UTC: the two-key file check stopped at 256
+observations because it shared the scalar slot allocation. A sole build
+can safely use the probe budget after all dependencies attach.)*
+
+Choose the allocation once, on first input after plan traversal. A
+serial direct pair that owns the entire probe can retain aligned
+observations in two arrays of 1,000 signed values. Use the same prefix
+for scalar membership through 256. No second copy or cross-product.
+If more builds share the probe, retain the ordinary per-slot allocation.
+On NULL, incomplete input or overflow, discard paired evidence. Keep
+only independently proved scalar coverage and the exact SQL join.
 
 #### Join observation cost control
 
@@ -1211,7 +1223,7 @@ results with pruning off and on. Count only GETs and body bytes of
 probe Parquet files during the enabled SELECT. A separate EXPLAIN
 execution checks a single build and the observed keys.
 
-| Probe | Observations | #814 GETs / bytes | 16 KiB candidate GETs / bytes |
+| Probe | Observations | #814 GETs / bytes | 256-observation build GETs / bytes |
 | --- | --- | --- | --- |
 | Plain managed scalar | 64, 65, 256 | 18 / 13,363 | 12 / 8,665 |
 | FDW scalar | 64 | 12 / 8,665 | 12 / 8,665 |
@@ -1230,6 +1242,23 @@ reduce probe traffic with unchanged answers and the overflow control
 keeps the baseline traffic. The synthetic cases meet that gate.
 No CPU, latency, peak memory or deployment claim follows. A larger
 collector still needs separate budget and cost qualification.
+
+The follow-up isolates the sole two-column allocation. Compare the
+256-observation implementation (`d583da570bf`) with the paired limit
+using the expanded control on both builds. The two scalar probes and
+the paired cases through 256 have identical results and traffic.
+
+| Paired FDW observations | Previous GETs / bytes | Paired limit GETs / bytes | Rows with pruning on and off |
+| --- | --- | --- | --- |
+| 257, 999 | 15 / 13,866 | 6 / 4,763 | 0 |
+| 1,000 | 15 / 13,866 | 9 / 7,798 | 2 |
+| 1,001 | 15 / 13,866 | 15 / 13,866 | 4 |
+
+This trades a larger allocation for fewer requests when the two
+independent ranges overlap but no pair can match. An eligible build
+now reserves 16,000 bytes of values instead of 4,096 even for short
+inputs. The maximum across the probe stays at 16 KiB. A full window at
+1,000 pairs visits at most 8,000 pairs. No timing claim follows.
 
 ### Operator and data type admission
 

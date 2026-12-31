@@ -112,6 +112,10 @@ static int	n_join_faces;
 StaticAssertDecl(LAKEHOUSE_JOIN_FILTERS_MAX * PG_DATALAKE_JOIN_BUILD_MAX * sizeof(int64)
 				 <= LAKEHOUSE_JOIN_KEY_BYTES, "join key buffers exceed the probe budget");
 
+StaticAssertDecl(PG_DATALAKE_JOIN_PAIR_MAX >= PG_DATALAKE_JOIN_BUILD_MAX &&
+				 2 * PG_DATALAKE_JOIN_PAIR_MAX * sizeof(int64) <= LAKEHOUSE_JOIN_KEY_BYTES,
+				 "paired buffers must cover scalar sets within the probe budget");
+
 /* One eligible hash clause of one join, as seen from the probe. */
 typedef struct LakehouseJoinKey
 {
@@ -139,6 +143,7 @@ struct LakehouseJoinBuild
 	bool		paired;			/* complete aligned integer build columns */
 	bool		sealed;			/* this process saw the build end */
 	bool		stopped;		/* retired for this pass */
+	uint64		value_limit;	/* retained observations per integer column */
 	int			nkeys;
 	LakehouseJoinKey keys[LAKEHOUSE_JOIN_FILTERS_MAX];
 };
@@ -491,6 +496,19 @@ observe_build(PlanState *node)
 
 	if (!TupIsNull(slot))
 	{
+		/*
+		 * All dependencies are now attached. Only a sole two-column build can
+		 * spend the whole probe budget. Keep these buffers across passes.
+		 */
+		if (!build->parallel_hash && build->value_limit == 0)
+		{
+			build->value_limit = build->paired && list_length(probe->join_deps) == 1 ?
+				PG_DATALAKE_JOIN_PAIR_MAX : PG_DATALAKE_JOIN_BUILD_MAX;
+			for (int i = 0; i < build->nkeys; i++)
+				if (!build->keys[i].is_date)
+					build->keys[i].values = MemoryContextAlloc(node->state->es_query_cxt,
+															   sizeof(int64) * build->value_limit);
+		}
 		for (int i = 0; i < build->nkeys; i++)
 		{
 			LakehouseJoinKey *k = &build->keys[i];
@@ -519,7 +537,7 @@ observe_build(PlanState *node)
 				k->lo = key;
 			if (k->keys == 0 || key > k->hi)
 				k->hi = key;
-			if (k->values && k->keys < PG_DATALAKE_JOIN_BUILD_MAX)
+			if (k->values && k->keys < build->value_limit)
 				k->values[k->keys] = key;
 			k->keys++;
 		}
@@ -617,10 +635,6 @@ attach_hash_join(HashJoinState *join)
 	oldcxt = MemoryContextSwitchTo(build_scan->state->es_query_cxt);
 	build = palloc(sizeof(*build));
 	*build = binding;
-	if (!parallel_hash)
-		for (int i = 0; i < build->nkeys; i++)
-			if (!build->keys[i].is_date)
-				build->keys[i].values = palloc_array(int64, PG_DATALAKE_JOIN_BUILD_MAX);
 	probe->join_deps = lappend(probe->join_deps, build);
 	MemoryContextSwitchTo(oldcxt);
 	build->probe = probe;
@@ -629,7 +643,7 @@ attach_hash_join(HashJoinState *join)
 	build->paired = !parallel_hash && !preserve_first && hj->join.jointype == JOIN_SEMI &&
 		IsA(build_scan, ForeignScanState) && IsA(probe->node, ForeignScanState) &&
 		list_length(hj->hashkeys) == 2 && build->nkeys == 2 &&
-		build->keys[0].values && build->keys[1].values &&
+		!build->keys[0].is_date && !build->keys[1].is_date &&
 		build->keys[0].probe_att != build->keys[1].probe_att;
 	build->child_next = build_scan->ExecProcNodeReal;
 	if (preserve_first)
@@ -887,7 +901,7 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 			LakehouseJoinKey *k = &build->keys[i];
 			uint64		keys;
 			bool		installed;
-			bool		complete_set;
+			bool		complete_values;
 			int64		lo,
 						hi;
 
@@ -904,23 +918,25 @@ lakehouse_join_filter_pull(LakehouseJoinFilter *filter, TupleDesc desc)
 			lo = (int64) pg_atomic_read_u64(&slots[k->slot].lo);
 			hi = (int64) pg_atomic_read_u64(&slots[k->slot].hi);
 			/* Never offer a prefix, or one participant's subset of a build. */
-			complete_set = filter->face->projection_exact != NULL &&
+			complete_values = filter->face->projection_exact != NULL &&
 				k->values && keys == k->keys &&
-				keys <= PG_DATALAKE_JOIN_BUILD_MAX && lo < hi;
+				keys <= build->value_limit && lo < hi &&
+				(keys <= PG_DATALAKE_JOIN_BUILD_MAX || build->paired);
 
 			/*
 			 * A gap can contain a conversion error that the range would
 			 * expose. Check once on demand. Only a serial probe can offer a
 			 * set and its first rescan permanently retires pruning.
 			 */
-			if (complete_set && !filter->join_projection_checked)
+			if (complete_values && !filter->join_projection_checked)
 			{
 				filter->join_projection_exact =
 					filter->face->projection_exact(filter->node, desc);
 				filter->join_projection_checked = true;
 				filter->join_projection_checks++;
 			}
-			if (complete_set && filter->join_projection_exact)
+			if (complete_values && keys <= PG_DATALAKE_JOIN_BUILD_MAX &&
+				filter->join_projection_exact)
 				installed = pg_datalake_join_add_keys(session, k->probe_column,
 													  k->values, keys);
 			else
@@ -969,7 +985,7 @@ lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task)
 /* One ask of the core covers at most this many tasks of a serial scan. */
 #define LAKEHOUSE_JOIN_TASK_WINDOW 128
 #define LAKEHOUSE_JOIN_PAIR_VISITS 8192
-StaticAssertDecl(PG_DATALAKE_JOIN_BUILD_MAX <= LAKEHOUSE_JOIN_PAIR_VISITS,
+StaticAssertDecl(PG_DATALAKE_JOIN_PAIR_MAX <= LAKEHOUSE_JOIN_PAIR_VISITS,
 				 "a paired task must fit one interrupt window");
 
 /*
@@ -990,7 +1006,7 @@ complete_pair_keys(LakehouseJoinFilter *filter)
 		return NULL;
 	keys = build->keys;
 	if (keys[0].keys != keys[1].keys || keys[0].keys == 0 ||
-		keys[0].keys > PG_DATALAKE_JOIN_BUILD_MAX)
+		keys[0].keys > build->value_limit)
 		return NULL;
 	return keys;
 }

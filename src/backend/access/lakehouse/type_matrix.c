@@ -69,6 +69,33 @@ lakehouse_type_matrix_exact(Form_pg_attribute attr, int32 type_code, uint32 prec
 }
 
 /*
+ * A schema describes valid logical values. Excluding an unread gap also
+ * needs a conversion that accepts every physical value. A time can exceed
+ * one day and a decimal coefficient can exceed its declared precision.
+ * Require explicit admission here even if the logical matrix grows.
+ */
+static bool
+projection_field_exact(Form_pg_attribute attr, const PgDatalakeProjectedType *field)
+{
+	switch (field->type_code)
+	{
+		case PG_DATALAKE_STAT_TYPE_INT:
+		case PG_DATALAKE_STAT_TYPE_LONG:
+		case PG_DATALAKE_STAT_TYPE_FLOAT:
+		case PG_DATALAKE_STAT_TYPE_DOUBLE:
+		case PG_DATALAKE_STAT_TYPE_BOOLEAN:
+			break;
+		case PG_DATALAKE_STAT_TYPE_DECIMAL:
+			if (attr->atttypmod >= 0)
+				return false;
+			break;
+		default:
+			return false;
+	}
+	return lakehouse_type_matrix_exact(attr, field->type_code, field->precision, field->scale);
+}
+
+/*
  * Prove the conversions of projected attributes against the schema of an
  * open scan session, even with recorded statistics or a cached plan. No
  * catalog or file opens. A native input function can still raise an error,
@@ -88,8 +115,7 @@ lakehouse_session_projection_exact(ScanSession *session, TupleDesc desc,
 		columns[p].name = NameStr(TupleDescAttr(desc, attnos[p])->attname);
 	exact = pg_datalake_scan_projection_types(session, columns, count);
 	for (int p = 0; exact && p < count; p++)
-		exact = lakehouse_type_matrix_exact(TupleDescAttr(desc, attnos[p]),
-											columns[p].type_code, columns[p].precision, columns[p].scale);
+		exact = projection_field_exact(TupleDescAttr(desc, attnos[p]), &columns[p]);
 	pfree(columns);
 	return exact;
 }

@@ -15,6 +15,7 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from embedded_reader_fixture import physical_decimals
 from publication_fixture import sql
 
 analyze = import_module("managed-analyze-check")
@@ -269,12 +270,6 @@ def floating_masks():
                 scan, = scans(run, signed)
                 assert scan["Iceberg Arrow mask rows rejected"] == 6, scan
         print("passed floating side fields, validity and SQL comparisons", ice, flush=True)
-
-
-def physical_decimals(ty, values):
-    # Bypass the Python precision check to exercise malformed input.
-    raw = b"".join(v.to_bytes(16, "little", signed=True) for v in values)
-    return pa.Array.from_buffers(ty, len(values), [None, pa.py_buffer(raw)])
 
 
 def decimal_input(invalid):

@@ -1103,7 +1103,7 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
             || right_name.is_null()
             || left.is_null()
             || right.is_null()
-            || !(1..=anvai_io_contracts::predicate::JOIN_BUILD_MAX).contains(&count)
+            || !(1..=anvai_io_contracts::predicate::JOIN_PAIR_MAX).contains(&count)
         {
             return start;
         }

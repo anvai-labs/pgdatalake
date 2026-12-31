@@ -483,7 +483,7 @@ complete pair. For example, independent lists keep this disjoint file.
                    | no -> existing scalar coverage
                   yes
                    v
-       two intact arrays <= 256 observations, no NULLs?
+       two intact arrays <= 1,000 observations, no NULLs?
                    | no -> existing scalar coverage
                   yes
                    v
@@ -520,8 +520,9 @@ revocation and rescans. Never log policy literals or identity values.
 
 For positive strict semi joins retain key pairs together. Exercise 64/65 and 256/257
 non-NULL observations and 999/1000/1001 distinct tuples with duplicates,
-NULLs and independent-list false positives. A proposed 1,000-tuple ceiling
-also requires an accounted byte and work limit. On overflow discard the
+NULLs and independent-list false positives. A single eligible direct FDW
+build can use 1,000 paired observations under the [probe budget](02d-embedded-published-reader.md#finite-semi-join-keys).
+Duplicates count toward that limit. Scalar lists still stop at 256. On overflow discard the
 prefix and use complete bounds or the normal scan. Never rerun a correlated
 inner query to build the hint. Exclude anti joins from this optimization.
 

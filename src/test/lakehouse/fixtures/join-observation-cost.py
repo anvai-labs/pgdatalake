@@ -39,12 +39,15 @@ def compare(pruning, db, endpoint, calls, responses):
                 "SET enable_nestloop=off; SET enable_mergejoin=off; "
                 "SET max_parallel_workers_per_gather=0; SET lakehouse.rowgroup_pruning=on; ")
     for face, prefix, paired in (("managed", "m", False), ("fdw", "f", False), ("fdw", "f", True)):
-        for size in (64, 65, 256, 257):
+        sizes = (64, 65, 256, 257)
+        if paired:
+            sizes += (999, 1000, 1001)
+        for size in sizes:
             condition = "AND d.v=f.item_sk" if paired else ""
             query = (f"SELECT count(*) FROM {prefix}_fact f WHERE EXISTS "
                      f"(SELECT 1 FROM {prefix}_dim_wide d WHERE d.k=f.d_date_sk {condition} "
                      f"AND d.pos BETWEEN 1 AND {size})")
-            expected = "0" if paired else "6"
+            expected = {1000: "2", 1001: "4"}.get(size, "0") if paired else "6"
             assert sql(db, settings + "SET lakehouse.join_key_pruning=off; " + query) == expected
             enabled = settings + "SET lakehouse.join_key_pruning=on; "
             calls.clear()
