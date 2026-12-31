@@ -23,6 +23,34 @@ impl Request {
     }
 }
 
+// Own the gate while enforcing key separation. A reopened execution row
+// cannot tell a real drain from an ordinary reservation with the same
+// key. Use the validated next ID to recognize only our own new drains.
+struct Separated {
+    gate: Gate,
+    first_id: u64,
+}
+
+impl Separated {
+    fn new(gate: Gate) -> Self {
+        Self {
+            first_id: gate.next_id,
+            gate,
+        }
+    }
+
+    fn route(
+        &mut self,
+        epoch: u64,
+        holder: Holder,
+        bytes: NonZeroU64,
+        request: Request,
+    ) -> Result<ReservationId, HostError> {
+        self.gate
+            .decide(epoch, holder, bytes, request, Some(self.first_id))
+    }
+}
+
 impl Gate {
     fn route(
         &mut self,
@@ -31,8 +59,22 @@ impl Gate {
         bytes: NonZeroU64,
         request: Request,
     ) -> Result<ReservationId, HostError> {
+        self.decide(epoch, holder, bytes, request, None)
+    }
+
+    fn decide(
+        &mut self,
+        epoch: u64,
+        holder: Holder,
+        bytes: NonZeroU64,
+        request: Request,
+        separated_since: Option<u64>,
+    ) -> Result<ReservationId, HostError> {
         self.check(epoch).map_err(HostError::Ledger)?;
         let (class, key) = match request {
+            Request::Ordinary(_, DRAIN_KEY) if separated_since.is_some() => {
+                return Err(HostError::ReplayMismatch);
+            }
             Request::Ordinary(class, key) => (class, key),
             Request::Drain => (Class::Execution, DRAIN_KEY),
         };
@@ -41,10 +83,15 @@ impl Gate {
         let identity = (holder, self.generation_of(holder), key);
         if let Ok(pos) = self.index.replay(identity) {
             let row = self.index.rows[self.index.by_key[pos]];
-            // The host compares only size for a drain. A direct caller
-            // using its reserved key for ordinary credit can alias it.
-            let wrong_class = matches!(request, Request::Ordinary(..)) && row.class != class;
-            if wrong_class || row.bytes != bytes.get() {
+            // The raw host checks only size for a drain. Under separation,
+            // keep every earlier sentinel row charged until settlement.
+            let conflict = match request {
+                Request::Ordinary(..) => row.class != class,
+                Request::Drain => {
+                    separated_since.is_some_and(|first| row.id < first || row.class != class)
+                }
+            };
+            if conflict || row.bytes != bytes.get() {
                 return Err(HostError::ReplayMismatch);
             }
             return Ok(ReservationId::from(row.id));
@@ -59,3 +106,6 @@ impl Gate {
 
 #[path = "routing/parity.rs"]
 mod parity;
+
+#[path = "routing/separation.rs"]
+mod separation;
