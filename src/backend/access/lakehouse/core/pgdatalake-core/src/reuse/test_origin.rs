@@ -144,6 +144,96 @@ fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
         .map(|header| header.value.as_str())
 }
 
+/// The access key that signed a request, or none.
+fn signing_key(request: &Request) -> String {
+    header(request, "Authorization")
+        .and_then(|authorization| {
+            authorization
+                .split("Credential=")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// How long a scripted answer holds its response, and whom it tells.
+fn hold_of(
+    answer: Option<&Answer>,
+) -> Option<(
+    std::time::Duration,
+    std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>,
+)> {
+    match answer {
+        Some(Answer::Hold(sender) | Answer::HoldStatus(_, sender)) => {
+            Some((std::time::Duration::from_secs(10), sender.clone()))
+        }
+        Some(Answer::HoldFor(time, sender)) => Some((*time, sender.clone())),
+        _ => None,
+    }
+}
+
+/// The header a scripted answer adds a second time.
+fn extra_header(answer: Option<&Answer>) -> Option<(&'static str, &'static str)> {
+    match answer {
+        Some(Answer::Additional(name, value)) => Some((*name, *value)),
+        _ => None,
+    }
+}
+
+/// The config response of a warehouse: its prefix, and storage keys when
+/// the catalog vends them.
+fn config_answer(vends: bool, prefix: Option<String>) -> String {
+    match (vends, prefix) {
+        // storage keys travel with the config: their life is
+        // the server's to end, and no client can tell when
+        (true, Some(prefix)) => format!(
+            r#"{{"defaults": {{}}, "overrides": {{ "prefix": "{prefix}", "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}}}"#
+        ),
+        (true, None) => r#"{"defaults": {}, "overrides": { "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}"#
+            .to_string(),
+        (false, Some(prefix)) => {
+            format!(
+                r#"{{"defaults": {{}}, "overrides": {{"prefix": "{prefix}"}}}}"#
+            )
+        }
+        (false, None) => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
+    }
+}
+
+/// Answers a request with a status, body, `Content-Range` and `ETag`, at
+/// once or when its hold is released.
+fn respond(
+    request: Request,
+    (status, body, content_range, e_tag): (u16, Vec<u8>, Option<String>, Option<String>),
+    extra: Option<(&'static str, &'static str)>,
+    hold: Option<(
+        std::time::Duration,
+        std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>,
+    )>,
+) {
+    let mut response = Response::from_data(body).with_status_code(status);
+    if let Some(content_range) = content_range {
+        response.add_header(Header::from_bytes("Content-Range", content_range).unwrap());
+    }
+    if let Some(e_tag) = e_tag {
+        response.add_header(Header::from_bytes("ETag", e_tag).unwrap());
+    }
+    if let Some((name, value)) = extra {
+        response.add_header(Header::from_bytes(name, value).unwrap());
+    }
+    if let Some((time, sender)) = hold {
+        std::thread::spawn(move || {
+            let (release, wait) = std::sync::mpsc::channel();
+            let _ = sender.send(release);
+            let _ = wait.recv_timeout(time);
+            let _ = request.respond(response);
+        });
+    } else {
+        let _ = request.respond(response);
+    }
+}
+
 impl Origin {
     pub(crate) fn start(objects: BTreeMap<String, Vec<u8>>, pointer: &str) -> Self {
         Self::with_warehouses(
@@ -190,15 +280,7 @@ impl Origin {
                     let (start, end) = value.trim_start_matches("bytes=").split_once('-')?;
                     Some((start.parse().ok()?, end.parse().ok()))
                 });
-                let access_key = header(&request, "Authorization")
-                    .and_then(|authorization| {
-                        authorization
-                            .split("Credential=")
-                            .nth(1)
-                            .and_then(|rest| rest.split('/').next())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default();
+                let access_key = signing_key(&request);
                 let if_none_match = header(&request, "If-None-Match").map(str::to_string);
                 let if_match = header(&request, "If-Match").map(str::to_string);
                 let answer = scripts
@@ -206,17 +288,8 @@ impl Origin {
                     .unwrap()
                     .get_mut(&path)
                     .and_then(VecDeque::pop_front);
-                let hold = match &answer {
-                    Some(Answer::Hold(sender) | Answer::HoldStatus(_, sender)) => {
-                        Some((std::time::Duration::from_secs(10), sender.clone()))
-                    }
-                    Some(Answer::HoldFor(time, sender)) => Some((*time, sender.clone())),
-                    _ => None,
-                };
-                let extra = match &answer {
-                    Some(Answer::Additional(name, value)) => Some((*name, *value)),
-                    _ => None,
-                };
+                let hold = hold_of(answer.as_ref());
+                let extra = extra_header(answer.as_ref());
                 let (status, body, content_range, e_tag): (
                     u16,
                     Vec<u8>,
@@ -237,21 +310,7 @@ impl Origin {
                         .find_map(|pair| pair.strip_prefix("warehouse="))
                         .unwrap_or_default();
                     let prefix = prefixes.lock().unwrap().get(warehouse).cloned();
-                    let body = match (vend.lock().unwrap().contains(warehouse), prefix) {
-                        // storage keys travel with the config: their life is
-                        // the server's to end, and no client can tell when
-                        (true, Some(prefix)) => format!(
-                            r#"{{"defaults": {{}}, "overrides": {{ "prefix": "{prefix}", "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}}}"#
-                        ),
-                        (true, None) => r#"{"defaults": {}, "overrides": { "s3.access-key-id": "vended", "s3.secret-access-key": "vended" }}"#
-                            .to_string(),
-                        (false, Some(prefix)) => {
-                            format!(
-                                r#"{{"defaults": {{}}, "overrides": {{"prefix": "{prefix}"}}}}"#
-                            )
-                        }
-                        (false, None) => r#"{"defaults": {}, "overrides": {}}"#.to_string(),
-                    };
+                    let body = config_answer(vend.lock().unwrap().contains(warehouse), prefix);
                     (200, body.into_bytes(), None, None)
                 } else if let Some(status) = refused.lock().unwrap().get(&path).copied() {
                     (status, Vec::new(), None, None)
@@ -285,27 +344,7 @@ impl Origin {
                     status,
                     e_tag: e_tag.clone(),
                 });
-                let mut response = Response::from_data(body).with_status_code(status);
-                if let Some(content_range) = content_range {
-                    response
-                        .add_header(Header::from_bytes("Content-Range", content_range).unwrap());
-                }
-                if let Some(e_tag) = e_tag {
-                    response.add_header(Header::from_bytes("ETag", e_tag).unwrap());
-                }
-                if let Some((name, value)) = extra {
-                    response.add_header(Header::from_bytes(name, value).unwrap());
-                }
-                if let Some((time, sender)) = hold {
-                    std::thread::spawn(move || {
-                        let (release, wait) = std::sync::mpsc::channel();
-                        let _ = sender.send(release);
-                        let _ = wait.recv_timeout(time);
-                        let _ = request.respond(response);
-                    });
-                } else {
-                    let _ = request.respond(response);
-                }
+                respond(request, (status, body, content_range, e_tag), extra, hold);
             }
         });
         origin
@@ -619,9 +658,8 @@ pub(crate) fn table_objects() -> BTreeMap<String, Vec<u8>> {
     table_objects_with(1)
 }
 
-/// `table_objects`, with `manifests` manifests at snapshot 42, each naming
-/// one data file of three rows.
-pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> {
+/// A Parquet file of one `id` column holding 1, 2 and 3.
+fn three_row_file() -> Vec<u8> {
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
@@ -640,6 +678,41 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
     let mut writer = parquet::arrow::ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
+    data
+}
+
+/// One snapshot of the fixture table, with the manifest list it names.
+fn snapshot(id: i64, parent: Option<i64>, list: &str) -> serde_json::Value {
+    let mut snapshot = serde_json::json!({
+        "snapshot-id": id, "timestamp-ms": id,
+        "manifest-list": format!("{TABLE}/metadata/{list}"),
+        "summary": {"operation": "append"}
+    });
+    if let Some(parent) = parent {
+        snapshot["parent-snapshot-id"] = serde_json::json!(parent);
+    }
+    snapshot
+}
+
+/// A metadata version of the fixture table.
+fn metadata(current: i64, snapshots: &[serde_json::Value]) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
+        "location": TABLE,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"}]}],
+        "current-schema-id": 0,
+        "snapshots": snapshots,
+        "current-snapshot-id": current,
+    }))
+    .unwrap()
+}
+
+/// `table_objects`, with `manifests` manifests at snapshot 42, each naming
+/// one data file of three rows.
+pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> {
+    let data = three_row_file();
 
     let mut objects = BTreeMap::new();
     let mut entries = Vec::new();
@@ -682,35 +755,11 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
     }
     let list = crate::manifest::encode::build_manifest_list_bytes(&entries).unwrap();
     let empty = crate::manifest::encode::build_manifest_list_bytes(&[]).unwrap();
-    let snapshot = |id: i64, parent: Option<i64>, list: &str| {
-        let mut snapshot = serde_json::json!({
-            "snapshot-id": id, "timestamp-ms": id,
-            "manifest-list": format!("{TABLE}/metadata/{list}"),
-            "summary": {"operation": "append"}
-        });
-        if let Some(parent) = parent {
-            snapshot["parent-snapshot-id"] = serde_json::json!(parent);
-        }
-        snapshot
-    };
-    let metadata = |current: i64, snapshots: Vec<serde_json::Value>| {
-        serde_json::to_vec(&serde_json::json!({
-            "format-version": 2,
-            "table-uuid": "9c12d441-03fe-11ed-8122-d358e75d12eb",
-            "location": TABLE,
-            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
-                {"id": 1, "name": "id", "required": true, "type": "long"}]}],
-            "current-schema-id": 0,
-            "snapshots": snapshots,
-            "current-snapshot-id": current,
-        }))
-        .unwrap()
-    };
     objects.insert(
         object_path(METADATA),
         metadata(
             42,
-            vec![
+            &[
                 snapshot(41, None, "empty-list.avro"),
                 snapshot(42, Some(41), "mn-list.avro"),
             ],
@@ -720,7 +769,7 @@ pub(crate) fn table_objects_with(manifests: usize) -> BTreeMap<String, Vec<u8>> 
         object_path(METADATA_V2),
         metadata(
             43,
-            vec![
+            &[
                 snapshot(41, None, "empty-list.avro"),
                 snapshot(42, Some(41), "mn-list.avro"),
                 snapshot(43, Some(42), "empty-list.avro"),
