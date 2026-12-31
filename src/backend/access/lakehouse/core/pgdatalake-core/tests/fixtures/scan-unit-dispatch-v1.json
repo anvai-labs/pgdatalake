@@ -62,5 +62,44 @@
       {"partition": "7", "start": "3", "end": "14"}
     ],
     "coverage": "ok", "tiled": "misaligned_interval", "ends_read": 2
+  },
+  {
+    "id": "shuffled_aligned",
+    "units": [
+      {"partition": "0", "start": "6", "end": "10"},
+      {"partition": "7", "start": "0", "end": "4"},
+      {"partition": "23", "start": "12", "end": "14"},
+      {"partition": "42", "start": "4", "end": "6"},
+      {"partition": "99", "start": "10", "end": "12"}
+    ],
+    "coverage": "ok", "tiled": "ok", "ends_read": 11
+  },
+  {
+    "id": "late_duplicate_partition",
+    "units": [
+      {"partition": "0", "start": "0", "end": "4"},
+      {"partition": "7", "start": "4", "end": "6"},
+      {"partition": "23", "start": "6", "end": "10"},
+      {"partition": "42", "start": "10", "end": "12"},
+      {"partition": "7", "start": "12", "end": "14"}
+    ],
+    "coverage": "duplicate_partition", "tiled": "duplicate_partition", "ends_read": 0
+  },
+  {
+    "id": "late_inside_tile",
+    "units": [
+      {"partition": "0", "start": "0", "end": "4"},
+      {"partition": "7", "start": "4", "end": "6"},
+      {"partition": "23", "start": "6", "end": "10"},
+      {"partition": "42", "start": "10", "end": "12"},
+      {"partition": "99", "start": "12", "end": "13"},
+      {"partition": "101", "start": "13", "end": "14"}
+    ],
+    "coverage": "ok", "tiled": "misaligned_interval", "ends_read": 11
+  },
+  {
+    "id": "empty_dispatch",
+    "units": [],
+    "coverage": "coverage_gap", "tiled": "coverage_gap", "ends_read": 0
   }
 ]

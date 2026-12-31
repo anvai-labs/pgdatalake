@@ -505,6 +505,10 @@ the other file with the same task count fails before any tile end.
 and unrelated output while three inner attempts exercise grant,
 cancellation and stream-limit precedence.
 
+2026-12-31 UTC · The [dispatch cases](modules/06h-lake-io-frame.md#reader-vectors)
+now cover shuffled assignments, a late duplicate, a final
+interior cut and empty coverage over fourteen files.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

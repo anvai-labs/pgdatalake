@@ -1117,6 +1117,10 @@ fixed test snapshot. No filtered stream is opened.
 checks authorization and cancellation with the only stream in use.
 An inner refusal leaves the existing stream and output alone.
 
+**2026-12-31 · Late dispatch checks.** The [F2 replay][grant06o] checks
+twelve dispatch sets. Coverage failures must consume no planner
+ends. The host continues to own dispatch.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

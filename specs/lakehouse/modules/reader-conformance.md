@@ -47,8 +47,10 @@ inventory. Feed synthetic `ends` from task zero and compare both
 `result` and the number `consumed`.
 
 For `scan-unit-dispatch-v1.json`, start each assignment from
-`tiles.unit` in the seed file. Replace the indicated decimal
-strings, keeping the epoch when omitted. Compare `coverage`
+`tiles.unit` in the seed file. For each of the twelve sets, use
+canonical unsigned 64-bit decimal strings for partition, start,
+end and any explicit epoch. Only an omitted epoch inherits the
+seed. Reject nulls, signs and redundant leading zeros. Compare `coverage`
 without tile checks, then `tiled` with the 14-file inventory and
 its planner ends. Check how many ends the latter reads against
 `ends_read`.

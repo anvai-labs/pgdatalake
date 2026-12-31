@@ -1035,6 +1035,15 @@ reused partitions and mixed epochs before taking any end.
 Splitting at task three passes coverage and fails alignment on
 the second end. These are local checks before dispatch.
 
+**2026-12-31 · Further dispatch sets.** With the same 14
+files, check five aligned intervals out of order. Accept after
+eleven planner ends. Reusing a nonadjacent partition at the
+last interval or dispatching no work must fail before any end.
+A final split at 13 passes coverage but fails alignment on end
+eleven. The twelve cases keep the same format. Require canonical
+unsigned decimal strings for each assignment field. Only an
+omitted epoch inherits the seed.
+
 **2026-12-31 · F2 test host.** Use `scan-unit-host-v1.json`
 with the two-file manifest fixture and one file per tile. The
 fixture host remembers the exact tagged message of partition zero.
