@@ -1153,6 +1153,10 @@ requires fresh caller diagnostics for each interruption.
 takes its idle sample before the first timeout. It checks task
 membership and a fresh helper grant after each timeout.
 
+**2026-12-31 · Denied partial open.** The [helper test](06m-scan-helpers.md)
+checks a storage denial after one of three pending opens receives
+a grant. It verifies full range recovery and retries all files.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

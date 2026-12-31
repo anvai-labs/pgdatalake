@@ -528,6 +528,10 @@ The two FFI interruption cases clear old diagnostics before probing.
 Linux task IDs to a serial baseline after each timeout and checks
 that the backend can start its full grant again.
 
+2026-12-31 UTC · The [F6 helper check](modules/06m-scan-helpers.md) denies a
+range on the second file, verifies failure attribution and reuses
+all range capacity before dropping the first batch.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

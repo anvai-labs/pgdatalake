@@ -672,6 +672,15 @@ Hold the physical values fixed and move a null from the deleted
 row to each surviving row in turn. Only the deleted-row null may
 pass. This control checks the retained batch after cancellation.
 
+**2026-12-31 · Denial after a partial grant.** In
+`reader-f6-failed-open-v1.json` repeat the refund setup but deny
+the range on `later.parquet`. Require exactly one range GET there.
+Report `ReadDenied` on file 1 with `opened` false. Check for no
+later opens or pruning result. Refuse a stale grant and end the
+stream. Reacquire the whole slot and byte allowance immediately.
+With a responding fixture and the same owner, read all four files
+again and verify the original live scores through teardown.
+
 ### Memory credit across helper lifetimes (S4d)
 
 The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)

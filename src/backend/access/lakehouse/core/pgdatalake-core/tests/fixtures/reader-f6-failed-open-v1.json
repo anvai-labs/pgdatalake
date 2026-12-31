@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "setup": "reader-f6-refund-v1.json",
+  "deny_range": "later.parquet",
+  "range_gets": 1,
+  "error": "ReadDenied",
+  "failed_file": 1,
+  "opened": false
+}
