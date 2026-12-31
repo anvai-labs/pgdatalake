@@ -862,6 +862,53 @@ mod tests {
         assert_eq!(file.heads.load(Ordering::Relaxed), 0);
     }
 
+    fn assert_oversized_metadata_takes_prefix_and_tail(dir: &std::path::Path, io: &StorageIo) {
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+        // 3. Large object whose Thrift metadata exceeds FOOTER_PREFETCH_BYTES
+        //    (many columns): fetches exact non-overlapping prefix + tail (2 GETs).
+        let ncols = 250usize;
+        let col_vals = Arc::new(Int64Array::from_iter_values(0..128_i64)) as ArrayRef;
+        let wide_cols: Vec<(String, ArrayRef)> = (0..ncols)
+            .map(|i| (format!("wide_column_name_{i:04}"), col_vals.clone()))
+            .collect();
+        let wide_batch = RecordBatch::try_from_iter(wide_cols).unwrap();
+        let wide_props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .build();
+        let mut wide_writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), wide_batch.schema(), Some(wide_props))
+                .unwrap();
+        wide_writer.write(&wide_batch).unwrap();
+        let wide_bytes = wide_writer.into_inner().unwrap();
+        let wide_len = wide_bytes.len() as u64;
+        let wide_tail =
+            FooterTail::try_from(&wide_bytes[wide_bytes.len() - FOOTER_SIZE..]).unwrap();
+        assert!(wide_len >= FOOTER_PREFETCH_MIN_FILE_LEN);
+        assert!(wide_tail.metadata_length() as u64 + FOOTER_SIZE as u64 > FOOTER_PREFETCH_BYTES);
+
+        std::fs::write(dir.join("wide.parquet"), &wide_bytes).unwrap();
+        let wide_io = io.clone().with_declared_len(wide_len);
+        let wide_cache = Box::leak(Box::new(BlockCache::new(1 << 20)));
+        let wide_footer = wide_io
+            .read(read_footer(
+                &wide_io,
+                "wide.parquet",
+                Some(wide_len),
+                None,
+                FooterFetch::Cached(wide_cache),
+                true,
+            ))
+            .unwrap()
+            .expect("oversized metadata footer");
+        assert_eq!(rows_of(&wide_footer), 128);
+        assert_eq!(wide_cache.counters(), (0, 2));
+        assert_eq!(
+            wide_footer.bytes.len(),
+            wide_tail.metadata_length() + FOOTER_SIZE
+        );
+    }
+
     /// Gap 2a: speculative suffix tail reads land ordinary footers of large
     /// objects (>= 128 KiB) in ONE range GET, fall back to a non-overlapping
     /// prefix GET when metadata exceeds the 16 KiB tail, and keep small
@@ -952,48 +999,72 @@ mod tests {
         assert_eq!(rows_of(&small_footer), 64);
         assert_eq!(small_cache.counters(), (0, 2));
 
-        // 3. Large object whose Thrift metadata exceeds FOOTER_PREFETCH_BYTES
-        //    (many columns): fetches exact non-overlapping prefix + tail (2 GETs).
-        let ncols = 250usize;
-        let col_vals = Arc::new(Int64Array::from_iter_values(0..128_i64)) as ArrayRef;
-        let wide_cols: Vec<(String, ArrayRef)> = (0..ncols)
-            .map(|i| (format!("wide_column_name_{i:04}"), col_vals.clone()))
-            .collect();
-        let wide_batch = RecordBatch::try_from_iter(wide_cols).unwrap();
-        let wide_props = WriterProperties::builder()
-            .set_compression(Compression::UNCOMPRESSED)
-            .build();
-        let mut wide_writer =
-            parquet::arrow::ArrowWriter::try_new(Vec::new(), wide_batch.schema(), Some(wide_props))
-                .unwrap();
-        wide_writer.write(&wide_batch).unwrap();
-        let wide_bytes = wide_writer.into_inner().unwrap();
-        let wide_len = wide_bytes.len() as u64;
-        let wide_tail =
-            FooterTail::try_from(&wide_bytes[wide_bytes.len() - FOOTER_SIZE..]).unwrap();
-        assert!(wide_len >= FOOTER_PREFETCH_MIN_FILE_LEN);
-        assert!(wide_tail.metadata_length() as u64 + FOOTER_SIZE as u64 > FOOTER_PREFETCH_BYTES);
+        assert_oversized_metadata_takes_prefix_and_tail(dir.path(), &io);
+    }
 
-        std::fs::write(dir.path().join("wide.parquet"), &wide_bytes).unwrap();
-        let wide_io = io.clone().with_declared_len(wide_len);
-        let wide_cache = Box::leak(Box::new(BlockCache::new(1 << 20)));
-        let wide_footer = wide_io
-            .read(read_footer(
-                &wide_io,
-                "wide.parquet",
-                Some(wide_len),
-                None,
-                FooterFetch::Cached(wide_cache),
-                true,
-            ))
-            .unwrap()
-            .expect("oversized metadata footer");
-        assert_eq!(rows_of(&wide_footer), 128);
-        assert_eq!(wide_cache.counters(), (0, 2));
-        assert_eq!(
-            wide_footer.bytes.len(),
-            wide_tail.metadata_length() + FOOTER_SIZE
-        );
+    /// A local store that counts its HEADs and its GETs apart.
+    #[derive(Debug)]
+    struct GetCounting(LocalFileSystem, Arc<AtomicU64>, Arc<AtomicU64>);
+    impl std::fmt::Display for GetCounting {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "GetCounting({})", self.0)
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for GetCounting {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.0.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if options.head {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.2.fetch_add(1, Ordering::Relaxed);
+            }
+            self.0.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.0.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.0.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
     }
 
     /// Finding 1 regression: `FileOpenQueue::take` -> `load_footer` uses the
@@ -1004,71 +1075,6 @@ mod tests {
         use crate::parquet::ReadWindowGrowth;
         use parquet::basic::Compression;
         use parquet::file::properties::WriterProperties;
-
-        #[derive(Debug)]
-        struct GetCounting(LocalFileSystem, Arc<AtomicU64>, Arc<AtomicU64>);
-        impl std::fmt::Display for GetCounting {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "GetCounting({})", self.0)
-            }
-        }
-        #[async_trait::async_trait]
-        impl ObjectStore for GetCounting {
-            async fn put_opts(
-                &self,
-                location: &Path,
-                payload: PutPayload,
-                opts: PutOptions,
-            ) -> object_store::Result<PutResult> {
-                self.0.put_opts(location, payload, opts).await
-            }
-            async fn put_multipart_opts(
-                &self,
-                location: &Path,
-                opts: PutMultipartOptions,
-            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-                self.0.put_multipart_opts(location, opts).await
-            }
-            async fn get_opts(
-                &self,
-                location: &Path,
-                options: GetOptions,
-            ) -> object_store::Result<GetResult> {
-                if options.head {
-                    self.1.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.2.fetch_add(1, Ordering::Relaxed);
-                }
-                self.0.get_opts(location, options).await
-            }
-            fn delete_stream(
-                &self,
-                locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
-            ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
-                self.0.delete_stream(locations)
-            }
-            fn list(
-                &self,
-                prefix: Option<&Path>,
-            ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
-            {
-                self.0.list(prefix)
-            }
-            async fn list_with_delimiter(
-                &self,
-                prefix: Option<&Path>,
-            ) -> object_store::Result<ListResult> {
-                self.0.list_with_delimiter(prefix).await
-            }
-            async fn copy_opts(
-                &self,
-                from: &Path,
-                to: &Path,
-                options: CopyOptions,
-            ) -> object_store::Result<()> {
-                self.0.copy_opts(from, to, options).await
-            }
-        }
 
         let rows = 32_768usize;
         let id = Arc::new(Int64Array::from_iter_values(
