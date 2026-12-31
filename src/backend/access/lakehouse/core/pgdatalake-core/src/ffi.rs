@@ -818,6 +818,148 @@ fn scan_predicate_from_json(json: &str) -> Result<Option<crate::scan::ScanPredic
         .map_err(ReadError::unsupported)
 }
 
+/// What a scan open names: the catalog, the table and its snapshot, and the
+/// probe that can interrupt the load.
+struct ScanOpenTarget<'a> {
+    endpoint: &'a str,
+    warehouse: &'a str,
+    ns_levels: &'a [&'a str],
+    table: &'a str,
+    selector: Option<&'a crate::catalog::metadata::SnapshotSelector>,
+    read_interrupt: Option<extern "C" fn() -> bool>,
+}
+
+/// The predicates of a scan open: the pushed one, and under a guard the
+/// producer's own.
+struct GuardedPredicates<'a> {
+    guard: Option<&'a PgDatalakeScanPredicateGuard>,
+    predicate: Option<crate::scan::ScanPredicate>,
+    own_predicate: Option<crate::scan::ScanPredicate>,
+}
+
+/// The read an unbound scan open planned from the table it observed.
+struct ObservedRead {
+    read: PreparedReadPlan,
+    fallback_used: bool,
+    source: crate::reuse::scope::PointerSource,
+    retained_schemas: Option<Vec<crate::catalog::metadata::Schema>>,
+}
+
+/// Prepare the read of a bound scan: the binding enrolls the S3 read.
+///
+/// # Safety
+/// The strings of `binding` must be NULL or valid NUL-terminated strings.
+unsafe fn bound_read(
+    target: &ScanOpenTarget<'_>,
+    binding: &PgDatalakeReadBinding,
+    token: String,
+    s3: S3ClientOptions,
+    predicate: Option<&crate::scan::ScanPredicate>,
+) -> Result<PreparedReadPlan, ReadError> {
+    if binding.catalog_prefix.is_null() || target.warehouse.is_empty() {
+        return Err(ReadError::unsupported(
+            "bound reads require warehouse and catalog prefix options",
+        ));
+    }
+    let binding = ReadBinding::new(
+        &unsafe { borrow_string(binding.expected_table_uuid) },
+        unsafe { borrow_string(binding.storage_root) },
+        unsafe { borrow_string(binding.catalog_prefix) },
+        unsafe { borrow_string(binding.s3_region) },
+        target.endpoint,
+        token,
+    )?;
+    binding
+        .scan(
+            target.ns_levels,
+            target.table,
+            s3,
+            predicate,
+            target.selector,
+            target.read_interrupt,
+        )?
+        .prepare()
+}
+
+/// Observe the table, plan its files and prepare the read of an unbound scan,
+/// checking the guard's conversion proof against the observed schema.
+///
+/// # Safety
+/// `projection_json` and the strings of the guard must be NULL or valid
+/// NUL-terminated strings.
+unsafe fn observed_read(
+    target: &ScanOpenTarget<'_>,
+    token: &str,
+    s3: &S3ClientOptions,
+    predicates: GuardedPredicates<'_>,
+    projection_json: *const c_char,
+) -> Result<ObservedRead, ReadError> {
+    let GuardedPredicates {
+        guard,
+        predicate,
+        own_predicate,
+    } = predicates;
+    let client = TableReader::new(target.endpoint, target.warehouse, token, s3)?;
+    let explicit =
+        s3.endpoint.is_some() && s3.access_key_id.is_some() && s3.secret_access_key.is_some();
+    let _scope = crate::reuse::scope::implicit();
+    let projection = unsafe { borrow_string(projection_json) };
+    let columns: Vec<String> = if projection.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&projection)
+            .map_err(|e| ReadError::unsupported(format!("projection JSON: {e}")))?
+    };
+    // An exact SQL conversion does not prove that an old file's
+    // projected names still match, for example after an Iceberg
+    // rename. Open the same files the producer would have opened.
+    // Only the producer's own predicate may prune the inventory.
+    let file_predicate = if guard.is_some() {
+        own_predicate.as_ref()
+    } else {
+        predicate.as_ref()
+    };
+    let (observation, plan) = client.observe_and_plan(
+        target.ns_levels,
+        target.table,
+        names_snapshot(target.selector),
+        &columns,
+        |observation| {
+            observation.plan_interruptible(target.selector, file_predicate, target.read_interrupt)
+        },
+    )?;
+    let schema = observation.schema()?;
+    let fallback_used = guard.is_some_and(|guard| {
+        let proof = unsafe { borrow_string(guard.exact_fields) };
+        !exact_fields_hold(&schema, &proof)
+    });
+    let (ordinary, shared) = if guard.is_some() {
+        (own_predicate, if fallback_used { None } else { predicate })
+    } else {
+        (predicate, None)
+    };
+    let read = PreparedReadPlan::legacy_under(
+        plan,
+        schema,
+        observation.s3().clone(),
+        ordinary,
+        observation.authority().clone(),
+    )?
+    .with_static_data_grant(explicit)
+    .with_guarded_row_groups(shared)?;
+    // A copy of the schemas alone: the snapshots of a long history
+    // are freed with the observation.
+    let retained_schemas = PROVE_AGGREGATES
+        .load(Ordering::Relaxed)
+        .then(|| observation.metadata().schemas.clone());
+    Ok(ObservedRead {
+        read,
+        fallback_used,
+        source: observation.source(),
+        retained_schemas,
+    })
+}
+
 /// Resolve a scan and check an optional conversion proof before planning
 /// tasks from the observed snapshot. A binding enrolls an S3 read. The probe
 /// can interrupt the scoped REST LOAD.
@@ -890,6 +1032,14 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
                     .map_err(|e| ReadError::unsupported(format!("snapshot selector: {e}")))?,
             )
         };
+        let target = ScanOpenTarget {
+            endpoint: &endpoint,
+            warehouse: &warehouse,
+            ns_levels: &ns_levels,
+            table: &table,
+            selector: selector.as_ref(),
+            read_interrupt,
+        };
         let mut retained_schemas = None;
         let (read, fallback_used, source) = if let Some(binding) = unsafe { binding.as_ref() } {
             // The planning stats never prove a bound scan.
@@ -898,90 +1048,18 @@ pub unsafe extern "C" fn pg_datalake_scan_new_guarded_interruptible(
             } else {
                 predicate
             };
-            if binding.catalog_prefix.is_null() || warehouse.is_empty() {
-                return Err(ReadError::unsupported(
-                    "bound reads require warehouse and catalog prefix options",
-                ));
-            }
-            let binding = ReadBinding::new(
-                &unsafe { borrow_string(binding.expected_table_uuid) },
-                unsafe { borrow_string(binding.storage_root) },
-                unsafe { borrow_string(binding.catalog_prefix) },
-                unsafe { borrow_string(binding.s3_region) },
-                &endpoint,
-                token,
-            )?;
-            let read = binding
-                .scan(
-                    &ns_levels,
-                    &table,
-                    s3,
-                    predicate.as_ref(),
-                    selector.as_ref(),
-                    read_interrupt,
-                )?
-                .prepare()?;
+            let read = unsafe { bound_read(&target, binding, token, s3, predicate.as_ref()) }?;
             (read, guard.is_some(), None)
         } else {
-            let client = TableReader::new(&endpoint, &warehouse, &token, &s3)?;
-            let explicit = s3.endpoint.is_some()
-                && s3.access_key_id.is_some()
-                && s3.secret_access_key.is_some();
-            let _scope = crate::reuse::scope::implicit();
-            let projection = unsafe { borrow_string(projection_json) };
-            let columns: Vec<String> = if projection.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str(&projection)
-                    .map_err(|e| ReadError::unsupported(format!("projection JSON: {e}")))?
+            let predicates = GuardedPredicates {
+                guard,
+                predicate,
+                own_predicate,
             };
-            // An exact SQL conversion does not prove that an old file's
-            // projected names still match, for example after an Iceberg
-            // rename. Open the same files the producer would have opened.
-            // Only the producer's own predicate may prune the inventory.
-            let file_predicate = if guard.is_some() {
-                own_predicate.as_ref()
-            } else {
-                predicate.as_ref()
-            };
-            let (observation, plan) = client.observe_and_plan(
-                &ns_levels,
-                &table,
-                names_snapshot(selector.as_ref()),
-                &columns,
-                |observation| {
-                    observation.plan_interruptible(
-                        selector.as_ref(),
-                        file_predicate,
-                        read_interrupt,
-                    )
-                },
-            )?;
-            let schema = observation.schema()?;
-            let fallback_used = guard.is_some_and(|guard| {
-                let proof = unsafe { borrow_string(guard.exact_fields) };
-                !exact_fields_hold(&schema, &proof)
-            });
-            let (ordinary, shared) = if guard.is_some() {
-                (own_predicate, if fallback_used { None } else { predicate })
-            } else {
-                (predicate, None)
-            };
-            let read = PreparedReadPlan::legacy_under(
-                plan,
-                schema,
-                observation.s3().clone(),
-                ordinary,
-                observation.authority().clone(),
-            )?
-            .with_static_data_grant(explicit)
-            .with_guarded_row_groups(shared)?;
-            // A copy of the schemas alone: the snapshots of a long history
-            // are freed with the observation.
-            if PROVE_AGGREGATES.load(Ordering::Relaxed) {
-                retained_schemas = Some(observation.metadata().schemas.clone());
-            }
-            (read, fallback_used, Some(observation.source()))
+            let observed =
+                unsafe { observed_read(&target, &token, &s3, predicates, projection_json) }?;
+            retained_schemas = observed.retained_schemas;
+            (observed.read, observed.fallback_used, Some(observed.source))
         };
         if let Some(guard) = guard {
             if !guard.fallback_used.is_null() {
@@ -3030,6 +3108,97 @@ pub unsafe extern "C" fn pg_datalake_write_last_commit_failure(
     unsafe { ws.as_ref() }.map_or(PgDatalakeCommitFailure::Other, |w| w.last_commit_failure)
 }
 
+/// Read the `{"name", "type"}` entries of a write or create column list. The
+/// error text is ready for `err_buf`.
+fn schema_entries_to_columns(
+    arr: &[serde_json::Value],
+) -> Result<Vec<(String, crate::catalog::metadata::IcebergType)>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    for c in arr {
+        let (Some(name), Some(t)) = (c.get("name"), c.get("type")) else {
+            return Err("write path: schema entries need name+type".into());
+        };
+        let (Some(name), Some(t)) = (name.as_str(), t.as_str()) else {
+            return Err("write path: schema entries need name+type strings".into());
+        };
+        // type names go through the same parser the metadata
+        // reader uses (canonical text form)
+        let ty: crate::catalog::metadata::IcebergType =
+            match serde_json::from_str(&serde_json::json!(t).to_string()) {
+                Ok(t) => t,
+                Err(e) => return Err(format!("write path: bad type {t:?}: {e}")),
+            };
+        out.push((name.to_string(), ty));
+    }
+    Ok(out)
+}
+
+impl WriteSession {
+    /// Assemble the session of a table opened for writing: its columns with
+    /// their field ids, the writer, and the storage under the table's
+    /// location. The error text is ready for `err_buf`.
+    ///
+    /// The `unwrap` parses a constant `file://` location, which always
+    /// parses.
+    fn opened(
+        client: CatalogClient,
+        namespace: Vec<String>,
+        table: String,
+        state: crate::session::TableWriteState,
+        cols: Vec<(String, crate::catalog::metadata::IcebergType)>,
+    ) -> Result<Box<Self>, String> {
+        let columns: Vec<crate::writer::WriteColumn> = cols
+            .into_iter()
+            .map(|(name, ty)| crate::writer::WriteColumn {
+                field_id: state.field_ids.get(&name).copied(),
+                name,
+                ty,
+            })
+            .collect();
+        let mut writer = match crate::writer::emission::Emission::new(columns.clone()) {
+            Ok(w) => w,
+            Err(e) => return Err(format!("lakehouse write open: {e}")),
+        };
+        writer.required_ids.clone_from(&state.required_ids);
+        let io = match crate::storage::StorageIo::open(
+            &crate::storage::parse_location(&state.location)
+                .unwrap_or_else(|_| crate::storage::parse_location("file:///nonexistent").unwrap()),
+            Some(&state.s3),
+        ) {
+            Ok(io) => io,
+            Err(e) => return Err(format!("lakehouse write open: {e}")),
+        };
+        let key_prefix = match crate::storage::parse_location(&state.location) {
+            Ok(crate::storage::Location::S3 { key, .. }) => key.trim_matches('/').to_string(),
+            _ => String::new(),
+        };
+        Ok(Box::new(WriteSession {
+            client,
+            namespace,
+            table,
+            state,
+            columns,
+            writer,
+            notices: crate::writer::emission::Notices::default(),
+            io,
+            key_prefix,
+            flushed: Vec::new(),
+            flushed_subids: Vec::new(),
+            buffer_subid: 0,
+            failed_flush_rows: None,
+            repair: None,
+            file_seq: 0,
+            publish_batch_files: None,
+            last_snapshot_id: 0,
+            reserved: None,
+            last_commit_failure: PgDatalakeCommitFailure::Other,
+            marker: None,
+            ledger_id: None,
+            foreign_segments: Vec::new(),
+        }))
+    }
+}
+
 /// Error class of `pg_datalake_write_new`, written through its `err_kind`
 /// out-parameter so the C host can map SQLSTATEs: 1 = the table has format
 /// version 3 or is partitioned, which the writer does not support; 0 = other,
@@ -3100,40 +3269,10 @@ pub unsafe extern "C" fn pg_datalake_write_new(
             let cols: Vec<(String, crate::catalog::metadata::IcebergType)> =
                 match serde_json::from_str::<serde_json::Value>(&schema_json) {
                     Ok(v) => match v.as_array() {
-                        Some(arr) => {
-                            let mut out = Vec::with_capacity(arr.len());
-                            for c in arr {
-                                let (Some(name), Some(t)) = (c.get("name"), c.get("type")) else {
-                                    return fail(
-                                        "write path: schema entries need name+type".into(),
-                                        err_buf,
-                                        err_len,
-                                    );
-                                };
-                                let (Some(name), Some(t)) = (name.as_str(), t.as_str()) else {
-                                    return fail(
-                                        "write path: schema entries need name+type strings".into(),
-                                        err_buf,
-                                        err_len,
-                                    );
-                                };
-                                // type names go through the same parser the metadata
-                                // reader uses (canonical text form)
-                                let ty: crate::catalog::metadata::IcebergType =
-                                    match serde_json::from_str(&serde_json::json!(t).to_string()) {
-                                        Ok(t) => t,
-                                        Err(e) => {
-                                            return fail(
-                                                format!("write path: bad type {t:?}: {e}"),
-                                                err_buf,
-                                                err_len,
-                                            )
-                                        }
-                                    };
-                                out.push((name.to_string(), ty));
-                            }
-                            out
-                        }
+                        Some(arr) => match schema_entries_to_columns(arr) {
+                            Ok(out) => out,
+                            Err(msg) => return fail(msg, err_buf, err_len),
+                        },
                         None => {
                             return fail(
                                 "write path: schema_json is not an array".into(),
@@ -3183,57 +3322,10 @@ pub unsafe extern "C" fn pg_datalake_write_new(
                     return fail(format!("lakehouse write open: {e}"), err_buf, err_len);
                 }
             };
-            let columns: Vec<crate::writer::WriteColumn> = cols
-                .into_iter()
-                .map(|(name, ty)| crate::writer::WriteColumn {
-                    field_id: state.field_ids.get(&name).copied(),
-                    name,
-                    ty,
-                })
-                .collect();
-            let mut writer = match crate::writer::emission::Emission::new(columns.clone()) {
-                Ok(w) => w,
-                Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
-            };
-            writer.required_ids.clone_from(&state.required_ids);
-            let io = match crate::storage::StorageIo::open(
-                &crate::storage::parse_location(&state.location).unwrap_or_else(|_| {
-                    crate::storage::parse_location("file:///nonexistent").unwrap()
-                }),
-                Some(&state.s3),
-            ) {
-                Ok(io) => io,
-                Err(e) => return fail(format!("lakehouse write open: {e}"), err_buf, err_len),
-            };
-            let key_prefix = match crate::storage::parse_location(&state.location) {
-                Ok(crate::storage::Location::S3 { key, .. }) => key.trim_matches('/').to_string(),
-                _ => String::new(),
-            };
-            let ws = Box::new(WriteSession {
-                client,
-                namespace: ns_levels,
-                table,
-                state,
-                columns,
-                writer,
-                notices: crate::writer::emission::Notices::default(),
-                io,
-                key_prefix,
-                flushed: Vec::new(),
-                flushed_subids: Vec::new(),
-                buffer_subid: 0,
-                failed_flush_rows: None,
-                repair: None,
-                file_seq: 0,
-                publish_batch_files: None,
-                last_snapshot_id: 0,
-                reserved: None,
-                last_commit_failure: PgDatalakeCommitFailure::Other,
-                marker: None,
-                ledger_id: None,
-                foreign_segments: Vec::new(),
-            });
-            Box::into_raw(ws)
+            match WriteSession::opened(client, ns_levels, table, state, cols) {
+                Ok(ws) => Box::into_raw(ws),
+                Err(msg) => fail(msg, err_buf, err_len),
+            }
         },
     )
 }
@@ -5446,6 +5538,22 @@ unsafe fn commit_internal(
             },
         )
     }));
+    unsafe { record_commit_outcome(ws, commit, err_buf, err_len) }
+}
+
+/// Record what a commit attempt did in the session and hand its result to C:
+/// the metadata-location, or NULL with the error and its failure class.
+///
+/// # Safety
+/// `err_buf` rules as usual.
+unsafe fn record_commit_outcome(
+    ws: &mut WriteSession,
+    commit: std::thread::Result<
+        Result<crate::session::AppendOutcome, crate::storage::StorageError>,
+    >,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> *mut c_char {
     match commit {
         Ok(Ok(crate::session::AppendOutcome::Committed(loc, snap_id))) => {
             ws.last_snapshot_id = snap_id;
@@ -5752,38 +5860,10 @@ pub unsafe extern "C" fn pg_datalake_create_table(
             let schema_json = cstr(schema_json);
             let cols: Vec<(String, crate::catalog::metadata::IcebergType)> =
                 match serde_json::from_str::<serde_json::Value>(&schema_json) {
-                    Ok(serde_json::Value::Array(arr)) => {
-                        let mut out = Vec::with_capacity(arr.len());
-                        for c in arr {
-                            let (Some(name), Some(t)) = (c.get("name"), c.get("type")) else {
-                                return fail(
-                                    "write path: schema entries need name+type".into(),
-                                    err_buf,
-                                    err_len,
-                                );
-                            };
-                            let (Some(name), Some(t)) = (name.as_str(), t.as_str()) else {
-                                return fail(
-                                    "write path: schema entries need name+type strings".into(),
-                                    err_buf,
-                                    err_len,
-                                );
-                            };
-                            let ty: crate::catalog::metadata::IcebergType =
-                                match serde_json::from_str(&serde_json::json!(t).to_string()) {
-                                    Ok(t) => t,
-                                    Err(e) => {
-                                        return fail(
-                                            format!("write path: bad type {t:?}: {e}"),
-                                            err_buf,
-                                            err_len,
-                                        )
-                                    }
-                                };
-                            out.push((name.to_string(), ty));
-                        }
-                        out
-                    }
+                    Ok(serde_json::Value::Array(arr)) => match schema_entries_to_columns(&arr) {
+                        Ok(out) => out,
+                        Err(msg) => return fail(msg, err_buf, err_len),
+                    },
                     _ => {
                         return fail(
                             "write path: schema_json is not an array".into(),
