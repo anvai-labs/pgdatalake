@@ -136,6 +136,22 @@ refusal code or `ok` and the number of live checks after opening.
 Use the loopback recorder and compare `first_keys` on two fresh
 plans. The test host supplies these decisions only for the fixture.
 
+For the `retry` table in the same file, use a fresh recorded plan
+for each admitted attempt. The original uses epoch 1 and the renewal
+uses epoch 2. Pair each with the other epoch and pair the renewed
+bytes with the old approval. Use epoch 1 for the other enrollment
+and revoked grant. Independently approve the three modified epoch 2
+assignments. Request unbound field 19, change the second file's
+sequence from 2 to 1, or raise the file limit to two while retaining
+the cut after one file.
+
+Compare the result, live callback count and every tile end consumed.
+For `none` expect no requests. For `plan` expect exactly the five
+`planned_reads`. For `tile` expect those reads followed by
+`payload_order`. Collapse adjacent requests for the same payload
+file only, since the Reader can request more than one range per file.
+The equality delete precedes the first data file on this test host.
+
 For `reader-f5-output-v1.json`, run the two cases separately.
 
 - **Sort.** Make one batch per key with the indicated original

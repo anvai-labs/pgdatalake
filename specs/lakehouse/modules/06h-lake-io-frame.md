@@ -1093,6 +1093,15 @@ verify the four sends in input order. Then move the second scan's
 cut inside a tile and verify zero sends again. This exercises a
 minting host in tests only.
 
+**2026-12-31 · Retry observations.** The [retry test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/scan_inventory/authority/retry.rs)
+compares ten attempts with the [portable host input](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/fixtures/scan-unit-host-v1.json).
+Record the refusal, live checks, tile ends, metadata requests and
+transitions between payload files. Wrong enrollment and revoked
+grants stop before observation. A mismatched projection, changed
+inventory or incorrect cut must stop before loading even the delete
+file. The accepted original and renewal both read the equality delete
+then the assigned data file. Other executors still need their own replay.
+
 **2026-12-31 · Remint on retry.** Use the current and new
 attempts from `scan-unit-host-v1.json` on fresh recorded plans.
 Reapprove the first assignment with only its epoch changed.

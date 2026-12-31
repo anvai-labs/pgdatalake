@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [F2 retry cases](06h-lake-io-frame.md#reader-vectors)
+check callback counts, tile boundaries and the last permitted read
+on one synthetic host before and after renewal.
+
 2026-12-31 · The [F1 delivery input](06h-lake-io-frame.md#f1-portable-delivery-expectations)
 specifies cross-major expectations. Two native recorded routes
 check the projected batches. Binding work remains gated.

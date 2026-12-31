@@ -1,6 +1,24 @@
 {
   "version": 1,
   "first_keys": [11, 12],
+  "retry": {
+    "planned_reads": [
+      "/v1/site/namespaces/ns/tables/events", "metadata.json", "list.avro", "data.avro", "deletes.avro"
+    ],
+    "payload_order": ["equality.parquet", "first.parquet"],
+    "cases": [
+      {"id": "original", "result": "ok", "live_checks": 1, "ends": [1], "reads": "tile"},
+      {"id": "renewed", "result": "ok", "live_checks": 1, "ends": [1], "reads": "tile"},
+      {"id": "old_epoch", "result": "stale_epoch", "live_checks": 1, "ends": [], "reads": "none"},
+      {"id": "old_approval", "result": "invalid_tag", "live_checks": 0, "ends": [], "reads": "none"},
+      {"id": "future_epoch", "result": "stale_epoch", "live_checks": 1, "ends": [], "reads": "none"},
+      {"id": "other_enrollment", "result": "wrong_audience", "live_checks": 0, "ends": [], "reads": "none"},
+      {"id": "revoked", "result": "denied", "live_checks": 1, "ends": [], "reads": "none"},
+      {"id": "unbound_projection", "result": "projection_mismatch", "live_checks": 1, "ends": [], "reads": "plan"},
+      {"id": "changed_inventory", "result": "inventory_mismatch", "live_checks": 1, "ends": [], "reads": "plan"},
+      {"id": "invalid_cut", "result": "misaligned_interval", "live_checks": 1, "ends": [2], "reads": "plan"}
+    ]
+  },
   "cases": [
     {
       "id": "widened", "audience": "reader-a", "epoch": "1", "now_ms": "0",
