@@ -20,19 +20,76 @@ struct TileCase {
 
 const SNAPSHOT: i64 = 9_007_199_254_740_993;
 
-#[test]
-fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
+fn assert_splits_are_judged_on_tile_boundaries(
+    claims: &ScanUnitClaims,
+    trusted: &TrustedInventory<'_>,
+    ends: &[u64],
+    case_ends: &[u64],
+) {
+    // Every split covers the same ordinals exactly once, in reverse dispatch
+    // order. Coverage alone cannot detect a split inside a tile.
+    for cut in 1..trusted.tasks {
+        let pair = [(cut, trusted.tasks), (0, cut)].map(|(start, end)| {
+            ScanUnit::new(ScanUnitClaims {
+                start,
+                end,
+                partition: start,
+                ..claims.clone()
+            })
+            .unwrap()
+        });
+        check_coverage(trusted.tasks, &pair).unwrap();
+        let expected = if case_ends.contains(&cut) {
+            Ok(())
+        } else {
+            Err(ScanUnitRefusal::MisalignedInterval)
+        };
+        assert_eq!(
+            check_tiled_coverage(trusted, &pair, ends.iter().copied()),
+            expected,
+            "dispatch cut at {cut}"
+        );
+        for unit in pair {
+            assert_eq!(
+                unit.check_inventory(trusted, ends.iter().copied()),
+                expected,
+                "cut at {cut}"
+            );
+        }
+    }
+}
+
+fn tile_ends(files: &[InventoryFile<'_>], limits: ReadTileLimits) -> Vec<u64> {
+    let mut ends = vec![];
+    let mut next = 0;
+    while let Some(tile) = tile_from(files, next, limits, |f| {
+        f.size.map(|n| u64::try_from(n).unwrap())
+    }) {
+        assert_eq!(tile.tasks.start, next);
+        assert!(tile.tasks.end > next);
+        next = tile.tasks.end;
+        ends.push(next as u64);
+    }
+    ends
+}
+
+fn tile_case() -> TileCase {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../anvai-io-contracts/tests/fixtures/scan-unit-v1.json"
     ))
     .unwrap();
-    let case: TileCase = serde_json::from_value(
+    serde_json::from_value(
         vectors
             .get("tiles")
             .expect("missing F2 tile vector")
             .clone(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
+    let case = tile_case();
     // The fixture is trusted locally. Tag validation has its own byte vectors.
     let whole = SealedScanUnit::new(case.unit.into_bytes(), vec![1])
         .unwrap()
@@ -90,20 +147,7 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
         sha256: digest(&files, 4, 40),
         tasks: files.len() as u64,
     };
-    let tile_ends = |files: &[InventoryFile<'_>]| {
-        let mut ends = vec![];
-        let mut next = 0;
-        while let Some(tile) = tile_from(files, next, limits, |f| {
-            f.size.map(|n| u64::try_from(n).unwrap())
-        }) {
-            assert_eq!(tile.tasks.start, next);
-            assert!(tile.tasks.end > next);
-            next = tile.tasks.end;
-            ends.push(next as u64);
-        }
-        ends
-    };
-    let ends = tile_ends(&files);
+    let ends = tile_ends(&files, limits);
     assert_eq!(ends, case.ends);
     assert_eq!((files.len(), ends.len()), (14, 11));
     assert_eq!((claims.start, claims.end), (0, trusted.tasks));
@@ -127,7 +171,7 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
     replaced[0].path = "s3://w/t/other.parquet";
     let mut resequenced = files.clone();
     resequenced[0].sequence_number = 2;
-    assert_eq!(tile_ends(&resequenced), ends);
+    assert_eq!(tile_ends(&resequenced, limits), ends);
     for sha256 in [
         digest(&replaced, 4, 40),
         digest(&resequenced, 4, 40),
@@ -144,37 +188,7 @@ fn scan_units_must_cover_the_inventory_on_the_planners_boundaries() {
 
     replay_dispatches(claims, &trusted, &ends);
 
-    // Every split covers the same ordinals exactly once, in reverse dispatch
-    // order. Coverage alone cannot detect a split inside a tile.
-    for cut in 1..trusted.tasks {
-        let pair = [(cut, trusted.tasks), (0, cut)].map(|(start, end)| {
-            ScanUnit::new(ScanUnitClaims {
-                start,
-                end,
-                partition: start,
-                ..claims.clone()
-            })
-            .unwrap()
-        });
-        check_coverage(trusted.tasks, &pair).unwrap();
-        let expected = if case.ends.contains(&cut) {
-            Ok(())
-        } else {
-            Err(ScanUnitRefusal::MisalignedInterval)
-        };
-        assert_eq!(
-            check_tiled_coverage(&trusted, &pair, ends.iter().copied()),
-            expected,
-            "dispatch cut at {cut}"
-        );
-        for unit in pair {
-            assert_eq!(
-                unit.check_inventory(&trusted, ends.iter().copied()),
-                expected,
-                "cut at {cut}"
-            );
-        }
-    }
+    assert_splits_are_judged_on_tile_boundaries(claims, &trusted, &ends, &case.ends);
 }
 
 // Each unit inherits the same locally trusted tiles.unit before minting.
