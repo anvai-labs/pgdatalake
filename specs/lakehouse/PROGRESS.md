@@ -81,6 +81,14 @@ cover interrupted grants, FIFO reuse and reattachment. The external
 ledger retains credit until acknowledgement. Production accounting,
 liveness reconciliation and live takeover remain open.
 
+**C2m · 2026-12-31.** The Linux Reader tests keep
+[booked balances](modules/21e-cache-sizing.md#balances-and-liveness-within-the-lookup-grant)
+beside the indexed records and stage confirmed exits in spare queue
+space. [Takeover checks](modules/21d-payload-tests.md#takeover-balances-and-probe-failure)
+compare three epochs, interrupted probes and overlapping grants.
+The external ledger, real process probes and durable publication
+remain outside the measured bound. No change to serving or settings.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
