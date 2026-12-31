@@ -1811,12 +1811,21 @@ mod tests {
             field: "up".into(),
             value: json!(n * 1_000_003),
         };
+        check_indexed_values(io, cache, &predicate, &[n * 1_000_003])
+    }
+
+    fn check_indexed_values(
+        io: &StorageIo,
+        cache: &'static BlockCache,
+        predicate: &ScanPredicate,
+        expected: &[i64],
+    ) -> crate::cache::MetadataStats {
         let mut rows = ParquetRows::open_internal(
             io,
             "data",
             &["up"],
             RowDeletes::default(),
-            Some(&predicate),
+            Some(predicate),
             cache,
             None,
         )
@@ -1828,8 +1837,71 @@ mod tests {
                 found.push(batch.cols[0].i64s[i as usize]);
             }
         }
-        assert_eq!(found, [n * 1_000_003]);
+        assert_eq!(found, expected, "{predicate:?}");
         cache.metadata_stats()
+    }
+
+    #[test]
+    fn nested_disjunction_rebinds_on_every_metadata_cache_open() {
+        use crate::cache::MetadataMode::{Footer, Full, Off, Shadow};
+        use crate::read_profile;
+        use ScanPredicate as P;
+
+        let data = paged(20_000, 1_000);
+        let len = data.len() as u64;
+        let io = memory(data).with_declared_len(len);
+        let cache = Box::leak(Box::new(BlockCache::new(2 << 20)));
+        let value = |row: i64| row * 1_000_003;
+        read_profile::set_enabled(true);
+        for (mode, warm_matches, warm_hits, warm_indexes) in [
+            (Off, 0, 0, 0),
+            (Shadow, 1, 0, 0),
+            (Footer, 1, 1, 0),
+            (Full, 1, 1, 1),
+        ] {
+            cache.set_metadata_mode(mode);
+            // The nested range crosses a page at 999. Its OR alternative
+            // moves from after the range to before it on the last two scans.
+            for (scan, start) in [0, 999, 13_000, 19_997].into_iter().enumerate() {
+                let other = (start + 10_000) % 20_000;
+                let predicate = P::Or(vec![
+                    P::And(vec![
+                        P::Ge {
+                            field: "up".into(),
+                            value: json!(value(start)),
+                        },
+                        P::And(vec![P::Lt {
+                            field: "up".into(),
+                            value: json!(value(start + 3)),
+                        }]),
+                    ]),
+                    P::Eq {
+                        field: "up".into(),
+                        value: json!(value(other)),
+                    },
+                ]);
+                let mut expected = [start, start + 1, start + 2, other].map(value);
+                expected.sort_unstable();
+                read_profile::observe_metadata(|work| {
+                    *work = read_profile::MetadataWork::default();
+                });
+                check_indexed_values(&io, cache, &predicate, &expected);
+
+                let work = read_profile::metadata_work();
+                let warm = u64::from(scan != 0);
+                assert_eq!(work.opens, 1);
+                assert_eq!(work.matches, warm * warm_matches);
+                assert_eq!(work.hits, warm * warm_hits);
+                assert_eq!(work.parses, 1 - work.hits);
+                assert_eq!(work.offset_hits, warm * warm_indexes);
+                assert_eq!(work.column_hits, warm * warm_indexes);
+                assert_eq!(cache.metadata_stats().pinned, 0);
+            }
+        }
+        cache.set_metadata_mode(Off);
+        assert_eq!(cache.metadata_stats().charged, 0);
+        cache.set_max_bytes(0);
+        read_profile::set_enabled(false);
     }
 
     #[test]
