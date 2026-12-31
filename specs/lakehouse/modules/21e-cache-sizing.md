@@ -1069,6 +1069,43 @@ Require an explicit decision on client key exhaustion. Enlarging a
 memory budget cannot solve either problem. Run `admission::routing`,
 `key_limit` and `wrapping_an_owner_key` in the Linux Reader tests.
 
+### Settling a drain without the grant reply
+
+**2026-12-31 · C2r, Linux model.** A recovered row alone is still
+ambiguous. The [interruption tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/recovery_cost/bounded/lookup/admission/routing/separation/interrupted.rs)
+ask what extra information would let a living holder abandon a
+request after a restart.
+
+```text
+  1  One client per generation -> reserve only a vacant key
+  2  Exclusive writer commits -> record actual publication sequence
+  3  Client has one pending request
+       +-- ID delivered -> clear pending before use
+       +-- reply lost   -> block new submissions
+  4  After restart, match pending to the normalized record
+       +-- mismatch or missing proof -> no release
+       +-- exact match -> release by holder and ID, never spend it
+```
+
+Require one continuous validated ledger and an independent trusted
+notice before the grant reply. Keep the prior epoch, publication
+sequence, key, class and size with the client generation. A predicted
+next sequence cannot prove publication. Require the current epoch
+to be newer and the record fully normalized. Reissuing the same
+key and size must not let an old notice cancel its successor.
+
+The last ordinary request can lose its reply too. In this model,
+after settlement the counter stays exhausted for ordinary work.
+A separate drain request can still use the reserved key. Releasing
+a known ID consumes no new key. Run
+`cargo test -p pgdatalake-core --lib admission::routing::separation`.
+
+This models the additional notice by reading the committed sequence
+under exclusive submission. The current wire supplies no such notice.
+Missing proof, loss of a settlement reply, ledger replacement and
+coordination between concurrent clients need a host decision. Keep
+ambiguous rows charged and the proposed protocol off the serving path.
+
 ### Evicting against both deficits
 
 **2026-12-31 · C2q, Reader test only.** The
