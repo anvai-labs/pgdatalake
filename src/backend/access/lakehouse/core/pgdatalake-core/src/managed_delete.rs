@@ -124,6 +124,34 @@ pub fn prepare_file_deletion(
     })
 }
 
+/// Refuses a parent in which another live entry claims bytes of the vector
+/// being superseded.
+fn reject_overlapping_vector(
+    plan: &ScanPlan,
+    captured: &CapturedFilePositions<'_>,
+    puffin_file: &str,
+    old: &DeletionVectorDescriptor,
+) -> Result<(), VisibleReadError> {
+    // One old selector retires one live entry. A second file must not claim
+    // any of these bytes, even if that file's vector would never be read.
+    // Range ends have already been overflow checked against the object size.
+    for task in &plan.delete_tasks {
+        let sibling = &task.entry.data_file;
+        if sibling.file_path == puffin_file
+            && sibling.referenced_data_file.as_deref() != Some(captured.data_file)
+        {
+            let other = DeletionVectorDescriptor::read(sibling)?;
+            if old.offset < other.offset + other.length && other.offset < old.offset + old.length {
+                return Err(StorageError::Decode(
+                    "superseded deletion vector overlaps another live manifest entry".into(),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_from_plan(
     plan: &ScanPlan,
     captured: &CapturedFilePositions<'_>,
@@ -179,25 +207,7 @@ pub(crate) fn prepare_from_plan(
         }
     }
     let superseded = if let Some((index, puffin_file, old)) = previous {
-        // One old selector retires one live entry. A second file must not claim
-        // any of these bytes, even if that file's vector would never be read.
-        // Range ends have already been overflow checked against the object size.
-        for task in &plan.delete_tasks {
-            let sibling = &task.entry.data_file;
-            if &sibling.file_path == puffin_file
-                && sibling.referenced_data_file.as_deref() != Some(captured.data_file)
-            {
-                let other = DeletionVectorDescriptor::read(sibling)?;
-                if old.offset < other.offset + other.length
-                    && other.offset < old.offset + old.length
-                {
-                    return Err(StorageError::Decode(
-                        "superseded deletion vector overlaps another live manifest entry".into(),
-                    )
-                    .into());
-                }
-            }
-        }
+        reject_overlapping_vector(plan, captured, puffin_file, &old)?;
         let reader = open_vector(index)?;
         let mut positions = reader.read_dv(old.target, old.offset, old.length, old.cardinality)?;
         if positions
