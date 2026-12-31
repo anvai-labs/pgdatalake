@@ -155,6 +155,12 @@ fn replay_portable_scan_unit_refusals() {
             "snapshot_overflow",
             "numeric_snapshot",
             "epoch_overflow",
+            "duplicate_version",
+            "future_version_extra_member",
+            "unknown_member",
+            "duplicate_generation",
+            "missing_predicate",
+            "null_predicate",
         ]
     );
 }

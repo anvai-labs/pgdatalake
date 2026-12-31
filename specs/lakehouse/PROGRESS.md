@@ -509,6 +509,10 @@ cancellation and stream-limit precedence.
 now cover shuffled assignments, a late duplicate, a final
 interior cut and empty coverage over fourteen files.
 
+2026-12-31 UTC · The [portable opening checks](modules/06h-lake-io-frame.md#reader-vectors)
+distinguish a missing predicate from null and a duplicate version
+from an unsupported version with an extra member.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

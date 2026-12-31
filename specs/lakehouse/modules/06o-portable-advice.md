@@ -1121,6 +1121,10 @@ An inner refusal leaves the existing stream and output alone.
 twelve dispatch sets. Coverage failures must consume no planner
 ends. The host continues to own dispatch.
 
+**2026-12-31 · Record members.** The [F2 replay][grant06o] adds
+six cases for version handling, duplicate fields and nullability.
+The supported version and decision to execute stay unchanged.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

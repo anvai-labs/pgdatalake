@@ -1011,13 +1011,20 @@ leaving anchors, external sites and literal command paths outside
 this check.
 
 **2026-12-31 · Portable F2 refusals.** The [kit](reader-conformance.md)
-pairs the original ScanUnit v1 example with twelve cases for
+pairs the original ScanUnit v1 example with eighteen cases for
 steps 1 and 2. Check the accepted example, empty tag, tag refusal
 before version, audience or syntax checks, and each of those checks
 with the tag accepted. Exercise both signed snapshot overflows,
 a numeric snapshot and an overflowing epoch. Replay each against
 the original bytes. This fixture assigns the host's answer and
 tests no clock, live grant or object request.
+
+**2026-12-31 · Six further opening cases.** Reject duplicate
+versions even when both specify the same future version. A single
+future version with an extra member reports an unsupported contract.
+That extra member under v1, a duplicate input generation and an
+omitted predicate each invalidate the unit. An explicit null
+predicate is valid. Each of these cases calls the test host once.
 
 **2026-12-31 · F2 record checks.** The 21 cases in
 `scan-unit-checks-v1.json` test steps 4–6 on the v1 example with

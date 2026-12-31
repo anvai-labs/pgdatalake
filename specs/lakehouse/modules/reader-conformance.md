@@ -35,6 +35,8 @@ the byte array `tag` and the requested `audience`. The test host
 checks the tagged message and tag bytes and uses `accept` to
 return success or `invalid_tag`. Compare `calls` with the host
 call count and `result` with `ok` or the stable refusal code.
+Across the eighteen cases preserve duplicate keys until validation.
+A missing predicate is invalid. An explicit null is valid.
 The case `id` identifies the check. No tag algorithm is specified.
 
 For `scan-unit-checks-v1.json`, apply each pair in `replace`

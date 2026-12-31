@@ -58,5 +58,35 @@
     "id": "epoch_overflow", "replace": ["18446744073709551615", "18446744073709551616"],
     "audience": "reader-a", "tag": [1], "accept": true,
     "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "duplicate_version", "replace": ["\"version\":1", "\"version\":2,\"version\":2"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "future_version_extra_member", "replace": ["\"version\":1", "\"version\":2,\"future\":[1]"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "unsupported_contract", "calls": 1
+  },
+  {
+    "id": "unknown_member", "replace": ["\"version\":1", "\"version\":1,\"future\":[1]"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "duplicate_generation", "replace": ["\"generation\":7", "\"generation\":7,\"generation\":7"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "missing_predicate", "replace": ["\"predicate\":\"ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e\",", ""],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "invalid_unit", "calls": 1
+  },
+  {
+    "id": "null_predicate", "replace": ["\"ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e\"", "null"],
+    "audience": "reader-a", "tag": [1], "accept": true,
+    "result": "ok", "calls": 1
   }
 ]
