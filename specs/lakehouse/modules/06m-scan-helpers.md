@@ -731,11 +731,19 @@ registration, queue limits and the PostgreSQL ledger outside this operation.
 Keep the input column vector for the output only when its capacity
 equals the projection width. Clear source array references before
 requesting credit. Release oversized vectors at that point and
-allocate replacement slots only after admission. Store the first
-output index of each array in the existing identity map. Allocate
+allocate replacement slots only after admission. For mixed arrays,
+store each first output index in the identity map. Allocate
 an order vector only if an identity repeats. Build each funded array
 directly in its first output slot, then share that array at later
 occurrences. Equal values in different arrays are still distinct.
+
+**2026-12-31 · One array.** If every column points to one
+Arrow array, plan it once without filling the identity map or
+order vector. After admission, build the retained array once
+and share it across the full schema width. Stop the initial
+comparison at the first distinct array. Different slices of
+the same backing still get separate output arrays. Test zero,
+one, repeated and mixed columns under both charging policies.
 
 **2026-12-30 · Late repeats.** Store only the suffix starting at
 the first repeat. Keep absolute output indices. After 1,024 distinct

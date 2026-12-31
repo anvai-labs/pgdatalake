@@ -971,6 +971,11 @@ execution profile, 06l evidence, preference or 08d qualification.
 keeps conditional reads under cache pressure. No change in
 reuse policy, 06l evidence, preferences or 08d gates.
 
+**2026-12-31 · Repeated arrays.** Both [retention paths][slots06o]
+skip the identity map and order vector when every column is
+the same array. Keep the existing delivery charges, 06l facts,
+preferences and 08d gates.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

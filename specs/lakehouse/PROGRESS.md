@@ -375,6 +375,10 @@ The Rust replay checks the exact message, result and call count.
 keeps required generations per task when optional reuse is
 disabled or full. A failed task stays failed through its clone.
 
+2026-12-31 UTC · A [retained projection](modules/06m-scan-helpers.md#sharing-retained-arrow-storage-with-the-reader-s4f)
+of one Arrow array repeated across every output uses the schema
+width to restore the columns after admission.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible
