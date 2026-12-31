@@ -1186,6 +1186,10 @@ cancellation at delivery with both source archives.
 ships the synthetic oracle beside the verifier's other inputs.
 Discovery runs outside the checkout and must exercise the CLI.
 
+**2026-12-31 · Physical file after pruning.** The [helper
+check](06m-scan-helpers.md) verifies that the first dispatched
+file still carries its original number on denial and recovery.
+
 **2026-12-30 · Tile progress.** [F2 tests][grant06o] reject
 impossible boundaries before inspecting the rest of an assignment.
 The host still supplies the plan. No new 06l evidence, preference

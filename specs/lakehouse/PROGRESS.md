@@ -564,6 +564,10 @@ the packaged guide and compares bytes across all three archives.
 the governed-read oracle and runs its CLI and negative controls
 from the extracted archive alone.
 
+2026-12-31 UTC · The [helper test](modules/06m-scan-helpers.md) prunes file 0,
+denies file 1 as the first open and checks that invalid grants
+consume no requests or range capacity.
+
 [ftile06p]: modules/06h-lake-io-frame.md#port-fixtures-in-the-workspace
 
 2026-12-30 UTC · [Reader tests][sequence06p] reject impossible

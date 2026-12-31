@@ -681,6 +681,16 @@ stream. Reacquire the whole slot and byte allowance immediately.
 With a responding fixture and the same owner, read all four files
 again and verify the original live scores through teardown.
 
+**2026-12-31 · First authorized open after pruning.** Give
+file 0 bounds of 10 through 12 for field 17 and offer equality
+to 21. Before delivery expect one pending open. Reject grants
+of zero and two without consuming it or starting data I/O.
+Require one skipped and zero opened files. Grant one and deny
+the range on file 1. Reuse the failed-open checks for physical
+file 1 with `opened` false and immediate full range recovery.
+No worker may deliver a batch. Retry all four files on the same
+owner without the hint or denial.
+
 ### Memory credit across helper lifetimes (S4d)
 
 The [ledger client](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
