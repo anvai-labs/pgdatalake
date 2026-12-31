@@ -3,6 +3,7 @@
 //! ledger cannot authorize its own scratch before it exists.
 mod aggregate;
 mod contenders;
+mod pressure;
 
 use super::{index::FundedFlat, Book, Receipt};
 use crate::ffi::allocation_probe::measure;
@@ -37,19 +38,24 @@ impl Plan {
     }
 }
 
-fn attach(bytes: &mut [u8], slots: usize, epoch: u64, probe: Liveness) -> Result<Host<'_>, Fenced> {
+fn attach(
+    bytes: &mut [u8],
+    slots: usize,
+    epoch: u64,
+    probe: impl FnMut(BackendGeneration) -> Liveness,
+) -> Result<Host<'_>, Fenced> {
     Host::attach_with(
         bytes,
         epoch,
         Limits::new(slots as u64, 0).unwrap(),
         NonZeroUsize::new(slots).unwrap(),
         |word, value| *word = value.to_le_bytes(),
-        |_| probe,
+        probe,
     )
 }
 
 fn populate(bytes: &mut [u8], slots: usize) {
-    let mut host = attach(bytes, slots, 1, Liveness::Alive).unwrap();
+    let mut host = attach(bytes, slots, 1, |_| Liveness::Alive).unwrap();
     for i in 1..=slots {
         let holder = Holder::Backend(BackendGeneration {
             pid: NonZeroU32::new(u32::try_from(i).unwrap()).unwrap(),
@@ -90,6 +96,16 @@ fn recover_with<'a>(
     book: &Book,
     bytes: &'a mut [u8],
     probe: Liveness,
+    plan: Plan,
+    proceed: impl FnOnce() -> bool,
+) -> Result<Recovered<'a>, Refusal> {
+    recover_probing(book, bytes, |_| probe, plan, proceed)
+}
+
+fn recover_probing<'a>(
+    book: &Book,
+    bytes: &'a mut [u8],
+    probe: impl FnMut(BackendGeneration) -> Liveness,
     plan: Plan,
     proceed: impl FnOnce() -> bool,
 ) -> Result<Recovered<'a>, Refusal> {

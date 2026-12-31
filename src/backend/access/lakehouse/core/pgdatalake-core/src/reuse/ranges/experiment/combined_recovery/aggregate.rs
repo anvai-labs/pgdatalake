@@ -7,7 +7,7 @@ use crate::ffi::allocation_probe::{checkpoint, measure};
 
 // Synthetic envelope for this trace only. The outer book and table
 // predate the measurement. Include the table once in the total.
-const POOLS: u64 = 64 * 1024;
+pub(super) const POOLS: u64 = 64 * 1024;
 
 #[test]
 fn recovery_competes_with_both_indexes_and_pinned_deliveries() {
@@ -62,7 +62,7 @@ fn overlap(plan: Plan, limit: usize) {
         )>();
         assert_eq!(physical.execution, 2 * (part as u64 + 4));
         let before = checkpoint();
-        let recovered = attach(bytes, plan.slots, 2, Liveness::Unknown).unwrap();
+        let recovered = attach(bytes, plan.slots, 2, |_| Liveness::Unknown).unwrap();
         let after = checkpoint();
         assert_eq!(recovered.records(), plan.slots);
         assert_eq!(private.files.len(), 2);

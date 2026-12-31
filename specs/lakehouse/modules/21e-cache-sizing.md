@@ -1213,6 +1213,53 @@ shared mappings and process memory require separate measurement.
 
 Run `cargo test -p pgdatalake-core --lib combined_recovery::aggregate -- --nocapture`.
 
+### A copy during concurrent recovery
+
+**2026-12-31 · C2s, Linux test only.** The
+[pressure test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/combined_recovery/pressure.rs)
+pauses a worker inside the first backend liveness check during
+reattachment. The recovering table is independent. The active owner's
+logical book funds the table, recovery and delivery together. The
+physical book tracks cache charges only. Summing both double counts
+the cache. Giving recovery an independent spending limit can admit a
+second delivery one byte over the common budget.
+
+```text
+  S   recovery table slots, tested at 8, 64 and 1,024
+  F   table bytes for S plus alignment allowance
+  C   one payload reference and slice descriptor plus four output bytes
+  P   F + 384*S + 128*S + 2*2,052 + 2*C
+
+  worker    reserve recovery floor and scratch -> pause ------> resume
+  reader    keep first copy live                 |               |
+             try second at P-1 and P ------------+               |
+             cancel, delay refund, retry after settlement        |
+             resize index under a separate limit ----------------+
+             decline until scratch refund settles -> retry
+```
+
+With one byte missing a three-byte copy fits and four bytes do not.
+At exact fit cancel the full copy after assembly. Even a one-byte
+copy must wait for settlement. In a separate step fund both the
+old four-slot vector and its five-slot replacement. Refuse one
+byte short without changing grants. Keep the old charge until
+acknowledged. Check final release in all three books.
+
+Repeat with separate and linked retention, holding peer load fixed
+while changing its path. All twelve cases gave the same decisions.
+Eight runs of the unoptimized Linux x86-64 test with Rust 1.100.0
+showed a 3,616-byte peak and zero remaining requested bytes in the
+delivery window. The matching linked case had **364 allocation
+requests versus 376** in the other cases. These are internal test
+observations. They do not prove equal timing or establish that a
+requester can distinguish peers. Keep these counters private.
+
+The [probe](#requested-heap-bytes) observes each thread separately.
+The delivery window excludes vector growth. P is a logical admission
+threshold for this trace. It excludes fixed owner controls, allocator
+overhead and the rest of the process. Do not use it to size a host.
+Run `cargo test -p pgdatalake-core --lib combined_recovery::pressure -- --nocapture`.
+
 ## Delivery gates
 
 - **Observe first.** Compare the [offline examples](fixtures/range-payloads/README.md)
