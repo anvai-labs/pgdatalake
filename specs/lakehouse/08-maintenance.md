@@ -34,6 +34,8 @@ is a future scheduling signal, and an empty table has no ratio.
 ### 2.1 Pinned replacement
 
 See [the SQL and recovery contract](modules/08-pinned-binpack.md).
+[Explicit sorted rewrite](modules/08-sort-aware-rewrite.md) is the proposed
+next layout-aware operation.
 
 ```sql
 SELECT * FROM lakehouse.rewrite_data_files(

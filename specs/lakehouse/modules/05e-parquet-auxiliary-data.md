@@ -361,7 +361,7 @@ nothing. Three facts are kept apart:
    of the table.
 
 Sorting the rows is work for
-[compaction](../08-maintenance.md), not for the encoder. PostgreSQL's collation
+[sort-aware compaction](08-sort-aware-rewrite.md), not for the encoder. PostgreSQL's collation
 and Parquet's byte order agree only for some collations, so a text column
 counts as in order by its bytes alone.
 

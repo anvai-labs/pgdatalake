@@ -744,6 +744,8 @@ and release artifacts.
 | **Gate** | Open | The audit lists what is missing: the isolation, mixed-delete and evolution matrices; each production catalog; ADLS and GCS transports; one live governed row and column policy. The isolation suite that [10-testing §3](10-testing.md#3-postgresql-regression-suites) requires is not in the tree. |
 
 ## M4 — Maintenance & production hardening
+
+[Sort-aware rewrite prerequisites and remaining work](TD-sort-aware-rewrite.md).
 - Autovacuum integration, compaction (binpack+sort), expire_snapshots,
   remove_orphan_files, ANALYZE two-phase statistics
 - `lakehouse.optimize` orchestrator (doc 08 §2.1, designed 2026-11-19):
