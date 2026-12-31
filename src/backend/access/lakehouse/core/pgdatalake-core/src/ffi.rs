@@ -7192,6 +7192,130 @@ mod tests {
             .into_owned()
     }
 
+    /// The write open and the managed CREATE refuse a malformed column list
+    /// with these texts and class 0, before any catalog request.
+    #[test]
+    fn write_open_and_create_refuse_a_malformed_column_list() {
+        let cases = [
+            (
+                "",
+                "write path: bad schema_json: EOF while parsing a value at line 1 column 0",
+                "write path: schema_json is not an array",
+            ),
+            (
+                "{}",
+                "write path: schema_json is not an array",
+                "write path: schema_json is not an array",
+            ),
+            (
+                r#"[{"name":"a","type":"int"},{"name":"b"}]"#,
+                "write path: schema entries need name+type",
+                "write path: schema entries need name+type",
+            ),
+            (
+                r#"[{"name":1,"type":"int"}]"#,
+                "write path: schema entries need name+type strings",
+                "write path: schema entries need name+type strings",
+            ),
+            (
+                r#"[{"name":"a","type":"nope"}]"#,
+                r#"write path: bad type "nope": unrecognized iceberg type: "nope""#,
+                r#"write path: bad type "nope": unrecognized iceberg type: "nope""#,
+            ),
+        ];
+        let null = std::ptr::null();
+        for (schema_json, write_text, create_text) in cases {
+            let schema_json = CString::new(schema_json).unwrap();
+            let mut err = [0 as c_char; 1024];
+            let mut kind = 7;
+            let ws = unsafe {
+                pg_datalake_write_new(
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    schema_json.as_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                    &raw mut kind,
+                )
+            };
+            assert!(ws.is_null());
+            assert_eq!((session_test_err(&err).as_str(), kind), (write_text, 0));
+
+            let mut err = [0 as c_char; 1024];
+            let mut kind = 7;
+            let location = unsafe {
+                pg_datalake_create_table(
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    schema_json.as_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                    &raw mut kind,
+                )
+            };
+            assert!(location.is_null());
+            assert_eq!((session_test_err(&err).as_str(), kind), (create_text, 0));
+        }
+    }
+
+    /// A bound scan open without a warehouse or a catalog prefix is refused
+    /// before the binding is read.
+    #[test]
+    fn bound_scan_open_requires_warehouse_and_catalog_prefix() {
+        let null = std::ptr::null();
+        for (warehouse, catalog_prefix) in [(c"", c"enrolled".as_ptr()), (c"smoke", null)] {
+            let binding = PgDatalakeReadBinding {
+                expected_table_uuid: null,
+                storage_root: null,
+                catalog_prefix,
+                s3_region: null,
+            };
+            let mut status = PgDatalakeReadStatus::ReadOk;
+            let mut err = [0 as c_char; 1024];
+            let session = unsafe {
+                pg_datalake_scan_new_guarded_interruptible(
+                    null,
+                    warehouse.as_ptr(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    &raw const binding,
+                    null.cast(),
+                    None,
+                    &raw mut status,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert!(session.is_null());
+            assert_eq!(
+                (session_test_err(&err).as_str(), status),
+                (
+                    "bound reads require warehouse and catalog prefix options",
+                    PgDatalakeReadStatus::ReadUnsupported
+                )
+            );
+        }
+    }
+
     /// Module 05c: the id-carrying push flushes at every subtransaction-id
     /// change (a file never mixes ids), tags each file with its id, and the
     /// discard drops the files and the buffer of every id `>= from`, leaving
