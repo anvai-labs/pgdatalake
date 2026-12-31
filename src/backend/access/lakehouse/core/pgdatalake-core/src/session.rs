@@ -2054,6 +2054,94 @@ mod tests {
         check_rejected_overwrite(42, 1);
     }
 
+    /// A maintenance rewrite must reduce the file count, which is judged
+    /// before the catalog is asked, and must still stand on the base it
+    /// selected its files from; neither refusal sends a commit.
+    #[test]
+    fn a_replacement_is_refused_unless_it_shrinks_the_table_it_selected_from() {
+        use crate::storage::StorageError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (location, data_path) = overwrite_fixture(dir.path(), true);
+        let metadata = overwrite_metadata_file(dir.path(), &location);
+        let stored = std::fs::read(metadata.trim_start_matches("file://")).unwrap();
+        let inline: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        let mut moved: crate::catalog::metadata::TableMetadata =
+            serde_json::from_slice(&stored).unwrap();
+        moved.last_sequence_number = Some(moved.last_sequence_number.unwrap_or(0) + 1);
+        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let endpoint = format!("http://{}", server.server_addr());
+        let listener = server.clone();
+        let worker = std::thread::spawn(move || {
+            let mut posts = 0;
+            for req in listener.incoming_requests() {
+                let response = if req.method() == &tiny_http::Method::Post {
+                    posts += 1;
+                    tiny_http::Response::from_string("{}").with_status_code(500)
+                } else if req.url().contains("/v1/config") {
+                    tiny_http::Response::from_string(r#"{"defaults":{},"overrides":{}}"#)
+                } else {
+                    tiny_http::Response::from_string(
+                        serde_json::json!({"metadata-location": metadata, "metadata": inline})
+                            .to_string(),
+                    )
+                };
+                req.respond(response).unwrap();
+            }
+            posts
+        });
+        let client = CatalogClient::new(&endpoint, "wh", "", &S3ClientOptions::default()).unwrap();
+        let state = client.write_table_open(&["ns"], "t", &[]).unwrap();
+        let source = |path: &str| crate::snapshot_write::DeletedDataFile {
+            file_path: path.into(),
+            record_count: 3,
+            file_size_in_bytes: 4096,
+        };
+        let output = crate::snapshot_write::NewDataFile {
+            file_path: format!("{location}/data/packed.parquet"),
+            record_count: 6,
+            file_size_in_bytes: 4096,
+            ..Default::default()
+        };
+        let replace = |new: &[crate::snapshot_write::NewDataFile],
+                       deleted: &[crate::snapshot_write::DeletedDataFile]| {
+            client.commit_files(
+                &state,
+                &["ns"],
+                "t",
+                new,
+                deleted,
+                CommitIntent::Replace {
+                    base: &moved,
+                    operation: "binpack",
+                    input_bytes: 8192,
+                    output_digest: "00",
+                },
+            )
+        };
+        let sources = [
+            source(&data_path),
+            source(&format!("{location}/data/other.parquet")),
+        ];
+        for (new, deleted) in [
+            (std::slice::from_ref(&output), &sources[..1]),
+            (&[][..], &sources[..]),
+        ] {
+            let refused = replace(new, deleted);
+            assert!(
+                matches!(&refused, Err(StorageError::Config(m)) if m == "binpack must reduce the file count"),
+                "{refused:?}"
+            );
+        }
+        let refused = replace(std::slice::from_ref(&output), &sources);
+        assert!(
+            matches!(&refused, Err(StorageError::Conflict(m)) if m == "replacement base changed"),
+            "{refused:?}"
+        );
+        server.unblock();
+        assert_eq!(worker.join().unwrap(), 0);
+    }
+
     // ---------------------------------------------------------------- §4.3.1
     /// A metadata file whose `main` (here: the current snapshot) carries a
     /// second snapshot with `carrier_summary` on top of the fixture's base.
