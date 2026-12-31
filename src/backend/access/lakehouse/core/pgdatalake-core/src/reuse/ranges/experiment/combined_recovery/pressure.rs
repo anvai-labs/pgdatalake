@@ -1,4 +1,5 @@
 //! Delivery and index replacement while a full ledger is reattaching.
+mod envelope;
 use super::super::{fill, Binding, Owner, Payload, OVERHEAD};
 use super::{
     measure, populate, recover_probing, table_bytes, AtomicU64, Book, FundedFlat, Liveness, Plan,
@@ -19,11 +20,8 @@ fn recovery_cannot_spend_the_next_delivery_twice() {
     }
 }
 
-fn overlap(plan: Plan, limit: usize, path: u64) {
-    let len = table_bytes(plan.slots).unwrap();
-    let fixed = len + align_of::<AtomicU64>() - 1;
-    let peak = fixed as u64 + plan.retained + plan.extra + RETAINED + 2 * COPY;
-    let mut owner = Owner::hosted(peak - 1, 16, 0).unwrap();
+fn filled(total: u64, limit: usize, path: u64) -> Owner {
+    let mut owner = Owner::hosted(total, 16, 0).unwrap();
     owner.set_limit(limit);
     fill(&mut owner, 1, 0, b"abcd").unwrap();
     let binding = Binding {
@@ -34,6 +32,14 @@ fn overlap(plan: Plan, limit: usize, path: u64) {
     owner.commit(staged.compare()).unwrap();
     let saving = if limit == 2 && path == 1 { 4 } else { 0 };
     assert_eq!(owner.physical.stats().1.retention, RETAINED - saving);
+    owner
+}
+
+fn overlap(plan: Plan, limit: usize, path: u64) {
+    let len = table_bytes(plan.slots).unwrap();
+    let fixed = len + align_of::<AtomicU64>() - 1;
+    let peak = fixed as u64 + plan.retained + plan.extra + RETAINED + 2 * COPY;
+    let mut owner = filled(peak - 1, limit, path);
     let peer = owner.prepare(owner.hold(2, 0, 4).unwrap()).unwrap();
 
     // The active owner's logical ledger governs all admissions. Its physical

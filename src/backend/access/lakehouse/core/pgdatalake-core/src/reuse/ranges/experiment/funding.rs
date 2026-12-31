@@ -548,3 +548,52 @@ fn trace_layout_counts_each_state_once_through_delayed_release() {
         assert_eq!(book.snapshot(), Vec::new());
     }
 }
+
+#[cfg(all(feature = "host-integration", target_os = "linux"))]
+#[test]
+fn status_and_prefix_capacity_must_follow_logical_charges() {
+    use super::{Binding, Owner};
+    let observe = |book: &Book| {
+        let mut state = book.state.lock().unwrap();
+        let Ledger::Hosted(table) = &mut state.ledger else {
+            panic!("need the host record table")
+        };
+        let host = table.attach();
+        (
+            host.document(),
+            host.limits().retention_available(host.usage()),
+        )
+    };
+    let sample = |limit, path| {
+        let mut owner = Owner::explicit_hosted(16384, 32, 25).unwrap();
+        owner.set_limit(limit);
+        for (scope, path) in [(1, 1), (2, path)] {
+            owner.install_grant(scope, 10);
+            let file = Binding {
+                path,
+                ..Binding::approved()
+            };
+            let plan = owner.stage(scope, &file, 0, b"abcd").unwrap();
+            owner.commit(plan.compare()).unwrap();
+        }
+        (observe(&owner.logical), observe(&owner.physical))
+    };
+    let (baseline, separate) = sample(0, 1);
+    assert_eq!(baseline, separate);
+    assert_eq!(baseline.0["records"], 6);
+    assert_eq!(baseline.0["retention_bytes"], 4104);
+    assert_eq!(baseline.1, 8184);
+    for (limit, path) in [(0, 2), (2, 2), (2, 1)] {
+        let (logical, physical) = sample(limit, path);
+        assert_eq!(logical, baseline);
+        if limit == 2 && path == 1 {
+            // Either the document or the available prefix could distinguish
+            // a match if it were derived from the physical ledger.
+            assert_eq!(physical.0["records"], 5);
+            assert_eq!(physical.0["retention_bytes"], 4100);
+            assert_eq!(physical.1, 8188);
+        } else {
+            assert_eq!(physical, baseline);
+        }
+    }
+}

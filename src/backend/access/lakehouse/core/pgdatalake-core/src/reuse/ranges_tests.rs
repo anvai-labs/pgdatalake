@@ -1701,3 +1701,7 @@ fn malformed_fill_returns_only_its_own_credit() {
         assert_eq!(locked(&owner.pool).reservations, [17]);
     }
 }
+
+#[cfg(feature = "host-integration")]
+#[path = "ranges_tests/routes.rs"]
+mod routes;

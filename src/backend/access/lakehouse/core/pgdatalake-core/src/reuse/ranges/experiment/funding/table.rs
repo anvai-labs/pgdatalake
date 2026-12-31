@@ -44,7 +44,7 @@ impl Table {
         Some(table)
     }
 
-    fn attach(&mut self) -> Host<'_> {
+    pub(super) fn attach(&mut self) -> Host<'_> {
         Host::attach_with(
             &mut self.bytes[self.start..],
             self.epoch,

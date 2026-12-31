@@ -1134,6 +1134,27 @@ This uses an injected pre-commit interruption and direct inspection of
 the attached ledger. It still assumes the separate publication notice.
 A replacement ledger or lost client state cannot supply that evidence.
 
+### What survives a lost reply
+
+**2026-12-31 · C2t, protocol audit.** Compare the
+[Linux client and owner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
+with the [record table](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
+before applying the [lost reply model](#losing-the-release-reply-too).
+
+| Evidence | Existing path | Consequence for linked recovery |
+|---|---|---|
+| Pending reserve | `try_reserve` saves the request before sending. `request_reservation` can register again and retry the same key, class, size and prefix flag. A successful grant returns an ID | A successful replay can recover credit. It cannot prove an exclusive fresh publication to an independent client |
+| Record identity | `reserve_inner` replays the matching holder, generation, key, class and size. `reserve_drain_at_epoch` uses the holder generation and a reserved key, checking size | Replaying the same drain can identify a still live buffer. Never infer abandonment from that match |
+| Known release | `resolve_locked` releases an unused recovered grant. `release_prefix` retains the unresolved suffix. The wire reports outcomes by position | Preserve ID and holder through retries. A terminal queue outcome alone does not supply the model's proof of retirement on a continuous ledger |
+| Lost client state or replaced ledger | Registration reports budget state and epoch. A grant reply carries no independent publication sequence | Keep ambiguous credit charged. Require verified reconciliation or confirmed holder exit. Never cancel by key alone |
+
+The model reads the committed sequence under exclusive submission
+and checks the normalized record in the same ledger lineage. Neither
+an epoch change nor a predicted next sequence establishes those facts.
+Require an explicit protocol decision before relying on that model
+for live refunds. Existing registration, release and drain behavior
+stay unchanged.
+
 ### Evicting against both deficits
 
 **2026-12-31 · C2q, Reader test only.** The
@@ -1259,6 +1280,46 @@ The delivery window excludes vector growth. P is a logical admission
 threshold for this trace. It excludes fixed owner controls, allocator
 overhead and the rest of the process. Do not use it to size a host.
 Run `cargo test -p pgdatalake-core --lib combined_recovery::pressure -- --nocapture`.
+
+### Reconciling the two thread peaks
+
+**2026-12-31 · C2t, Linux test build.** A 4,160-byte logical peak
+for two files and two copies on x86-64 does not cover the Reader's
+hosted tables, indexes and transient work. The
+[concurrent test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/combined_recovery/pressure/envelope.rs)
+funds the same synthetic 65,536-byte pool allowance as the
+[single-thread control](#both-indexes-during-reattachment).
+Refuse that allowance one byte short. Admit at exact fit before
+starting recovery and Reader work.
+
+```text
+  S slots    F = fixed table including alignment
+  budget     F + 384*S + 128*S + 65,536
+
+  recovery   attach -> pause on first backend -> resume -> drop
+                            |             |
+  Reader                    create ..... drop
+                            fill, pin, cancel, grow, deliver
+
+  combined   F + max(recovery peak, paused live + Reader peak)
+```
+
+Hold recovery's live bytes and allocation count constant across
+the entire Reader window. Require both threads to finish at zero.
+Count F once. The pool allowance already covers the work those debits represent.
+Adding them again or summing disjoint peaks would overstate demand.
+
+In one Rust 1.100.0 x86-64 debug run, the largest combined samples
+across the four combinations of path and linking limit were 20,177,
+45,649 and 478,129 bytes for 8, 64 and 1,024 slots respectively.
+The Reader peaked at 16,450 bytes or 16,398 with a matching link.
+These observations vary with allocation layout and workload. They
+include requested heap bytes in the two windows and the fixed charge.
+Exclude the outer book, harness, table preparation, allocator overhead
+and other process memory. Keep the samples private. No operator
+default or process limit follows from them.
+
+Run `cargo test -p pgdatalake-core --lib simultaneous_requests_fit_the_outer_envelope -- --nocapture`.
 
 ## Delivery gates
 

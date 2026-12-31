@@ -139,6 +139,14 @@ produce matching decisions but different internal allocation counts.
 [Qualification remains open](modules/06o-portable-advice.md#c2-exit-checks).
 No serving or operator changes.
 
+**C2t · 2026-12-31.** [Mapping and bypass controls](modules/21d-payload-tests.md#reader-routes-and-bypass)
+preserve independent fills. [Stalled bodies](modules/21d-payload-tests.md#a-stalled-conditional-body)
+fail without supplying data or proof. [Concurrent allocations](modules/21e-cache-sizing.md#reconciling-the-two-thread-peaks)
+exceed the logical copy debit. [Physical free space](modules/21c-range-payloads.md#status-and-remaining-capacity)
+would reveal a match. Preserve logical limits and keep ambiguous
+refunds charged. [Timing remains open](modules/06o-portable-advice.md#c2-exit-checks).
+No serving, protocol, adapter or setting changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
