@@ -46,14 +46,14 @@ The [stock README](stock/README.md) describes the packages.
     copied right before. Values of a fixed length of 16 bytes were stored as
     the text of a UUID, which the search above does not find.
   [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
-- **Fixed, and it concerns the default settings: a command that a function runs
-  on a managed table could read an old snapshot.** The function has to be called
-  by a statement such as `SELECT f()`, not by a `DO` block. If it ran `COPY table
+- **Fixed, and it concerns the default settings: a command that a function or
+  a trigger runs on a managed table could read an old snapshot.** It concerns
+  functions called in a statement, such as `SELECT f()`. If one ran `COPY table
   TO` twice, it wrote the same rows both times, though another session had
-  committed in between. `ALTER TABLE ... ADD CHECK` and `VALIDATE CONSTRAINT`
-  could accept a constraint that a newly committed row violated, and `ANALYZE`
-  could count old rows, also of a foreign table, until the next one. Each command
-  now reads the table as it is then.
+  committed in between. `ALTER TABLE` with `ADD CHECK`, `VALIDATE CONSTRAINT` or
+  `SET NOT NULL` could accept what a newly committed row violated. `ANALYZE` could
+  count old rows, also of a foreign table, until the next one. Each command now
+  reads the table as it is then.
   - A constraint that was accepted wrongly stays so after the upgrade. Check it
     again if a function may have added or validated it. PostgreSQL does not
     record that, so this `psql` statement counts the rows that violate each
@@ -71,6 +71,9 @@ The [stock README](stock/README.md) describes the packages.
     ```
 
   - If it finds rows, correct them, then drop the constraint and add it again.
+  - A query does not find a wrong NOT NULL, because the planner relies on it. Run
+    `ALTER COLUMN c DROP NOT NULL` and then `SET NOT NULL` again, outside a
+    function. The second command reads the table and fails if it finds a NULL.
   [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
 - **Fixed, and it concerns the default settings: a statement that reads more
   than 256 tables could see two snapshots of one.** It kept what it learned of
