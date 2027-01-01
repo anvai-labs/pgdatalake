@@ -1,5 +1,9 @@
 # 06o · Scan evidence delivery ledger
 
+2027-01-01 · A [support record](06h-lake-io-frame.md#support-record-v1)
+says what a build can run and what was tested. The list is empty, so no
+host is admitted to run a scan unit.
+
 2026-12-31 · The [Reader kit](reader-conformance.md) carries the table and
 both units of the F2 handoff, written without the Rust crates. The
 recorded F5 and F6 cases read the same table. Both

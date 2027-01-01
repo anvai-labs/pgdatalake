@@ -1,8 +1,11 @@
-//! Design examples for 06h. Support pairs, generation labels and event
-//! names belong only to this test. No manifest syntax or executor is implied.
+//! Design examples for 06h, run against the support record. The profiles,
+//! generation labels and event names belong only to this test.
 use anvai_io_contracts::run_input::MetadataIdentity;
 use anvai_io_contracts::scan_unit::{
     ScanUnitRefusal, SealedScanUnit, TrustedInventory, SCAN_UNIT_VERSION,
+};
+use anvai_io_contracts::support::{
+    admit, BuildIdentity, ReaderProfile, ScanUnitSupport, SupportRecord,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -38,15 +41,39 @@ fn examples() -> Examples {
 
 impl Examples {
     fn supports(&self, case: &Case, profile: &Profile) -> bool {
-        let matches = |pairs: &[Pair]| {
-            pairs.iter().any(|(name, version)| {
-                self.profiles[name] == *profile && *version == case.request.1
-            })
+        // A request that lacks a part is not a profile at all.
+        let Some(profile) = complete(profile) else {
+            return false;
         };
-        case.generation == self.pinned_generation
-            && matches(&case.qualified)
-            && matches(&case.loaded)
+        let qualified = self.record(&self.pinned_generation, &case.qualified);
+        let loaded = self.record(&case.generation, &case.loaded);
+        admit(&qualified, &loaded, &profile, case.request.1).is_ok()
     }
+
+    fn record(&self, generation: &str, pairs: &[Pair]) -> SupportRecord {
+        let mut versions = BTreeMap::<&str, Vec<u32>>::new();
+        for (name, version) in pairs {
+            versions.entry(name).or_default().push(*version);
+        }
+        let entries = versions
+            .into_iter()
+            .map(|(name, versions)| ScanUnitSupport {
+                profile: complete(&self.profiles[name]).unwrap(),
+                versions,
+            })
+            .collect();
+        // The label g1 stands for the build of commit 1111…, g2 for 2222….
+        let digit = generation.strip_prefix('g').unwrap();
+        let build = BuildIdentity {
+            source_commit: digit.repeat(40),
+            settings: "0".repeat(64),
+        };
+        SupportRecord::new(Some(build), entries).unwrap()
+    }
+}
+
+fn complete(profile: &Profile) -> Option<ReaderProfile> {
+    serde_json::from_value(serde_json::to_value(profile).unwrap()).ok()
 }
 
 fn digest(hex: &str) -> [u8; 32] {

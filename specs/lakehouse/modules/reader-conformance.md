@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries twenty-two JSON examples under `specs/lakehouse/modules/fixtures`.
+carries twenty-three JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -123,6 +123,16 @@ blocks resolution. The successful trace uses recorded inventory facts.
 The examples use illustrative generation labels, versions and event
 names. Dispatch, grant, resolution and origin events are simulated.
 They define no manifest format and qualify no new version.
+
+For `support-record-v1.json`, decode each `record` from its exact text.
+Every record under `accepted` must be read, and written again as the
+same bytes. Every record under `refused` must fail with its `code`.
+Another record version is refused before its other members are read.
+Compare the two records of each `admission` case and expect its
+`outcome`. The build must match in both the commit and the settings.
+To run the version cases with it, turn `qualified` and `loaded` into one
+record each. Give the first the build that `pinned_generation` stands
+for and the second the build of `generation`.
 
 For `scan-unit-host-v1.json`, use the workspace test
 `replay_assignment_before_delete_loading`. It mints the first
@@ -393,7 +403,7 @@ and six rows with no projected columns.
 The governed-read replay uses only the standard library. It compares
 18 synthetic attempts against `governed-read-v1.json` in the Reader
 ZIP and checks that the CLI rejects ambiguous observations. This
-fixture is separate from the twenty-two portable JSON inputs. It
+fixture is separate from the twenty-three portable JSON inputs. It
 cannot establish provider authorization or qualify a live deployment.
 
 The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and

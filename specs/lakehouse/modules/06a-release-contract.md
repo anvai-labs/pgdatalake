@@ -27,6 +27,12 @@ for the pinned artifact and support from the loaded executor. Omission
 on either side disables it. This design adds no manifest fields,
 execution support or release approval.
 
+**2027-01-01 · Support record.** The capability set for scan units is the
+[support record](06h-lake-io-frame.md#support-record-v1) of the qualified
+build. The manifest holds it beside the digest of the binary and lists
+the build settings that the record identifies by digest. No manifest
+carries one yet.
+
 [v06a]: 06h-lake-io-frame.md#scanunit-execution-versions
 
 ## Pre-release migration for scan preferences (2026-12-21)

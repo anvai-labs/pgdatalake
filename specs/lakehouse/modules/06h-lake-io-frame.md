@@ -459,7 +459,8 @@ records are private.
 2026-12-29. Resolve the open version rule for ScanUnit execution.
 A codec can read a unit that its host cannot run. Require the exact
 version in both the qualified profile and the loaded executor.
-The announcement mechanism remains open.
+The announcement mechanism remains open. *(2027-01-01: settled by the
+[support record](#support-record-v1).)*
 
 2026-12-28. The owner resumed the Reader part of Groups 3–5
 to verify the contract and ports before the split. The December 22
@@ -713,7 +714,9 @@ compare the JSON, the tagged message and the inventory with bytes that a
 [separate script](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/fixtures/scan_unit_v1.py)
 computes. No host mints or executes a unit yet.
 
-Capabilities and the other fixture files of Group 3 remain open.
+Capabilities and the other fixture files of Group 3 remain open. *(2027-01-01:
+the fixture files are in the [kit](reader-conformance.md), and the
+[support record](#support-record-v1) covers capabilities for scan units.)*
 
 ## Group 5 preparation: ports and module order (2026-12-22)
 
@@ -879,9 +882,47 @@ each refusal at this stage. Even a matching pair must refuse a
 revoked grant. Synthetic profiles qualify no artifact and imply
 no v2 codec.
 
-This decision selects no wire format or discovery interface.
+This decision selects no wire format or discovery interface. *(2027-01-01:
+the [support record](#support-record-v1) does.)*
 No runtime advertises ScanUnit execution. The v1 record codec and
 the source kit establish no such support.
+
+### Support record v1
+
+2027-01-01 · The owner decided how a build announces what it supports.
+The release manifest and the loaded library each hold one record of the
+same form, and the host compares them. This settles the announcement
+mechanism that the version rule above left open.
+
+The [record](../../../src/backend/access/lakehouse/core/anvai-io-contracts/src/support.rs)
+names a build and lists complete profiles, each with its exact scan unit
+versions. It has no wildcard, range or default.
+
+| Part | Who fills it in | What it says |
+| --- | --- | --- |
+| Loaded library, `support_record()` | The source code, at compile time | This code can run it |
+| Release manifest | The release, with links to its receipts | This build was tested |
+| `admit` | The host, before dispatch, grants, resolution or I/O | Both name the same build, profile and version |
+
+A library cannot hold its own digest. It carries the source commit and a
+digest of the build settings, and the manifest maps both to the digest
+of the binary. The release build passes them in only for an unchanged
+tree. Any other build has no identity and supports nothing. The identity
+does not prove where a build came from. Signing stays with [06a][m06h].
+
+One commit can give different binaries. The settings digest must cover
+at least the target triple, the Cargo profile and features, the toolchain
+version, the compiler flags and the native libraries linked in. A library
+built against PostgreSQL also needs its major version and build flavor.
+The exact encoding is open. Settle it, so that a consumer can compute the digest
+from the listed settings, before any release passes an identity in. That
+release build must also check that the record it gets back names it.
+
+The list of this library is empty, since no executor for scan units
+exists. Add an entry only together with the tests of that profile. No
+release build passes an identity in yet, no manifest holds a record, and
+SQL, C and Python do not expose one. Admission replaces none of the
+[six checks](#scanunit-v1) and grants nothing.
 
 [switch06h]: 06e-lake-io-transition.md#switch-checklist
 
@@ -1773,7 +1814,9 @@ Everything else stays frozen.
 **Prerequisites recorded in December.** The
 [Reader vectors](#reader-vectors) now cover bucket isolation,
 catalog location and stream format version.
-The executor and version negotiation remain unimplemented.
+The executor and version negotiation remain unimplemented. *(2027-01-01: the
+[support record](#support-record-v1) compares versions. The executor remains
+unimplemented.)*
 
 * `scoped_data_authority` puts the bucket into the identity of the range
   cache. Preserve the two-bucket check when introducing `RangeLease`.
@@ -1783,8 +1826,8 @@ The executor and version negotiation remain unimplemented.
 * An executor derives the tile boundaries from the limits in the unit. It
   also has to bind projection and evidence to the schema, which the record
   cannot do.
-* Follow the [version rule](#scanunit-execution-versions). How a
-  host announces its supported versions remains undecided.
+* Follow the [version rule](#scanunit-execution-versions). A build
+  announces its versions with the [support record](#support-record-v1).
 * Keep the Rust location and format checks alongside the SQL fixture
   and embedded example when implementing the Authority port.
 
