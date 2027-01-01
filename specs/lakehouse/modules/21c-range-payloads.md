@@ -1371,6 +1371,43 @@ revision on replacement. Never treat a refusal after group selection
 as an invitation to reroute. A real transition must also preserve
 outstanding debt, evidence fences and revocation ordering.
 
+### Independent demand under group pressure
+
+**2027-01-01 · C2aa, test only.** Authorization still comes from the
+host. Provision one private owner per independent reader. Give that
+reader an exact grant per file. Use the same grant checks, pin
+validation, copy path and settlement as the group. An unknown
+context or pin fails before registration. Never translate a missing
+group handle into read authority or retry a group refusal elsewhere.
+The fixture provisions disjoint hosts up front. It tests no live
+change of membership.
+
+```text
+       fixed outer allowance, reserved before opening either host
+             |                                      |
+    private control + P                     group control + G
+             |                                      |
+    one context, grants A B C             three enrolled contexts
+             |                                      |
+    independent first reads               own first reads and probes
+    no candidate search                   compare equal whole responses
+    own eviction order                    link, shrink, close, settle
+             |                                      |
+             +---- compare private trace to idle group
+```
+
+Hold both reservations until all grants have settled. Group savings,
+unused space and delayed refunds cannot change private headroom.
+Even a zero link limit would still authorize a candidate search.
+The private owner has no comparison policy. Each owner checks its
+logical and physical views against its own ceiling. They describe
+overlapping allocations, so adding them would double count storage.
+
+This is a fixed-policy [isolation control](21d-payload-tests.md#private-pressure-controls).
+It sets no operator default. Keep elastic borrowing within a separately
+approved domain as described in [21e](21e-cache-sizing.md#grow-borrow-and-shrink).
+Shared scheduling, allocator pressure and end-to-end timing remain open.
+
 ### Approval before linking
 
 **No serving domain is approved.** Require explicit owner decisions on the
