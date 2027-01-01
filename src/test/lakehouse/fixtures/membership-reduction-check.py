@@ -17,8 +17,8 @@ Pins:
   5. LIMIT above the aggregate, with the cutoff of a top N on as well, a rescan,
      a cursor and a cached plan.
   6. Managed tables, of the fork and of the PostgreSQL 19 package: the same answers and the same reduction, and
-     none with rows this transaction staged, deleted or truncated, also once a
-     cursor was declared. Reduced again after the rollback.
+     none with rows this transaction staged, deleted or truncated. A cursor that
+     was declared before gives its own answer. Reduced again after the rollback.
   7. On by default.
   8. A cached plan is decided anew after the relation, its row security or the
      role changed. A cancelled or failed read leaves the session able to ask again.

@@ -880,7 +880,7 @@ is never kept in place of a visible one.
 | Statement | A sorted aggregate over one key. That test, or `>= 2`, is its only HAVING condition. It returns the key and constants |
 | Columns | `integer` or `bigint`, compared in full width. The plan proves the key not NULL, by `k IS NOT NULL` or a NOT NULL column |
 | Scan | Directly below the aggregate's own sort. It hands up these two columns and has no condition other than a NULL test on them. No row security, no other role |
-| Managed table | No row that this transaction staged, deleted or truncated, checked again at the first read. [Otherwise the same path](06o-grouped-controls.md#host-contract) as a foreign table |
+| Managed table | No row that this transaction staged, deleted or truncated, checked again at the first read. No test covers the second check, since a cursor does not see such rows anyway. [Otherwise the same path](06o-grouped-controls.md#host-contract) as a foreign table |
 | Batch | If at least half of its first 128 rows repeat the key before, it is reduced only if its keys run in one direction, up or down. Otherwise it is reduced only if all its keys lie in a range shorter than a quarter of its rows, and of at most 4,096 keys. Any other batch passes whole, and so does one with a NULL key or value, a gap from a deleted or filtered row, fewer than 128 rows, or no scratch memory |
 | Workers and helpers | Read in full |
 | Another scan of the table | Keeps every row, such as the outer side of `k IN (SELECT ...)` |
@@ -928,12 +928,20 @@ So it costs up to about 2 percent where nothing can be saved. The limit was set
 before the first run: no median with the setting on may exceed the other by more
 than the larger spread of the two settings. All nine shapes passed.
 
-The workstation was shared. A pair of samples counted only below a one-minute
-load of 7 with at most three compilers, and four pairs were taken again. A
-stricter rule came first, a load below 4 and no compiler. It was loosened when
-two of the nine shapes had finished, both with a saving, and then all nine ran
-anew. Managed tables use the same path and were not timed. Nor were files in an
-object store.
+The workstation was shared. A pair of samples counted only if the one-minute load
+was below 7, with at most three compilers running, before its first sample and
+after its second. Between the two it was not tested, and one sample that counts
+started beside four compilers. Three pairs were taken again. A stricter rule came
+first, a load below 4 and no compiler. It was loosened when two of the nine shapes
+had finished, both with a saving, and then all nine ran anew. Managed tables use
+the same path and were not timed. Nor were files in an object store.
+
+The coordinating session had asked the others for quiet from 16:00 UTC, without a
+fixed end. The run took from 16:11:58 to 16:28:30 UTC. Other builds kept
+running, so the machine was not held alone. No execution cost receipt (RULES
+§10.1): a local workstation run with no billed or modeled launch, so its vCPU and
+memory shape, rates and running interval are missing inputs, and no cost is
+claimed.
 [Samples](fixtures/membership-reduction-cost-20270101.json).
 
 ## Adapter boundaries

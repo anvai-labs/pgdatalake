@@ -10,8 +10,10 @@ with DuckDB on 130 orders, 4,114.00 shipping and −2,030.00 profit.
 For the original SQL, automatic foreign grouping reads 2,059 producer
 rows and returns 131 keys. Managed logs the same cost choice but retains
 the 16,392 pairs under its observation gate. Supplying the grouped SQL
-explicitly gives both adapters the same producer counts. None of these
-four checks enables Arrow selection in the server.
+explicitly gives both adapters the same producer counts.
+*(2027-01-01: managed tables now group by the same rule. The server leaves out
+rows by default, so each of the four reads 2,059 producer rows and hands 267 to
+the sort, for the same 131 keys.)*
 
 ## Conditions for host adoption
 
@@ -31,8 +33,8 @@ check fails. A packed comparison count alone cannot predict savings.
 The host must estimate both the rows entering its sort and the distinct
 keys surviving the final filter. A smaller input can still require an
 external sort. Retain the ordinary cost when either estimate lacks
-evidence. No planner feedback, serving switch or public interface
-is enabled by these tests.
+evidence. These tests give the planner no feedback. *(2027-01-01: the serving
+switch is `lakehouse.membership_reduction`, on by default.)*
 
 ### Host contract
 
@@ -167,7 +169,11 @@ inputs still decline even under force.
 
 **Test implementation · 2026-12-31.** The owner restarted the shared
 [Arrow kernel](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership.rs)
-for offline checks. It is compiled only for Rust unit tests. The
+for offline checks. It is compiled only for Rust unit tests. *(2027-01-01: no
+longer so. Served reads use its
+[adaptive kernel](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/adaptive.rs),
+called from [the Reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/reduction.rs).
+Only the hash table is still compiled for tests alone.)* The
 [reader cases](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/cases.rs)
 exercise independent integer widths, slices, every partition split in
 the fixture, sparse visibility, nulls, skew, cap refusal, collisions
@@ -204,6 +210,8 @@ batch boundaries. Live PostgreSQL shadow integration remains open.
 **Production boundary.** Today PostgreSQL chooses the relational
 rewrite and performs the grouping. The direct Parquet regression groups
 in the caller. Neither executes a grouped kernel in Anvai Lake I/O.
+*(2027-01-01: PostgreSQL still groups. The Reader now leaves out rows that the
+group does not need.)*
 Move the repeated work below slot conversion using the
 [shared Arrow boundary](../01-architecture.md#shared-arrow-boundary).
 

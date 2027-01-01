@@ -7,7 +7,9 @@
  "order": "off on on off off on",
  "limit": "median(on) - median(off) <= larger of the two arms' max - min, elapsed and CPU",
  "unit": "seconds",
- "load_note": "one-minute load and number of compilers when each sample ended",
+ "run": "2027-01-01 16:11:58 to 16:28:30 UTC on a shared workstation; quiet was asked for from 16:00 UTC, without a fixed end, and other builds kept running",
+ "cost": "No execution cost receipt (RULES §10.1): a local workstation run with no billed or modeled launch, so its vCPU and memory shape, rates and running interval are missing inputs and no cost is claimed.",
+ "load_note": "one-minute load and number of compilers right before each sample; a pair was tested before its first and after its second sample",
  "cells": {
   "q95 shape: runs of 12, half with one value": {"off": [1.0602, 1.0522, 1.0788], "on": [0.2312, 0.2294, 0.2187], "cpu": {"off": [1.0531, 1.0449, 1.0724], "on": [0.2231, 0.2211, 0.2096]}, "load": {"off": [[5.35, 1], [5.49, 1], [6.97, 0]], "on": [[5.49, 1], [5.49, 1], [6.97, 0]]}, "repeated_pairs": 1, "answer": 250000, "counters": {"rows read": 6000000, "rows kept": 755859, "batches reduced": 5860, "batches declined": 0, "first decline": "none", "peak scratch": 6144}},
   "long runs of 200, one value": {"off": [0.8718, 0.851, 0.8563], "on": [0.0635, 0.0606, 0.0503], "cpu": {"off": [0.8646, 0.8434, 0.8492], "on": [0.0516, 0.0512, 0.043]}, "load": {"off": [[6.65, 0], [6.65, 0], [6.65, 0]], "on": [[6.65, 0], [6.65, 0], [6.65, 0]]}, "repeated_pairs": 0, "answer": 0, "counters": {"rows read": 6000000, "rows kept": 35625, "batches reduced": 5860, "batches declined": 0, "first decline": "none", "peak scratch": 6144}},
