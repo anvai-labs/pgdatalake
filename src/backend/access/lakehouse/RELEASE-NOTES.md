@@ -33,6 +33,8 @@ The [stock README](stock/README.md) describes the packages.
   row it changes; inside a transaction block the error comes at `COMMIT`.
   Before, it could write the wrapped timestamp into the new file.
   [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
+  The release candidates up to `v0.1.0-rc.3` lack this fix
+  ([#915](https://github.com/anvai-labs/pgdatalake/pull/915)).
 - **The release candidates `v0.1.0-rc.1` and `v0.1.0-rc.2` lack the fix of
   the next entry** ([#884](https://github.com/anvai-labs/pgdatalake/pull/884)).
   So does every build of a commit that does not hold #884. On either
@@ -41,9 +43,8 @@ The [stock README](stock/README.md) describes the packages.
   and keep `lakehouse.metadata_aggregates` off. On `v0.1.0-rc.2` also keep
   `lakehouse.top_n_pruning` off; `v0.1.0-rc.1` has no such setting
   ([#871](https://github.com/anvai-labs/pgdatalake/pull/871)). No release
-  was made from `v0.1.0-rc.1`. The release of `v0.1.0-rc.2` is a draft and
-  will not be promoted. A candidate has the fix if its tag names a commit
-  that holds #884.
+  was published from `v0.1.0-rc.1` or `v0.1.0-rc.2`. A candidate has the fix
+  if its tag names a commit that holds #884.
 - **Fixed: a filter or join could miss rows after a column name was reused.**
   This needs data files without Iceberg field IDs, such as imported files, and
   a table where a column was dropped and another was renamed to its name. File

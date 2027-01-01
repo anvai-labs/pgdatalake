@@ -26,7 +26,11 @@ off for that table).
 The first repair target is explicit binpack on eligible unpartitioned,
 delete-free v2 tables. This section describes the delivery contract.
 Automatic scheduling, sort, zorder, partition changes, delete application
-and the optimize orchestrator remain proposals. Use the [05d encoder](modules/05d-parquet-emission.md)
+and the optimize orchestrator remain proposals. *(Superseded 2027-01-01
+for "sort": #910 landed the explicit sorted rewrite, and the owner
+accepted it for R2, see the
+[train map](12-roadmap.md#where-each-milestone-item-goes). Scheduling it
+stays a proposal.)* Use the [05d encoder](modules/05d-parquet-emission.md)
 for both fresh and replacement files. Inventory counts live data files,
 using a strict quarter-target threshold. Above 30% is advisory, above 50%
 is a future scheduling signal, and an empty table has no ratio.
