@@ -71,10 +71,12 @@ known upstream quirk, not a reader bug.
   count has no value. In a row that a scan returns it fails the read as a
   decode error that names the column, the stored count and its unit and ends
   in `timestamp out of range`, by batches and by rows with one message. In a
-  scan, a NULL, a row that a delete removed and a row that the row filter
-  excluded fail nothing. The row filter applies only the conditions the host
-  sends it; a condition that the host alone evaluates sees the row after the
-  reader has converted it, so that read fails.
+  scan, a NULL, a row that a delete removed, a row that the row filter
+  excluded and a row [beyond the cutoff of a top
+  N](modules/06r-scan-predicates.md#rows-beyond-the-cutoff) fail nothing.
+  The row filter applies only the conditions the host sends it; a condition
+  that the host alone evaluates sees the row after the reader has converted
+  it, so that read fails.
   - Who meets such a count. A read that binds a file to the table's schema
     refuses to read a timestamp column that is not in microseconds, when it
     opens the file. It converts no such column: a read that leaves the column

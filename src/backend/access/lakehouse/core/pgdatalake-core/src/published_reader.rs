@@ -20,6 +20,7 @@ pub mod run;
 pub mod s3_run;
 pub mod workers;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
@@ -1013,18 +1014,22 @@ pub struct VisibleBatchStream {
     file_open: FileOpenQueue,
     group_counts: RowGroupStats,
     files_skipped: u64,
+    /// Shared with the scan, which ends before the stream does.
+    rows_skipped: Arc<AtomicU64>,
 }
 
 impl VisibleBatchStream {
     fn new(read: PublishedReadPlan, tasks: Range<usize>, cancellation: ReadCancellation) -> Self {
+        let late = LateCoverage::default();
         Self {
+            rows_skipped: late.rows_skipped(),
             format_version: read.format_version,
             schema: read.schema,
             scan: Some(Scan {
                 plan: read.plan,
                 tasks,
                 file: None,
-                late: LateCoverage::default(),
+                late,
                 order: None,
                 preferences: read.preferences,
                 opened_task: false,
@@ -1090,9 +1095,11 @@ impl VisibleBatchStream {
 
     /// The host wants the `bound` best rows by an integer or date field. Once it
     /// has offered that many with [`Self::offer_top`], the stream leaves out
-    /// what lies strictly beyond the worst of them, on the terms of
-    /// [`Self::narrow_to_range`] and beside its ranges and keys. Rows that tie
-    /// with the worst still come. The stream reads the files with the best keys
+    /// what lies strictly beyond the worst of them, beside what its ranges and
+    /// keys rule out: whole files, row groups and pages from the next file on,
+    /// and single rows from the next pull on, if the field is among those read.
+    /// The host sees no error for a row left out. Rows that tie with the worst
+    /// still come. The stream reads the files with the best keys
     /// first, by their manifest entries. The host still sorts the rows it kept:
     /// they arrive in no order.
     ///
@@ -1130,6 +1137,13 @@ impl VisibleBatchStream {
     #[must_use]
     pub fn files_skipped_late(&self) -> u64 {
         self.files_skipped
+    }
+
+    /// Rows left out of batches because of a cutoff that [`Self::offer_top`]
+    /// found. A key outside the projection leaves out none.
+    #[must_use]
+    pub fn rows_skipped_late(&self) -> u64 {
+        self.rows_skipped.load(Ordering::Relaxed)
     }
 
     fn with_late(
@@ -1234,6 +1248,8 @@ impl VisibleBatchStream {
             return Ok(None);
         }
         budget.check_batch_slot()?;
+        // The host has offered what it took from the last batch.
+        scan.late.install_cutoff(scan.plan.schema());
         loop {
             token.check()?;
             if let Some(file) = &mut scan.file {
@@ -1252,7 +1268,6 @@ impl VisibleBatchStream {
                 return Ok(None);
             };
             let task = task_at(scan.order.as_ref(), position);
-            scan.late.install_cutoff(scan.plan.schema());
             let late = scan.late.hint();
             if !scan.plan.join_keeps_task(task, late.map(Arc::as_ref)) {
                 *files_skipped += 1;
@@ -1266,6 +1281,7 @@ impl VisibleBatchStream {
                     &names,
                     ReadTaskOptions {
                         join_predicate: late,
+                        cutoff: Some(scan.late.rows()),
                         ..file_options(scan.delivered_batch, scan.preferences, token)
                     },
                     scan.opened_task.then_some(Lookahead {

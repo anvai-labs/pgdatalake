@@ -440,7 +440,7 @@ lakehouse_capture_end(LakehouseExecState *state)
 	pending = NULL;
 	if (!state->capture_eof || state->shared || state->rescan_calls ||
 		state->source.opens.files != state->source.tasks || state->source.opens.groups_pruned ||
-		state->source.opens.page_rows_skipped ||
+		state->source.opens.page_rows_skipped || state->join.top_rows_skipped ||
 		!capture || !counts_allowed() || c->role != GetUserId() ||
 		c->shadow_capture != (count_mode == JOIN_COUNTS_SHADOW) ||
 		!counts_complete(c))

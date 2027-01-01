@@ -770,6 +770,7 @@ lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 	pg_atomic_init_u32(&shared->top_cutoff_installed, 0);
 	pg_atomic_init_u64(&shared->join_disagreed, 0);
 	pg_atomic_init_u64(&shared->join_files_skipped, 0);
+	pg_atomic_init_u64(&shared->top_rows_skipped, 0);
 	pg_atomic_init_u64(&shared->join_bound_mask, 0);
 	memset(shared->slot_meta, 0, sizeof(shared->slot_meta));
 	for (int i = 0; i < LAKEHOUSE_JOIN_FILTERS_MAX; i++)
@@ -865,6 +866,7 @@ lakehouse_join_filter_dsm_shutdown(LakehouseJoinFilter *filter)
 		return;
 	filter->dsm_accounted = filter->dsm_epoch;
 	filter->join_files_skipped += pg_atomic_read_u64(&shared->join_files_skipped);
+	filter->top_rows_skipped += pg_atomic_read_u64(&shared->top_rows_skipped);
 	if (pg_atomic_read_u32(&shared->top_cutoff_installed) != 0)
 		filter->top_cutoff_installed = true;
 	active = pg_atomic_read_u64(&shared->join_bound_mask);

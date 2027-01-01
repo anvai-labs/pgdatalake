@@ -235,3 +235,41 @@ fn ranges_and_keys_add_up_and_a_refused_one_changes_nothing() {
     assert!(!late.add_keys(&schema, "i", &[]));
     assert!(Arc::ptr_eq(&before, late.hint().unwrap()));
 }
+
+/// A file left open must not take the cutoff of a later pass.
+#[test]
+fn a_file_follows_the_cutoff_of_its_own_pass() {
+    let schema = schema();
+    let key = |rows: &RowCutoff| rows.newest().map(|top| top.cutoff);
+    let mut late = LateCoverage::default();
+    // Opened before the pass had a row to offer.
+    let first = late.rows().clone();
+    let pass = |late: &mut LateCoverage, keys: &[i64]| {
+        assert!(late.start_top(&schema, "i", false, 1, order(false, false)));
+        assert!(late.offer_top(keys, 0));
+        assert_eq!(late.install_cutoff(&schema), CutoffChange::Installed);
+    };
+    pass(&mut late, &[7]);
+    assert_eq!(key(&first), Some(Cutoff::Key(7)));
+    assert!(late.offer_top(&[5], 0));
+    assert_eq!(late.install_cutoff(&schema), CutoffChange::Installed);
+    assert_eq!(key(&first), Some(Cutoff::Key(5)));
+    first.count_skipped(3);
+
+    pass(&mut late, &[6]);
+    let second = late.rows().clone();
+    assert_eq!(
+        (key(&first), key(&second)),
+        (Some(Cutoff::Key(5)), Some(Cutoff::Key(6)))
+    );
+    late.clear();
+    assert!(key(late.rows()).is_none());
+    pass(&mut late, &[9]);
+    assert_eq!(key(&second), Some(Cutoff::Key(6)));
+    // Every pass counts, also in files that outlive it.
+    second.count_skipped(2);
+    late.rows().count_skipped(1);
+    assert_eq!(late.rows_skipped().load(Ordering::Relaxed), 6);
+    #[cfg(feature = "host-integration")]
+    assert_eq!((late.take_rows_skipped(), late.take_rows_skipped()), (6, 0));
+}

@@ -76,6 +76,7 @@ typedef struct LakehouseJoinFilterShared
 	pg_atomic_uint32 top_cutoff_installed;	/* any participant this pass */
 	pg_atomic_uint64 join_disagreed;
 	pg_atomic_uint64 join_files_skipped;
+	pg_atomic_uint64 top_rows_skipped;	/* of decoded batches */
 	pg_atomic_uint64 join_bound_mask;	/* one bit per installed slot */
 	LakehouseJoinFilterMeta slot_meta[LAKEHOUSE_JOIN_FILTERS_MAX];
 	LakehouseJoinFilterSlot join_filters[LAKEHOUSE_JOIN_FILTERS_MAX];
@@ -174,6 +175,7 @@ struct LakehouseJoinFilter
 	bool		build_completed;
 	bool		bound_before_probe;
 	uint64		join_files_skipped;
+	uint64		top_rows_skipped;	/* like join_files_skipped */
 	bool		probe_started;
 	bool		join_bound_active;
 	bool		top_cutoff_installed;	/* EXPLAIN only, across all passes */

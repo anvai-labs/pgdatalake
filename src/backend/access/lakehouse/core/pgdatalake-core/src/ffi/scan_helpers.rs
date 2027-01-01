@@ -5,6 +5,7 @@ use super::{
     ScanSession,
 };
 use crate::parquet::{BatchColumnView, ParquetRows};
+use crate::read_binding::ReadTaskOptions;
 use crate::read_root::PgDatalakeReadStatus;
 use crate::scan_helpers::{HelperPlan, Limits, OutputBatch, PoolWork, Pull, ScanPool, UnitError};
 use crate::storage::{ReadCancellation, ReadInterruptProbe};
@@ -312,7 +313,10 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
         let plan = HelperPlan::new(
             &session.read,
             names,
-            session.read_options(None, session.late.hint()),
+            ReadTaskOptions {
+                cutoff: Some(session.late.rows()),
+                ..session.read_options(None, session.late.hint())
+            },
             ReadCancellation::for_helpers(
                 session.preferences.resolve(true).range_prefetch_concurrency,
             )

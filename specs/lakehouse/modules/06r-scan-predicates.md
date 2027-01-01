@@ -289,11 +289,11 @@ this order:
 
 1. The final mask of the scan's conditions. Only this step is counted as
    a final mask, as above, and a mask with every bit set is still one.
-2. Conditions found while the scan runs: the cutoff of a top N and the
-   ranges of a late join. The reader has the place for them and no such
-   condition reaches it yet, so this step excludes nothing. It will count
-   nothing as a final mask. A mask of another length than the batch ends
-   the scan with an error, and nothing of that batch is counted.
+2. Conditions found while the scan runs: [the cutoff of a top
+   N](#rows-beyond-the-cutoff). The ranges and keys of a late join do not
+   take part. The step has a count of its own and adds nothing to that of
+   the final mask. A mask of another length than the batch ends the scan
+   with an error, and nothing of that batch is counted.
 3. Position deletes and the deletion vector. Positions are 64 bits wide.
    How they are found depends on the rows that steps 1 and 2 left:
    nothing is done when they left none; each row is looked up when they
@@ -301,14 +301,16 @@ this order:
    batch are walked once, and that is the case without a mask.
 4. Equality deletes, compared only for rows that the earlier steps left.
 
-The row list is the set bits of that mask. It still reserves one slot per
-physical row, and the reservation is made before the mask, so a batch
-that is refused counts nothing. The rows, the counts, the errors and
-their order are those of the row by row check, which the row cursor
-keeps. Steps 3 and 4 build at most one mask between them. That mask is
-outside the reservation: one bit per physical row, 1 KiB for a batch of
-8,192 rows. The final mask count of a batch is complete when the batch is
-handed over. No count is carried to a later batch.
+The row list is the set bits of that mask. It still reserves one slot
+per physical row, and the reservation is made before the mask, so a
+batch that is refused adds nothing to the final mask's count. For
+deletes, the rows, the errors and their order are those of the row by
+row check, which the row cursor keeps. That cursor applies neither step
+1 nor step 2. Steps 3 and 4 build at most one mask between them. That
+mask is outside the reservation: one bit per physical row, 1 KiB for a
+batch of 8,192 rows. So are the few masks of that size that step 2
+builds and combines. The final mask count of a batch is complete when
+the batch is handed over. No count is carried to a later batch.
 
 The rule of step 3 bounds the cost either way. A lookup costs a few
 steps of the walk, and the walk takes one step per delete in the batch,
@@ -332,9 +334,9 @@ with one more walk, and stops at the first row that no delete covers,
 as it did before.
 
 The owned batches of the [embedded reader](02d-embedded-published-reader.md)
-take steps 3 and 4 alone: they have no row conditions, and a late
-condition does not reach them. How deletes are loaded is unchanged: the
-positions and the vector of a file stay two structures, walked as one.
+take steps 2 to 4, as the scan has no conditions there. How deletes are
+loaded is unchanged: the positions and the vector of a file stay two
+structures, walked as one.
 
 ## Published v2 masks
 
@@ -676,8 +678,9 @@ sort column may prefer its row.
 | Rescan | Starts without keys and without a cutoff |
 | Order of the files | The one whose best key is better comes first, so that the cutoff is tight early. See below |
 
-The cutoff changes between files, as a range that replaces the last one. A file
-already open keeps the range it opened with. The core's range over file
+The cutoff changes as the scan goes on, as a range that replaces the last one. A
+file already open keeps the range it opened with for its row groups and pages.
+Its rows follow [the newest cutoff](#rows-beyond-the-cutoff). The core's range over file
 and row group bounds is the one a join build installs. With `NULLS FIRST` it is
 "NULL, or in the range", for pruning alone. No PostgreSQL scan has both a cutoff
 and a join's range. Another host can use both, if it knows the join's range
@@ -696,6 +699,7 @@ The work is split so that another host can build on it:
 | Which reads qualify, n, the order, and which rows count | The host. PostgreSQL offers a key only after its own filter kept the row, in batches |
 | The n best keys, the places NULL takes, the cutoff | [`anvai-io-plan`](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/top_n.rs), which knows no storage and no host. Keys are 64-bit integers |
 | The cutoff as a condition on files, row groups and pages, beside the ranges and keys of a join | [`LateCoverage`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/late_coverage.rs) in the core, in builds with and without the PostgreSQL parts |
+| The cutoff as a condition on rows | The reader, with the same code for every host. Each open file shares one cutoff with its pass |
 | The order of the files | [`VisitOrder`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/visit_order.rs) in the core. The host says that it wants one, and how the processes of one read agree on it |
 | The result | The host's own sort |
 
@@ -734,6 +738,35 @@ The result has the same keys. Rows that tie on every sort column can come in
 another order, or another of them can fill the last places, as SQL allows. An
 error that only a skipped file would raise, such as a date outside PostgreSQL's
 range, does not appear. Join pruning has the same effect.
+
+### Rows beyond the cutoff
+
+A file that is read can still hold many rows that no longer count. The reader
+leaves them out of each decoded batch, as step 2 of its [keep
+mask](#one-keep-mask-per-batch), so the host never converts or sorts them.
+
+- **When.** Before each batch, the file asks for the newest cutoff of its pass.
+  The host offers the rows of a batch before it asks for the next one. The first
+  batch of a pass has no cutoff. Helpers decode ahead, so theirs can be older.
+  Within a pass, an older one only leaves out less.
+- **Which rows.** Those strictly beyond the cutoff. A tie stays. With `NULLS
+  LAST` a NULL goes once n keys are known. With `NULLS FIRST` it stays.
+- **Which column.** The values compared are the ones the host would get, so no
+  metadata has to prove the field. A file that stores another type under the
+  name, or a read without the key, leaves out no row.
+- **Across passes.** Each pass has its own cutoff. A file of an earlier pass
+  never sees a later one's.
+- **Errors.** A row that is left out is not converted and not filtered by the
+  host, so a value that would raise an error there no longer does.
+- **Counts.** A scan that ends may not have handed over every row. [Join count
+  capture](02j-settings-guide.md) takes no scan that left out a row.
+
+`EXPLAIN ANALYZE` counts them as `Iceberg rows skipped by top N`, over all
+workers, helpers and passes. Rows that a condition of the scan dropped are not
+among them. Deleted rows beyond the cutoff are. The ranges and keys of a join
+still leave out only files, row groups and pages. They are on by default, so a
+mask for them needs a measurement first.
+[Checks](../../../src/test/lakehouse/fixtures/top-n-pruning-check.py).
 
 ### Best files first
 

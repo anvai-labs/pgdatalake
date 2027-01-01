@@ -444,6 +444,12 @@ pg_datalake_join_clear(ScanSession *session)
 	elog(ERROR, "unexpected join build during helper rescan");
 }
 
+uint64_t
+pg_datalake_top_take_rows_skipped(const ScanSession *session)
+{
+	elog(ERROR, "unexpected top N during helper rescan");
+}
+
 bool
 pg_datalake_scan_helpers_stats(uint64_t id, PgDatalakeScanHelperStats *out)
 {

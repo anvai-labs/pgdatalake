@@ -103,6 +103,7 @@ struct LakehouseScanReport
 	uint64		join_keys_observed;
 	bool		join_bound_completed;
 	uint64		join_files_skipped;
+	uint64		top_rows_skipped;
 	bool		join_empty_probe_retried;
 	bool		join_build_completed;
 	bool		join_bound_before_probe;

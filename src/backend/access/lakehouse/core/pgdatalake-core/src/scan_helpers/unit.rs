@@ -2,6 +2,7 @@
 //! backpressure and joining. No thread is started by this module.
 
 use super::{ColumnViews, Earlier};
+use crate::late_coverage::RowCutoff;
 use crate::memory::front::{self, ExecutionPermit};
 use crate::parquet::{BatchParts, ParquetRows};
 use crate::published_reader::RowGroupStats;
@@ -87,6 +88,7 @@ pub(crate) struct HelperPlan {
     // A hash join can take its first probe row before it has built the side
     // that bounds the rest. Files opened later read under the later bounds.
     join: Mutex<Option<Arc<ScanPredicate>>>,
+    cutoff: Option<Arc<RowCutoff>>,
     token: ReadCancellation,
     decode_rows_skipped: AtomicU64,
     order: Option<Arc<VisitOrder>>,
@@ -127,8 +129,10 @@ impl HelperPlan {
                 interrupt: None,
                 cancellation: None,
                 join_predicate: None,
+                cutoff: None,
                 ..options
             },
+            cutoff: options.cutoff.cloned(),
             token,
             decode_rows_skipped: AtomicU64::new(0),
             order: None,
@@ -170,8 +174,8 @@ impl HelperPlan {
         self.decode_rows_skipped.load(Ordering::Relaxed)
     }
 
-    /// Bound the files that are not open yet. One already open is read in
-    /// full, as the serial reader does.
+    /// Bound the files that are not open yet. One already open keeps the
+    /// bounds it has, as in the serial reader. Its rows follow `cutoff`.
     pub(super) fn narrow(&self, join: Option<&Arc<ScanPredicate>>) {
         *self
             .join
@@ -199,6 +203,7 @@ impl HelperPlan {
             continued_file: earlier.file || self.options.continued_file,
             rows_given: earlier.rows || self.options.rows_given,
             join_predicate: join,
+            cutoff: self.cutoff.as_ref(),
             ..self.options
         }
     }
@@ -297,6 +302,43 @@ mod tests {
         plan.narrow(None);
         assert!(plan.join().is_none());
         assert_eq!(Arc::strong_count(&next), 1);
+    }
+
+    /// A helper needs no message about a new cutoff: it shares the pass's own.
+    #[test]
+    fn a_helper_leaves_out_rows_beyond_the_newest_cutoff() {
+        use crate::late_coverage::{CutoffChange, KeyOrder, LateCoverage};
+        let (read, _requests) = ffi_fixture(false, None);
+        let mut late = LateCoverage::default();
+        let plan = HelperPlan::new(
+            &read,
+            vec!["score".into()],
+            ReadTaskOptions {
+                cutoff: Some(late.rows()),
+                ..Default::default()
+            },
+            ReadCancellation::default(),
+        )
+        .unwrap();
+        let rows = || {
+            let mut rows = 0;
+            plan.run_file(0, |batch| {
+                rows += batch.live_idx.len();
+                Ok(())
+            })
+            .unwrap();
+            rows
+        };
+        assert!(rows() > 0);
+        let order = KeyOrder {
+            descending: false,
+            nulls_first: false,
+        };
+        assert!(late.start_top(read.schema(), "score", false, 1, order));
+        assert!(late.offer_top(&[i64::MIN], 0));
+        assert_eq!(late.install_cutoff(read.schema()), CutoffChange::Installed);
+        assert_eq!(rows(), 0);
+        assert!(late.take_rows_skipped() > 0);
     }
 
     #[test]
