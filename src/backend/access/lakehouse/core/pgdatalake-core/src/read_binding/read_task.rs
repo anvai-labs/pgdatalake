@@ -1211,7 +1211,7 @@ fn delete_key_schema(schema: &Schema, dropped: &IcebergFields) -> Schema {
 /// nothing for a required column; the schema's initial default when it has
 /// one this reader carries; else NULL of the reader's type when the reader
 /// has the type. Nothing is the schema-drift error ([`logical_field_index`]).
-fn column_schema_map(schema: &Schema) -> BTreeMap<String, SchemaColumn> {
+pub(crate) fn column_schema_map(schema: &Schema) -> BTreeMap<String, SchemaColumn> {
     schema
         .fields
         .iter()

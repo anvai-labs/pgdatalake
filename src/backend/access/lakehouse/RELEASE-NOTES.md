@@ -17,6 +17,38 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Fixed: an `UPDATE`, `DELETE` or `MERGE` on a managed table could bring back
+  the values of a dropped column, for good.** This takes a table in which
+  another engine has dropped a column and later added one of the same name.
+  Files from before that hold the old column. Reads give `NULL` for the new
+  one there, which is right. A change of any row of such a file writes a new
+  file for the rows that stay, and stored the old values in the new column. It
+  now stores what a read gives: `NULL`, or the initial default of the column.
+  Files without Iceberg field IDs are read and copied by name, as before.
+  - Were you hit? All release candidates up to `v0.1.0-rc.5` lack this fix. It
+    takes an `UPDATE`, `DELETE` or `MERGE` by this extension after the schema
+    change. Look for a name with two field IDs in the current metadata file of
+    the table. This prints them, as long as the file still lists the old
+    schemas:
+    `jq -c '[.schemas[].fields[] | {name, id}] | unique | group_by(.name)[] | select(length > 1)' metadata.json`.
+    Some catalogs compress the file (`.gz.metadata.json`); unpack it first with
+    `gzip -dc`. Columns that swapped their names also show up. They were not
+    damaged, as the statement fails on them.
+  - Then read the snapshot from before the first such change, until it is
+    expired, through a foreign table with the option `snapshot_id` on the
+    server that the managed table is attached to. This takes `USAGE` on that
+    server and a user mapping for it. A row that is `NULL` there and has a
+    value now was damaged, unless a later statement set the value.
+    Do not compare with another engine, or through a server that sets
+    `expected_table_uuid`: for an old snapshot they can use the schema of that
+    time and show the values of the dropped column. Equal values there do not
+    mean that the table is undamaged.
+  - A file with two columns of one spelling was copied wrongly too: the first of
+    them was taken. The search does not find this. No writer is known that
+    makes such files.
+  - Such a statement also works now on a file from before a column was added.
+    It failed before, with an error that the column is not in the file.
+  [Rules](../../../../specs/lakehouse/05-types.md#4-schema-evolution-iceberg-rules-adopted-verbatim).
 - **Fixed: an `UPDATE`, `DELETE` or `MERGE` on a managed table could change
   text in rows it did not touch, for good.** This takes a data file from
   another engine that stores a string column without marking it as text. Older

@@ -3,6 +3,7 @@
 
 use super::timestamp_range_tests::{keep_reading, said, table};
 use super::*;
+use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::TimeUnit;
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, FixedLenByteArrayType, Int32Type, Int64Type,
@@ -47,23 +48,36 @@ fn file(column: &str, bytes: &[u8]) -> Vec<u8> {
 }
 
 /// What the rewrite reads in `at` of a file, for a table that holds it as
-/// `held`. An error is the one of the open, before any row.
+/// `held`. An error is the one of the open, or one with `row: ` before it.
 fn copied(held: &str, file: Vec<u8>) -> Result<String, String> {
+    let fields = serde_json::json!([
+        {"id": 1, "name": "id", "required": false, "type": "long"},
+        {"id": 2, "name": "at", "required": false, "type": held}]);
+    let row = copied_row(&fields, file)?;
+    Ok(row[1].clone().unwrap())
+}
+
+/// The cells of the first row that the rewrite reads of a file, for a table
+/// of these fields. `None` is NULL.
+fn copied_row(fields: &serde_json::Value, file: Vec<u8>) -> Result<Vec<Option<String>>, String> {
     let dir = tempfile::tempdir().unwrap();
     let catalog = table(dir.path(), TimeUnit::Microsecond, 7);
     let data = dir.path().join("table").join("data");
     std::fs::write(data.join("b.parquet"), file).unwrap();
     let pointer = dir.path().join("00000-x.metadata.json");
     let metadata = std::fs::read_to_string(&pointer).unwrap();
-    std::fs::write(
-        &pointer,
-        metadata.replace("\"timestamp\"", &format!("{held:?}")),
-    )
-    .unwrap();
+    let mut metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+    metadata["schemas"][0]["fields"] = fields.clone();
+    std::fs::write(&pointer, metadata.to_string()).unwrap();
     let endpoint = CString::new(format!("http://{}", catalog.address)).unwrap();
-    let columns = serde_json::json!([
-        {"name": "id", "type": "long"}, {"name": "at", "type": held}]);
-    let columns = CString::new(columns.to_string()).unwrap();
+    let fields = fields.as_array().unwrap();
+    let names: Vec<_> = fields.iter().map(|field| &field["name"]).collect();
+    let names = CString::new(serde_json::json!(names).to_string()).unwrap();
+    let columns: Vec<_> = fields
+        .iter()
+        .map(|field| serde_json::json!({"name": field["name"], "type": field["type"]}))
+        .collect();
+    let columns = CString::new(serde_json::json!(columns).to_string()).unwrap();
     let path = format!("file://{}/table/data/b.parquet", dir.path().display());
     let path = CString::new(path).unwrap();
     let mut err = [0 as c_char; 1024];
@@ -86,23 +100,184 @@ fn copied(held: &str, file: Vec<u8>) -> Result<String, String> {
         let rows = pg_datalake_rows_open_path_interruptible(
             session,
             path.as_ptr(),
-            cr#"["id", "at"]"#.as_ptr(),
+            names.as_ptr(),
             Some(keep_reading),
             err.as_mut_ptr(),
             err.len(),
         );
         let got = if rows.is_null() {
             Err(said(&err))
+        } else if pg_datalake_rows_next(rows, err.as_mut_ptr(), err.len()) == 0 {
+            let cell = |i| {
+                let text = || CStr::from_ptr(pg_datalake_rows_col_text(rows, i));
+                (!pg_datalake_rows_col_null(rows, i)).then(|| text().to_str().unwrap().to_owned())
+            };
+            Ok((0..).take(fields.len()).map(cell).collect())
         } else {
-            let status = pg_datalake_rows_next(rows, err.as_mut_ptr(), err.len());
-            assert_eq!(status, 0, "{held}: {}", said(&err));
-            let cell = CStr::from_ptr(pg_datalake_rows_col_text(rows, 1));
-            Ok(cell.to_str().unwrap().to_owned())
+            Err(format!("row: {}", said(&err)))
         };
         pg_datalake_rows_close(rows);
         pg_datalake_write_free(session);
         got
     }
+}
+
+/// A file of one row. Each column has a name, a field ID or none, and a value.
+fn evolved(columns: &[(&str, Option<i32>, ArrayRef)]) -> Vec<u8> {
+    use arrow::datatypes::{Field, Schema};
+    let fields = columns.iter().map(|(name, id, values)| {
+        let id = id.map(|id| ("PARQUET:field_id".to_owned(), id.to_string()));
+        Field::new(*name, values.data_type().clone(), true)
+            .with_metadata(id.into_iter().collect::<std::collections::HashMap<_, _>>())
+    });
+    let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+    let values = columns.iter().map(|(_, _, values)| Arc::clone(values));
+    let batch =
+        arrow::record_batch::RecordBatch::try_new(Arc::clone(&schema), values.collect()).unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.into_inner().unwrap()
+}
+
+fn field(id: i64, name: &str, ty: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "name": name, "required": false, "type": ty})
+}
+
+fn long(value: i64) -> ArrayRef {
+    Arc::new(Int64Array::from(vec![value]))
+}
+
+fn text(value: &str) -> ArrayRef {
+    Arc::new(StringArray::from(vec![value]))
+}
+
+/// What the rewrite reads in these columns of a file with field IDs. Both the
+/// table and the file have an `id` before them.
+fn kept(
+    fields: &[serde_json::Value],
+    columns: &[(&str, Option<i32>, ArrayRef)],
+) -> Result<Vec<Option<String>>, String> {
+    let fields = [&[field(1, "id", "long")], fields].concat();
+    let columns = [&[("id", Some(1), long(7))], columns].concat();
+    let row = copied_row(&serde_json::json!(fields), evolved(&columns))?;
+    Ok(row[1..].to_vec())
+}
+
+/// The rewrite finds a column as a read of the table does, by its field ID.
+/// A column of the same name that was dropped is another one.
+#[test]
+fn a_rewrite_does_not_copy_a_dropped_column_into_one_of_its_name() {
+    let bytes: ArrayRef = Arc::new(BinaryArray::from(vec![&b"old"[..]]));
+    let mut wrong = vec![];
+    for (ty, old) in [
+        ("string", text("old")),
+        ("string", bytes.clone()),
+        ("string", long(5)),
+        ("binary", bytes),
+        ("binary", text("old")),
+        ("long", long(5)),
+        ("long", text("5")),
+    ] {
+        let what = format!("{ty} over {}", old.data_type());
+        let got = kept(&[field(3, "a", ty)], &[("a", Some(2), old)]);
+        if got != Ok(vec![None]) {
+            wrong.push((what, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The type that counts is that of the column, and not of the name.
+#[test]
+fn a_rewrite_checks_the_type_of_the_column_it_copies() {
+    let file = [("a", Some(2), long(5)), ("a", Some(3), text("new"))];
+    let got = kept(&[field(3, "a", "string")], &file);
+    assert_eq!(got, Ok(vec![Some("new".into())]));
+    let error = kept(&[field(2, "a", "string")], &file).unwrap_err();
+    assert!(
+        error.contains("\"a\" is String in the table and Int64 in this file"),
+        "{error}"
+    );
+}
+
+/// A read does not find a renamed column, and neither does the rewrite.
+#[test]
+fn a_rewrite_refuses_a_renamed_column_as_the_read_does() {
+    let file = [("a", Some(2), text("one")), ("b", Some(3), text("two"))];
+    let mut wrong = vec![];
+    for (what, fields, written) in [
+        (
+            "swapped",
+            vec![field(3, "a", "string"), field(2, "b", "string")],
+            "b",
+        ),
+        ("onto a dropped name", vec![field(3, "a", "string")], "b"),
+        (
+            "renamed",
+            vec![field(2, "c", "string"), field(3, "b", "string")],
+            "a",
+        ),
+    ] {
+        let got = kept(&fields, &file);
+        let says = format!("is written as {written:?} in this file");
+        if !got.as_ref().is_err_and(|error| error.contains(&says)) {
+            wrong.push((what, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A file from before a column was added has NULL in it, or its initial
+/// default. A column that no file may lack is an error.
+#[test]
+fn a_rewrite_stores_what_an_added_column_reads_as() {
+    let old = [("a", Some(2), text("one"))];
+    let with = |key: &str, value: serde_json::Value, ty: &str| {
+        let mut added = field(3, "b", ty);
+        added[key] = value;
+        kept(&[field(2, "a", "string"), added], &old)
+    };
+    let one = || Some("one".to_owned());
+    let mut wrong = vec![];
+    for (ty, value, cell) in [
+        ("string", serde_json::json!(null), None),
+        ("string", serde_json::json!("x"), Some("x")),
+        ("long", serde_json::json!(8), Some("8")),
+        ("double", serde_json::json!(1.5), Some("1.5")),
+        ("boolean", serde_json::json!(true), Some("t")),
+    ] {
+        let got = with("initial-default", value, ty);
+        if got != Ok(vec![one(), cell.map(str::to_owned)]) {
+            wrong.push((ty, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for got in [
+        with("required", true.into(), "string"),
+        with("initial-default", "2026-01-01".into(), "date"),
+    ] {
+        let error = got.unwrap_err();
+        assert!(
+            error.contains("column \"b\" not in parquet schema"),
+            "{error}"
+        );
+    }
+}
+
+/// Without field IDs in the file the name decides, as in a read.
+#[test]
+fn a_rewrite_goes_by_the_name_in_a_file_without_ids() {
+    let fields = serde_json::json!([field(1, "id", "long"), field(3, "a", "string")]);
+    let named = |name| {
+        let columns = [("id", None, long(7)), (name, None, text("one"))];
+        copied_row(&fields, evolved(&columns)).map(|row| row[1].clone())
+    };
+    assert_eq!(named("a"), Ok(Some("one".into())));
+    let error = named("b").unwrap_err();
+    assert!(
+        error.contains("column \"a\" not in parquet schema"),
+        "{error}"
+    );
 }
 
 /// A string is copied from a column that the file marks as text, and a binary
@@ -126,7 +301,7 @@ fn a_rewrite_copies_text_as_text_and_bytes_as_bytes() {
 /// annotations of the file, which are the same.
 #[test]
 fn a_rewrite_copies_columns_of_long_offsets() {
-    use arrow::array::{ArrayRef, Int64Array, LargeBinaryArray, LargeStringArray};
+    use arrow::array::{LargeBinaryArray, LargeStringArray};
     let text: ArrayRef = Arc::new(LargeStringArray::from(vec!["b"]));
     let bytes: ArrayRef = Arc::new(LargeBinaryArray::from(vec![&b"b"[..]]));
     for (held, other, at, cell) in [
@@ -211,12 +386,13 @@ fn a_rewrite_refuses_a_column_it_could_change() {
     }
 }
 
-/// A column that the file lacks is not one of another type. The read names it.
+/// A file without the column, or with another name for it, is not one that
+/// stores it as another type. The error is that of the read.
 #[test]
 fn a_rewrite_names_a_column_that_the_file_lacks() {
     let error = copied("string", file("binary other (STRING)", b"b")).unwrap_err();
     assert!(
-        error.contains("column \"at\" not in parquet schema"),
+        error.contains("column \"at\" (Iceberg field ID 2) is written as \"other\" in this file"),
         "{error}"
     );
 }
