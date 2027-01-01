@@ -176,7 +176,9 @@ The [stock README](stock/README.md) describes the packages.
   - It helps where equal keys stand together in the files, or are few. Three such
     test queries took 67 to 93 percent less time in a serial scan. With 2 and 4
     workers, another took 64 to 68 percent less processor time and wrote less to
-    disk or nothing. Where nothing can be saved, it cost up to about 2 percent.
+    disk or nothing. Where nothing can be saved, it cost up to about 2 percent
+    in a serial scan. With workers, such queries measured from 3.5 percent less
+    to 4.8 percent more, no more than equal runs differ.
   - **A damaged value can now go unnoticed.** A stored value that its column
     cannot take, such as a number too large for `integer`, raises an error when
     its row is read. If the row is left out, this query raises no error any more.

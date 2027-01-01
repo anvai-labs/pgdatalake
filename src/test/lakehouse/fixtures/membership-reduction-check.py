@@ -22,6 +22,8 @@ Pins:
   7. On by default.
   8. A cached plan is decided anew after the relation, its row security or the
      role changed. A cancelled or failed read leaves the session able to ask again.
+ 11. A parallel read that fails with files open in its processes leaves the
+     server and the session alive, also within an exception block.
  10. In a parallel scan every process reduces its rows, below a Gather Merge or a
      Gather: with or without the leader, without a worker, in a Gather that runs
      again, and with a plan from the cache.
@@ -35,6 +37,7 @@ import os
 from pathlib import Path
 import random
 import subprocess
+import threading
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -133,7 +136,15 @@ def main(db, root):
         done = subprocess.run(["psql", "-XqAt", "-d", db], input=statements, text=True, capture_output=True, timeout=120)
         return done.stdout.strip(), done.stderr.strip()
 
-    delays = {}
+    class LaterReads(dict):
+        """Delays that spare the first `spare` reads of a path, so that a file opens and then waits."""
+        spare, seen = 0, {}
+
+        def get(self, path, default=None):
+            self.seen[path] = self.seen.get(path, 0) + 1
+            return super().get(path, default) if self.seen[path] > self.spare else default
+
+    delays = LaterReads()
     with pruning.delayed_origins(objects, delays) as (endpoint, _):
         declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in NAMES)
         sql(db, f"""
@@ -222,6 +233,7 @@ def main(db, root):
             assert (gather["Workers Launched"] > 0) == launched, text
             assert scan.get(READ) == 7500 and scan[KEPT] < 3750 and scan[REDUCED] > 0 == scan[DECLINED], (settings, scan)
             assert gather["Actual Rows"] == scan[KEPT] or not merges, text
+            assert scan[WHY] == "none" and scan["Iceberg membership peak scratch"] >= 4096, scan
             assert sorted(sql(db, settings + "EXECUTE q").split("plan\n")[-1].split("\n")) == groups(table.removeprefix("m_")), settings
 
         # Pin 3.
@@ -262,6 +274,10 @@ def main(db, root):
             for more in ("", "SET parallel_leader_participation = off; ", "SET max_parallel_workers = 0; "):
                 for shape in (GATHER_MERGE, GATHER):
                     parallel_reduced(shape, more, t, shape == GATHER_MERGE, "workers = 0" not in more)
+            # Workers alone say why a batch passed whole.
+            text = sql(db, f"{GATHER_MERGE}SET plan_cache_mode = force_generic_plan; PREPARE q AS {ask(face + 'nulls')}; EXPLAIN EXECUTE q; "
+                           "SET parallel_leader_participation = off; EXPLAIN (ANALYZE, VERBOSE) EXECUTE q")
+            assert f"{WHY}: NULL" in text and f"{READ}: 1960" in text, text
             # A Gather that runs again, read by workers alone: every key counts in every pass.
             want = [int(k) for k in groups("split")]
             again = (f"SELECT id, q.* FROM loc, LATERAL (SELECT count(*), sum(k) FROM ({ask(face + 'split')} OFFSET 0) s WHERE k > id * 4) q")
@@ -430,6 +446,44 @@ def main(db, root):
             finally:
                 objects[last] = kept
             assert sorted(sql(db, cold + ask(face + "runs")).split("\n")) == groups("runs"), face
+
+        # Pin 11. PostgreSQL releases the memory that processes share before the scan closes its
+        # file, so no close may use it. The footers are whole: a file opens, then its pages fail or wait.
+        # The top N filter shares that memory as well.
+        cold = GATHER_MERGE + "SET lakehouse.instance_cache = off; SET lakehouse.range_cache_memory_kb = 0; "
+        paths = [f"/warehouse/{db}/runs/part-{part}.parquet" for part in range(3)]
+        for face in faces:
+            t = face + "runs"
+            for query in (ask(t), f"SELECT k, v FROM {t} ORDER BY k, v LIMIT 3"):
+                want = sql(db, OFF + query)
+                for more in ("", "SET parallel_leader_participation = off; ", "SET max_parallel_workers = 0; "):
+                    start = f"{cold}SET plan_cache_mode = force_generic_plan; PREPARE q AS {query}; EXPLAIN EXECUTE q; {more}"
+
+                    def ends(failing, *reasons):
+                        seen, failed = session(f"{start}{failing}; SET statement_timeout = 0; SELECT 'alive', count(*) FROM loc;")
+                        assert "Gather Merge" in seen and "Parallel" in seen, (query, seen)
+                        assert seen.endswith("alive|3") and any(reason in failed for reason in reasons), (query, more, failing, seen[-200:], failed)
+
+                    kept = {path: objects[path] for path in paths}
+                    try:
+                        objects.update({path: data[:4] + bytes(300) + data[304:] for path, data in kept.items()})
+                        ends("EXECUTE q", "row read failed")
+                        ends("DO $$ BEGIN EXECUTE 'EXECUTE q'; EXCEPTION WHEN OTHERS THEN RAISE WARNING 'caught %', SQLERRM; END $$", "caught lakehouse: row read failed")
+                    finally:
+                        objects.update(kept)
+                    ends(f"SELECT 1 / (k - k) FROM ({query}) q", "division by zero")
+                    delays.update(dict.fromkeys(paths, 2))
+                    for failing, reason in (("SET statement_timeout = '400ms'; EXECUTE q", "statement timeout"), ("EXECUTE q", "user request")):
+                        delays.seen.clear()
+                        delays.spare = 1
+                        cancel = threading.Timer(0.5, sql, (db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE query LIKE 'EXECUTE q%' AND backend_type = 'client backend'"))
+                        if reason == "user request":
+                            cancel.start()
+                        ends(failing, reason)
+                        cancel.cancel()
+                    delays.clear()
+                    delays.spare = 0
+                assert sorted(sql(db, cold + query).split("\n")) == sorted(want.split("\n")), query
     print(json.dumps({"membership_reduction": "ok", "answers": checked, "faces": len(faces)}), flush=True)
 
 

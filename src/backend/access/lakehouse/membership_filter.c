@@ -30,6 +30,9 @@
  * The rule holds for any split of the rows, so each process of a parallel scan
  * reduces its own batches.  A worker's plan starts below the Gather and shows no
  * Agg: the leader publishes the two columns, and a worker follows only that.
+ * After an error PostgreSQL releases the shared memory before the scan closes
+ * its file, so a close counts in this process only.  A worker adds its counters
+ * to the shared ones when its scan runs dry, which the Sort above makes certain.
  *
  * Scan helpers read in full.  Costs do not change.  Join
  * counts are captured from statements over one relation without GROUP BY, so
@@ -296,26 +299,37 @@ add_reduction(PgDatalakeReduction *total, const PgDatalakeReduction *more)
 void
 lakehouse_membership_filter_close(LakehouseJoinFilter *filter, const RowsHandle *rows)
 {
-	LakehouseJoinFilterShared *shared;
 	PgDatalakeReduction file;
-	uint32		none = PgDatalakeReductionDecline_None;
 
 	if (filter->membership == NULL || !filter->membership->used)
 		return;
 	file = pg_datalake_rows_reduction(rows);
-	shared = filter->face->shared_of(filter->node);
-	if (shared == NULL)
-	{
-		add_reduction(&filter->membership->total, &file);
+	add_reduction(&filter->membership->total, &file);
+}
+
+void
+lakehouse_membership_filter_share(LakehouseJoinFilter *filter)
+{
+	LakehouseJoinFilterShared *shared;
+	PgDatalakeReduction *own;
+	uint32		none = PgDatalakeReductionDecline_None;
+
+	if (!IsParallelWorker() || filter->membership == NULL || !filter->membership->used ||
+		(shared = filter->face->shared_of(filter->node)) == NULL)
 		return;
-	}
-	pg_atomic_fetch_add_u64(&shared->membership_live, file.live);
-	pg_atomic_fetch_add_u64(&shared->membership_emitted, file.emitted);
-	pg_atomic_fetch_add_u64(&shared->membership_reduced, file.batches_reduced);
-	pg_atomic_fetch_add_u64(&shared->membership_declined, file.batches_declined);
-	pg_atomic_monotonic_advance_u64(&shared->membership_peak_scratch, file.peak_scratch_bytes);
+	own = &filter->membership->total;
+	pg_atomic_fetch_add_u64(&shared->membership_live, own->live);
+	pg_atomic_fetch_add_u64(&shared->membership_emitted, own->emitted);
+	pg_atomic_fetch_add_u64(&shared->membership_reduced, own->batches_reduced);
+	pg_atomic_fetch_add_u64(&shared->membership_declined, own->batches_declined);
+	pg_atomic_monotonic_advance_u64(&shared->membership_peak_scratch, own->peak_scratch_bytes);
 	(void) pg_atomic_compare_exchange_u32(&shared->membership_first_decline, &none,
-										  (uint32) file.first_decline);
+										  (uint32) own->first_decline);
+	/* Asked again at its end, the scan has nothing more to add. */
+	*own = (PgDatalakeReduction)
+	{
+		.first_decline = PgDatalakeReductionDecline_None
+	};
 }
 
 void

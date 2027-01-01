@@ -7,7 +7,7 @@
  "cost": "No execution cost receipt (RULES §10.1): a local workstation run with no billed or modeled launch, so its vCPU and memory shape, rates and running interval are missing inputs and no cost is claimed.",
  "bar": "Fixed before the first run: in 99's shape at least 10 percent less processor time or the spill gone, and no case more than 2 percent worse beyond the spread, which is the larger range of the two settings",
  "processor_seconds_note": "User and system time of all children of the postmaster, in ticks of 10 ms, in the order off, on, on, off, off, on after one warm-up each. wall is a note only",
- "instructions_note": "Separate later run on the same commit: user-space instructions of the session and its workers, in the order off, on, on, off. They vary from run to run as well, since workers wait for each other",
+ "instructions_note": "Separate later run on the same commit: user-space instructions of the session and its workers, in the order off, on, on, off. They vary from run to run as well, since workers wait for each other. instructions_change_percent compares the medians of the two samples of each setting",
  "settings": "parallel costs 0, lakehouse.scan_parallelism = 8 so that four workers can start, jit off",
  "cells": {
   "99: keys of 12 rows, sorted in the files | 2 workers | 4MB": {
@@ -52,7 +52,8 @@
      11918767612,
      11376747708
     ]
-   }
+   },
+   "instructions_change_percent": -65.7
   },
   "99: keys of 12 rows, sorted in the files | 2 workers | 64MB": {
    "processor_seconds": {
@@ -96,7 +97,8 @@
      9995578543,
      10137846966
     ]
-   }
+   },
+   "instructions_change_percent": -67.4
   },
   "99: keys of 12 rows, sorted in the files | 4 workers | 4MB": {
    "processor_seconds": {
@@ -208,7 +210,8 @@
      37527885602,
      37089642482
     ]
-   }
+   },
+   "instructions_change_percent": 1.3
   },
   "99: the same rows, not sorted | 2 workers | 64MB": {
    "processor_seconds": {
@@ -252,7 +255,8 @@
      30525697887,
      31538690660
     ]
-   }
+   },
+   "instructions_change_percent": 1.9
   },
   "99: the same rows, not sorted | 4 workers | 4MB": {
    "processor_seconds": {
@@ -364,7 +368,8 @@
      34752736479,
      34752922548
     ]
-   }
+   },
+   "instructions_change_percent": 0.8
   },
   "nothing to save: unique sorted keys | 2 workers | 64MB": {
    "processor_seconds": {
@@ -408,7 +413,8 @@
      30708143488,
      30585482909
     ]
-   }
+   },
+   "instructions_change_percent": 0.1
   },
   "nothing to save: unique sorted keys | 4 workers | 4MB": {
    "processor_seconds": {
@@ -520,7 +526,8 @@
      34248412235,
      34253032769
     ]
-   }
+   },
+   "instructions_change_percent": 0.5
   },
   "nothing to save: every batch breaks at its end | 2 workers | 64MB": {
    "processor_seconds": {
@@ -564,7 +571,8 @@
      30908098800,
      30029744769
     ]
-   }
+   },
+   "instructions_change_percent": -1.3
   },
   "nothing to save: every batch breaks at its end | 4 workers | 4MB": {
    "processor_seconds": {
@@ -676,7 +684,8 @@
      33623911761,
      34046739313
     ]
-   }
+   },
+   "instructions_change_percent": 1.2
   },
   "nothing to save: runs of 2 | 2 workers | 64MB": {
    "processor_seconds": {
@@ -720,7 +729,8 @@
      29984879097,
      29551056602
     ]
-   }
+   },
+   "instructions_change_percent": 0.6
   },
   "nothing to save: runs of 2 | 4 workers | 4MB": {
    "processor_seconds": {
@@ -790,5 +800,6 @@
     "on": 178.9
    }
   }
- }
+ },
+ "code_note": "Measured before a later fix that moved where a worker adds its counters to the shared ones: from every closed file to the end of its scan. The fix was not timed again"
 }

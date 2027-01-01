@@ -986,6 +986,7 @@ shared state of the scan, or none. A worker follows only that.
 | Two scans below one Gather, as with `UNION ALL` | Read in full: neither is the whole input of the aggregate |
 | A table with rows that this transaction changed, or row security | Read in full, as in a serial plan |
 | `EXPLAIN ANALYZE` | One set of counters for all processes. Which process reads which file differs from run to run |
+| A cancel, a timeout or an error | PostgreSQL releases the shared state before the scan closes its file. So a close counts in its own process only. A worker adds its counters to the shared ones when its scan runs dry, which the sort above it makes certain |
 
 **What it saves and costs.** An unmodified PostgreSQL 19 read 7,200,000 generated
 rows in 12 files, with the shape of TPC-DS query 99's self-join. Medians of three
@@ -998,11 +999,14 @@ samples of the processor time of all processes, with 2 and 4 workers:
 | Three shapes where nothing can be saved | 2.35 to 2.85 s | 2.43 to 2.75 s, −3.5 to +4.8 percent | The same | The same |
 
 The limit, set before the first run, asked for 10 percent less time in the first
-row and for no case more than 2 percent worse beyond its spread. Every case
+row or nothing written to disk any more, and for no case more than 2 percent worse
+beyond its spread. Every case
 passed. The spread was 2 to 11 percent on a busy machine, too wide to show a small
-cost. So the instructions were counted as well, with 2 workers: 67 percent fewer
-in the first row, and in the eight other cases −2.3 to +2.2 percent, 0.8 percent
-more on average. Those counts vary by up to about 4 percent between equal runs.
+cost. So the instructions were counted as well, with 2 workers and two
+samples for each setting. By the medians they were 66 to 67 percent fewer in the
+first row, and −1.3 to +1.9 percent in the eight other cases, 0.6 percent more on
+average. Equal runs differ by up to 5 percent. The place where workers add their
+counters changed after these runs, which were not repeated.
 
 This is the self-join's part of query 99 and no measurement of the query. Managed
 tables were not timed. No machine was reserved. No execution cost receipt (RULES
