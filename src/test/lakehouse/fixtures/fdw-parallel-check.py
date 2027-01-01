@@ -568,7 +568,7 @@ def exercise(db, directory):
                           "result_matches_serial": actual == serial,
                           "leader_opt_out_exact": True,
                           "two_scans_one_load_under_defaults": True,
-                          "two_scans_two_loads_scope_off": True,
+                          "two_scans_one_load_scope_off": True,
                           "rescan_exact": True, "non_aware_scan_never_in_worker": True,
                           "small_dim_star_join_parallel": True,
                           "small_standalone_stays_serial": True,

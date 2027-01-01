@@ -83,10 +83,11 @@ fn a_statement_past_its_capacity_reads_one_snapshot_of_a_table() {
             .observe(&["analytics"], "events");
         assert!(observed.is_ok());
     }
-    assert_eq!(origin.scan("", "secret-a", None).0, 42);
+    let first = origin.scan("", "secret-a", None).0;
     origin.point(DEFAULT_ROUTE, METADATA_V2);
-    assert_eq!(origin.scan("", "secret-a", None).0, 42);
+    let second = origin.scan("", "secret-a", None).0;
     scope::leave(1);
+    assert_eq!((first, second), (42, 42));
 }
 
 /// An answer that failed, or whose metadata cannot be read, is not kept.
