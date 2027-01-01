@@ -9,6 +9,8 @@ mod join_build;
 // Only Linux reads a local table.
 #[cfg(all(test, target_os = "linux"))]
 mod late_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod position_delete_tests;
 pub(crate) mod pruning;
 pub use join_build::{IntegerBuildEvent, PartitionedIntegerBuild};
 pub(crate) use pruning::IntegerBuildDomain;

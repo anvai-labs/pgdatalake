@@ -119,6 +119,18 @@ The [stock README](stock/README.md) describes the packages.
     its row is read. If the row is left out, this query raises no error any more.
   - To read every row again, set `lakehouse.membership_reduction = off`.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
+- **Loading position deletes takes less memory and processor time.** They are
+  read from Parquet delete files in batches. Before, a whole delete file was
+  decoded first. In one test, a file that names one row 20 million times
+  raised a server process by 20 MB at its peak, where it took 1,262 MB before.
+  With 20 million different rows it took 900 MB instead of 1,418 MB: the
+  positions themselves stay in memory, as they have to. A file with 1,000,000
+  sorted deletes took about a fifth of the processor time. Rust and Python
+  hosts have this too. Results and error codes are the same. Of several faults
+  in one delete file, the message can now name another one. A cancel of a scan
+  takes effect during the load if the foreign table is bound to a storage
+  root, otherwise after it, as before.
+  [Loading position deletes](../../../../specs/lakehouse/06-execution.md#loading-position-deletes).
 - **Rust and Python hosts get fewer rows.** A scan with integer conditions
   (`integer_pruning`, `prepare_pruned`) or join keys (`prepare_integer_join`,
   `prepare_partitioned_integer_join`) no longer hands over the rows that fail

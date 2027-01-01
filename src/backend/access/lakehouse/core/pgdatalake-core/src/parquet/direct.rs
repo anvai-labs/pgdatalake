@@ -5,7 +5,7 @@ use super::{
     DirectFilePin, DirectInventory, DirectPart, PhysicalProjection, RecordBatch, SchemaRef,
     StorageError,
 };
-use crate::storage::ReadCancellation;
+use crate::storage::{ReadCancellation, ReadInterrupt};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -88,7 +88,7 @@ impl DirectParquet {
             bytes,
             builder.with_batch_size(rows.get()),
             &columns,
-            Some(&cancellation),
+            Some(&ReadInterrupt::Token(cancellation.clone())),
         )?;
         cancellation.check()?;
         Ok(Self {

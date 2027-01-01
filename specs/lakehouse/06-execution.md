@@ -408,6 +408,51 @@ consumers.)*
   aggregate process-wall 0.51 → 0.18 s (~2.9×). Remaining hot-path cost
   is heap_form_tuple + executor work, not transport.
 
+### Loading position deletes
+
+**2027-01-01.** The loader reads `file_path` and `pos` as Arrow columns,
+one decoded batch at a time, and takes the rows in runs that name one data
+file. Each run in a batch needs one decision on the path, and its positions
+are stored together. A run that goes on in the next batch is stored once.
+Writers sort a delete file by path and then by position, so runs are long.
+The loader does not rely on that order: an unsorted file has shorter runs
+and gives the same positions.
+
+The rules above hold for every row, and the first row that breaks one gives
+the error. Within a row the order is: the path is a string, the position is
+a row number, the path is the declared one, the row applies, the position
+is within the row count. Rows that do not apply still need a valid path and
+position. A column of another type than string and 64-bit integer is read
+cell by cell, where a read without field IDs admits one.
+
+The file is fetched whole, under the same memory admission as before, and
+each batch is decoded when the loader asks for it. So one decoded batch is
+held at a time. A file that is damaged further on fails the load when the
+loader gets there, and nothing of a failed load is kept. Of several faults
+in a file, the first in its order gives the error.
+
+The positions of a run wait in a list, from which a sorted file builds the
+set of each data file in one pass. The list starts with room for 65,536
+positions (512 KiB). When it is full, it is sorted and freed of repeated
+positions, and its limit doubles only if it stays more than half full. So a
+list holds at most 65,536 positions, or four times the different positions
+of its run if that is more, however often the file repeats them. A run of
+another data file starts with the first limit again. The list, like the
+sets, is not charged to the reader's memory admission.
+
+Cancellation is checked before each batch and before a list is compacted or
+stored, through the token or the host's probe that the read carries.
+PostgreSQL gives its probe to the delete files when it scans a foreign table
+that is bound to a storage root. A scan of any other table, `ANALYZE` of any
+table, `lakehouse.column_stats_view` and a rescan that opens its session
+again load them without one, so a cancel takes effect after the load.
+Equality deletes are read by the same cursor, batch by batch.
+*(Superseded 2027-01-01: a read without a token decoded the whole file
+before its first row, and was not interrupted while it did.)*
+
+The shared core does this for every caller: the foreign data wrapper,
+managed tables and the batch stream of the embedded reader.
+
 ## 4. Slot & memory model
 
 - Scan fills **virtual TupleTableSlots** from Arrow RecordBatches: per-column

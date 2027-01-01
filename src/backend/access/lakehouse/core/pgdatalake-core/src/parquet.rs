@@ -38,7 +38,7 @@ use crate::memory::read::{BufferPermit, ReadBudget};
 use crate::num::addressable;
 use crate::read_parallel::{read_footer, FooterFetch};
 use crate::read_profile::{self, ParquetRangePath};
-use crate::storage::{StorageError, StorageIo};
+use crate::storage::{ReadInterrupt, StorageError, StorageIo};
 
 #[cfg(test)]
 mod absent_tests;
@@ -52,6 +52,8 @@ pub use column_data::ColumnData;
 #[cfg(feature = "host-integration")]
 pub(crate) mod column_budget;
 mod decimal_mask;
+#[cfg(test)]
+mod decoded_tests;
 #[cfg(test)]
 mod delete_mask_tests;
 mod direct;
@@ -2300,6 +2302,24 @@ impl<'a> DeleteSet<'a> {
             || self.vector.is_some_and(|vector| vector.contains(position))
     }
 
+    /// Whether to look up each of the `kept` rows of a mask, rather than to
+    /// walk over the deletes of `range`, which is the batch. Either way
+    /// clears the same rows, and the counts say which costs less. A vector
+    /// knows how many deletes the batch has. The position deletes do not
+    /// without a walk: at most all of the file's, and at most one per row.
+    fn prefers_lookups(&self, kept: usize, range: std::ops::RangeInclusive<u64>) -> bool {
+        let kept = kept as u64;
+        let rows = (range.end() - range.start()).saturating_add(1);
+        let in_vector = self.vector.map_or(0, |bits| bits.range_cardinality(range));
+        let in_positions = (self.positions.len() as u64).min(rows);
+        let (lookups, steps) = if in_positions == 0 {
+            VECTOR_LOOKUP
+        } else {
+            POSITION_LOOKUP
+        };
+        kept * steps <= (in_positions + in_vector) * lookups
+    }
+
     /// The deleted positions of `range`, ascending, each of them once.
     fn walk(&self, range: std::ops::RangeInclusive<u64>) -> DeleteWalk<'a> {
         let vector = self.vector.map(|vector| {
@@ -2345,14 +2365,11 @@ impl Iterator for DeleteWalk<'_> {
     }
 }
 
-/// A mask that keeps at most one row in this many is cleared by looking up
-/// each row it keeps, and any other by a walk over the deletes of the batch.
-/// A lookup costs a few steps of the walk, and the walk takes a step for each
-/// delete, of which a batch has at most one per row. So past this share the
-/// walk costs at most a few times the lookups it replaces, and with few
-/// deletes far less. Up to it the lookups cost what they always did. How many
-/// deletes a batch has is not known before the walk.
-const LOOKUP_SHARE: usize = 8;
+/// Lookups that cost about as much as steps of a walk over the same deletes:
+/// one and eight for position deletes, two and three for a deletion vector.
+/// These are estimates, and a wrong one costs time, never a row.
+const POSITION_LOOKUP: (u64, u64) = (1, 8);
+const VECTOR_LOOKUP: (u64, u64) = (2, 3);
 
 /// The rows that are left of `keep`, or of all `rows` rows of a batch, as
 /// deletes clear them. Nothing is built before the first row is cleared, and
@@ -3971,15 +3988,17 @@ impl PhysicalProjection {
 
 // One physical byte decoder for whole objects. Each adapter binds its
 // projection and visibility before handing us physical column ordinals.
+// A batch is decoded when it is asked for, so a file that is damaged further
+// on gives its error there.
 fn file_batches(
     bytes: Bytes,
     builder: ParquetRecordBatchReaderBuilder<Bytes>,
     columns: &PhysicalProjection,
-    cancellation: Option<&crate::storage::ReadCancellation>,
+    interrupt: Option<&ReadInterrupt>,
 ) -> Result<BatchReader, StorageError> {
     let projection = columns.single_file_mask(builder.metadata())?;
     let scalars = int96::count(&builder, columns);
-    let mut reader: BatchReader = if scalars > 0 {
+    let reader: BatchReader = if scalars > 0 {
         int96::open(builder, bytes, columns, scalars, None)?
     } else {
         Box::new(
@@ -3990,19 +4009,16 @@ fn file_batches(
                 .map(|batch| batch.map_err(|e| StorageError::Decode(format!("parquet read: {e}")))),
         )
     };
-    let batches: BatchReader = if let Some(token) = cancellation.cloned() {
-        // Check cancellation on demand, including the pull that observes EOF.
-        Box::new(std::iter::from_fn(move || {
-            if let Err(error) = token.check() {
-                return Some(Err(error));
-            }
-            reader.next()
-        }))
-    } else {
-        let batches = reader.collect::<Result<Vec<_>, _>>()?;
-        Box::new(batches.into_iter().map(Ok))
-    };
-    Ok(batches)
+    #[cfg(test)]
+    let reader = decoded_tests::counted(reader);
+    let (mut reader, interrupt) = (reader, interrupt.cloned());
+    // Ask the host on every pull, including the one that observes EOF.
+    Ok(Box::new(std::iter::from_fn(move || {
+        if let Some(Err(error)) = interrupt.as_ref().map(ReadInterrupt::check) {
+            return Some(Err(error));
+        }
+        reader.next()
+    })))
 }
 
 enum BatchSource {
@@ -4020,8 +4036,8 @@ struct ParsedFooter {
 
 /// Projected row iterator over one parquet object.
 pub struct ParquetRows {
-    /// Scans decode row groups on demand. `open_all` validates the entire
-    /// delete file at open and supplies an eager iterator.
+    /// Batches are decoded on demand, also those of a delete file, which
+    /// `open_all` fetches whole.
     batches: BatchSource,
     footer_pin: Option<Arc<crate::cache::descriptors::Entry>>,
     current: Option<RecordBatch>,
@@ -5004,7 +5020,8 @@ impl ParquetRows {
     ///
     /// Returns the storage error unchanged when the object cannot be read, and
     /// `StorageError::Decode` when it is not a Parquet file this reader
-    /// decodes.
+    /// decodes. Its pages are decoded as the rows are read, so damage in one
+    /// of them is an error of [`Self::advance`].
     pub fn open_all(io: &StorageIo, key: &str) -> Result<Self, StorageError> {
         Self::open_eager_with_field_ids(io, key, None)
     }
@@ -5027,9 +5044,9 @@ impl ParquetRows {
         } else {
             Bytes::from(io.get_bytes(key)?)
         };
-        let cancellation = io.native_cancellation();
-        if let Some(token) = cancellation {
-            token.check()?;
+        let interrupt = io.read_interrupt();
+        if let Some(interrupt) = interrupt {
+            interrupt.check()?;
         }
         let builder = file_reader(raw.clone())
             .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
@@ -5054,12 +5071,7 @@ impl ParquetRows {
             columns.push(i);
         }
         let indices: Vec<usize> = (0..names.len()).collect();
-        let batches = file_batches(
-            raw,
-            builder,
-            &PhysicalProjection::new(columns),
-            cancellation,
-        )?;
+        let batches = file_batches(raw, builder, &PhysicalProjection::new(columns), interrupt)?;
         Ok(Self {
             footer_pin: None,
             num_rows_in_current: 0,
@@ -5416,7 +5428,7 @@ impl ParquetRows {
                     #[cfg(test)]
                     delete_mask_tests::probe::count(|counts| counts.mask_skips += 1);
                 }
-                (Some(mask), Some(kept)) if kept <= rows / LOOKUP_SHARE => {
+                (Some(mask), Some(kept)) if deleted.prefers_lookups(kept, positions.clone()) => {
                     #[cfg(test)]
                     delete_mask_tests::probe::count(|counts| counts.mask_lookups.0 += 1);
                     for row in mask.set_indices() {
@@ -5796,22 +5808,40 @@ impl ParquetRows {
     /// or milliseconds that microseconds cannot hold, with the message a read
     /// by batches gives for the same row.
     pub fn checked_value(&self, col_idx: usize) -> Result<CellValue, StorageError> {
+        self.value_at(col_idx, self.row)
+    }
+
+    /// [`Self::checked_value`] for row `row` of the current batch.
+    pub(crate) fn value_at(&self, col_idx: usize, row: usize) -> Result<CellValue, StorageError> {
         use arrow::array::Array as _;
-        let Some(batch) = &self.current else {
+        let Some(col) = self.decoded_column(col_idx) else {
             return Ok(CellValue::Null);
         };
-        let Some(arr_idx) = self.column_indices.get(col_idx) else {
-            return Ok(CellValue::Null);
-        };
-        if self.row >= self.num_rows_in_current {
+        if row >= self.num_rows_in_current || col.is_null(row) {
             return Ok(CellValue::Null);
         }
-        let col = batch.column(*arr_idx);
-        if col.is_null(self.row) {
-            return Ok(CellValue::Null);
+        cell_from_arrow(col, row).map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))
+    }
+
+    /// Pull the next batch that has rows and return how many, or `None` at
+    /// the end of the file. Nothing is filtered: this is for a file whose
+    /// every row counts, such as a delete file, and the caller reads the
+    /// columns as arrays. An error ends the cursor, as in [`Self::advance`].
+    pub(crate) fn next_decoded(&mut self) -> Result<Option<usize>, StorageError> {
+        while self.advance_batch()? {
+            if self.num_rows_in_current != 0 {
+                return Ok(Some(self.num_rows_in_current));
+            }
         }
-        cell_from_arrow(col, self.row)
-            .map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))
+        Ok(None)
+    }
+
+    /// Column `col_idx` of the current batch as it was decoded, with the
+    /// rows that a condition or a delete would drop.
+    pub(crate) fn decoded_column(&self, col_idx: usize) -> Option<&ArrayRef> {
+        let batch = self.current.as_ref()?;
+        // A projection beyond the batch is a fault, so it is no `None`.
+        Some(batch.column(*self.column_indices.get(col_idx)?))
     }
 
     /// [`Self::checked_value`], for a test whose cells all have a value.
@@ -12910,10 +12940,14 @@ mod pos_delete_applicability_tests {
                 ));
             }
             if corrupt_later_batch {
-                assert!(matches!(
-                    ParquetRows::open_all(&io, &key),
-                    Err(StorageError::Decode(_))
-                ));
+                // The rows before the damage come first, and the error stays.
+                let mut rows = ParquetRows::open_all(&io, &key).unwrap();
+                for _ in 0..1024 {
+                    assert!(rows.advance().unwrap());
+                }
+                for _ in 0..2 {
+                    assert!(matches!(rows.advance(), Err(StorageError::Decode(_))));
+                }
             }
         }
     }

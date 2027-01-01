@@ -437,10 +437,23 @@ struct Seen {
     counts: Counts,
 }
 
+/// The counts of the rule, each made one by one from the case: a lookup
+/// costs eight steps of a walk, or one and a half if the vector alone has
+/// deletes.
+fn prefers_lookups(case: &Case, kept: usize, start: u64, rows: usize) -> bool {
+    let last = start + (rows as u64 - 1);
+    let in_batch = |at: &&u64| (start..=last).contains(*at);
+    let in_vector = case.vector.iter().flatten().filter(in_batch).count();
+    if case.positions.is_empty() {
+        2 * in_vector >= 3 * kept
+    } else {
+        kept * 8 <= case.positions.len().min(rows) + in_vector
+    }
+}
+
 /// Row by row, as the batch path worked before it had a mask. The counts
 /// are those of the step each batch is due: none where the mask left no
-/// row, a lookup per kept row where it kept at most one in eight, and
-/// otherwise a walk.
+/// row, and otherwise a lookup per kept row or a walk, by the counts.
 fn model(case: &Case, late: Option<LateMask>) -> Seen {
     let mut rows = case.rows();
     let mut seen = Seen::default();
@@ -485,7 +498,7 @@ fn model(case: &Case, late: Option<LateMask>) -> Seen {
                 seen.counts.mask_walks += 1;
             } else if kept == 0 {
                 seen.counts.mask_skips += 1;
-            } else if kept <= count / 8 {
+            } else if prefers_lookups(case, kept, start, count) {
                 seen.counts.mask_lookups.0 += 1;
                 seen.counts.mask_lookups.1 += kept as u64;
             } else {
@@ -817,51 +830,59 @@ fn the_batch_path_asks_no_row_for_its_position() {
 }
 
 #[test]
-fn few_kept_rows_are_looked_up_and_many_are_walked() {
-    let with = |rows, positions: &[u64], vector: Option<&[u64]>| {
+fn the_counts_choose_between_lookups_and_a_walk() {
+    /// The rows left of a batch of `rows` rows, of which a mask keeps the
+    /// first `kept`, and whether nothing was done, or lookups, or a walk.
+    fn steps(case: &Case, kept: i64) -> (Vec<u32>, (u64, (u64, u64), u64)) {
+        let seen = assert_agrees(&case.clone().id_below(kept), None, &format!("{kept} kept"));
+        let live = seen.batches.into_iter().next().map(|(_, _, live)| live);
+        let counts = seen.counts;
+        let steps = (counts.mask_skips, counts.mask_lookups, counts.mask_walks);
+        (live.unwrap(), steps)
+    }
+    const WALK: (u64, (u64, u64), u64) = (0, (0, 0), 1);
+    let lookups = |rows| (0, (1, rows), 0);
+    let with = |rows, positions: &[u64], vector: Option<BTreeSet<u64>>| {
         let mut case = Case::reading([counted(rows)]);
         case.positions = positions.iter().copied().collect();
-        case.vector = vector.map(|vector| vector.iter().copied().collect());
+        case.vector = vector;
         case
     };
-    let both = || with(64, &[0, 7, 8, 63], Some(&[1, 8]));
-    let steps = |case: &Case, late, what: &str| {
-        let seen = assert_agrees(case, late, what);
-        let counts = seen.counts;
-        let live = seen.batches.into_iter().next().map(|(_, _, live)| live);
-        (
-            live.unwrap(),
-            (counts.mask_skips, counts.mask_lookups, counts.mask_walks),
-        )
-    };
-    // No kept row: nothing to clear.
-    let none = steps(&both().id_below(0), None, "none");
-    assert_eq!(none, (vec![], (1, (0, 0), 0)));
-    // One kept row, and one in eight: each is looked up.
-    let one = steps(&both().id_below(1), None, "one");
-    assert_eq!(one, (vec![], (0, (1, 1), 0)));
-    let eighth = steps(&both().id_below(8), None, "an eighth");
-    assert_eq!(eighth, (vec![2, 3, 4, 5, 6], (0, (1, 8), 0)));
-    // One more row is past the share: the deletes are walked.
-    let more = steps(&both().id_below(9), None, "more");
-    assert_eq!(more, (vec![2, 3, 4, 5, 6], (0, (0, 0), 1)));
-    // No mask keeps every row.
-    let all = steps(&both(), None, "all");
-    assert_eq!(all.1, (0, (0, 0), 1));
-    assert_eq!(all.0.len(), 64 - 5);
-    // A batch of fewer than eight rows has no share to look up.
-    let small = steps(&with(7, &[0], None).id_below(1), None, "small");
-    assert_eq!(small, (vec![], (0, (0, 0), 1)));
-    // A lookup asks the positions and the vector alike.
-    let positions = steps(&with(64, &[3], None).id_below(8), None, "positions");
-    assert_eq!(positions, (vec![0, 1, 2, 4, 5, 6, 7], (0, (1, 8), 0)));
-    let vector = steps(&with(64, &[], Some(&[3])).id_below(8), None, "vector");
-    assert_eq!(vector, (vec![0, 1, 2, 4, 5, 6, 7], (0, (1, 8), 0)));
+    // A vector deletes rows 1, 8 and 9 of the batch and more behind it. Two
+    // lookups cost as much as the walk over those three, and three cost more.
+    let vector: BTreeSet<u64> = [1, 8, 9].into_iter().chain(64..500).collect();
+    let case = with(64, &[], Some(vector.clone()));
+    assert_eq!(steps(&case, 0), (vec![], (1, (0, 0), 0)));
+    assert_eq!(steps(&case, 1), (vec![0], lookups(1)));
+    assert_eq!(steps(&case, 2), (vec![0], lookups(2)));
+    assert_eq!(steps(&case, 3), (vec![0, 2], WALK));
+    // A vector that deletes nearly all of it.
+    let case = with(64, &[], Some((0..60).collect()));
+    assert_eq!(steps(&case, 40), (vec![], lookups(40)));
+    assert_eq!(steps(&case, 41), (vec![], WALK));
+    // More position deletes than rows: a batch has one per row at most.
+    let many: Vec<u64> = (0..1000).filter(|at| at % 64 != 5).collect();
+    let case = with(64, &many, None);
+    assert_eq!(steps(&case, 8), (vec![5], lookups(8)));
+    assert_eq!(steps(&case, 9), (vec![5], WALK));
+    assert_eq!(steps(&with(7, &many, None), 1), (vec![], WALK));
+    // Fewer: a walk takes no more steps than the file has deletes.
+    let case = with(64, &many[..15], None);
+    assert_eq!(steps(&case, 1), (vec![], lookups(1)));
+    assert_eq!(steps(&case, 2), (vec![], WALK));
+    assert_eq!(steps(&with(64, &[3], None), 1), (vec![0], WALK));
+    // Both kinds are added up, and a lookup asks them alike.
+    let case = with(64, &[0, 7, 8, 63], Some(vector.clone()));
+    assert_eq!(steps(&case, 1), (vec![], WALK));
+    let case = with(64, &[0, 7, 8, 62, 63], Some(vector));
+    assert_eq!(steps(&case, 1), (vec![], lookups(1)));
+    // No mask keeps every row, and the deletes are walked uncounted.
+    let seen = assert_agrees(&case, None, "every row");
+    assert_eq!(seen.counts.mask_walks, 1);
     // A late mask decides the same way, by the rows it leaves.
-    let late = steps(&both(), Some(LateMask::LowIds), "late");
-    assert_eq!(late, (vec![2], (0, (1, 3), 0)));
-    let narrowed = steps(&both().id_below(9), Some(LateMask::EvenRows), "narrowed");
-    assert_eq!(narrowed, (vec![2, 4, 6], (0, (1, 5), 0)));
+    let case = with(64, &many, None).id_below(9);
+    let seen = assert_agrees(&case, Some(LateMask::EvenRows), "narrowed");
+    assert_eq!(seen.counts.mask_lookups, (1, 5));
 }
 
 #[test]
@@ -1016,7 +1037,7 @@ fn a_mask_that_starts_within_a_byte_is_cleared_at_its_own_rows() {
     );
     let mut case = Case::placed([(100, whole.slice(13, 64))])
         .only(ScanPredicate::IsNull { field: "id".into() });
-    case.positions = [105, 117, 163].into();
+    case.positions = [105, 117, 163].into_iter().chain(900..945).collect();
     case.equality = vec![key(&["h"], vec![CellValue::Int64(13 + 37)])];
     let seen = assert_agrees(&case, None, "looked up");
     assert_eq!(seen.batches, [(100, 64, vec![7, 27, 47, 57])]);
@@ -1112,9 +1133,13 @@ fn a_batch_past_the_last_position_deletes_no_row_beyond_it() {
     case.vector = Some([0, 1, 3, start].into());
     assert_eq!(pull(&case), ((2..16).collect(), (0, 0, 1)));
     assert_eq!(pull(&case.clone().id_below(3)), (vec![2], (0, 0, 1)));
-    // Two kept rows of sixteen are looked up, and both are deleted. The
-    // batch is handed over all the same: deletes do not cover its rows.
-    assert_eq!(pull(&case.clone().id_below(2)), (vec![], (0, 1, 0)));
+    // The batch is handed over without a row all the same: deletes do not
+    // cover its rows.
+    assert_eq!(pull(&case.clone().id_below(2)), (vec![], (0, 0, 1)));
+    // With a vector alone that deletes two rows, one kept row is looked up.
+    case.positions.clear();
+    case.vector = Some([0, 1, 3, start, u64::MAX].into());
+    assert_eq!(pull(&case.clone().id_below(1)), (vec![], (0, 1, 0)));
     assert_eq!(pull(&case.clone().id_below(0)), (vec![], (1, 0, 0)));
     // A row past the last position is looked up nowhere, and stays.
     assert_eq!(pull(&case.clone().id_equals(2)), (vec![2], (0, 1, 0)));
@@ -1357,6 +1382,32 @@ fn a_late_mask_of_another_length_ends_the_scan() {
         assert_eq!((rows.mask_examined, rows.mask_rejected), (0, 0));
         assert_eq!(probe::take(), Counts::default());
     }
+}
+
+/// The cursor of a delete file, which filters nothing.
+#[test]
+fn an_empty_batch_does_not_end_a_decoded_cursor() {
+    let (empty, two, three) = (counted(0), counted(2), counted(3));
+    let case = Case::reading([&empty, &two, &empty, &empty, &three, &empty].map(Clone::clone));
+    let mut rows = case.rows();
+    let mut seen = Vec::new();
+    while let Some(count) = rows.next_decoded().unwrap() {
+        let last = rows.value_at(0, count - 1).unwrap();
+        seen.push((count, rows.decoded_column(0).unwrap().len(), last));
+    }
+    let last = |id| CellValue::Int64(id);
+    assert_eq!(seen, [(2, 2, last(1)), (3, 3, last(2))]);
+    assert!(rows.next_decoded().unwrap().is_none());
+}
+
+/// A NULL in its place would be a value that the file does not have.
+#[test]
+#[should_panic(expected = "index out of bounds")]
+fn a_projection_beyond_the_batch_is_no_null() {
+    let mut rows = Case::reading([counted(2)]).rows();
+    rows.column_indices[1] = 99;
+    assert_eq!(rows.next_decoded().unwrap(), Some(2));
+    let _ = rows.value_at(1, 0);
 }
 
 #[test]
