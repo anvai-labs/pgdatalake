@@ -198,3 +198,6 @@ mod provider_restart;
 
 #[path = "fanout.rs"]
 mod fanout;
+
+#[path = "enrollment.rs"]
+mod enrollment;

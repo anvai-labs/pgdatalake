@@ -14,11 +14,42 @@ const DEADLINE: u64 = 10;
 mod dispatch {
     use super::{Arc, Binding, CopyPin, Error, Owner, Pending, DEADLINE};
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Enrollment {
+        Independent,
+        MutualOccupancy(u64),
+    }
+
+    struct Reader {
+        context: Arc<()>,
+        file: Binding,
+        enrollment: Enrollment,
+    }
+
+    impl Reader {
+        // One approved synthetic cut. Exact object pins can differ within it.
+        // New binding coordinates stay fixed unless explicitly varied here.
+        fn enrolled(&self, revision: u64) -> bool {
+            self.enrollment == Enrollment::MutualOccupancy(revision)
+                && self.file
+                    == Binding {
+                        revision,
+                        path: self.file.path,
+                        generation: self.file.generation,
+                        tag: self.file.tag,
+                        len: self.file.len,
+                        ..Binding::approved()
+                    }
+        }
+    }
+
     pub(super) struct Host {
         pub(super) owner: Owner,
         pub(super) grant_calls: usize,
         // The host lists only contexts with whole-file rights to this pin.
-        readers: Vec<(Arc<()>, Binding)>,
+        readers: Vec<Reader>,
+        revision: u64,
+        closed: bool,
     }
 
     pub(super) struct Opened {
@@ -30,14 +61,28 @@ mod dispatch {
 
     impl Host {
         pub(super) fn new(limit: usize) -> (Self, [Arc<()>; 2]) {
-            Self::with_files(limit, [Binding::approved(); 2])
+            Self::with_enrolled_files(limit, [Binding::approved(); 2])
         }
 
-        pub(super) fn with_files<const N: usize>(
+        pub(super) fn with_enrolled_files<const N: usize>(
             limit: usize,
             files: [Binding; N],
         ) -> (Self, [Arc<()>; N]) {
-            assert!(N <= 256);
+            // Positive fixtures explicitly enroll all their synthetic readers.
+            let revision = Binding::approved().revision;
+            Self::with_policy(
+                limit,
+                revision,
+                files.map(|file| (file, Enrollment::MutualOccupancy(revision))),
+            )
+        }
+
+        pub(super) fn with_policy<const N: usize>(
+            limit: usize,
+            revision: u64,
+            grants: [(Binding, Enrollment); N],
+        ) -> (Self, [Arc<()>; N]) {
+            assert!(N <= 256 && revision != 0);
             let mut owner = Owner::explicit_hosted(32_768, 32, 0).unwrap();
             owner.set_limit(limit);
             let readers = std::array::from_fn(|_| Arc::new(()));
@@ -45,7 +90,18 @@ mod dispatch {
                 Self {
                     owner,
                     grant_calls: 0,
-                    readers: readers.iter().cloned().zip(files).collect(),
+                    readers: readers
+                        .iter()
+                        .cloned()
+                        .zip(grants)
+                        .map(|(context, (file, enrollment))| Reader {
+                            context,
+                            file,
+                            enrollment,
+                        })
+                        .collect(),
+                    revision,
+                    closed: false,
                 },
                 readers,
             )
@@ -57,28 +113,52 @@ mod dispatch {
             context: &Arc<()>,
             requested: &Binding,
         ) -> Result<Opened, Error> {
+            self.route(context, requested)?.ok_or(Error::Denied)
+        }
+
+        // None selects independent handling. It conveys no right to serve bytes.
+        pub(super) fn route(
+            &mut self,
+            context: &Arc<()>,
+            requested: &Binding,
+        ) -> Result<Option<Opened>, Error> {
             self.grant_calls += 1;
             let index = self
                 .readers
                 .iter()
-                .position(|(r, _)| Arc::ptr_eq(r, context))
+                .position(|r| Arc::ptr_eq(&r.context, context))
                 .ok_or(Error::Denied)?;
-            if requested != &self.readers[index].1
-                || requested.candidate(0, requested.len).is_none()
+            let reader = &self.readers[index];
+            if requested != &reader.file
+                || !requested.valid_pin()
                 || self.owner.revoked[index]
                 || !self.owner.grants.live_until(DEADLINE)
             {
                 return Err(Error::Denied);
             }
+            // No group state based on peer activity before enrollment.
+            if !reader.enrolled(self.revision) {
+                return Ok(None);
+            }
+            if self.closed {
+                return Err(Error::Denied);
+            }
             let scope = u8::try_from(index).map_err(|_| Error::Denied)?;
             self.owner.check_fence(scope, requested)?;
             self.owner.install_grant(scope, DEADLINE);
-            Ok(Opened {
+            Ok(Some(Opened {
                 epoch: self.owner.epoch.clone(),
                 scope,
                 generation: self.owner.grants.generation(scope),
                 file: *requested,
-            })
+            }))
+        }
+
+        // Membership is immutable for this host. End the epoch before
+        // replacing the roster. Old contexts cannot open the replacement.
+        pub(super) fn close_group(&mut self) {
+            self.closed = true;
+            self.owner.restart();
         }
     }
 

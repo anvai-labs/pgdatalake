@@ -1312,9 +1312,68 @@ explicit and inherited grants and any downstream exposure of prefix
 choices in C3. No SQL role, timing or spill conclusion follows here.
 Run `cargo test -p pgdatalake-core --lib status_and_prefix_capacity`.
 
+### One trusted occupancy group
+
+**2027-01-01 · C2z, offline model only.** Model one group whose
+explicitly enrolled readers accept that the work of a request can
+reflect other members' occupancy. This permits modeling a variable
+file walk within that group. It grants no access to another reader's
+files, validation history, hit indicators or physical counters.
+
+```text
+  host authenticates context and checks exact whole-file grant
+       |
+       +-- invalid grant, pin or deadline ------------> deny
+       |
+       +-- authorized, outside the roster or cut ----> independent route
+       |                                                no group lookup
+       |
+       +-- current roster, mutual occupancy accepted
+                 |
+                 +-- closed or fenced ---------------> refuse
+                 |
+                 +-- register one scoped reader
+                           |
+                           +-- own validation and first fill
+                           +-- compare complete approved bytes
+                           +-- eligible match may share a body
+```
+
+The [synthetic host](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/issued.rs) binds
+occupancy consent to an authenticated context and a nonzero group
+revision. The caller supplies neither membership nor a routing flag.
+The host pins one published cut with the installation, database,
+tenant, key authority, isolation domain, catalog and storage boundary
+of the approved fixture. Only the path, generation, tag and length
+may differ between grants in this cut. They still have to match the
+individual grant and the exact physical candidate before linking.
+A valid file grant alone cannot enroll a context.
+
+Before either route, require current proof, nonzero length and all
+required coordinates, including the bucket, path, revision and strong
+validators. Zero means unknown even when the grant and request agree.
+An absent optional group domain permits independent routing. An
+explicit zero domain is malformed. A transform or nonzero validation
+age excludes a valid grant from the group.
+
+Choose the route at open. Keep policy in the host and reuse the
+existing scoped Reader path after registration. Readers outside the
+group must bypass its directory, queue, reservations and status.
+Zero fanout still probes. A second domain label in the same owner
+still permits a walk over other files. Neither implements isolation.
+The model stops at independent routing. It grants no independent hit
+and does not implement a separate owner, queue or adapter.
+
+Keep the roster immutable for this host. Close the group and fence
+its epoch before replacing the roster. Pending publication and
+undelivered copies must fail. Require fresh authority and a new
+revision on replacement. Never treat a refusal after group selection
+as an invitation to reroute. A real transition must also preserve
+outstanding debt, evidence fences and revocation ordering.
+
 ### Approval before linking
 
-**No domain is approved.** Require explicit owner decisions on the
+**No serving domain is approved.** Require explicit owner decisions on the
 allowlist and trust source, acceptable timing and contention bounds,
 revocation latency and cursor policy, spendable capacity, compatibility
 and rollback, RAM versus disk and whether B's first transfer must be

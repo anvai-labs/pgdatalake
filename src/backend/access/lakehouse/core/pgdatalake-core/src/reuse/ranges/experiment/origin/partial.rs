@@ -62,7 +62,7 @@ pub(super) fn cut_probe(
 }
 
 fn interrupt(origin: &Origin, file: Binding, limit: usize, warm: bool, restart: bool, cut: &Cut) {
-    let (mut host, [reader, peer]) = Host::with_files(limit, [file; 2]);
+    let (mut host, [reader, peer]) = Host::with_enrolled_files(limit, [file; 2]);
     let old = host.issue(&reader, &file).unwrap();
     let demand = |h: &mut Host, opened: &Opened, probe| {
         let mark = origin.mark();

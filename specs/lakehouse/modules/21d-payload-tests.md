@@ -1367,6 +1367,33 @@ neither explain the C2x results nor establish a speedup or timing
 privacy. Run `cargo test -p pgdatalake-core --lib experiment::links`
 in both feature profiles. Keep both manual timers off.
 
+### Occupancy enrollment controls
+
+**2027-01-01 · C2z, untimed.** Exercise the [one-group model](21c-range-payloads.md#one-trusted-occupancy-group)
+through the [issued host tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/enrollment.rs).
+The allowlist is synthetic. The revocation bits and test clock reside
+with the owner. Checking the caller's own authority uses neither the
+resident file map nor the group conflict table.
+
+| Control | Expected outcome |
+|---|---|
+| Two members, one file | Each starts with its own data request. Each subsequent read on the same lease returns the bytes without a second request. Six logical records and five physical records remain |
+| Same grant, no enrollment | Independent before either fill, after each fill, under debt and after a group conflict. No registration, recency change, new charge or revision change |
+| Wrong cut, missing domain, stale consent or excluded representation | A separately authorized reader stays independent. A caller substituting the group's pin or an unknown context is denied |
+| Revoked, expired or weak evidence | Denied before the independent route can be selected |
+| Matching grant and request with each required coordinate zeroed in turn, explicit zero domain or stale proof | Deny before routing with absent, current and stale enrollment. Preserve generation, order, receipts and owner revision |
+| Contradictory response | The selected group returns conflict. The outsider still receives only the independent route |
+| Group closed during a compared fill and a prepared copy | Reject stale handles, commit and delivery. Drain the books. A new host rejects the old context and handle, starts its member cold and leaves a removed reader independent |
+
+The optional route returns no shared handle for an isolated caller.
+The existing registration-only entry point requires a shared handle
+and therefore refuses that request. Neither result validates a private
+read. The replacement is a fresh synthetic host. Live migration and
+monotonic policy distribution remain untested. No elapsed-time or
+production isolation claim follows. Run
+`cargo test -p pgdatalake-core --lib experiment::issued` with defaults
+and again with `--no-default-features` before the filter.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
