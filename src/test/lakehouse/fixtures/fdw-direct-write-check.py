@@ -1969,6 +1969,10 @@ def one_snapshot(c, stock):
             # a statement inside the function asks for itself
             "function": (serial + f"SELECT {first}, {face}_rows()", (0, 1)),
             "next statement": (serial + f"SELECT {first}; SELECT {again}", (0, 1)),
+            # what a statement kept ends with it when it fails in a subtransaction
+            "after an error": (serial + f"BEGIN; DO $$ BEGIN PERFORM count(score) / 0 FROM {face}; "
+                               "EXCEPTION WHEN division_by_zero THEN NULL; END $$; "
+                               f"SELECT {first}; COMMIT", (1,)),
         }
         for name in ("two scans, workers", "self-join, workers"):
             plan = c.sql(workers + "EXPLAIN (COSTS OFF) " + cases[name][0].removeprefix(workers))
@@ -1991,6 +1995,15 @@ def one_snapshot(c, stock):
                 rows += 1
     assert not found, found
     if not stock:
+        for scope in ("statement", "off"):
+            out = c.sql(f"SET lakehouse.reuse_scope = {scope}; BEGIN; DECLARE held CURSOR FOR TABLE one_far; "
+                         "FETCH 1 FROM held; SAVEPOINT s; DECLARE lost CURSOR FOR TABLE one_far; "
+                         "FETCH 1 FROM lost; ROLLBACK TO s; "
+                         "SELECT 'open ' || (lakehouse.request_stats() ->> 'read_scopes'); CLOSE held; "
+                         "SELECT 'open ' || (lakehouse.request_stats() ->> 'read_scopes'); "
+                         "COMMIT")
+            live = [line for line in out.splitlines() if line.startswith("open ")]
+            assert live == ["open 1", "open 0"], (scope, out)
         # The statement sees what its own transaction wrote.
         for scope in ("statement", "off"):
             assert c.sql(f"SET lakehouse.reuse_scope = {scope}; BEGIN; "

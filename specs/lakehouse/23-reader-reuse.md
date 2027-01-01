@@ -397,6 +397,10 @@ of one table in one statement could read two snapshots.
   statement finds, as a cached plan does.
 * With the setting on, a statement keeps at most 256 observations. For a table
   beyond them it keeps the answer alone, in the same way.
+* The answers have no limit of their own, because the reads would be wrong past
+  it. One is the pointer and the storage options, some hundred bytes for each
+  table and principal the statement has read.
+* Parallel workers ask nothing. They read the plan the leader made.
 
 **How long, and who may use it.** The host enters the scope before the
 executor starts, marks it running while it runs the executor (its start and

@@ -51,10 +51,13 @@ The [stock README](stock/README.md) describes the packages.
   engine committed between the two scans, so a self-join or two counts could
   disagree. It concerned foreign tables without a pinned snapshot and
   copy-on-write managed tables. Now the statement asks the catalog once for each
-  table, and every scan reads that snapshot. The default, `statement`, had the
-  fault only in a statement that reads more than 256 tables, and that is fixed
-  too. `off` still makes every scan read the metadata itself.
+  table, and every scan reads that snapshot. `off` still makes every scan read
+  the metadata itself.
   [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
+- **Fixed, and it concerns the default settings: a statement that reads more
+  than 256 tables could see two snapshots of one.** It kept what it learned of
+  the first 256 tables only. Two scans of any further table each asked the
+  catalog, and a commit between them showed. Now they read one snapshot.
 - **Managed tables now take the grouped membership rewrite, by default.**
   `lakehouse.grouped_membership` is `auto`, and it covered foreign tables
   alone. It concerns a `WITH` query that joins a table to itself on one integer
