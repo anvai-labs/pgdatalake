@@ -4,8 +4,9 @@ Needs the smoke stack, a server with `lakehouse` preloaded and the usual PG*
 variables. Not part of CI. Arguments: the number of appends of 1%, and the pattern
 of the new rows (all, same or rising). Every table gets the same rows in the same
 appends. A relay in front of the object store records requests.
-Files, row groups and bytes come from those and the footers, because EXPLAIN shows
-the row groups of the leader only when a scan is parallel.
+Files, row groups and bytes come from those and the footers. Plans are serial: a
+parallel one reads the same files and row groups, but other bytes, and EXPLAIN then
+shows the row groups of the leader only. The cache between backends is off.
 Run one pattern at a time: the relay opens a connection for each request, and
 several runs at once can use up the local ports.
 """
@@ -28,9 +29,10 @@ sql, run, fill, foreign, sorted_base, current, head, remote = (
 COLUMNS, KEYS, BASE = (tier[k] for k in ("COLUMNS", "KEYS", "BASE"))
 STEPS, PATTERN = int(sys.argv[1]), sys.argv[2]
 SAMPLE = 8
+PLAIN = "SET max_parallel_workers_per_gather = 0; SET lakehouse.instance_cache = off; "
 # A key among the appended rows and one that only the base holds.
 LOOKUPS = {
-    "all": {"any key": lambda i: (i * 8111 + 17) % KEYS},
+    "all": {"any key": lambda i: (i * 8111 + 4017) % KEYS},
     "same": {"a key with new rows": lambda i: KEYS // 2 + i * 401 + 3, "another key": lambda i: i * 4001 + 7},
     "rising": {"a key with new rows": lambda i: KEYS + (i * 2 % STEPS) * 1000 + i * 71 + 5,
                "another key": lambda i: i * 8111 + 7},
@@ -53,11 +55,10 @@ def extents(s3, path):
     return [(start, start + c.total_compressed_size) for start, c in zip(starts, keys)]
 
 
-def lookup(db, name, requests, groups, key, columns, serial=False):
-    """Files, row groups, requests and bytes for one key. A serial plan must count the same groups."""
+def lookup(db, name, requests, groups, key, columns):
+    """Files, row groups, requests and bytes for one key. EXPLAIN must count the same groups."""
     del requests[:]
-    plan = json.loads(sql(db, f"""{"SET max_parallel_workers_per_gather = 0;" if serial else ""}
-        EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+    plan = json.loads(sql(db, PLAIN + f"""EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
         SELECT count(*), {columns} FROM {name}_read WHERE scope = {key}"""))
     files, touched, data = set(), set(), [r for r in requests if r[1] == "GET" and ".parquet" in r[2]]
     for request in data:
@@ -65,9 +66,8 @@ def lookup(db, name, requests, groups, key, columns, serial=False):
         files.add(path)
         low, high = map(int, request[3].removeprefix("bytes=").split("-"))
         touched |= {(path, g) for g, (start, end) in enumerate(groups[path]) if low < end and start <= high}
-    if serial:
-        node = scan(plan[0]["Plan"])
-        assert len(touched) == node["Iceberg row groups examined"] - node["Iceberg row groups pruned"], node
+    node = scan(plan[0]["Plan"])
+    assert len(touched) == node["Iceberg row groups examined"] - node["Iceberg row groups pruned"], node
     return len(files), len(touched), len(data), sum(r[-1] for r in data)
 
 
@@ -92,12 +92,11 @@ def report(db, s3, pattern, layout, name, path, requests):
         answer = "\nUNION ALL ".join(f"SELECT {i}, count(*), {COLUMNS_READ['wide']} FROM {{0}} WHERE scope = {key(i)}"
                                     for i in range(SAMPLE)) + " ORDER BY 1"
         expected = sql(db, answer.format(f"{name}_truth"))
-        assert sql(db, answer.format(f"{name}_read")) == expected, (name, which)
+        assert sql(db, PLAIN + answer.format(f"{name}_read")) == expected, (name, which)
         # Each of these keys has rows, or the lookup would measure nothing.
         assert all(line.split("|")[1] != "0" for line in expected.splitlines()), expected
         for width, columns in COLUMNS_READ.items():
             found = [lookup(db, name, requests, groups, key(i), columns) for i in range(SAMPLE)]
-            assert found[0][:2] == lookup(db, name, requests, groups, key(0), columns, serial=True)[:2]
             mean = [sum(column) / SAMPLE for column in zip(*found)]
             print(f"{pattern} | {which} | {width} | {layout} | {len(groups)} files | read {mean[0]:.1f} files, "
                   f"{mean[1]:.1f} groups, {mean[2]:.1f} requests, {mean[3] / 1e6:.3f} MB "
@@ -132,8 +131,7 @@ def main():
             CREATE USER MAPPING FOR CURRENT_USER SERVER fixture OPTIONS
               (s3_access_key 'lakehouse-test', s3_secret_key 'lakehouse-test-password');
         """)
-        # A table that was never sorted reads much the same for every pattern, and slowly: one is enough.
-        layouts = ["appends", "tiered"] + ["unsorted"] * (PATTERN == "all")
+        layouts = ["unsorted", "appends", "tiered"]
         with ThreadPoolExecutor(3) as pool:
             for result in [pool.submit(check, db, tables, s3, PATTERN, layout) for layout in layouts]:
                 result.result()

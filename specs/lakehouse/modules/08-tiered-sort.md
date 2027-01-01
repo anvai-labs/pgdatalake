@@ -157,34 +157,43 @@ rows. Times were not measured, and no real workload was run.
 
 `python3 scripts/perf/compaction/sort_read_cost.py 30 all`, then `same` and
 `rising`, on the same stack and with the same rows. Each figure is the mean of 8
-keys. A lookup has `WHERE scope = <key>` and no cache. It reads either the wide
-text column too, or only the two integer columns. A relay in front of the object
-store counted the bytes of data files, footers included. Row groups hold 5,000
-rows, about 5.5 MB, and nothing is compressed.
+keys. A lookup has `WHERE scope = <key>`, a serial plan, a new session and no
+cache between backends. It reads either the wide text column too, or only the two
+integer columns. A relay in front of the object store counted the bytes of data
+files, footers included. Row groups hold 5,000 rows, about 5.5 MB, and nothing is
+compressed. "Never sorted" is one file of 20 row groups and then the 30 appends.
+The other layouts start with the sorted files.
 
 | New rows, and the key read | Layout | Files read | Row groups | Wide MB | Narrow MB |
 |---|---|---:|---:|---:|---:|
-| over all keys, any key | never sorted | 28.0 | 46.6 | 138.7 | 2.350 |
-| | sorted once, then 30 appends | 28.0 | 28.0 | 34.7 | 0.903 |
-| | tiered sort after each append | 3.9 | 3.9 | 8.6 | 0.259 |
-| | full sort at the end | 1.0 | 1.0 | 4.7 | 0.072 |
-| in the same 5%, a key there | sorted once, then 30 appends | 13.0 | 13.0 | 17.6 | 0.439 |
-| | tiered sort after each append | 2.0 | 2.0 | 8.9 | 0.107 |
+| over all keys, any key | never sorted | 31.0 | 50.0 | 144.1 | 2.486 |
+| | sorted once, then 30 appends | 31.0 | 31.0 | 38.0 | 1.011 |
+| | tiered sort after each append | 4.0 | 4.0 | 9.5 | 0.281 |
+| | full sort at the end | 1.0 | 1.0 | 5.1 | 0.072 |
+| in the same 5%, a key there | never sorted | 13.0 | 32.0 | 124.1 | 1.929 |
+| | sorted once, then 30 appends | 13.0 | 13.0 | 17.6 | 0.454 |
+| | tiered sort after each append | 2.0 | 2.0 | 7.4 | 0.120 |
 | | full sort at the end | 1.0 | 1.0 | 4.7 | 0.045 |
-| rising, a key among them | sorted once, then 30 appends | 1.0 | 1.0 | 1.1 | 0.016 |
+| rising, a key among them | never sorted | 1.0 | 1.0 | 1.1 | 0.016 |
+| | sorted once, then 30 appends | 1.0 | 1.0 | 1.1 | 0.016 |
 | | tiered sort after each append | 1.0 | 1.0 | 4.7 | 0.083 |
 | | full sort at the end | 1.0 | 1.0 | 4.7 | 0.083 |
+| in the same 5% or rising, another key | never sorted | 1.0 | 18.4 | 101.8 | 1.433 |
+| | each of the other three | 1.0 | 1.0 | 4.7 | 0.082 |
 
-- With new rows over all keys, tiers read a quarter of the bytes that the
-  appends alone would cost, and 1.8 times those of a full sort. Narrow reads
-  gain about as much against the appends, but cost 3.6 times a full sort, because
-  each file adds its footer and indexes.
-- With rising keys a sort does not help such a lookup. The small files are in key
-  order already, and a small file has a smaller row group. Sorting only lowers
-  the number of files there.
-- Keys outside the range of the new rows read one file in every layout that was
-  sorted once.
-- No plan was compared for larger ranges or joins. Bytes are not time.
+- With new rows over all keys, a lookup after tiered sorts reads a quarter of the
+  bytes that it reads when the appends are left alone, and 1.9 times those after a
+  full sort. A narrow lookup reads 3.9 times those after a full sort. Most of that
+  is the integer columns of one more row group in each file. Footers and indexes
+  are the smaller part.
+- With rising keys a sort makes a lookup of a new key read more, 4.7 MB instead of
+  1.1. Each append is a small file with its own keys already, and its row group is
+  smaller. A sort only lowers the number of files there.
+- A file is read if its range holds the key, also when no row does. Of the 13 files
+  in the second group, 7 hold the key.
+- A parallel plan reads the same files and row groups, but the bytes can differ. The
+  7.4 MB above were 8.9 MB with one.
+- Larger ranges and joins were not measured. Bytes are not time.
 
 ## Alternatives
 
