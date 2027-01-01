@@ -1032,6 +1032,28 @@ checks batch boundaries and all three projected columns through both
 recorded routes. No C Stream import, second Arrow major, binding
 or release is enabled. Actual cross-major execution remains open.
 
+### F2 evidence by clause
+
+2026-12-31 · The [F2 acceptance vector](#frame-acceptance-vectors) holds
+several claims with different gates. "Workers verify against the leader's
+export" names two stages: the plan that workers import today, and
+ScanUnits that they may consume later. Only the second is a unit check.
+
+| Clause | Evidence | Still open |
+| --- | --- | --- |
+| Encoding, decimal strings, 64-bit limits | Portable v1 inputs in the contracts crate | None for v1 |
+| Each refusal before any payload request | One synthetic Rust host with a request record | An executor and an independent recorder, Group 5 |
+| PostgreSQL workers use the leader's plan and ask no catalog | The [foreign](../../../src/test/lakehouse/fixtures/fdw-parallel-check.py) and [managed](../../../src/test/lakehouse/fixtures/managed-parallel-check.py) fixtures. A commit between the leader's plan and the workers' opens changes neither rows nor files | A managed table with staged changes, whose leader exports later, and a restarted Gather |
+| PostgreSQL workers execute ScanUnits | None | Blocks the Group 8 release |
+| The same unit on another executor | Two synthetic hosts in one process | Two real executors, Group 5 |
+
+A worker imports the plan from memory that its leader wrote. It refuses a
+plan with incomplete preferences or scope, or with a task it cannot read,
+before any request. It does not authenticate the plan and does not
+compare it with a digest. That memory belongs to one statement of one
+server, which is why this export never replaces a tagged unit between
+hosts.
+
 ### Reader vectors
 
 **2026-12-28 · Groups 3–5 resumed.** The following checks extend
@@ -1101,6 +1123,15 @@ grants stop before observation. A mismatched projection, changed
 inventory or incorrect cut must stop before loading even the delete
 file. The accepted original and renewal both read the equality delete
 then the assigned data file. Other executors still need their own replay.
+
+**2026-12-31 · Both tiles on a second host.** The [handoff test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/scan_inventory/authority/handoff.rs)
+mints two units once and replays the same bytes on two synthetic hosts,
+in opposite orders. An earlier test reads the second file through one
+unit under a filter. This one reads both units of a set without one.
+Both units are approved once. Each host checks that approval, plans for
+itself and requests the payload of the assigned tile alone. Both return the same rows, and the two tiles
+together equal an ordinary read, with its repeated values and NULL.
+Both hosts run in one process.
 
 **2026-12-31 · Remint on retry.** Use the current and new
 attempts from `scan-unit-host-v1.json` on fresh recorded plans.

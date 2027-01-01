@@ -1,5 +1,13 @@
 # Lakehouse progress and release gates
 
+## Parallel snapshot and F2 evidence
+
+2026-12-31 · [F2 evidence](modules/06h-lake-io-frame.md#f2-evidence-by-clause)
+is listed by clause. PostgreSQL workers keep the leader's snapshot when
+the catalog moves during a statement. Two synthetic hosts read the same
+units. Real executors and the [Arrow host contract](modules/06o-grouped-controls.md#proposed-host-contract)
+remain open.
+
 ## Portable Reader cases and producer credit
 
 2026-12-31 · The [kit](modules/reader-conformance.md) carries 21
