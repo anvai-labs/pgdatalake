@@ -13,6 +13,8 @@ struct Fixture {
     origin: Origin,
     witness: String,
     cache: InventoryCache,
+    /// The first and second data file, as request paths.
+    data: [&'static str; 2],
     generation: i64,
     route: Vec<&'static str>,
     authority: &'static str,
@@ -46,6 +48,7 @@ impl Fixture {
             origin,
             witness,
             cache: InventoryCache::new(bytes),
+            data: [FIRST_PATH, SECOND_PATH],
             generation: 1,
             route: ROUTE.to_vec(),
             authority: "trial",

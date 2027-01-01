@@ -1,9 +1,13 @@
 //! Recorded read isolation at the intersection of verified ranges, admission and grants.
 use super::*;
+use crate::read_task_tests::embedded_cache::portable::portable_table;
 use crate::storage::S3RequestMetrics;
 
 fn verified_fixture(rest: bool, bytes: u64) -> Fixture {
-    let mut f = Fixture::new(1 << 20);
+    verify(Fixture::new(1 << 20), rest, bytes)
+}
+
+fn verify(mut f: Fixture, rest: bool, bytes: u64) -> Fixture {
     f.rest = rest;
     f.validators = Some(trusted_data(&f));
     f.ranges = Some(ReaderCache::new_with_coalescing(
@@ -1022,7 +1026,12 @@ fn f6_publication() -> (F6Publication, Fixture) {
     assert_eq!(case.snapshot_id, PIN.to_string());
 
     // Reuse the exact manifest witness and data generations on both routes.
-    let f = verified_fixture(false, 1 << 20);
+    let mut f = Fixture::from_objects(1 << 20, portable_table().0);
+    f.data = [
+        "/warehouse/ns/events/first.parquet",
+        "/warehouse/ns/events/later.parquet",
+    ];
+    let f = verify(f, false, 1 << 20);
     assert_eq!(case.field_ids, f.fields.as_slice());
     (case, f)
 }
@@ -1287,9 +1296,9 @@ fn cancel_during_fill(retain: Option<&RetainFirst>) {
     let path = if let Some(v) = retain {
         assert_eq!(v.first_keys, case.retry_keys[..2]);
         f.max_outstanding_batches = v.max_outstanding_batches;
-        SECOND_PATH
+        f.data[1]
     } else {
-        FIRST_PATH
+        f.data[0]
     };
     let ranges = RangeAdmission::new(2, 1 << 20).unwrap();
     let pool = f.admission.take().unwrap().with_range_admission(&ranges);
@@ -1333,10 +1342,7 @@ fn cancel_during_fill(retain: Option<&RetainFirst>) {
         assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
         let held = calls.iter().find(|r| r.path == path).unwrap();
         assert!(fill(held));
-        assert_eq!(
-            calls.iter().any(|r| r.path == SECOND_PATH),
-            retain.is_some()
-        );
+        assert_eq!(calls.iter().any(|r| r.path == f.data[1]), retain.is_some());
         assert_eq!(pool.active_streams(), 0);
         assert_ranges_returned(&ranges, 2);
         assert_eq!(retained.is_some(), retain.is_some());
@@ -1357,11 +1363,11 @@ fn cancel_during_fill(retain: Option<&RetainFirst>) {
         let calls = f.origin.since(before);
         assert_eq!(calls.iter().any(|r| r.path == CATALOG), rest);
         assert_eq!(rows, case.retry_keys);
-        for path in [FIRST_PATH, SECOND_PATH] {
+        for path in f.data {
             // A delivered first file may already be cached. Require a
             // conditional check even then, and a fresh fill otherwise.
             let first = retry.iter().find(|r| r.path == path).unwrap();
-            if path == FIRST_PATH && retain.is_some() {
+            if path == f.data[0] && retain.is_some() {
                 assert_eq!(first.method, Method::Get);
                 assert_eq!(first.status, 206);
                 assert!(first.if_match.is_some());

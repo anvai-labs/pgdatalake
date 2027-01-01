@@ -15,7 +15,8 @@ fn trusted_data(f: &Fixture) -> S3DataValidators {
         snapshot_id: PIN,
         schema_id: 0,
         manifest_list_sha256: f.witness.clone(),
-        files: [FIRST_PATH, SECOND_PATH]
+        files: f
+            .data
             .into_iter()
             .map(|path| {
                 (

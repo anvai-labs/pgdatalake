@@ -1,7 +1,9 @@
 //! Two synthetic hosts read the same approved units and get the same rows.
 //! They share no plan, reader, cache or recorder, but run in one process.
-//! No production executor accepts a unit.
+//! No production executor accepts a unit. The table and the units come from
+//! `scan_unit_table.py`, which uses neither this writer nor this encoder.
 use super::*;
+use crate::read_task_tests::embedded_cache::portable::portable_table;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +32,7 @@ fn another_host_reads_the_same_rows_from_the_same_units() {
         tiles,
         hosts,
     } = &replay.handoff;
-    let objects = fixture_objects(Some(7));
+    let (objects, wires) = portable_table();
     let witness = hex_digest(sha256(&objects["list.avro"]));
     let identity = MetadataIdentity::ManifestListSha256(witness.clone());
 
@@ -42,8 +44,12 @@ fn another_host_reads_the_same_rows_from_the_same_units() {
         assert_eq!(unit.claims().start.to_string(), tile.start);
         assert_eq!(unit.claims().end.to_string(), tile.end);
     }
-    // Minted once. Every host below receives these exact bytes.
+    // Minted once. Every host below receives these exact bytes. Both
+    // implementations must write the same unit for the same facts.
     let sealed = units.each_ref().map(approve);
+    for ((wire, _), text) in sealed.iter().zip(&wires) {
+        assert_eq!(std::str::from_utf8(wire.json()).unwrap(), text);
+    }
 
     assert_ne!(hosts[0], hosts[1]);
     for order in hosts {

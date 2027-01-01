@@ -17,6 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from embedded_reader_fixture import VECTOR_PATH, alternate_generation, materialize, stream_table
+import scan_unit_table
 
 POSITION_PATH_ID = 2147483546
 POSITION_ORDINAL_ID = 2147483545
@@ -384,6 +385,7 @@ def main():
                 raise AssertionError("accepted a sibling table's manifests")
         check_misdirected_position_delete(root, vector, files)
         print("stale-position-delete: rejected sibling table URI")
+        scan_unit_table.check_vector()
 
 
 if __name__ == "__main__":

@@ -127,7 +127,8 @@ fn with_label_delete(
         status: ManifestEntryStatus::Added,
         snapshot_id: PIN,
         sequence_number: Some(sequence),
-        file_sequence_number: Some(sequence),
+        // The snapshot that added the file, not the age of its rows.
+        file_sequence_number: Some(2),
         data_file: DataFile {
             content,
             file_path: format!("{ROOT}/{file}"),

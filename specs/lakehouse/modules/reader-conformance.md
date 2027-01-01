@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries twenty-one JSON examples under `specs/lakehouse/modules/fixtures`.
+carries twenty-two JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -152,14 +152,71 @@ For `none` expect no requests. For `plan` expect exactly the five
 file only, since the Reader can request more than one range per file.
 The equality delete precedes the first data file on this test host.
 
-For the `handoff` table in the same file, mint one unit per tile with
-the listed projection and approve both once. Send the same bytes to two
-hosts in the order `hosts` gives, naming each unit by its start. Each
-host makes its own checks, plan and read, with its own request record.
+For the `handoff` table in the same file, take the table and its two
+units from `scan-unit-table-v1.json`. Answer a GET of `catalog.path`
+with a JSON object whose member `metadata-location` is
+`catalog.metadata_location`. `objects` holds every file of the table with
+its digest. Serve those bytes at `location`. Each string in `units` is
+the exact text that the approval covers, one unit per tile. The test tag
+is the byte 1. Approve both once. Send the same bytes to two hosts in
+the order `hosts` gives, naming each unit by its start. Each host makes
+its own checks, plan and read, with its own request record. Use the facts
+of the `current` host case: audience `reader-a`, epoch 1, a live grant of
+generation 1 and a clock that reads 0. The units expire at 1 ms, so a
+host on the real clock must refuse them.
+
 Compare `rows` in order, including the repeated 20 and the NULL, and
 `payload_order` as above. Both tiles together must equal one ordinary
 read of the pin. Both hosts run in one test process, so this replay
 qualifies no executor.
+
+`scan_unit_table.py` wrote the table and the units without the Rust
+crates. Run it from the unpacked kit to read the bytes again. It decodes
+the manifests, computes the inventory digest as `scan_unit_v1.py` does,
+rebuilds both units and applies the equality delete by sequence number.
+The rows must match `handoff`. Its `write` action makes a new table in a
+repository checkout. Avro markers are random, so every digest changes.
+
+```sh
+python3 kit/src/test/lakehouse/fixtures/scan_unit_table.py
+```
+
+For `reader-f5-v1.json`, give a host pool of `capacity_bytes` to one
+Reader owner with two output slots. Reserve the output, execution and
+retention bytes, which fill the pool. Refuse another 30 bytes of output
+without changing any balance or the output peak. Drop the retention
+credit and repeat the request, which must now succeed while the
+execution credit stays. Output peaks at `peak_output_bytes`. Release
+everything and reserve the whole pool again.
+
+The recorded cases `reader-f6-v1.json`, `reader-f6-nested-v1.json`,
+`reader-f5-f6-v1.json` and `reader-f5-f6-delivery-v1.json` read the table
+in `scan-unit-table-v1.json`. Its UUID and pin are the ones they name,
+`first.parquet` is the first file and `later.parquet` the second. The
+direct binding starts at the metadata location, and the REST binding asks
+the catalog first. Allow one batch at a time unless the case says more.
+
+Serve each object with a strong ETag. Give the Reader the ETags of both
+data files as trusted validators for this pin, whose witness is the
+SHA-256 of `list.avro`. Start each binding with an empty range cache and
+a range limit of two requests and 1 MiB. Without the validators the first
+range of each file carries no condition. With a warm cache the only
+request for a file is a one-byte probe, which exercises no fill.
+
+For `reader-f6-v1.json`, hold the reply to the first conditional range
+of the first file that is longer than one byte. Cancel while the stream
+and the range are charged. The pull must end with the cancellation
+error, and so must a second one, with no completion and no further
+request. The stream slot and the range bytes must be free before the
+reply is sent. Send it, then read again with a fresh token and expect
+all five `retry_keys`. Do this on both bindings.
+
+For `reader-f5-f6-v1.json`, allow two batches. Take the first one,
+expect `first_keys` and keep only the row at `slice_index`. Then hold
+the first conditional range of the second file that is longer than one
+byte, cancel and check as above. The slice must still read as 12 and
+keep the charge of its whole batch until it is dropped. Afterwards no
+charge remains, and a fresh read returns all five keys.
 
 For `reader-f5-output-v1.json`, run the two cases separately.
 
@@ -249,11 +306,15 @@ On Linux run the three owner fixtures.
   Only then should one receipt be pending. Flush it on the
   caller and reacquire all 56 bytes.
 
-For `reader-f6-probe-v1.json`, project `score`. Interrupt
-on the caller's second poll while the read is held. Require
-zero probe calls on helper threads. Two subsequent pulls and
-cell reads must repeat the cancellation without further reads.
-Stop the handle and refuse a new one while still interrupted.
+For `reader-f6-probe-v1.json`, read the table in
+`scan-unit-table-v1.json`, project `score` and hold the first range of
+`first.parquet`. Interrupt on the caller's second poll while the read is
+held. Require zero probe calls on helper threads. Two subsequent pulls
+and cell reads must repeat the cancellation without further reads. Stop
+the handle and refuse a new one while still interrupted.
+
+The two cases below read a table of four files that exists only in the
+Rust tests of the workspace archive.
 
 For `reader-f6-refund-v1.json`, start four workers with one
 range slot and keep the first batch. Grant one of the three
@@ -332,7 +393,7 @@ and six rows with no projected columns.
 The governed-read replay uses only the standard library. It compares
 18 synthetic attempts against `governed-read-v1.json` in the Reader
 ZIP and checks that the CLI rejects ambiguous observations. This
-fixture is separate from the twenty-one portable JSON inputs. It
+fixture is separate from the twenty-two portable JSON inputs. It
 cannot establish provider authorization or qualify a live deployment.
 
 The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and
