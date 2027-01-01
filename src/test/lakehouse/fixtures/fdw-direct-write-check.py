@@ -1995,43 +1995,46 @@ def one_snapshot(c, stock):
                 rows += 1
     # Keys with two values, by a self-join and by the group that replaces it.
     # The commit gives one key of the old rows a second value and another key a
-    # third row, so reading two snapshots gives neither count.
-    c.sql(f"CREATE FOREIGN TABLE pair_far (k bigint, v bigint) SERVER fdwcat OPTIONS (table '{c.db}.one_pairs', writable 'true'); "
-          "INSERT INTO pair_far SELECT g, 0 FROM generate_series(1, 400) g UNION ALL SELECT 1, 1; ANALYZE pair_far")
-    pairs = ["pair_far"]
-    if not stock:
-        c.sql("CREATE TABLE pair_cow (k bigint, v bigint) USING lakehouse WITH (write_mode = 'cow'); "
-              f"SELECT lakehouse.attach_table('pair_cow', '{c.db}.one_pairs', 'fdwcat'); ANALYZE pair_cow")
-        pairs.append("pair_cow")
+    # further row, so reading two snapshots gives neither count.
     rewrites = c.sql("SELECT lakehouse.version() IS NOT NULL; SELECT count(*) FROM pg_settings "
                      "WHERE name = 'lakehouse.grouped_membership'").split()[-1] == "1"
-    wide, key = 2, 2
-    for face in pairs:
-        query = (f"WITH two AS (SELECT a.k FROM {face} a, {face} b WHERE a.k = b.k AND a.v <> b.v) "
-                 f"SELECT count(*) FROM {face} WHERE k IN (SELECT k FROM two) AND k IN (SELECT k FROM two)")
-        for mode in ("off", "auto", "force") if rewrites else ("off",):
-            for scope in ("statement", "off"):
-                chosen = f"SET lakehouse.grouped_membership = {mode}; " if rewrites else ""
-                setup = ("DO $$ BEGIN PERFORM lakehouse.version(); END $$; SET max_parallel_workers_per_gather = 0; "
-                         f"SET lakehouse.stats_source = recorded; SET lakehouse.catalog_table_ttl_sec = 0; {chosen}"
-                         f"SET lakehouse.reuse_scope = {scope}; ")
-                if mode != "auto":
+    # table: (keys, rows of each, the modes that group). Auto groups where the
+    # self-join would return many pairs.
+    for table, (keys, each, grouping) in {"one_pairs": (400, 1, {"force"}), "one_dense": (20, 100, {"auto", "force"})}.items():
+        pairs = [f"{table}_far"]
+        c.sql(f"CREATE FOREIGN TABLE {table}_far (k bigint, v bigint) SERVER fdwcat OPTIONS (table '{c.db}.{table}', writable 'true'); "
+              f"INSERT INTO {table}_far SELECT k, 0 FROM generate_series(1, {keys}) k, generate_series(1, {each}) "
+              f"UNION ALL SELECT 1, 1; ANALYZE {table}_far")
+        if not stock:
+            c.sql(f"CREATE TABLE {table}_cow (k bigint, v bigint) USING lakehouse WITH (write_mode = 'cow'); "
+                  f"SELECT lakehouse.attach_table('{table}_cow', '{c.db}.{table}', 'fdwcat'); ANALYZE {table}_cow")
+            pairs.append(f"{table}_cow")
+        wide, key = each + 1, 2
+        for face in pairs:
+            query = (f"WITH two AS (SELECT a.k FROM {face} a, {face} b WHERE a.k = b.k AND a.v <> b.v) "
+                     f"SELECT count(*) FROM {face} WHERE k IN (SELECT k FROM two) AND k IN (SELECT k FROM two)")
+            for mode in ("off", "auto", "force") if rewrites else ("off",):
+                for scope in ("statement", "off"):
+                    chosen = f"SET lakehouse.grouped_membership = {mode}; " if rewrites else ""
+                    setup = ("DO $$ BEGIN PERFORM lakehouse.version(); END $$; SET max_parallel_workers_per_gather = 0; "
+                             f"SET lakehouse.stats_source = recorded; SET lakehouse.catalog_table_ttl_sec = 0; {chosen}"
+                             f"SET lakehouse.reuse_scope = {scope}; ")
                     plan = c.sql(setup + "EXPLAIN (VERBOSE, COSTS OFF) " + query)
-                    assert ("count(DISTINCT" in plan) == (mode == "force"), (face, mode, plan)
+                    assert ("count(DISTINCT" in plan) == (mode in grouping), (face, mode, scope, plan)
 
-                def widen():
-                    hooks.pop("before_load", None)
-                    hooks.pop("before_data", None)
-                    c.sql(f"INSERT INTO pair_far VALUES ({key}, 1), (1, {key})")
+                    def widen():
+                        hooks.pop("before_load", None)
+                        hooks.pop("before_data", None)
+                        c.sql(f"INSERT INTO {table}_far VALUES ({key}, 1), (1, {key})")
 
-                hooks["before_load"] = lambda: hooks.update(before_load=widen)
-                hooks["before_data"] = widen
-                got = c.sql(setup + query)
-                assert not hooks.keys() & {"before_load", "before_data"}, ("no commit came between", face, mode, scope)
-                if got != str(wide):
-                    found[f"{face}, {mode}, {scope}"] = (got, wide)
-                wide, key = wide + 3, key + 1
-                assert c.sql(setup + query) == str(wide), (face, mode, scope)
+                    hooks["before_load"] = lambda: hooks.update(before_load=widen)
+                    hooks["before_data"] = widen
+                    got = c.sql(setup + query)
+                    assert not hooks.keys() & {"before_load", "before_data"}, ("no commit came between", face, mode, scope)
+                    if got != str(wide):
+                        found[f"{face}, {mode}, {scope}"] = (got, wide)
+                    wide, key = wide + each + 2, key + 1
+                    assert c.sql(setup + query) == str(wide), (face, mode, scope)
     assert not found, found
     if not stock:
         # Commands that a function runs are no part of the statement that
@@ -2087,6 +2090,7 @@ def exercise(db, directory, stock, latin=False, only=None):
     ns_uuid["restored"] = uuid4()
     ns_uuid["one_answer"] = uuid4()
     ns_uuid["one_pairs"] = uuid4()
+    ns_uuid["one_dense"] = uuid4()
     ns_uuid["float_bits"] = uuid4()
     ns_uuid.update({name: uuid4() for name in EVOLVED})
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
@@ -2126,6 +2130,8 @@ def exercise(db, directory, stock, latin=False, only=None):
                      "events_keys": [
                         {"id": i, "name": n, "type": "long", "required": False} for i, n in enumerate("kv", 1)],
                      "one_pairs": [
+                        {"id": i, "name": n, "type": "long", "required": False} for i, n in enumerate("kv", 1)],
+                     "one_dense": [
                         {"id": i, "name": n, "type": "long", "required": False} for i, n in enumerate("kv", 1)],
                      "events_part": [
                         {"id": 1, "name": "score", "type": "long", "required": False},
