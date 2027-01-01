@@ -133,7 +133,7 @@ lakehouse_cte_pivot_guc_init(void)
 							 "Applies to two-column refresh_distinct calls in key, value order and new plans.",
 							 &lakehouse_group_estimates, false, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomEnumVariable("lakehouse.grouped_membership",
-							 "Group integer self-joins used only for positive key membership on eligible lakehouse foreign tables.",
+							 "Group integer self-joins used only for positive key membership on eligible lakehouse tables.",
 							 "Auto compares estimated CTE work. Force skips costing for diagnostics.",
 							 &grouped_membership_mode, MEMBERSHIP_AUTO, membership_options, PGC_USERSET, 0,
 							 NULL, NULL, NULL);
@@ -300,7 +300,6 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 #else
 	LakehousePivotScope in_scope = NULL;
 #endif
-	LakehouseMembershipShadow *shadow = NULL;
 #endif
 	bool		checked_any_value = false;
 	List	   *checked_procs = NIL;
@@ -309,7 +308,7 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 
 #if LAKEHOUSE_PG_HAS_GROUP_RTE
 	if (grouped_membership_mode != MEMBERSHIP_OFF &&
-		lakehouse_grouped_membership_apply(target, &checked_procs, grouped_membership_mode == MEMBERSHIP_FORCE, &shadow))
+		lakehouse_grouped_membership_apply(target, &checked_procs, grouped_membership_mode == MEMBERSHIP_FORCE))
 		elog(DEBUG1, "lakehouse: grouped membership applied");
 
 	if (lakehouse_cte_pivot_enabled &&
@@ -325,12 +324,6 @@ lakehouse_plan_with_pivot(planner_hook_type previous, Query *target, Query *pars
 		result = lakehouse_call_planner(previous, parse, query_string, cursor_options, params, es);
 	else
 		result = lakehouse_call_planner(standard_planner, parse, query_string, cursor_options, params, es);
-
-#if LAKEHOUSE_PG_HAS_GROUP_RTE && !defined(LAKEHOUSE_STOCK_FDW)
-	/* The previous planner has filled the dynamic memo. Never edit its plan. */
-	if (shadow)
-		lakehouse_membership_observe(shadow);
-#endif
 
 	/*
 	 * Core normally skips pinned built-ins in plan dependencies. Invalidate

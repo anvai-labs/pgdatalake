@@ -162,7 +162,7 @@ on renamed tables and mixed bindings. With reuse off, one producer and
 one outer scan open the catalog twice instead of three times. A generic
 plan observes a later publish on its next execution. Both statistics
 modes group the dense case and decline the unique key. Scoped current
-inputs still decline even under force. The managed shadow stays pinned.
+inputs still decline even under force.
 
 ## Proposed Arrow reduction for positive membership
 
@@ -585,8 +585,11 @@ per-arm savings claim follows.
 
 **2026-12-30 · PostgreSQL only.** Reuse the existing integer membership
 matcher and cost comparison across foreign and managed inputs. A managed
-input confines the entire candidate to observation. The admission rule
-and limits are in [spec 19](../19-query-shape-taxonomy-and-cost-model.md#managed-membership-in-shadow).
+input confined the entire candidate to observation.
+
+*(2027-01-01: superseded. Managed tables are
+[served by the same rule](../19-query-shape-taxonomy-and-cost-model.md#managed-membership)
+and the observation is gone. The text below records the earlier state.)*
 
 [The fork fixture](../../../src/test/lakehouse/fixtures/grouped-membership-check.py)
 uses identical pinned files with position deletes. Before implementation

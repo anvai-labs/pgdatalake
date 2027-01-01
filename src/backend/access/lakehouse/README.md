@@ -120,6 +120,7 @@ can run it. A later ANALYZE can replace the estimates.
 The rule defaults to **auto** on both hosts. On stock PG19, an administrator must
 [preload the module or run `LOAD 'anvai_lake_fdw'` in the session](stock/README.md#opt-in-cte-pivot)
 before planning the first statement. A setting alone cannot install the hook.
+It covers foreign and managed tables.
 Compare the default plan with a freshly planned control using
 `SET LOCAL lakehouse.grouped_membership = off` inside a transaction.
 Look for a grouped CTE with `count(DISTINCT …) > 1` in place of a pair-producing

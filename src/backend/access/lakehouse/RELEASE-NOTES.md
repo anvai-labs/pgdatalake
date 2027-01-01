@@ -17,6 +17,14 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Managed tables now take the grouped membership rewrite, by default.**
+  `lakehouse.grouped_membership` is `auto`, and it covered foreign tables
+  alone. It concerns a `WITH` query that joins a table to itself on one integer
+  key, to find keys with two different values, and is used only in `IN` tests.
+  Such a query now groups the table once if that is estimated to be cheaper.
+  Answers do not change. Tables with row security keep the old plan. To keep it
+  everywhere, set `lakehouse.grouped_membership = off`.
+  [Rules](../../../../specs/lakehouse/19-query-shape-taxonomy-and-cost-model.md#managed-membership).
 - **Rows that `GROUP BY k HAVING count(DISTINCT v) > 1` does not need can be
   left out, if you ask.** Set `lakehouse.membership_reduction = on`. Both
   columns are `integer` or `bigint`, and the query needs `k IS NOT NULL` or a

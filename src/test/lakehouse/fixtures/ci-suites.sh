@@ -43,6 +43,7 @@ predicate_checks() {
     # On the two shorter stock jobs the main suite covers the remaining
     # predicates. Only PG19 and the fork exercise Bloom writes.
     if [[ "$1" == fork || "$1" == pg19 ]]; then
+        python3 "$fixtures/managed-membership-check.py"
         python3 "$fixtures/start-value-pushdown-check.py" "${icu[@]}"
         python3 "$fixtures/bloom-pushdown-check.py"
         python3 "$fixtures/bloom-writer-check.py"

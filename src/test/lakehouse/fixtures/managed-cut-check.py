@@ -255,10 +255,10 @@ def verified_membership(db, operation):
     return json.loads(document)
 
 
-def run_worker(worker, db, operation, approval, hint, *, error=None, member_byte_budget=None):
+def run_worker(worker, db, operation, approval, hint, *, error=None, member_byte_budget=None, columns=None):
     request = {"database": db, "operation_id": operation, "admitted_transport": True,
                "dispatch_hint": hint, "approved_target": approval,
-               "member_byte_budget": member_byte_budget}
+               "member_byte_budget": member_byte_budget, "columns": columns}
     result = subprocess.run([worker], input=json.dumps(request), timeout=35, text=True, capture_output=True)
     if error:
         assert result.returncode and error in result.stderr, (result.returncode, result.stderr)

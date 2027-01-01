@@ -1,12 +1,20 @@
 # Lakehouse progress and release gates
 
+## Grouped membership on managed tables
+
+2027-01-01 · `lakehouse.grouped_membership`, `auto` by default, now rewrites
+the repeated self-join for [managed tables](19-query-shape-taxonomy-and-cost-model.md#managed-membership)
+as for foreign ones. Answers hold over rows of the own transaction, cached
+plans and a publication between two scans, on the fork and on PostgreSQL 19.
+No latency was measured.
+
 ## Rows a distinct-value test needs
 
 2027-01-01 · `lakehouse.membership_reduction`, off by default, drops rows that
 `GROUP BY k HAVING count(DISTINCT v) > 1` does not need before PostgreSQL
 converts them. Managed and foreign tables share
 [one path](modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
-No latency was measured. The automatic rewrite for managed tables is open.
+No latency was measured.
 
 ## Support record for scan units
 
@@ -300,7 +308,7 @@ routing, accounting and release criteria continue to apply.
 2026-12-30 · [Pinned foreign and managed inputs](modules/06o-grouped-controls.md#pinned-membership-in-shadow)
 now share the PostgreSQL shape checks and producer cost comparison in
 shadow. The fork fixture checks mixed queries and unchanged serving
-plans. Serving grouped plans for managed inputs remains gated.
+plans. *(2027-01-01: managed inputs are [served](#grouped-membership-on-managed-tables).)*
 
 ## Capture-bound row security
 
