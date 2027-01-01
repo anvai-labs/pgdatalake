@@ -19,6 +19,18 @@ extern bool lakehouse_top_filter_publish(LakehouseJoinFilter *filter);
 /* A new pass knows nothing of the last one's rows. */
 extern void lakehouse_top_filter_rescan(LakehouseJoinFilter *filter);
 
+/*
+ * The files with the best keys first.  The leader of a parallel scan chooses
+ * the order, and publishes it before the workers start.  Every process then
+ * takes it over before its first file, or raises an error.  A serial scan asks
+ * at the start of each pass.  True once the session has its order, for this
+ * pass and those after it; false if a later pass has to ask again, since its
+ * Sort may have a bound where this one has none.
+ */
+extern void lakehouse_top_filter_publish_order(LakehouseJoinFilter *filter,
+											   LakehouseJoinFilterShared *shared);
+extern bool lakehouse_top_filter_order(LakehouseJoinFilter *filter);
+
 /* Has the scan a cutoff that is still in use? */
 extern bool lakehouse_top_filter_usable(const LakehouseJoinFilter *filter);
 

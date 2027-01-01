@@ -6,6 +6,7 @@
 #include "miscadmin.h"
 
 #include "batch_source.h"
+#include "top_filter.h"
 
 void
 lakehouse_batch_source_bind(LakehouseBatchSource *source, ScanSession *session)
@@ -14,6 +15,9 @@ lakehouse_batch_source_bind(LakehouseBatchSource *source, ScanSession *session)
 	source->session = session;
 	source->tasks = session != NULL ? pg_datalake_scan_task_count(session) : 0;
 	source->task = 0;
+	source->position = 0;
+	source->order_asked = false;
+	source->order_settled = false;
 	source->file = NULL;
 	source->valid = false;
 	source->pass = LAKEHOUSE_PASS_NEW;
@@ -68,6 +72,8 @@ lakehouse_batch_source_rewind(LakehouseBatchSource *source)
 	lakehouse_batch_source_close(source);
 	pg_datalake_scan_file_open_rewind(source->session);
 	source->task = 0;
+	source->position = 0;
+	source->order_asked = false;
 	source->file = NULL;
 	source->pass = LAKEHOUSE_PASS_NEW;
 }
@@ -86,8 +92,9 @@ next_task(LakehouseBatchSource *source)
 		 */
 		if (source->claim != NULL)
 		{
-			source->task = source->claim(source->claim_state);
-			if (source->task < source->tasks &&
+			source->position = source->claim(source->claim_state);
+			source->task = pg_datalake_scan_task_at(source->session, source->position);
+			if (source->position < source->tasks &&
 				!lakehouse_join_filter_keeps_task(source->join, source->task))
 			{
 				CHECK_FOR_INTERRUPTS();
@@ -100,10 +107,12 @@ next_task(LakehouseBatchSource *source)
 		 * that ended with tasks after it is not the end.
 		 */
 		else if (!lakehouse_join_filter_next_tasks(source->join, source->session,
-												   &source->task, source->tasks))
+												   &source->position, source->tasks))
 			continue;
+		else
+			source->task = pg_datalake_scan_task_at(source->session, source->position);
 
-		if (source->task < source->tasks)
+		if (source->position < source->tasks)
 			return true;
 
 		/*
@@ -118,6 +127,8 @@ next_task(LakehouseBatchSource *source)
 			return false;
 		source->retried = true;
 		lakehouse_batch_source_rewind(source);
+		/* The same pull goes on, and takes its next place at once. */
+		source->order_asked = true;
 		CHECK_FOR_INTERRUPTS();
 	}
 }
@@ -217,6 +228,7 @@ next_provided(LakehouseBatchSource *source)
 			case LAKEHOUSE_PULL_AGAIN:
 				source->pass = LAKEHOUSE_PASS_NEW;
 				source->task = 0;
+				source->position = 0;
 				source->file = NULL;
 				source->retried = true;
 				break;
@@ -228,6 +240,13 @@ bool
 lakehouse_batch_source_next(LakehouseBatchSource *source)
 {
 	source->valid = false;
+	/* Before the pass takes its first place, and never within it. */
+	if (!source->order_asked)
+	{
+		source->order_asked = true;
+		if (!source->order_settled && source->join != NULL)
+			source->order_settled = lakehouse_top_filter_order(source->join);
+	}
 	if (source->provider != NULL && next_provided(source))
 		return source->valid;
 	for (;;)
@@ -255,7 +274,7 @@ lakehouse_batch_source_next(LakehouseBatchSource *source)
 		close_file(source);
 		/* A parallel scan takes its next task from the shared counter. */
 		if (source->claim == NULL)
-			source->task++;
+			source->position++;
 	}
 }
 

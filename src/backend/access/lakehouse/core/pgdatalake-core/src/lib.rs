@@ -86,5 +86,6 @@ mod table_reader;
 mod test_fault;
 #[cfg(test)]
 mod test_poison;
+mod visit_order;
 #[cfg(feature = "host-integration")]
 pub mod writer;

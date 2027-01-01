@@ -318,7 +318,8 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
             )
             .ok_or("incompatible helper request limit")?,
         )
-        .ok_or(REFUSED)?;
+        .ok_or(REFUSED)?
+        .in_order(session.order.clone());
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| "scan helper handles exhausted")?;

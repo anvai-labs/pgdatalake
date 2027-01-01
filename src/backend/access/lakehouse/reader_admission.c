@@ -349,7 +349,7 @@ lakehouse_open_admitted_file(ScanSession *session, uint64 task, const char *proj
 		CHECK_FOR_INTERRUPTS();
 		if (cursor)
 			rows = pg_datalake_rows_open_tiled(session, task, projection, lakehouse_read_interrupted,
-											   task + held, errbuf, errlen);
+											   held, errbuf, errlen);
 		else
 			rows = pg_datalake_rows_open_interruptible(session, task, projection, lakehouse_read_interrupted,
 													   errbuf, errlen);

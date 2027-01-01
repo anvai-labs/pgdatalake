@@ -8,6 +8,7 @@ use crate::published_reader::RowGroupStats;
 use crate::read_binding::{PreparedReadPlan, ReadTaskOptions, TaskOpenError};
 use crate::scan::ScanPredicate;
 use crate::storage::{ReadCancellation, StorageError};
+use crate::visit_order::{task_at, VisitOrder};
 use arrow::record_batch::RecordBatch;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,6 +89,7 @@ pub(crate) struct HelperPlan {
     join: Mutex<Option<Arc<ScanPredicate>>>,
     token: ReadCancellation,
     decode_rows_skipped: AtomicU64,
+    order: Option<Arc<VisitOrder>>,
 }
 
 fn reserve_projection(columns: usize) -> Result<ExecutionPermit, UnitError> {
@@ -129,7 +131,19 @@ impl HelperPlan {
             },
             token,
             decode_rows_skipped: AtomicU64::new(0),
+            order: None,
         })
+    }
+
+    /// Hand out the files in this order.
+    pub(crate) fn in_order(mut self, order: Option<Arc<VisitOrder>>) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// The file to read at this place of the pass.
+    pub(super) fn file_at(&self, position: usize) -> usize {
+        task_at(self.order.as_deref(), position)
     }
 
     pub(super) fn file_count(&self) -> usize {

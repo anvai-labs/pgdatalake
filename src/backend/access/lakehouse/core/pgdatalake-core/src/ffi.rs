@@ -58,13 +58,14 @@ pub use crate::read_binding::PgDatalakeReadStatus;
 use crate::read_binding::{PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions};
 use crate::read_controls::ReadProfileV1;
 pub use crate::read_estimate::FullPassEstimate;
-use crate::read_parallel::FileOpenQueue;
+use crate::read_parallel::{FileOpenQueue, Lookahead};
 pub use crate::read_parallel::{FileOpenStats, PG_DATALAKE_FILE_OPEN_MAX};
 use crate::read_policy::ReadPreferences;
-use crate::read_tile::{tile_from, ReadTileLimits};
+use crate::read_tile::{tile_in_order, ReadTileLimits};
 use crate::session::{CatalogClient, S3ClientOptions};
 pub use crate::stats_head::PgDatalakeStatsHead;
 use crate::table_reader::{names_snapshot, TableReader};
+use crate::visit_order::{task_at, VisitOrder};
 use anvai_io_plan::top_n::KeyOrder;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -393,10 +394,13 @@ pub struct ScanSession {
     // columns are not proved. Its open decides.
     paired_out: Option<usize>,
     // Pruning can skip task zero. A permit request is not a successful open.
-    last_tiled_task: Option<u64>,
+    // A position of the visit order, as the two limits above are.
+    last_tiled: Option<usize>,
     // The session publishes immutable hints. A helper opening a file may
     // still own the previous snapshot after narrowing or rewind.
     late: LateCoverage,
+    /// The files in another order than the plan's. It outlives a rewind.
+    order: Option<Arc<VisitOrder>>,
     file_paths: Vec<CString>,
     field_ids: Vec<i64>,
     field_names: Vec<CString>,
@@ -411,8 +415,26 @@ pub struct ScanSession {
 }
 
 impl ScanSession {
-    fn continues_tiled_scan(&self, task: u64) -> bool {
-        self.last_tiled_task.is_some_and(|last| last < task)
+    fn continues_tiled_scan(&self, position: usize) -> bool {
+        self.last_tiled.is_some_and(|last| last < position)
+    }
+
+    fn task_at(&self, position: usize) -> usize {
+        task_at(self.order.as_deref(), position)
+    }
+
+    fn position_of(&self, task: usize) -> usize {
+        self.order
+            .as_ref()
+            .map_or(task, |order| order.position(task))
+    }
+
+    /// Visit the files in another order. Nothing may have been read ahead.
+    fn set_order(&mut self, order: Option<VisitOrder>) {
+        self.file_open.reset();
+        self.tile_end = 0;
+        self.last_tiled = None;
+        self.order = order.map(Arc::new);
     }
 
     /// Record where the scan had its table's catalog answer, as of now.
@@ -481,8 +503,9 @@ impl ScanSession {
             tile_end: 0,
             paired_open_end: usize::MAX,
             paired_out: None,
-            last_tiled_task: None,
+            last_tiled: None,
             late: LateCoverage::default(),
+            order: None,
             preferences,
             file_paths: plan
                 .tasks
@@ -1138,7 +1161,8 @@ pub unsafe extern "C" fn pg_datalake_scan_task_count(session: *mut ScanSession) 
     }
 }
 
-/// Return the next eligible task in [start, end), or the bounded end.
+/// Return the next position in [start, end) whose task is eligible, or the
+/// bounded end. `pg_datalake_scan_task_at` gives the task.
 /// Hosts may check for cancellation between inventory windows.
 ///
 /// # Safety
@@ -1156,12 +1180,16 @@ pub unsafe extern "C" fn pg_datalake_join_next_task_before(
         let len = s.read.plan().tasks.len();
         let start = usize::try_from(start).unwrap_or(len).min(len);
         let end = usize::try_from(end).unwrap_or(len).clamp(start, len);
-        (start..end).find(|&i| s.join_keeps_task(i)).unwrap_or(end) as u64
+        (start..end)
+            .find(|&at| s.join_keeps_task(s.task_at(at)))
+            .unwrap_or(end) as u64
     })
 }
 
 /// Serial two-key semi join. Apply paired file evidence after the ordinary
 /// bounds and retain the original task indexes. No input pointer escapes.
+/// Only for a session in the order of the plan, where a position is a task:
+/// a join and a top N never meet on one scan. Another one skips nothing.
 ///
 /// # Safety
 /// The caller exclusively owns a live session and supplies NUL-terminated names and
@@ -1184,7 +1212,8 @@ pub unsafe extern "C" fn pg_datalake_join_next_paired_task_before(
         };
         s.paired_open_end = usize::MAX;
         s.paired_out = None;
-        if s.late.hint().is_none()
+        if s.order.is_some()
+            || s.late.hint().is_none()
             || left_name.is_null()
             || right_name.is_null()
             || left.is_null()
@@ -1286,6 +1315,59 @@ pub enum PgDatalakeTopCutoff {
     TopCutoffInstalled = 1,
     /// The scan has no pass of this kind, or its column takes no cutoff.
     TopCutoffDeclined = 2,
+}
+
+/// The task that this session visits at `position` of a pass: the position
+/// itself without another order, and past the last task.
+///
+/// # Safety
+/// `session` must be NULL or a live scan session.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_task_at(
+    session: *const ScanSession,
+    position: u64,
+) -> u64 {
+    contained("scan task at", position, || {
+        match (unsafe { session.as_ref() }, usize::try_from(position)) {
+            (Some(s), Ok(at)) => s.task_at(at) as u64,
+            _ => position,
+        }
+    })
+}
+
+/// Visit the files that can hold the best keys of `field` first, in this and
+/// later passes, by the manifest entries. No file may be open. Every task is
+/// still visited once and keeps its number. Returns a fingerprint of the order
+/// for the processes of one statement to compare. Returns 0 for the order of
+/// the plan: for a NULL `field`, one that is no integer or date, or when no
+/// file would move.
+///
+/// # Safety
+/// The session is exclusive or NULL and the name is NULL or a valid
+/// NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_scan_order_by_key(
+    session: *mut ScanSession,
+    field: *const c_char,
+    descending: bool,
+    nulls_first: bool,
+) -> u64 {
+    contained("scan order by key", 0, || {
+        let Some(s) = (unsafe { session.as_mut() }) else {
+            return 0;
+        };
+        let name = (!field.is_null()).then(|| unsafe { CStr::from_ptr(field) }.to_str());
+        let order = name.and_then(Result::ok).and_then(|name| {
+            let tasks = &s.read.plan().tasks;
+            let order = KeyOrder {
+                descending,
+                nulls_first,
+            };
+            VisitOrder::by_key(tasks, 0..tasks.len(), s.read.schema(), name, order)
+        });
+        s.set_order(order);
+        s.order.as_ref().map_or(0, |order| order.fingerprint())
+    })
 }
 
 /// Start a pass of `ORDER BY field LIMIT bound`, in place of an earlier pass and
@@ -1467,7 +1549,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_configure(
             session.tile_end = 0;
             session.paired_open_end = usize::MAX;
             session.paired_out = None;
-            session.last_tiled_task = None;
+            session.last_tiled = None;
         }
     });
 }
@@ -1490,16 +1572,19 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_request(
         if !s.read.is_scoped() {
             return 1;
         }
-        if index >= s.tile_end {
-            s.tile_end = tile_from(&s.read.plan().tasks, index, ReadTileLimits::default())
-                .map_or(index, |tile| tile.tasks.end);
+        let at = s.position_of(index);
+        if at >= s.tile_end {
+            let tasks = &s.read.plan().tasks;
+            s.tile_end = tile_in_order(tasks, s.order.as_deref(), at, ReadTileLimits::default())
+                .map_or(at, |tile| tile.tasks.end);
         }
-        if !s.continues_tiled_scan(task) || index >= s.tile_end || !s.join_keeps_task(index) {
+        if !s.continues_tiled_scan(at) || at >= s.tile_end || !s.join_keeps_task(index) {
             1
         } else {
             let files = s
                 .file_open
-                .requested(index, s.tile_end.min(s.paired_open_end), |next| {
+                .requested(at, s.tile_end.min(s.paired_open_end), |next| {
+                    let next = s.task_at(next);
                     s.join_keeps_task(next) && s.read.same_file_format(index, next)
                 });
             // At most the open width, PG_DATALAKE_FILE_OPEN_MAX.
@@ -1520,7 +1605,7 @@ pub unsafe extern "C" fn pg_datalake_scan_file_open_rewind(session: *mut ScanSes
             session.tile_end = 0;
             session.paired_open_end = usize::MAX;
             session.paired_out = None;
-            session.last_tiled_task = None;
+            session.last_tiled = None;
             // A detached old row handle cannot mark a rewound scan.
             session.completed_visible_file = Arc::default();
             session.rows_given = Arc::default();
@@ -2627,8 +2712,10 @@ pub unsafe extern "C" fn pg_datalake_rows_open_interruptible(
     }
 }
 
-/// Open a file on demand and permit bounded lookahead up to the exclusive
-/// tile end. The first successful open takes only the demanded file, even
+/// Open a file on demand. It and those opened ahead of need are at most
+/// `files`, the opens the caller holds permits for: what
+/// `pg_datalake_scan_file_open_request` asked, or fewer. The files ahead are
+/// the next of the visit. The first successful open takes only the demanded file, even
 /// if join pruning or a skipped prefix made its task index nonzero.
 ///
 /// # Safety
@@ -2640,7 +2727,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open_tiled(
     task_idx: u64,
     projection: *const c_char,
     read_interrupt: Option<extern "C" fn() -> bool>,
-    lookahead_end: u64,
+    files: u32,
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut RowsHandle {
@@ -2650,7 +2737,7 @@ pub unsafe extern "C" fn pg_datalake_rows_open_tiled(
             task_idx,
             projection,
             read_interrupt,
-            Some(lookahead_end),
+            Some(files),
             err_buf,
             err_len,
         )
@@ -2662,7 +2749,7 @@ unsafe fn rows_open_impl(
     task_idx: u64,
     projection: *const c_char,
     read_interrupt: Option<extern "C" fn() -> bool>,
-    lookahead_end: Option<u64>,
+    files: Option<u32>,
     err_buf: *mut c_char,
     err_len: usize,
 ) -> *mut RowsHandle {
@@ -2690,22 +2777,28 @@ unsafe fn rows_open_impl(
                 paired_out: s.paired_out.is_some_and(|out| out as u64 == task_idx),
                 ..s.read_options(read_interrupt, s.late.hint())
             };
-            let rows = if let Some(end) = lookahead_end
-                .filter(|_| s.continues_tiled_scan(task_idx))
-                .and_then(|end| usize::try_from(end).ok())
+            let position = usize::try_from(task_idx).map_or(usize::MAX, |task| s.position_of(task));
+            let rows = if let Some(files) = files
+                .filter(|_| s.continues_tiled_scan(position))
+                .and_then(|files| usize::try_from(files).ok())
             {
                 s.read.open_task_with_lookahead(
                     task_idx,
                     &projection,
                     options,
-                    Some((&mut s.file_open, end)),
+                    Some(Lookahead {
+                        queue: &mut s.file_open,
+                        position,
+                        end: position.saturating_add(files),
+                        order: s.order.as_deref(),
+                    }),
                 )
             } else {
                 s.read.open_task(task_idx, &projection, options)
             }
             .map_err(|e| RowsFailure(e.status(), e.to_string()))?;
-            if lookahead_end.is_some() {
-                s.last_tiled_task = Some(task_idx);
+            if files.is_some() {
+                s.last_tiled = Some(position);
             }
             Ok(RowsHandle {
                 rows,
@@ -2722,7 +2815,7 @@ unsafe fn rows_open_impl(
         },
     ));
     let handle = result.unwrap_or_else(|panic| {
-        if lookahead_end.is_some() {
+        if files.is_some() {
             unsafe { pg_datalake_scan_file_open_rewind(session) };
         }
         Err(RowsFailure::untyped(
@@ -6621,7 +6714,7 @@ mod tests {
                 task,
                 projection.as_ptr(),
                 Some(keep_reading),
-                task,
+                1,
                 err.as_mut_ptr(),
                 err.len(),
             )
@@ -10433,7 +10526,7 @@ mod scan_advance_tests {
                     first,
                     c"[\"prefix\"]".as_ptr(),
                     Some(super::tests::keep_reading),
-                    first + 3,
+                    3,
                     error.as_mut_ptr(),
                     error.len(),
                 );
@@ -10457,6 +10550,53 @@ mod scan_advance_tests {
                     1
                 );
             }
+        }
+    }
+
+    #[test]
+    fn opens_ahead_follow_the_visit_order() {
+        let (read, _requests) = crate::read_task_tests::scan_helpers::leading_gap_fixture();
+        let mut session = ScanSession::from_read_plan(read);
+        let session = &raw mut session;
+        let mut error = [0; 256];
+        // SAFETY: the live session is exclusively owned, the one handle is
+        // closed once, all strings are static and error is writable.
+        unsafe {
+            pg_datalake_scan_file_open_configure(session, 4);
+            let order = pg_datalake_scan_order_by_key(session, c"prefix".as_ptr(), false, false);
+            assert_ne!(order, 0);
+            // Files with low keys, files with high keys, and one without bounds.
+            let visits: Vec<_> = (0..11)
+                .map(|at| pg_datalake_scan_task_at(session, at))
+                .collect();
+            assert_eq!(visits, [4, 6, 8, 0, 1, 2, 3, 7, 9, 5, 10]);
+            assert!(pg_datalake_join_add_range(
+                session,
+                c"prefix".as_ptr(),
+                10,
+                12,
+                false
+            ));
+            assert_eq!(pg_datalake_join_next_task_before(session, 0, 10), 0);
+            assert_eq!(pg_datalake_join_next_task_before(session, 3, 10), 9);
+            let rows = super::tests::open_as_scan(session, 4, c"[\"prefix\"]", &mut error);
+            assert!(!rows.is_null());
+            pg_datalake_rows_close(rows);
+            // The next two visits, and not the third: the range leaves it out.
+            assert_eq!(pg_datalake_scan_file_open_request(session, 6), 2);
+            // Key pairs take positions for tasks, so they skip nothing here.
+            let keys = [500_i64];
+            let name = c"prefix".as_ptr();
+            let paired = |session| {
+                let keys = keys.as_ptr();
+                pg_datalake_join_next_paired_task_before(session, 3, 10, name, keys, name, keys, 1)
+            };
+            assert_eq!(paired(session), 3);
+            // A rewind keeps the order. Without a field it is the plan's again.
+            pg_datalake_scan_file_open_rewind(session);
+            assert_eq!(pg_datalake_scan_task_at(session, 0), 4);
+            let plan = pg_datalake_scan_order_by_key(session, std::ptr::null(), false, false);
+            assert_eq!((plan, pg_datalake_scan_task_at(session, 0)), (0, 0));
         }
     }
 

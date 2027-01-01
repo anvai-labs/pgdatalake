@@ -41,6 +41,9 @@ static uint64 page_rows_hidden;
 static uint64 decode_rows_hidden;
 static bool saw_pruned;
 static uint32 next_claim;
+static bool turned;				/* the session visits its tasks backwards */
+static bool settles;			/* the next question about the order settles it */
+static int	asked;
 
 static sigjmp_buf raised;
 static char message[1024];
@@ -128,6 +131,21 @@ pg_datalake_scan_task_count(ScanSession *s)
 {
 	assert(s == session);
 	return TASKS;
+}
+
+uint64_t
+pg_datalake_scan_task_at(const ScanSession *s, uint64_t position)
+{
+	assert(s == session);
+	return turned && position < TASKS ? TASKS - 1 - position : position;
+}
+
+bool
+lakehouse_top_filter_order(LakehouseJoinFilter *filter)
+{
+	asked++;
+	turned = settles;
+	return settles;
 }
 
 const char *
@@ -276,12 +294,13 @@ lakehouse_join_filter_keeps_task(LakehouseJoinFilter *filter, uint64 task)
 /* Move one task per window, so a window can end before the scan does. */
 bool
 lakehouse_join_filter_next_tasks(LakehouseJoinFilter *filter, ScanSession *s,
-								 uint64 *task, uint64 tasks)
+								 uint64 *position, uint64 tasks)
 {
 	assert(s == session && tasks == TASKS);
-	if (*task >= tasks || lakehouse_join_filter_keeps_task(filter, *task))
+	if (*position >= tasks ||
+		lakehouse_join_filter_keeps_task(filter, pg_datalake_scan_task_at(s, *position)))
 		return true;
-	(*task)++;
+	(*position)++;
 	return false;
 }
 
@@ -387,6 +406,8 @@ start(void)
 	retries = 0;
 	groups_hidden = 0;
 	next_claim = 0;
+	turned = settles = false;
+	asked = 0;
 	lakehouse_batch_source_bind(&source, session);
 	assert(source.tasks == TASKS && !source.valid);
 	return source;
@@ -497,6 +518,52 @@ main(void)
 	dropped = 0x7;
 	drain(&source);
 	expect("open3 seen3 3:0 close3 ");
+
+	/* Another order of the files. Each is opened by its number in the plan. */
+	source = start();
+	source.join = (LakehouseJoinFilter *) &readers;
+	settles = true;
+	dropped = 0x4;
+	drain(&source);
+	expect("open3 seen3 3:0 close3 open1 seen1 1:0 close1 open0 seen0 0:0 close0 ");
+	assert(asked == 1);
+	/* A participant claims places of that order. */
+	source = start();
+	source.join = (LakehouseJoinFilter *) &readers;
+	settles = true;
+	source.claim = claim;
+	source.claim_state = &next_claim;
+	next_claim = 1;
+	dropped = 0x2;
+	drain(&source);
+	expect("open2 seen2 2:0 close2 open0 seen0 0:0 close0 ");
+	/* It is asked for at the start of a pass, until it is settled. */
+	source = start();
+	source.join = (LakehouseJoinFilter *) &readers;
+	assert(lakehouse_batch_source_next(&source) && source.task == 0);
+	settles = true;
+	assert(lakehouse_batch_source_next(&source) && source.task == 1 && asked == 1);
+	lakehouse_batch_source_rewind(&source);
+	assert(lakehouse_batch_source_next(&source) && source.task == 3 && asked == 2);
+	lakehouse_batch_source_rewind(&source);
+	assert(lakehouse_batch_source_next(&source) && source.task == 3 && asked == 2);
+	lakehouse_batch_source_close(&source);
+	/* A new session has no order yet, even in the middle of a pass. */
+	turned = settles = false;
+	lakehouse_batch_source_bind(&source, session);
+	assert(lakehouse_batch_source_next(&source) && source.task == 0 && asked == 3);
+	lakehouse_batch_source_close(&source);
+	/* The unpruned retry goes on within a pull: the order stays for its pass. */
+	source = start();
+	source.join = (LakehouseJoinFilter *) &readers;
+	dropped = 0xf;
+	retries = 1;
+	assert(lakehouse_batch_source_next(&source) && source.task == 0 && source.retried);
+	settles = true;
+	calls[0] = '\0';
+	drain(&source);
+	expect("close0 open1 seen1 1:0 close1 open2 seen2 2:0 close2 open3 seen3 3:0 close3 ");
+	assert(asked == 1);
 
 	/* A participant reads what it claims and skips what the bounds drop. */
 	source = start();

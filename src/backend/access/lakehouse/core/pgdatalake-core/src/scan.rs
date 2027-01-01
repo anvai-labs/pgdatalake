@@ -673,6 +673,43 @@ fn nulls_keep(
     nulls != if want_null { 0 } else { data_file.record_count }
 }
 
+/// What a manifest entry says of an integer or date field, days since 1970.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct KeyStatistics {
+    pub(crate) lower: Option<i64>,
+    pub(crate) upper: Option<i64>,
+    /// The file may hold a NULL.
+    pub(crate) null: bool,
+}
+
+/// `None` when the schema has no such field, more than one, or another type.
+/// Good enough to choose an order, not to leave out a file: a name can have
+/// changed its field.
+pub(crate) fn key_statistics(
+    data_file: &crate::manifest::DataFile,
+    schema: &Schema,
+    field: &str,
+) -> Option<KeyStatistics> {
+    use crate::catalog::metadata::IcebergType as IT;
+    let mut named = schema.fields.iter().filter(|f| f.name == field);
+    let (Some(f), None) = (named.next(), named.next()) else {
+        return None;
+    };
+    if !matches!(f.r#type, IT::Int | IT::Long | IT::Date) {
+        return None;
+    }
+    let (lower, upper) = reliable_bounds(data_file, f).unwrap_or_default();
+    let key = |bound| match bound {
+        Some(BoundVal::Int(key)) => Some(key),
+        _ => None,
+    };
+    Some(KeyStatistics {
+        lower: key(lower),
+        upper: key(upper),
+        null: nulls_keep(data_file, schema, field, true),
+    })
+}
+
 /// The decoded bounds of a field in a file, or `None` when the field's
 /// metrics there cannot be relied on.
 fn reliable_bounds(

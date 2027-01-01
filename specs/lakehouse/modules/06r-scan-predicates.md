@@ -616,6 +616,7 @@ sort column may prefer its row.
 | Identity | Bind the key to the same field the reader converts. Decline a name or ID that the schema uses twice, even when the physical type matches |
 | Workers | Each has its own Sort and uses its own cutoff. It may use one only where the leader admitted it |
 | Rescan | Starts without keys and without a cutoff |
+| Order of the files | The one whose best key is better comes first, so that the cutoff is tight early. See below |
 
 The cutoff changes between files, as a range that replaces the last one. A file
 already open keeps the range it opened with. The core's range over file
@@ -637,6 +638,7 @@ The work is split so that another host can build on it:
 | Which reads qualify, n, the order, and which rows count | The host. PostgreSQL offers a key only after its own filter kept the row, in batches |
 | The n best keys, the places NULL takes, the cutoff | [`anvai-io-plan`](../../../src/backend/access/lakehouse/core/anvai-io-plan/src/top_n.rs), which knows no storage and no host. Keys are 64-bit integers |
 | The cutoff as a condition on files, row groups and pages, beside the ranges and keys of a join | [`LateCoverage`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/late_coverage.rs) in the core, in builds with and without the PostgreSQL parts |
+| The order of the files | [`VisitOrder`](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/visit_order.rs) in the core. The host says that it wants one, and how the processes of one read agree on it |
 | The result | The host's own sort |
 
 Text, timestamps, decimals and floating point keys take no cutoff and read every
@@ -675,9 +677,40 @@ another order, or another of them can fill the last places, as SQL allows. An
 error that only a skipped file would raise, such as a date outside PostgreSQL's
 range, does not appear. Join pruning has the same effect.
 
-Files are read in plan order. Where the worst keys come first, every file
-tightens the cutoff and none is skipped. Open: reading the file with the best
-bounds first, and a cutoff shared by workers.
+### Best files first
+
+The scan reads files by the best key that their manifest entries give: the
+lower bound going up, the upper bound going down. The other bound and then the
+plan break ties. A file without that bound comes after those with one. With `NULLS
+FIRST`, the files that may hold a NULL come before all others, with or without
+bounds. In plan order, a table with its worst
+keys first tightened the cutoff in every file and skipped none.
+
+A task keeps its number in the plan, so a managed row keeps its `ctid`, and a
+deletion vector its file. A scan whose Sort has no usable bound keeps the order
+of the plan. So does a key of a type without a cutoff. A serial scan that runs
+again takes the order at its first pass with a bound and keeps it from then on.
+A parallel scan chooses anew each time its workers start. Every order reads each file once, so an entry
+that describes another column can cost time but no row.
+
+Workers count places in the order with one shared counter. Two orders in one
+scan would read a file twice and miss another. So the leader chooses before the
+workers start, and shares the column, the direction and a fingerprint of the
+order. Each process builds the order from its own copy of the plan, and raises an
+error if the fingerprint differs. It never goes on in another order.
+
+Rows that tie on every sort column can therefore come from other files than
+in plan order. An error that depends on reading one file can come, go or name
+another file.
+
+A file without bounds can hold the best keys all the same. With `NULLS LAST` it
+is read late, also where the plan had it first. With `NULLS FIRST` that happens
+only if its null count is zero: a file that may hold a NULL is read in any
+order. The scan can then read files that it skipped before. If one of those
+cannot be read, a query fails that had succeeded.
+
+`EXPLAIN ANALYZE` says `Iceberg top N best files first`. It is false where no file
+had to move. Open: a cutoff shared by workers.
 [Checks](../../../src/test/lakehouse/fixtures/top-n-pruning-check.py).
 
 ## Adapter boundaries
