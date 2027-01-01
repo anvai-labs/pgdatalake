@@ -46,6 +46,14 @@ The [stock README](stock/README.md) describes the packages.
     copied right before. Values of a fixed length of 16 bytes were stored as
     the text of a UUID, which the search above does not find.
   [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
+- **Fixed, and it concerns the default settings: `COPY` or `ANALYZE` run by a
+  function could read an old snapshot.** A function that ran `COPY table TO`
+  twice wrote the same rows both times, though another session had committed in
+  between. Each such command now reads the table as it is then.
+- **Fixed, and it concerns the default settings: a statement that reads more
+  than 256 tables could see two snapshots of one.** It kept what it learned of
+  the first 256 tables only. Two scans of any further table each asked the
+  catalog, and a commit between them showed. Now they read one snapshot.
 - **Fixed: with `lakehouse.reuse_scope = off`, a statement that reads a table
   twice could see two snapshots of it.** It happened when another session or
   engine committed between the two scans, so a self-join or two counts could
@@ -55,14 +63,6 @@ The [stock README](stock/README.md) describes the packages.
   snapshot. If that snapshot's metadata is removed meanwhile, the statement fails. `off` still makes every scan read
   the metadata itself.
   [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
-- **Fixed, and it concerns the default settings: `COPY` or `ANALYZE` run by a
-  function could read an old snapshot.** A function that ran `COPY table TO`
-  twice wrote the same rows both times, though another session had committed in
-  between. Each such command now reads the table as it is then.
-- **Fixed, and it concerns the default settings: a statement that reads more
-  than 256 tables could see two snapshots of one.** It kept what it learned of
-  the first 256 tables only. Two scans of any further table each asked the
-  catalog, and a commit between them showed. Now they read one snapshot.
 - **Managed tables now take the grouped membership rewrite, by default.**
   `lakehouse.grouped_membership` is `auto`, and it covered foreign tables
   alone. It concerns a `WITH` query that joins a table to itself on one integer
