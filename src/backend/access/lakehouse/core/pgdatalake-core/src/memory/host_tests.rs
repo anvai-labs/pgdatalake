@@ -831,9 +831,9 @@ fn a_stale_epoch_cannot_take_the_drain_record() {
         .is_ok());
 }
 
-/// Grant and release at normal and near-full occupancy, over the owner's
-/// indexes: the rates are printed for the record, and a floor guards
-/// against a return to per-call scans of the table.
+/// Grant and release at normal and near-full occupancy go over the owner's
+/// indexes and look at no other record. The rates are printed for the
+/// record only: they depend on the machine.
 #[test]
 fn grants_and_releases_stay_fast_at_near_full_occupancy() {
     use std::time::Instant;
@@ -860,8 +860,10 @@ fn grants_and_releases_stay_fast_at_near_full_occupancy() {
         |_| Liveness::Alive,
     )
     .unwrap();
+    assert!(super::LOOKED_AT.take() >= slots, "attaching reads them all");
     let holder = Holder::Backend(backend(42, 100));
     let empty = rate(&mut host, holder, 20_000);
+    assert_eq!(super::LOOKED_AT.take(), 0, "records, in an empty table");
     // All but the drain's record taken.
     for key in 0..slots - 2 {
         host.reserve(
@@ -874,10 +876,10 @@ fn grants_and_releases_stay_fast_at_near_full_occupancy() {
     }
     assert_eq!(host.records(), slots - 2);
     assert!(host.drain_free(), "the drain's record stays free");
+    super::LOOKED_AT.take();
     let full = rate(&mut host, holder, 20_000);
+    assert_eq!(super::LOOKED_AT.take(), 0, "records, in a near-full table");
     eprintln!("grants/releases per second: empty table {empty:.0}, near-full table {full:.0}");
-    assert!(empty > 10_000.0, "an empty table at {empty:.0} ops/s");
-    assert!(full > 10_000.0, "a near-full table at {full:.0} ops/s");
     drop(host);
 }
 

@@ -214,6 +214,7 @@ struct Record {
 impl Record {
     /// None when the bytes are not a record this version wrote.
     fn read(bytes: &[u8], slot: usize, commit: u64) -> Option<Self> {
+        looked_at_a_record();
         let at = slot * RECORD_BYTES + HEADER_BYTES;
         let id = u64_at(bytes, at + R_ID);
         let pending_seq = u64_at(bytes, at + R_PSEQ);
@@ -293,6 +294,20 @@ impl Record {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The records this thread read from a table or met in a walk.
+    static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn looked_at_a_record() {
+    LOOKED_AT.set(LOOKED_AT.get() + 1);
+}
+
+#[cfg(not(test))]
+const fn looked_at_a_record() {}
+
 /// One owner's view of the table: the merged ledger for the accounting, the
 /// records that make it durable, and the indexes over the committed
 /// records that keep every operation off the table's full scan.
@@ -365,7 +380,7 @@ impl Host<'_> {
         let debt = self.debt();
         let limits = self.limits();
         let mut holders: BTreeMap<Holder, (u64, u64)> = BTreeMap::new();
-        for record in self.by_id.values() {
+        for record in self.funded() {
             let entry = holders.entry(record.holder).or_insert((0, 0));
             entry.0 += 1;
             entry.1 += record.bytes;
@@ -1021,9 +1036,13 @@ impl<'a> Host<'a> {
         commit_probe::observe(commit_probe::Edge::Published);
     }
 
+    /// Every funded record. A walk: no grant and no release takes one.
+    fn funded(&self) -> impl Iterator<Item = &Record> {
+        self.by_id.values().inspect(|_| looked_at_a_record())
+    }
+
     fn ids_of(&self, holder: Holder) -> Vec<ReservationId> {
-        self.by_id
-            .values()
+        self.funded()
             .filter(|record| record.holder == holder)
             .map(|record| ReservationId::from(record.id))
             .collect()
@@ -1039,8 +1058,7 @@ impl<'a> Host<'a> {
     #[must_use]
     pub fn booked_backends(&self) -> Vec<BackendGeneration> {
         let mut backends: Vec<BackendGeneration> = self
-            .by_id
-            .values()
+            .funded()
             .filter_map(|record| match record.holder {
                 Holder::Backend(backend) => Some(backend),
                 Holder::Owner => None,
@@ -1073,8 +1091,7 @@ impl<'a> Host<'a> {
         mut probe: impl FnMut(BackendGeneration) -> Liveness,
     ) {
         let mut prior: BTreeSet<_> = self
-            .by_id
-            .values()
+            .funded()
             .filter(|record| record.holder == Holder::Owner)
             .filter_map(|record| record.generation)
             .filter(|generation| *generation != self.owner_generation)

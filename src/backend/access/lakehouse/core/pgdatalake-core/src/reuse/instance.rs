@@ -787,7 +787,14 @@ pub(crate) mod local {
     use std::time::Duration;
 
     const HEADER: usize = 512;
-    const TIMEOUT: Duration = Duration::from_millis(200);
+    /// A peer that stays silent for this long is given up, and the reader goes
+    /// on without the cache. Tests check what an answer says, not how soon a
+    /// busy machine gives it: there, only a peer that hangs is given up.
+    const TIMEOUT: Duration = if cfg!(test) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_millis(200)
+    };
 
     fn configure(stream: &UnixStream) -> io::Result<()> {
         stream.set_read_timeout(Some(TIMEOUT))?;
