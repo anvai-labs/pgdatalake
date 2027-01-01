@@ -262,11 +262,14 @@ def main(db, root):
             for more in ("", "SET parallel_leader_participation = off; ", "SET max_parallel_workers = 0; "):
                 for shape in (GATHER_MERGE, GATHER):
                     parallel_reduced(shape, more, t, shape == GATHER_MERGE, "workers = 0" not in more)
-            # A Gather that runs again.
-            again = f"SELECT id, q.k FROM loc, LATERAL (SELECT k FROM ({ask(t)} OFFSET 0) s WHERE k > id * 4 ORDER BY k LIMIT 2) q ORDER BY id, k"
-            assert sql(db, GATHER_MERGE + "SET enable_material = off; " + again) == sql(db, OFF + again)
-            text = sql(db, GATHER_MERGE + "SET enable_material = off; SELECT 'plan'; EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF) " + again)
-            assert any("Gather Merge" in line and "loops=3" in line for line in text.split("\n")) and f"{READ}: {3 * 7500}" in text, text
+            # A Gather that runs again, read by workers alone: every key counts in every pass.
+            want = [int(k) for k in groups("split")]
+            again = (f"SELECT id, q.* FROM loc, LATERAL (SELECT count(*), sum(k) FROM ({ask(face + 'split')} OFFSET 0) s WHERE k > id * 4) q")
+            text = sql(db, GATHER_MERGE + "SET enable_material = off; SET plan_cache_mode = force_generic_plan; "
+                       f"PREPARE q AS {again}; EXPLAIN EXECUTE q; SET parallel_leader_participation = off; SELECT 'plan'; EXECUTE q; "
+                       "SELECT 'plan'; EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF) EXECUTE q").split("plan\n")
+            assert sorted(text[1].split()) == [f"{i}|{len(past)}|{sum(past)}" for i in (1, 2, 3) for past in [[k for k in want if k > i * 4]]], text[1]
+            assert any("Gather Merge" in line and "loops=3" in line for line in text[2].split("\n")) and f"{READ}: {3 * 2400}" in text[2], text[2]
             # One sort on the key alone, if PostgreSQL does not sort for the DISTINCT.
             node, = report(ON + "SET enable_presorted_aggregate = off; ", ask(t))
             assert node[REDUCED] > 0, node
