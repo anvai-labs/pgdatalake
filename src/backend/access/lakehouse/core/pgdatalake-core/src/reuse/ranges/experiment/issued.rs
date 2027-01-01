@@ -43,12 +43,17 @@ mod dispatch {
         }
     }
 
+    enum Policy {
+        Group(u64),
+        Private,
+    }
+
     pub(super) struct Host {
         pub(super) owner: Owner,
         pub(super) grant_calls: usize,
         // The host lists only contexts with whole-file rights to this pin.
         readers: Vec<Reader>,
-        revision: u64,
+        policy: Policy,
         closed: bool,
     }
 
@@ -82,8 +87,18 @@ mod dispatch {
             revision: u64,
             grants: [(Binding, Enrollment); N],
         ) -> (Self, [Arc<()>; N]) {
+            Self::group(limit, revision, grants, 32_768, 32)
+        }
+
+        pub(super) fn group<const N: usize>(
+            limit: usize,
+            revision: u64,
+            grants: [(Binding, Enrollment); N],
+            bytes: u64,
+            slots: usize,
+        ) -> (Self, [Arc<()>; N]) {
             assert!(N <= 256 && revision != 0);
-            let mut owner = Owner::explicit_hosted(32_768, 32, 0).unwrap();
+            let mut owner = Owner::explicit_hosted(bytes, slots, 0).unwrap();
             owner.set_limit(limit);
             let readers = std::array::from_fn(|_| Arc::new(()));
             (
@@ -100,10 +115,44 @@ mod dispatch {
                             enrollment,
                         })
                         .collect(),
-                    revision,
+                    policy: Policy::Group(revision),
                     closed: false,
                 },
                 readers,
+            )
+        }
+
+        // Provision one owner for one independent reader. Each whole-file
+        // grant has its own scope. No group lookup or fallback on denial.
+        pub(super) fn private<const N: usize>(
+            files: [Binding; N],
+            bytes: u64,
+            slots: usize,
+        ) -> (Self, Arc<()>) {
+            assert!(N <= 256);
+            let context = Arc::new(());
+            let readers = files
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, file)| {
+                    assert!(!files[..i].contains(&file));
+                    Reader {
+                        context: context.clone(),
+                        file,
+                        enrollment: Enrollment::Independent,
+                    }
+                })
+                .collect();
+            (
+                Self {
+                    owner: Owner::explicit_hosted(bytes, slots, 0).unwrap(),
+                    grant_calls: 0,
+                    readers,
+                    policy: Policy::Private,
+                    closed: false,
+                },
+                context,
             )
         }
 
@@ -126,19 +175,25 @@ mod dispatch {
             let index = self
                 .readers
                 .iter()
-                .position(|r| Arc::ptr_eq(&r.context, context))
+                .position(|r| Arc::ptr_eq(&r.context, context) && &r.file == requested)
                 .ok_or(Error::Denied)?;
             let reader = &self.readers[index];
-            if requested != &reader.file
-                || !requested.valid_pin()
+            if !requested.valid_pin()
                 || self.owner.revoked[index]
                 || !self.owner.grants.live_until(DEADLINE)
             {
                 return Err(Error::Denied);
             }
             // No group state based on peer activity before enrollment.
-            if !reader.enrolled(self.revision) {
-                return Ok(None);
+            match self.policy {
+                Policy::Group(revision) if !reader.enrolled(revision) => return Ok(None),
+                Policy::Private
+                    if reader.enrollment != Enrollment::Independent
+                        || self.owner.limit.is_some() =>
+                {
+                    return Err(Error::Denied)
+                }
+                _ => {}
             }
             if self.closed {
                 return Err(Error::Denied);
