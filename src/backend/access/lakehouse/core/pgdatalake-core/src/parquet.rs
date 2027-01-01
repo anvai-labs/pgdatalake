@@ -50,6 +50,8 @@ mod coalescing;
 #[cfg(feature = "host-integration")]
 pub(crate) mod column_budget;
 mod decimal_mask;
+#[cfg(test)]
+mod delete_mask_tests;
 mod direct;
 mod filter_first;
 #[cfg(all(test, feature = "host-integration"))]
@@ -2265,6 +2267,126 @@ impl RowDeletes {
             ..Self::default()
         }
     }
+
+    /// The positions and the deletion vector as one set, to apply them.
+    fn set(&self) -> DeleteSet<'_> {
+        DeleteSet {
+            positions: &self.positions,
+            vector: self.deletion_vector.as_deref(),
+        }
+    }
+}
+
+/// Every deleted position of one data file, whether a position delete or
+/// the deletion vector names it. A view: the two stay as they were loaded.
+struct DeleteSet<'a> {
+    positions: &'a BTreeSet<u64>,
+    vector: Option<&'a roaring::RoaringTreemap>,
+}
+
+impl<'a> DeleteSet<'a> {
+    fn is_empty(&self) -> bool {
+        self.positions.is_empty() && self.vector.is_none()
+    }
+
+    fn contains(&self, position: u64) -> bool {
+        self.positions.contains(&position)
+            || self.vector.is_some_and(|vector| vector.contains(position))
+    }
+
+    /// The deleted positions of `range`, ascending, each of them once.
+    fn walk(&self, range: std::ops::RangeInclusive<u64>) -> DeleteWalk<'a> {
+        let vector = self.vector.map(|vector| {
+            let mut bits = vector.iter();
+            bits.advance_to(*range.start());
+            bits.peekable()
+        });
+        DeleteWalk {
+            last: *range.end(),
+            positions: self.positions.range(range).copied().peekable(),
+            vector,
+        }
+    }
+}
+
+struct DeleteWalk<'a> {
+    positions: std::iter::Peekable<std::iter::Copied<std::collections::btree_set::Range<'a, u64>>>,
+    vector: Option<std::iter::Peekable<roaring::treemap::Iter<'a>>>,
+    last: u64,
+}
+
+impl Iterator for DeleteWalk<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        let position = self.positions.peek().copied();
+        let bit = self
+            .vector
+            .as_mut()
+            .and_then(|bits| bits.peek().copied())
+            .filter(|&bit| bit <= self.last);
+        let next = match (position, bit) {
+            (Some(position), Some(bit)) => position.min(bit),
+            (position, bit) => position.or(bit)?,
+        };
+        if position == Some(next) {
+            self.positions.next();
+        }
+        if bit == Some(next) {
+            self.vector.as_mut().and_then(Iterator::next);
+        }
+        Some(next)
+    }
+}
+
+/// A mask that keeps at most one row in this many is cleared by looking up
+/// each row it keeps, and any other by a walk over the deletes of the batch.
+/// A lookup costs a few steps of the walk, and the walk takes a step for each
+/// delete, of which a batch has at most one per row. So past this share the
+/// walk costs at most a few times the lookups it replaces, and with few
+/// deletes far less. Up to it the lookups cost what they always did. How many
+/// deletes a batch has is not known before the walk.
+const LOOKUP_SHARE: usize = 8;
+
+/// The rows that are left of `keep`, or of all `rows` rows of a batch, as
+/// deletes clear them. Nothing is built before the first row is cleared, and
+/// then one mask, whichever step clears.
+struct KeptRows<'a> {
+    keep: Option<&'a arrow::buffer::BooleanBuffer>,
+    rows: usize,
+    left: Option<arrow::array::BooleanBufferBuilder>,
+}
+
+impl KeptRows<'_> {
+    fn clear(&mut self, row: usize) {
+        let (keep, rows) = (self.keep, self.rows);
+        self.left
+            .get_or_insert_with(|| {
+                let mut bits = arrow::array::BooleanBufferBuilder::new(rows);
+                match keep {
+                    // A mask may start at any bit of its buffer.
+                    Some(keep) => bits.append_buffer(keep),
+                    None => bits.append_n(rows, true),
+                }
+                bits
+            })
+            .set_bit(row, false);
+    }
+
+    /// Whether a row that `keep` holds is still left.
+    fn has(&self, row: usize) -> bool {
+        self.left.as_ref().is_none_or(|left| left.get_bit(row))
+    }
+
+    /// The rows left, or `None` when no row was cleared.
+    fn finish(self) -> Option<arrow::buffer::BooleanBuffer> {
+        self.left.map(|mut left| left.finish())
+    }
+}
+
+// A batch has at most `decode_batch_rows` rows, far below this limit.
+fn row_index(row: usize) -> Result<u32, StorageError> {
+    u32::try_from(row).map_err(|_| StorageError::Decode("Parquet batch row exceeds 32 bits".into()))
 }
 
 /// serde shim: `Arc<RoaringTreemap>` has no Serialize/Deserialize itself, but
@@ -3914,6 +4036,17 @@ impl std::fmt::Debug for ParquetRows {
     }
 }
 
+/// The rows of a batch to hand over, as `keep_mask` forms them.
+struct KeepMask {
+    /// One bit for each physical row, or `None` for every row.
+    rows: Option<arrow::buffer::BooleanBuffer>,
+    /// The bits of a final mask whose cleared bits are not counted yet.
+    /// `rows` is then that mask as the scan's conditions gave it, so the
+    /// row list has its set bits, and counting them there saves a pass
+    /// over the mask. The caller owes `mask_rejected` the difference.
+    uncounted: Option<usize>,
+}
+
 // Fields drop in declaration order. On early return the allocation
 // must be gone before another worker can spend its credit.
 struct LiveIndices<T> {
@@ -5004,10 +5137,11 @@ impl ParquetRows {
         self.row_deleted_at(self.row)
     }
 
-    /// Same check, for an arbitrary row of `current` (the batch path
-    /// computes the whole live list up front — M3-R1).
+    /// Same check, for an arbitrary row of `current`. The row cursor asks
+    /// it of each row. A batch gets one mask instead, see `keep_mask`.
     fn row_deleted_at(&self, row: usize) -> bool {
-        use arrow::array::Array as _;
+        #[cfg(test)]
+        delete_mask_tests::probe::count(|counts| counts.row_probes += 1);
         let abs = self.batch_start_abs + row as u64;
         if self.deletes.positions.contains(&abs)
             || self
@@ -5018,6 +5152,12 @@ impl ParquetRows {
         {
             return true;
         }
+        self.equality_deleted_at(row)
+    }
+
+    /// Does an equality delete match this row of `current`?
+    fn equality_deleted_at(&self, row: usize) -> bool {
+        use arrow::array::Array as _;
         let mut start = 0;
         for layout in &self.eq_col_indices {
             let keys = &self.deletes.equality[start..layout.end];
@@ -5051,45 +5191,200 @@ impl ParquetRows {
         filter.keeps(batch, &self.column_indices[..self.projection_len])
     }
 
-    /// Rows of `mask`, or of the whole batch, that no delete covers. Room is
-    /// always reserved for every physical row, as it was paid for.
-    fn live_indices(
-        &mut self,
-        mask: Option<&arrow::buffer::BooleanBuffer>,
-    ) -> Result<Vec<u32>, StorageError> {
-        // A batch has at most `decode_batch_rows` rows, far below this limit.
-        let narrow = |row: usize| {
-            u32::try_from(row)
-                .map_err(|_| StorageError::Decode("Parquet batch row exceeds 32 bits".into()))
-        };
-        let rows = narrow(self.num_rows_in_current)?;
-        let mut indices = Vec::with_capacity(self.num_rows_in_current);
-        let no_deletes = self.deletes.positions.is_empty()
-            && self.deletes.deletion_vector.is_none()
-            && self.deletes.equality.is_empty();
-        let live = |row: &usize| !self.row_deleted_at(*row);
-        if let Some(mask) = mask {
-            // Only the final mask counts. Without deletes the output length
-            // already gives its population, avoiding another bitmap pass.
-            let kept = if no_deletes {
-                for row in mask.set_indices() {
-                    indices.push(narrow(row)?);
-                }
-                indices.len()
+    /// The rows that conditions found while the scan runs do not exclude:
+    /// the cutoff of a top N, the ranges of a late join. One bit for each
+    /// row of `batch`, or `None` to exclude nothing. `projection` maps a
+    /// projected column to its place in the batch. No condition of the
+    /// kind reaches the reader yet.
+    fn late_mask(
+        &self,
+        batch: &RecordBatch,
+        projection: &[usize],
+    ) -> Option<arrow::buffer::BooleanBuffer> {
+        debug_assert_eq!(batch.num_rows(), self.num_rows_in_current);
+        debug_assert_eq!(projection.len(), self.projection_len);
+        #[cfg(test)]
+        if let Some(late) = delete_mask_tests::probe::late() {
+            return late.of(batch, projection);
+        }
+        None
+    }
+
+    /// The file positions of the rows of `current`, unless it has none. No
+    /// file has a row beyond the last position there is, since row counts
+    /// are signed, so the end stops there instead of failing.
+    fn batch_positions(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        let last = self.num_rows_in_current.checked_sub(1)?;
+        Some(self.batch_start_abs..=self.batch_start_abs.saturating_add(last as u64))
+    }
+
+    /// The rows of `current` to hand over: one bit for each physical row,
+    /// or no mask when no condition gave one and no delete cleared a row.
+    /// A mask of a condition stays a mask, also with every bit set. The
+    /// steps keep this order: the conditions of the scan, which alone count
+    /// as the final mask; late conditions; positions and the deletion
+    /// vector; equality deletes, asked only of rows the earlier steps left.
+    fn keep_mask(&mut self) -> Result<KeepMask, StorageError> {
+        row_index(self.num_rows_in_current)?;
+        let filter = self.filter_mask();
+        let keep = self.without_late(filter.clone())?;
+        // Nothing was counted above, so an error leaves both counts as they
+        // were. They move here, before the delete steps, which cannot fail:
+        // a value that an equality delete cannot compare matches no key.
+        let mut kept = None;
+        let mut uncounted = None;
+        if let Some(filter) = &filter {
+            self.mask_examined += filter.len() as u64;
+            // A late mask gives another buffer, except that two masks of
+            // no bits may share one: those have nothing to narrow.
+            let alone = filter.is_empty() || keep.as_ref().is_some_and(|keep| keep.ptr_eq(filter));
+            if alone && self.deletes.set().is_empty() && self.eq_col_indices.is_empty() {
+                uncounted = Some(filter.len());
             } else {
-                let kept = mask.count_set_bits();
-                for row in mask.set_indices().filter(live) {
-                    indices.push(narrow(row)?);
+                let set = filter.count_set_bits();
+                #[cfg(test)]
+                delete_mask_tests::probe::count(|counts| counts.popcounts += 1);
+                self.mask_rejected += (filter.len() - set) as u64;
+                kept = alone.then_some(set);
+            }
+        }
+        Ok(KeepMask {
+            rows: self.without_deleted(keep, kept),
+            uncounted,
+        })
+    }
+
+    /// `keep`, or every row of `current`, narrowed by its late mask when
+    /// there is one.
+    fn without_late(
+        &self,
+        keep: Option<arrow::buffer::BooleanBuffer>,
+    ) -> Result<Option<arrow::buffer::BooleanBuffer>, StorageError> {
+        let batch = self.current.as_ref().expect("just set");
+        let projection = &self.column_indices[..self.projection_len];
+        let Some(late) = self.late_mask(batch, projection) else {
+            return Ok(keep);
+        };
+        if late.len() != self.num_rows_in_current {
+            return Err(StorageError::Decode(format!(
+                "a late mask of {} bits met a Parquet batch of {} rows",
+                late.len(),
+                self.num_rows_in_current
+            )));
+        }
+        Ok(Some(match keep {
+            Some(keep) => &keep & &late,
+            None => late,
+        }))
+    }
+
+    /// `keep`, or every row of `current`, without the rows a delete covers.
+    /// `kept` is the number of rows `keep` holds, where the caller has it.
+    fn without_deleted(
+        &self,
+        keep: Option<arrow::buffer::BooleanBuffer>,
+        kept: Option<usize>,
+    ) -> Option<arrow::buffer::BooleanBuffer> {
+        let rows = self.num_rows_in_current;
+        let deleted = self.deletes.set();
+        let mut left = KeptRows {
+            keep: keep.as_ref(),
+            rows,
+            left: None,
+        };
+        let positions = (!deleted.is_empty()).then(|| self.batch_positions());
+        if let Some(positions) = positions.flatten() {
+            let start = *positions.start();
+            let kept = keep.as_ref().map(|mask| {
+                kept.unwrap_or_else(|| {
+                    #[cfg(test)]
+                    delete_mask_tests::probe::count(|counts| counts.popcounts += 1);
+                    mask.count_set_bits()
+                })
+            });
+            match (&keep, kept) {
+                // No row is left to clear. Whether deletes cover the batch
+                // is asked apart.
+                (Some(_), Some(0)) => {
+                    #[cfg(test)]
+                    delete_mask_tests::probe::count(|counts| counts.mask_skips += 1);
                 }
-                kept
+                (Some(mask), Some(kept)) if kept <= rows / LOOKUP_SHARE => {
+                    #[cfg(test)]
+                    delete_mask_tests::probe::count(|counts| counts.mask_lookups.0 += 1);
+                    for row in mask.set_indices() {
+                        #[cfg(test)]
+                        delete_mask_tests::probe::count(|counts| counts.mask_lookups.1 += 1);
+                        let at = start.checked_add(row as u64);
+                        if at.is_some_and(|at| deleted.contains(at)) {
+                            left.clear(row);
+                        }
+                    }
+                }
+                _ => {
+                    #[cfg(test)]
+                    delete_mask_tests::probe::count(|counts| counts.mask_walks += 1);
+                    for position in deleted.walk(positions) {
+                        if let Ok(row) = usize::try_from(position - start) {
+                            left.clear(row);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.eq_col_indices.is_empty() {
+            let mut ask = |row: usize| {
+                if left.has(row) {
+                    #[cfg(test)]
+                    delete_mask_tests::probe::count(|counts| counts.mask_equality += 1);
+                    if self.equality_deleted_at(row) {
+                        left.clear(row);
+                    }
+                }
             };
-            self.mask_examined += mask.len() as u64;
-            self.mask_rejected += (mask.len() - kept) as u64;
-        } else if no_deletes {
-            indices.extend(0..rows);
+            match &keep {
+                Some(mask) => mask.set_indices().for_each(&mut ask),
+                None => (0..rows).for_each(&mut ask),
+            }
+        }
+        let left = left.finish();
+        left.or(keep)
+    }
+
+    /// Do deletes cover every physical row of `current`, those that a
+    /// condition dropped among them? The first row that none covers
+    /// answers, so a batch that merely has no row to hand over costs
+    /// little. A batch without rows is not covered.
+    fn deletes_cover_batch(&self) -> bool {
+        let Some(positions) = self.batch_positions() else {
+            return false;
+        };
+        #[cfg(test)]
+        delete_mask_tests::probe::count(|counts| counts.cover_walks += 1);
+        let start = *positions.start();
+        let mut dead = self.deletes.set().walk(positions).peekable();
+        (0..self.num_rows_in_current).all(|row| {
+            #[cfg(test)]
+            delete_mask_tests::probe::count(|counts| counts.cover_rows += 1);
+            let at = start.checked_add(row as u64);
+            at.is_some_and(|at| dead.next_if_eq(&at).is_some()) || self.equality_deleted_at(row)
+        })
+    }
+
+    /// The rows of `keep`, or of the whole batch, as a list. Room is always
+    /// reserved for every physical row, as it was paid for.
+    fn live_indices(
+        &self,
+        keep: Option<&arrow::buffer::BooleanBuffer>,
+    ) -> Result<Vec<u32>, StorageError> {
+        let rows = row_index(self.num_rows_in_current)?;
+        let mut indices = Vec::with_capacity(self.num_rows_in_current);
+        if let Some(keep) = keep {
+            for row in keep.set_indices() {
+                indices.push(row_index(row)?);
+            }
         } else {
-            let places = (0..self.num_rows_in_current).zip(0..rows);
-            indices.extend(places.filter(|(row, _)| live(row)).map(|(_, index)| index));
+            indices.extend(0..rows);
         }
         Ok(indices)
     }
@@ -5123,8 +5418,11 @@ impl ParquetRows {
         if !self.advance_batch()? {
             return Ok(None);
         }
+        row_index(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
+        // This path has no condition of either kind: deletes alone.
+        let keep = self.without_deleted(None, None);
         let live = self
-            .live_indices(None)
+            .live_indices(keep.as_ref())
             .map_err(|error| self.stop_after_error(error))?;
         let batch = self.current.take().expect("just set");
         if schema.fields().len() != self.projection_len
@@ -5197,13 +5495,20 @@ impl ParquetRows {
             // The vector reserves one slot per physical row before deletes.
             let credit =
                 reserve(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
-            let live_idx = self
-                .live_indices(self.filter_mask().as_ref())
+            let keep = self
+                .keep_mask()
                 .map_err(|error| self.stop_after_error(error))?;
+            let live_idx = self
+                .live_indices(keep.rows.as_ref())
+                .map_err(|error| self.stop_after_error(error))?;
+            // The list is the mask's set bits, so its cleared bits are the rest.
+            if let Some(bits) = keep.uncounted {
+                self.mask_rejected += (bits - live_idx.len()) as u64;
+            }
             // Hand a batch over even without rows, so that the host can poll
-            // between batches, unless deletes cover it all.
-            let mut rows = 0..self.num_rows_in_current;
-            if live_idx.is_empty() && !rows.is_empty() && rows.all(|row| self.row_deleted_at(row)) {
+            // between batches, unless deletes cover it all. A mask without a
+            // bit does not show that: a condition may have dropped the rows.
+            if live_idx.is_empty() && self.deletes_cover_batch() {
                 continue;
             }
             return Ok(Some(LiveIndices {
