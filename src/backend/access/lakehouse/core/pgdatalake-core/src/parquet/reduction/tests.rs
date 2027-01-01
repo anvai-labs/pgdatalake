@@ -45,7 +45,11 @@ fn read(mut rows: ParquetRows) -> (Vec<Row>, super::PgDatalakeReduction) {
         for &row in &batch.live_idx {
             let cell = |c: usize| {
                 let (col, row) = (&batch.cols[c], row as usize);
-                (col.nulls[row] == 0).then(|| col.i64s()[row])
+                let value = || match col.i32s().get(row) {
+                    Some(&narrow) => narrow.into(),
+                    None => col.i64s()[row],
+                };
+                (col.nulls[row] == 0).then(value)
             };
             out.push((cell(1), cell(0)));
         }

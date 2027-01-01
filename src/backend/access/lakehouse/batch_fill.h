@@ -66,8 +66,30 @@ lakehouse_slot_profile_flush(const LakehouseSlotProfile *profile)
 		pg_datalake_core_read_profile_slots(profile->ns, profile->rows);
 }
 
-/* PgDatalakeBatchColumn.kind for the native, widened int64 buffer. */
+/* PgDatalakeBatchColumn.kind for integers as the file holds them. */
 #define LAKE_BATCH_INT64 PG_DATALAKE_BATCH_KIND_INT64
+#define LAKE_BATCH_INT32 PG_DATALAKE_BATCH_KIND_INT32
+
+/* Does `values` hold integers, in either width? */
+static inline bool
+lakehouse_batch_is_integer(const PgDatalakeBatchColumn *col)
+{
+	return col->kind == LAKE_BATCH_INT64 || col->kind == LAKE_BATCH_INT32;
+}
+
+/*
+ * Row `r` of an integer column, as 64 bits. `narrow` says that the column is
+ * of kind LAKE_BATCH_INT32. A loop works it out once for each column.
+ */
+static inline int64
+lakehouse_batch_integer(const PgDatalakeBatchColumn *col, bool narrow, uint32 r)
+{
+	Assert(lakehouse_batch_is_integer(col));
+	Assert(narrow == (col->kind == LAKE_BATCH_INT32));
+	if (narrow)
+		return ((const int32 *) col->values)[r];
+	return ((const int64 *) col->values)[r];
+}
 
 /* fast-path targets chosen per (kind, atttypid, typmod) */
 typedef enum LakehouseFastTarget
@@ -87,6 +109,13 @@ typedef enum LakehouseFastTarget
 	LAKE_FAST_BPCHAR,
 	LAKE_FAST_NAME,
 	LAKE_FAST_DECIMAL64,
+	/* the same targets from 32-bit values */
+	LAKE_FAST_INT32_INT8,
+	LAKE_FAST_INT32_INT4,
+	LAKE_FAST_INT32_INT2,
+	LAKE_FAST_FLOAT32_FLOAT8,
+	LAKE_FAST_FLOAT32_FLOAT4,
+	LAKE_FAST_DATE32_DAYS,
 } LakehouseFastTarget;
 
 typedef struct LakehouseBatchMap

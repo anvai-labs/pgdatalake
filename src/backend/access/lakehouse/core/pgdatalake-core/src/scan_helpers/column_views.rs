@@ -41,6 +41,8 @@ impl ColumnViews {
                     unscaled: values, ..
                 } => own(values.inner()),
                 ColumnData::Float64(values) => own(values.inner()),
+                ColumnData::Int32(values) | ColumnData::Date32Days(values) => own(values.inner()),
+                ColumnData::Float32(values) => own(values.inner()),
                 ColumnData::Text(held) | ColumnData::Bytes(held) => spans(held)?,
                 ColumnData::Rendered { spans: held, text } => {
                     let mut own = spans(held)?
@@ -134,7 +136,7 @@ mod tests {
             ),
             ("int64", Arc::new(Int64Array::from(ints.clone())), 8, 8, 0),
             ("date64", Arc::new(Date64Array::from(ints.clone())), 8, 8, 0),
-            ("int32", Arc::new(Int32Array::from(narrow.clone())), 8, 0, 0),
+            ("int32", Arc::new(Int32Array::from(narrow.clone())), 4, 4, 0),
             (
                 "float64",
                 Arc::new(Float64Array::from(vec![1.5; ROWS])),
@@ -145,8 +147,8 @@ mod tests {
             (
                 "float32",
                 Arc::new(Float32Array::from(vec![1.5; ROWS])),
-                8,
-                0,
+                4,
+                4,
                 0,
             ),
             (
@@ -156,7 +158,7 @@ mod tests {
                 0,
                 0,
             ),
-            ("date32", Arc::new(Date32Array::from(narrow)), 8, 0, 0),
+            ("date32", Arc::new(Date32Array::from(narrow)), 4, 4, 0),
             (
                 "decimal in 64 bits",
                 decimal(vec![Some(12_345); ROWS]),

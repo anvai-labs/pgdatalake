@@ -68,7 +68,12 @@ mod tests {
             let v = &views[0];
             let borrowed = matches!(
                 column.data_type(),
-                DataType::Int64 | DataType::Float64 | DataType::Date64
+                DataType::Int64
+                    | DataType::Float64
+                    | DataType::Date64
+                    | DataType::Int32
+                    | DataType::Float32
+                    | DataType::Date32
             );
             let mut measured = views.capacity() * size_of::<BatchColumnView>()
                 + size_of::<PgDatalakeBatchColumn>()
@@ -82,6 +87,10 @@ mod tests {
                     unscaled: values, ..
                 } if !borrowed => values.inner().capacity(),
                 ColumnData::Float64(values) if !borrowed => values.inner().capacity(),
+                ColumnData::Int32(values) | ColumnData::Date32Days(values) if !borrowed => {
+                    values.inner().capacity()
+                }
+                ColumnData::Float32(values) if !borrowed => values.inner().capacity(),
                 ColumnData::Text(spans) | ColumnData::Bytes(spans) => {
                     spans.capacity() * size_of::<BatchSpan>()
                 }
@@ -247,7 +256,7 @@ mod tests {
                     assert_eq!(got, some(value).then(|| text(value)), "{kind} row {row}");
                     // Its text form wraps to 32 bits. PostgreSQL reads the number.
                     if kind == DataType::Date32 && some(value) {
-                        assert_eq!(views[0].i64s()[row], i64::from(signed(value)));
+                        assert_eq!(views[0].i32s()[row], signed(value));
                     }
                 }
             }
@@ -322,6 +331,12 @@ mod tests {
         ]
     }
 
+    /// The integers of a column, in the width it holds them.
+    fn integers(view: &BatchColumnView) -> Vec<i64> {
+        let narrow = view.i32s().iter().copied().map(i64::from);
+        view.i64s().iter().copied().chain(narrow).collect()
+    }
+
     /// The numbers PostgreSQL reads at the ends of each type and below its
     /// unit, with every row live and with one row in many.
     #[test]
@@ -341,10 +356,10 @@ mod tests {
         };
         for (array, want) in numbers {
             let (all, _batch) = convert(array.clone(), &[0, 1, 2, 3]).unwrap();
-            assert_eq!(all.i64s(), want, "{}", array.data_type());
+            assert_eq!(integers(&all), want, "{}", array.data_type());
             for (row, want) in (0_u32..).zip(want) {
                 let (one, _batch) = convert(sparse(&array), &[row]).unwrap();
-                let got = one.i64s()[row as usize];
+                let got = integers(&one)[row as usize];
                 assert_eq!(got, want, "{} row {row}", array.data_type());
             }
         }
@@ -354,7 +369,8 @@ mod tests {
         let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let every = [0, 1, 2, 3, 4, 5];
         let (got, _batch) = convert(Arc::new(Float32Array::from(small.to_vec())), &every).unwrap();
-        assert_eq!(bits(got.f64s()), bits(&small.map(f64::from)));
+        let stored = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(stored(got.f32s()), stored(&small));
         let (got, _batch) = convert(Arc::new(Float64Array::from(wide.to_vec())), &every).unwrap();
         assert_eq!(bits(got.f64s()), bits(&wide));
 

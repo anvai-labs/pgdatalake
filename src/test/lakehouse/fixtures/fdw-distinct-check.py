@@ -46,12 +46,22 @@ def cancel_refresh(sql, call, objects, calls):
     assert not any(p.startswith('/warehouse/') for _, p in calls[start:]), calls[start:]
 
 
-def edge_objects(directory, identity):
+# The columns of `edges` that a twin of it holds as int. The mixed one has both
+# widths on each side of every pair and triple below.
+TWINS = {
+    "narrow_edges": ["signed", "at_limit", "over_limit", "empty_key", "narrow", "constant_per_key",
+                     "changing", "sparse", "block_id", "rare"],
+    "mixed_edges": ["at_limit", "narrow", "changing", "sparse"],
+}
+
+
+def edge_objects(directory, identity, name="edges", ints=()):
     # Reversed, overlapping domains at and immediately above capacity.
-    fields = [{"id": i, "name": name, "type": "long", "required": False}
-              for i, name in enumerate(["signed", "at_limit", "over_limit", "empty_key", "narrow"], 1)]
+    low = -(1 << 31) if "signed" in ints else -(1 << 63)
+    fields = [{"id": i, "name": column, "type": "long", "required": False}
+              for i, column in enumerate(["signed", "at_limit", "over_limit", "empty_key", "narrow"], 1)]
     base = 1 << 14
-    edges = [None, -(1 << 63), (1 << 63) - 1, 0]
+    edges = [None, low, -low - 1, 0]
     files = [{"id": f"edge-{part}.parquet", "physical_fields": fields,
               "data_sequence_number": 1, "row_group_size": 2048,
               "rows": [(edges[i % 4], i % base, i, None, i % 3) for i in domain]}
@@ -61,24 +71,26 @@ def edge_objects(directory, identity):
     files[0]["rows"][:0] = [(None, 0, 0, None, 50000)]
     # Identical marginal frequencies, different conditional distributions.
     # Second observations arrive in reverse order across a file boundary.
-    for name in ["constant_per_key", "changing", "sparse", "block_id", "rare"]:
-        fields.append({"id": len(fields) + 1, "name": name, "type": "long", "required": False})
+    for column in ["constant_per_key", "changing", "sparse", "block_id", "rare"]:
+        fields.append({"id": len(fields) + 1, "name": column, "type": "long", "required": False})
     for part, file in enumerate(files):
         file["rows"] = [row + (key % 2, (key + part) % 2,
                               None if key % 4 == 0 or (part and key % 8 == 3) else int(part and key % 8 == 1),
                               key // 4, (key // 4 + int(part and key % 4 == 0)) % 2)
                         for row in file["rows"] for key in [row[1]]]
+    for field in fields:
+        field["type"] = "int" if field["name"] in ints else "long"
     vector = {
         "table": {"table_uuid": identity, "snapshot_id": "502", "schema_id": 1,
                   "ref": "main", "format_version": 2, "partition_spec": []},
         "schema": fields, "data_files": files, "position_deletes": [{"data_file": "edge-0.parquet", "positions": [0],
                               "data_sequence_number": 2}], "equality_deletes": [],
     }
-    location = "s3://warehouse/sampling/edges"
+    location = f"s3://warehouse/sampling/{name}"
     pointer = sampling.materialize(vector, directory, location)
-    objects = {f"/warehouse/sampling/edges/{p.relative_to(directory)}": p.read_bytes()
+    objects = {f"/warehouse/sampling/{name}/{p.relative_to(directory)}": p.read_bytes()
                for p in directory.rglob("*") if p.is_file()}
-    objects["/v1/local/namespaces/sampling/tables/edges"] = json.dumps({
+    objects[f"/v1/local/namespaces/sampling/tables/{name}"] = json.dumps({
         "metadata-location": f"{location}/metadata/{pointer.name}",
         "metadata": json.loads(pointer.read_text())}).encode()
     return objects
@@ -754,6 +766,216 @@ def check_pairs(sql, calls):
     assert pair_plan(sql, "edges", "at_limit", "changing", enabled)[3]
 
 
+SHADOW = """BEGIN;
+    SET LOCAL max_parallel_workers_per_gather=0;
+    SET LOCAL lakehouse.stats_source=recorded;
+    SET LOCAL lakehouse.join_key_pruning=off;
+    SET LOCAL lakehouse.join_count_mode=shadow;
+    SET LOCAL client_min_messages=debug1;
+"""
+
+
+def shadows(sql, prefix, query, kind="join"):
+    """What the counts collected by `prefix` say of a query, without an effect on its plan."""
+    pattern = {"join": r"join shadow host=[0-9.e+]+ lower=(\d+) upper=(\d+)",
+               "membership": r"membership shadow (semi|anti) rows=(\d+) "}[kind]
+    messages = []
+    sql(SHADOW + prefix + "EXPLAIN (FORMAT JSON) " + query, messages=messages)
+    return re.findall(pattern, "\n".join(messages))
+
+
+def refresh(table, keys, target=8):
+    array = ",".join(f"'{key}'" for key in keys)
+    return f"SELECT * FROM lakehouse.refresh_distinct('{table}', ARRAY[{array}], {target});"
+
+
+def check_widths(sql, endpoint, identities):
+    """An int key gives the statistics and the join counts of an equal bigint one."""
+    columns = {"narrow_edges": "integer", "mixed_edges": "bigint"}
+    names = ["signed", "at_limit", "over_limit", "empty_key", "narrow", "constant_per_key",
+             "changing", "sparse", "block_id", "rare"]
+    for name, identity in identities.items():
+        kinds = ", ".join(f"{c} {'smallint' if c == 'narrow' else columns[name]}" for c in names)
+        sql(f"""
+            CREATE SERVER {name}_srv FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+              (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
+               storage_root 's3://warehouse/sampling/{name}', expected_table_uuid '{identity}',
+               catalog_prefix 'local', s3_region 'us-east-1');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER {name}_srv OPTIONS
+              (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
+            CREATE FOREIGN TABLE {name} ({kinds})
+              SERVER {name}_srv OPTIONS (table 'sampling.{name}', snapshot_id '502');
+            ANALYZE {name};
+        """)
+
+    enabled = "SET lakehouse.group_estimates=on; SET lakehouse.stats_source=recorded; "
+
+    for keys in [["narrow"], ["empty_key", "over_limit", "at_limit"], ["block_id", "sparse", "rare"]]:
+        expected = sql(refresh("edges", keys))
+        for name in TWINS:
+            assert sql(refresh(name, keys)) == expected, (name, keys)
+    for key, value in [("block_id", "changing"), ("block_id", "rare"), ("at_limit", "sparse"),
+                       ("at_limit", "constant_per_key")]:
+        measured = []
+        for name in ["edges", *TWINS]:
+            sql(enabled + refresh(name, [key, value]))
+            pairs, groups, _, paired = pair_plan(sql, name, key, value, enabled)
+            # After the version come four words that name the table and the pin.
+            numbers = sql(f"""SELECT (ARRAY[stanumbers1::text, stanumbers2::text, stanumbers3::text,
+                    stanumbers4::text, stanumbers5::text])[array_position(
+                    ARRAY[stakind1, stakind2, stakind3, stakind4, stakind5], 21873::smallint)]::real[]
+                FROM pg_statistic WHERE starelid='{name}'::regclass AND staattnum=(SELECT attnum FROM pg_attribute
+                    WHERE attrelid='{name}'::regclass AND attname='{key}')""").strip("{}").split(",")
+            assert len(numbers) > 5, numbers
+            del numbers[1:5]
+            measured.append((pairs, groups, paired, numbers))
+        assert measured[0] == measured[1] == measured[2], (key, value, measured)
+    # Both ends of an int keep their sign, and a value past the column's type fails.
+    assert sql(refresh("narrow_edges", ["signed"])) == "signed|502|2|32768|24576|3|t"
+    sql(enabled + refresh("narrow_edges", ["signed", "changing"]))
+    assert pair_plan(sql, "narrow_edges", "signed", "changing", enabled) == (3 * 2 * 4096**2, 3, True, True)
+    sql("CREATE FOREIGN TABLE narrow_signed (signed smallint) SERVER narrow_edges_srv "
+        "OPTIONS (table 'sampling.narrow_edges', snapshot_id '502')")
+    sql("""SELECT pg_catalog.pg_restore_attribute_stats(
+             'schemaname', 'public', 'relname', 'narrow_signed', 'attname', 'signed',
+             'inherited', false, 'n_distinct', 11::real)""")
+    sql(refresh("narrow_signed", ["signed"]), error="22003")
+    if int(sql("SHOW server_version_num")) < 190000:
+        return                                  # no join counts there
+
+    # Every width of a key, its second and its selector, on both sides.
+    sides = [("narrow_edges", "edges"), ("edges", "mixed_edges"), ("mixed_edges", "narrow_edges")]
+    for left, right in sides:
+        joint = (f"SELECT f.block_id FROM {left} f JOIN {right} d "
+                 "ON f.block_id=d.block_id AND d.changing=f.sparse")
+        filtered = joint + " WHERE f.rare={} AND d.at_limit=0"
+        for query, first, second in [
+                (joint, ["block_id", "sparse"], ["block_id", "changing"]),
+                (filtered.format(0), ["block_id", "sparse", "rare"], ["block_id", "changing", "at_limit"]),
+                (filtered.format(1), ["block_id", "sparse", "rare"], ["block_id", "changing", "at_limit"])]:
+            actual = sql(f"SELECT count(*) FROM ({query}) j")
+            assert query == joint or actual == ("5" if "rare=0" in query else "0"), (query, actual)
+            assert shadows(sql, refresh(left, first) + refresh(right, second), query) == [(actual, actual)], query
+
+        # The same counts from the batches of two ordinary scans.
+        query = f"SELECT f.block_id FROM {left} f JOIN {right} d ON f.block_id=d.at_limit WHERE d.block_id=7"
+        actual = sql(f"SELECT count(*) FROM ({query}) j")
+        assert int(actual) > 0
+        scans = ("SET LOCAL lakehouse.join_count_capture=on;"
+                 f"SELECT sum(block_id) FROM {left}; SELECT sum(block_id),sum(at_limit) FROM {right};")
+        assert shadows(sql, scans, query) == [(actual, actual)], query
+
+    # A row without a key keeps only its selector, whose width need not be the
+    # key's: an int key with a bigint selector, then the other way round.
+    for left in TWINS:
+        for keys, selector, expected in [(["sparse", "block_id", "rare"], "rare", "16384"),
+                                         (["block_id", "sparse", "changing"], "changing", "16381")]:
+            query = (f"SELECT f.block_id FROM {left} f WHERE f.{selector}=1 AND NOT EXISTS (SELECT FROM edges d "
+                     "WHERE d.at_limit=0 AND f.sparse=d.changing AND d.block_id=f.block_id)")
+            actual = sql(f"SELECT count(*) FROM ({query}) a")
+            assert actual == expected, (left, keys, actual)
+            same = ["changing" if key == "sparse" else key for key in keys[:2]] + ["at_limit"]
+            assert shadows(sql, refresh(left, keys) + refresh("edges", same), query, "membership") == [
+                ("anti", actual)], (left, keys)
+
+
+def kind_objects(directory, identity):
+    """Small numbers in both widths with deleted ones past smallint, and digits in a string."""
+    fields = [{"id": i, "name": name, "type": kind, "required": False} for i, (name, kind) in enumerate(
+        [("k", "long"), ("small32", "int"), ("small64", "long"), ("live32", "int"), ("live64", "long"),
+         ("digits", "string"), ("seven", "long")], 1)]
+
+    def row(n, dead):
+        past = 40000 if n % 2 else -32769
+        return (n % 100, past if dead else n % 50, past if dead else n % 50,
+                40000 if n == 2999 else n % 50, 40000 if n == 2999 else n % 50, str(n % 50), n % 7)
+
+    # One deleted row in a batch, and then a batch with few rows that live.
+    gone = [[10], [n for n in range(1000) if n % 5]]
+    files = [{"id": f"kinds-{part}.parquet", "physical_fields": fields, "data_sequence_number": 1,
+              "row_group_size": 1000, "rows": [row(first + n, n in gone[part]) for n in range(count)]}
+             for part, (first, count) in enumerate([(0, 3000), (3000, 1000)])]
+    vector = {
+        "table": {"table_uuid": identity, "snapshot_id": "504", "schema_id": 1,
+                  "ref": "main", "format_version": 2, "partition_spec": []},
+        "schema": fields, "data_files": files, "equality_deletes": [],
+        "position_deletes": [{"data_file": file["id"], "positions": positions, "data_sequence_number": 2}
+                             for file, positions in zip(files, gone)],
+    }
+    location = "s3://warehouse/sampling/kinds"
+    pointer = sampling.materialize(vector, directory, location)
+    objects = {f"/warehouse/sampling/kinds/{p.relative_to(directory)}": p.read_bytes()
+               for p in directory.rglob("*") if p.is_file()}
+    objects["/v1/local/namespaces/sampling/tables/kinds"] = json.dumps({
+        "metadata-location": f"{location}/metadata/{pointer.name}",
+        "metadata": json.loads(pointer.read_text())}).encode()
+    return objects
+
+
+def check_kinds(sql, endpoint, identity):
+    """Which columns the collectors take: any integer, whatever its deleted rows hold, and nothing else."""
+    sql(f"""
+        CREATE SERVER kinds_srv FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+          (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}',
+           storage_root 's3://warehouse/sampling/kinds', expected_table_uuid '{identity}',
+           catalog_prefix 'local', s3_region 'us-east-1');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER kinds_srv OPTIONS
+          (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
+    """)
+
+    def table(name, columns):
+        sql(f"CREATE FOREIGN TABLE {name} ({columns}) SERVER kinds_srv "
+            "OPTIONS (table 'sampling.kinds', snapshot_id '504')")
+
+    # The text of a string column converts, so an ordinary scan reads it as a number.
+    table("digits", "k bigint, digits bigint")
+    sql("ANALYZE digits")
+    assert sql("SELECT sum(digits) FROM digits") == str(
+        sum(n % 50 for n in range(3000) if n != 10) + sum(n % 50 for n in range(0, 1000, 5)))
+    for keys in (["digits"], ["k", "digits"], ["digits", "k"]):
+        messages = []
+        sql(refresh("digits", keys), error="0A000", messages=messages)
+        assert any('distinct column "digits" requires native integer batches' in m for m in messages), messages
+    assert sql(refresh("digits", ["k"])) == "k|504|2|3199|3199|100|t"
+    if int(sql("SHOW server_version_num")) < 190000:
+        return                                  # no join counts there
+
+    capture = "SET LOCAL lakehouse.join_count_capture=on;"
+    # The first column of a scan of two is the key, the second the filter.
+    table("plain_fact", "k bigint")
+    table("plain_keys", "k bigint, seven bigint")
+    sql("ANALYZE plain_fact; ANALYZE plain_keys")
+    plain = "SELECT sum(k) FROM plain_fact;"
+    for width in ("32", "64"):
+        small, live = f"small{width}", f"live{width}"
+        table(f"fact{width}", f"{small} smallint")
+        table(f"key{width}", f"{small} smallint, k bigint")
+        table(f"filter{width}", f"k bigint, {small} smallint")
+        table(f"past{width}", f"k bigint, {live} smallint")
+        sql(f"ANALYZE fact{width}; ANALYZE key{width}; ANALYZE filter{width}")
+        for query, scans in [
+                (f"SELECT FROM fact{width} f JOIN plain_keys d ON f.{small}=d.k WHERE d.seven=3",
+                 f"SELECT sum({small}) FROM fact{width}; SELECT sum(k),sum(seven) FROM plain_keys;"),
+                (f"SELECT FROM plain_fact f JOIN key{width} d ON f.k=d.{small} WHERE d.k=7",
+                 plain + f"SELECT sum({small}),sum(k) FROM key{width};"),
+                (f"SELECT FROM plain_fact f JOIN filter{width} d ON f.k=d.k WHERE d.{small}=5",
+                 plain + f"SELECT sum(k),sum({small}) FROM filter{width};")]:
+            actual = sql(f"SELECT count(*) FROM ({query}) j")
+            assert int(actual) > 0, query
+            assert shadows(sql, capture + scans, query) == [(actual, actual)], query
+        # A live value out of range still fails the scan.
+        sql(SHADOW + capture + f"SELECT sum(k),sum({live}) FROM past{width};", error="22003")
+    # A string is not counted, as the key or as the filter.
+    table("digits_key", "digits bigint, k bigint")
+    sql("ANALYZE digits_key")
+    for query, scans in [
+            ("SELECT FROM plain_fact f JOIN digits d ON f.k=d.k WHERE d.digits=5",
+             "SELECT sum(k),sum(digits) FROM digits;"),
+            ("SELECT FROM plain_fact f JOIN digits_key d ON f.k=d.digits WHERE d.k=7",
+             "SELECT sum(digits),sum(k) FROM digits_key;")]:
+        assert shadows(sql, capture + plain + scans, query) == [], query
+
+
 def check_groups(sql, calls, identity, objects):
     enabled = "SET lakehouse.group_estimates=on; "
     refresh = "SELECT * FROM lakehouse.refresh_distinct('edges', ARRAY['at_limit','{}'], 8)"
@@ -1023,6 +1245,11 @@ if __name__ == '__main__':
         objects = HeldCatalog(sampling.fixture(Path(tmp) / "events", identity))
         other = str(uuid4())
         objects.update(edge_objects(Path(tmp) / "edges", other))
+        twins = {name: str(uuid4()) for name in TWINS}
+        for name, ints in TWINS.items():
+            objects.update(edge_objects(Path(tmp) / name, twins[name], name, ints))
+        kinds = str(uuid4())
+        objects.update(kind_objects(Path(tmp) / "kinds", kinds))
         sketch = str(uuid4())
         objects.update(sparse_objects(Path(tmp) / "sketch", sketch))
         # A catalog change by autovacuum discards counts being collected, and
@@ -1037,4 +1264,6 @@ if __name__ == '__main__':
             check_join_counts(sql, calls)
             check_groups(sql, calls, other, objects)
             check_pairs(sql, calls)
+            check_widths(sql, endpoint, twins)
+            check_kinds(sql, endpoint, kinds)
             check_sparse(sql, endpoint, sketch, calls)

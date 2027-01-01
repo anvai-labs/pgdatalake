@@ -3,10 +3,20 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <math.h>
+#include <setjmp.h>
 
 #include "miscadmin.h"
+#include "catalog/pg_type_d.h"
 #include "datatype/timestamp.h"
+#include "mb/pg_wchar.h"
+#include "utils/numeric.h"
 #include "batch_fill.h"
+
+/* libc suffices here: do not link PostgreSQL's port library. */
+#undef vsnprintf
+#undef snprintf
+#undef strtof
 
 enum Step
 {
@@ -68,6 +78,316 @@ pg_datalake_rows_batch_next(RowsHandle *rows, PgDatalakeRowBatch *batch,
 			return 2;
 	}
 	abort();
+}
+
+/* --- error reporting: keep the message, then leave as ERROR would --- */
+
+static sigjmp_buf raised;
+static bool expected;			/* `raised` is set */
+static char message[256];
+static int	sqlstate;
+
+bool
+errstart(int elevel, const char *domain)
+{
+	return elevel >= ERROR;
+}
+
+pg_attribute_cold bool
+errstart_cold(int elevel, const char *domain)
+{
+	return errstart(elevel, domain);
+}
+
+int
+errcode(int code)
+{
+	sqlstate = code;
+	return 0;
+}
+
+int
+errmsg(const char *fmt, ...)
+{
+	va_list		args;
+
+	va_start(args, fmt);
+	vsnprintf(message, sizeof(message), fmt, args);
+	va_end(args);
+	return 0;
+}
+
+int
+errmsg_internal(const char *fmt, ...)
+{
+	va_list		args;
+
+	va_start(args, fmt);
+	vsnprintf(message, sizeof(message), fmt, args);
+	va_end(args);
+	return 0;
+}
+
+void
+errfinish(const char *filename, int lineno, const char *funcname)
+{
+	assert(expected);
+	siglongjmp(raised, 1);
+}
+
+void
+ExceptionalCondition(const char *condition, const char *file, int line)
+{
+	abort();
+}
+
+/* --- the rest of the adapter: no number below reaches any of these --- */
+
+int
+GetDatabaseEncoding(void)
+{
+	return PG_UTF8;
+}
+
+void *
+palloc(Size size)
+{
+	abort();
+}
+
+void *
+palloc0(Size size)
+{
+	abort();
+}
+
+char *
+pnstrdup(const char *in, Size len)
+{
+	abort();
+}
+
+int
+pg_mbstrlen_with_len(const char *mbstr, int limit)
+{
+	abort();
+}
+
+#if PG_VERSION_NUM >= 200000
+#define INPUT_TEXT const char
+#else
+#define INPUT_TEXT char
+#endif
+
+Datum
+InputFunctionCall(FmgrInfo *flinfo, INPUT_TEXT * str, Oid typioparam, int32 typmod)
+{
+	abort();
+}
+
+Numeric
+int64_div_fast_to_numeric(int64 val1, int log10val2)
+{
+	abort();
+}
+
+/* --- numbers by kind and by the type of the attribute --- */
+
+/* Map a column of `kind` for an attribute of `type`, as a batch of `rows`. */
+static LakehouseBatchMap
+mapped(const PgDatalakeBatchColumn *col, uint64 rows, Oid type, int32 typmod)
+{
+	FormData_pg_attribute attr = {.atttypid = type, .atttypmod = typmod};
+	LakehouseBatchMap map;
+
+	lakehouse_batch_map_column(&attr, col, rows, NULL, InvalidOid, &map);
+	assert(map.typmod == typmod && !map.input_overwidth);
+	return map;
+}
+
+/* The kind has no direct mapping to any of these types. */
+static void
+check_fallback(const PgDatalakeBatchColumn *col, const Oid *types, int ntypes)
+{
+	for (int i = 0; i < ntypes; i++)
+		assert(mapped(col, 1, types[i], -1).target == LAKE_FAST_NONE);
+}
+
+static void
+check_integers(void)
+{
+	static const int32 narrow[] = {PG_INT32_MIN, PG_INT32_MAX, 0, -1, 1, 65536};
+	static const int64 wide[] = {PG_INT64_MIN, PG_INT64_MAX, 0, -1, 1, INT64CONST(1) << 32};
+
+	/* a NULL byte a row: the map looks at the value behind a NULL too */
+	static const uint8 nulls[] = {0, 1, 0, 0};
+	PgDatalakeBatchColumn col = {.kind = PG_DATALAKE_BATCH_KIND_INT32, .values = narrow, .nulls = nulls};
+	PgDatalakeBatchColumn col64 = {.kind = PG_DATALAKE_BATCH_KIND_INT64, .values = wide};
+	LakehouseBatchMap to8 = mapped(&col, lengthof(narrow), INT8OID, -1);
+	LakehouseBatchMap to4 = mapped(&col, lengthof(narrow), INT4OID, -1);
+	static const Oid others[] = {INT2OID, FLOAT4OID, FLOAT8OID, NUMERICOID, TEXTOID, DATEOID, BOOLOID, OIDOID};
+
+	assert(to8.target == LAKE_FAST_INT32_INT8 && to4.target == LAKE_FAST_INT32_INT4);
+	for (uint32 r = 0; r < lengthof(narrow); r++)
+	{
+		assert(DatumGetInt64(lakehouse_batch_col_datum(&to8, &col, r, "c")) == (int64) narrow[r]);
+		assert(lakehouse_batch_col_datum(&to4, &col, r, "c") == Int32GetDatum(narrow[r]));
+		assert(lakehouse_batch_is_integer(&col) && lakehouse_batch_is_integer(&col64));
+		assert(lakehouse_batch_integer(&col, true, r) == (int64) narrow[r]);
+		assert(lakehouse_batch_integer(&col64, false, r) == wide[r]);
+	}
+	/* int2 is not among the fallbacks by type: the first value is too low */
+	check_fallback(&col, others, lengthof(others));
+	col.kind = PG_DATALAKE_BATCH_KIND_DATE32_DAYS;
+	assert(!lakehouse_batch_is_integer(&col));
+
+	/* int2in's range, on every row that the batch has and on no other */
+	{
+		static const int32 ends[] = {PG_INT16_MIN, -1, PG_INT16_MAX, 7, PG_INT16_MAX + 1};
+		static const int32 beyond[] = {PG_INT16_MIN - 1, PG_INT16_MAX + 1, PG_INT32_MIN, PG_INT32_MAX, 65536};
+		PgDatalakeBatchColumn small = {.kind = PG_DATALAKE_BATCH_KIND_INT32, .values = ends, .nulls = nulls};
+		LakehouseBatchMap to2 = mapped(&small, 4, INT2OID, -1);
+
+		assert(to2.target == LAKE_FAST_INT32_INT2);
+		for (uint32 r = 0; r < 4; r++)
+			assert(lakehouse_batch_col_datum(&to2, &small, r, "c") == Int16GetDatum((int16) ends[r]));
+		assert(mapped(&small, 5, INT2OID, -1).target == LAKE_FAST_NONE);
+		assert(mapped(&small, 0, INT2OID, -1).target == LAKE_FAST_INT32_INT2);
+
+		/* each alone, in the first, a NULL and the last row */
+		for (int i = 0; i < lengthof(beyond); i++)
+			for (int at = 0; at < 4; at++)
+			{
+				int32		rows[4] = {1, 2, 3, 4};
+
+				rows[at] = beyond[i];
+				small.values = rows;
+				assert(mapped(&small, 4, INT2OID, -1).target == LAKE_FAST_NONE);
+				assert(mapped(&small, at, INT2OID, -1).target == LAKE_FAST_INT32_INT2);
+			}
+	}
+
+	/* the 64-bit kind is as it was */
+	assert(mapped(&col64, lengthof(wide), INT8OID, -1).target == LAKE_FAST_INT8);
+	assert(mapped(&col64, lengthof(wide), INT4OID, -1).target == LAKE_FAST_NONE);
+	col64.values = &wide[2];
+	to4 = mapped(&col64, 3, INT4OID, -1);
+	assert(to4.target == LAKE_FAST_INT4 && mapped(&col64, 3, INT2OID, -1).target == LAKE_FAST_INT2);
+	assert(lakehouse_batch_col_datum(&to4, &col64, 1, "c") == Int32GetDatum(-1));
+}
+
+static uint32
+float_bits(float4 value)
+{
+	uint32		bits;
+
+	memcpy(&bits, &value, sizeof(bits));
+	return bits;
+}
+
+/*
+ * A 32-bit float is a real as float4in reads the text of the number, and a
+ * double precision as the number widened, whatever its bits.
+ */
+static void
+check_floats(void)
+{
+	static const Oid others[] = {NUMERICOID, TEXTOID, INT4OID, INT8OID, DATEOID};
+	float4		value;
+	PgDatalakeBatchColumn col = {.kind = PG_DATALAKE_BATCH_KIND_FLOAT32, .values = &value};
+	PgDatalakeBatchColumn col64 = {.kind = PG_DATALAKE_BATCH_KIND_FLOAT64, .values = &value};
+	LakehouseBatchMap to4;
+	LakehouseBatchMap to8;
+	uint64		pattern;
+	int			nans = 0;
+
+	value = 1.5f;
+	to4 = mapped(&col, 1, FLOAT4OID, -1);
+	to8 = mapped(&col, 1, FLOAT8OID, -1);
+	assert(to4.target == LAKE_FAST_FLOAT32_FLOAT4 && to8.target == LAKE_FAST_FLOAT32_FLOAT8);
+	check_fallback(&col, others, lengthof(others));
+	/* a 64-bit float still goes to real through its text */
+	assert(mapped(&col64, 1, FLOAT4OID, -1).target == LAKE_FAST_NONE);
+
+	/*
+	 * Every exponent and both signs: the steps are odd, so the low bits vary.
+	 * Before them zero, the smallest and largest subnormal, the smallest
+	 * normal, the largest number, infinity and the first and last NaN.
+	 */
+	for (pattern = 0; pattern <= PG_UINT32_MAX; pattern += 65521)
+	{
+		static const uint32 edges[] = {0, 1, 0x007fffff, 0x00800000, 0x7f7fffff, 0x7f800000, 0x7f800001, 0x7fffffff};
+
+		for (int edge = -1; edge < (pattern == 0 ? 2 * (int) lengthof(edges) : 0); edge++)
+		{
+			uint32		bits = (uint32) pattern;
+			char text[	64];
+			Datum		real;
+			float8		wide;
+
+			if (edge >= 0)
+				bits = edges[edge / 2] | (edge % 2 ? 0x80000000 : 0);
+			memcpy(&value, &bits, sizeof(value));
+			wide = value;
+			real = lakehouse_batch_col_datum(&to4, &col, 0, "c");
+			if (isnan(value))
+			{
+				/* one NaN, without the sign and the payload of the file */
+				assert(float_bits(DatumGetFloat4(real)) == float_bits(strtof("NaN", NULL)));
+				assert(real == Float4GetDatum(strtof("NaN", NULL)));
+				assert(isnan(DatumGetFloat8(lakehouse_batch_col_datum(&to8, &col, 0, "c"))));
+				nans++;
+				continue;
+			}
+			snprintf(text, sizeof(text), "%.17g", wide);
+			assert(strtod(text, NULL) == wide);
+			assert(float_bits(DatumGetFloat4(real)) == float_bits(strtof(text, NULL)));
+			assert(float_bits(DatumGetFloat4(real)) == bits);
+			assert(lakehouse_batch_col_datum(&to8, &col, 0, "c") == Float8GetDatum(wide));
+		}
+	}
+	assert(nans > 4);
+}
+
+static void
+check_dates(void)
+{
+	/* 1970, the day before it, and PostgreSQL's first and last day */
+	static const int32 good[] = {0, -1, 10957, -POSTGRES_EPOCH_JDATE + 10957,
+	DATE_END_JULIAN - POSTGRES_EPOCH_JDATE + 10957 - 1};
+	static const int32 bad[] = {-POSTGRES_EPOCH_JDATE + 10957 - 1,
+	DATE_END_JULIAN - POSTGRES_EPOCH_JDATE + 10957, PG_INT32_MIN, PG_INT32_MAX};
+	static const Oid others[] = {INT4OID, INT8OID, TEXTOID, TIMESTAMPOID, TIMESTAMPTZOID};
+	PgDatalakeBatchColumn col = {.kind = PG_DATALAKE_BATCH_KIND_DATE32_DAYS, .values = good};
+	int64		wide = -1;
+	PgDatalakeBatchColumn col64 = {.kind = PG_DATALAKE_BATCH_KIND_DATE32, .values = &wide};
+
+	/* a date out of range does not change the mapping: it fails when read */
+	LakehouseBatchMap map = mapped(&col, lengthof(good), DATEOID, -1);
+	LakehouseBatchMap map64 = mapped(&col64, 1, DATEOID, -1);
+
+	assert(map.target == LAKE_FAST_DATE32_DAYS && map64.target == LAKE_FAST_DATE);
+	check_fallback(&col, others, lengthof(others));
+	for (uint32 r = 0; r < lengthof(good); r++)
+		assert(lakehouse_batch_col_datum(&map, &col, r, "d") == Int32GetDatum(good[r] - 10957));
+	assert(lakehouse_batch_col_datum(&map64, &col64, 0, "d") == Int32GetDatum(-10958));
+
+	col.values = bad;
+	assert(mapped(&col, lengthof(bad), DATEOID, -1).target == LAKE_FAST_DATE32_DAYS);
+	for (volatile uint32 r = 0; r < lengthof(bad); r++)
+	{
+		message[0] = '\0';
+		sqlstate = 0;
+		if (sigsetjmp(raised, 0) == 0)
+		{
+			expected = true;
+			lakehouse_batch_col_datum(&map, &col, r, "d");
+			assert(!"a date out of range was read");
+		}
+		expected = false;
+		assert(sqlstate == ERRCODE_DATETIME_FIELD_OVERFLOW);
+		assert(strcmp(message, "lakehouse: date value out of range for column \"d\"") == 0);
+	}
 }
 
 int
@@ -173,5 +493,9 @@ main(void)
 		assert(!lakehouse_date_to_pg(INT64_MIN, &days));
 		assert(!lakehouse_date_to_pg(INT64_MAX, &days));
 	}
+
+	check_integers();
+	check_floats();
+	check_dates();
 	return 0;
 }

@@ -2023,8 +2023,8 @@ With `lakehouse.join_count_capture` explicitly on, allow one tentative
 summary per backend in executor storage. As for refresh, accept
 explicit and implicit transaction blocks. Check the caller, mapping,
 UUID, snapshot and physical field IDs. Require a single range table
-entry, no scan quals or pushed predicate and direct integer batch
-mapping. Count live indices after deletes. Fence option lookup through
+entry, no scan quals or pushed predicate and integer batch columns.
+Count live indices after deletes. Fence option lookup through
 scan end against watched invalidations. Require serial EOF, all tasks
 opened, no row groups pruned and no rescans. Apply the same size limits
 as refresh. Only then transfer the summary to transaction storage.

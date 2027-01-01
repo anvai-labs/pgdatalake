@@ -351,14 +351,17 @@ consumers.)*
 
 - `pg_datalake_rows_batch_next` advances one Arrow batch and returns
   typed per-column views (`Bool` u8, `Int64`/`TimestampUs`/`Date32` i64,
-  `Float64` f64, zero-copy `Text`/`Bytes` spans, `Rendered` spans for
+  `Float64` f64, since 2027-01-01 `Int32`/`Date32Days` i32 and `Float32`
+  f32 ([32-bit values as stored](23-reader-reuse.md#32-bit-values-as-stored)),
+  zero-copy `Text`/`Bytes` spans, `Rendered` spans for
   date/time/decimal/uuid) plus a live-row list and a byte-per-row null
   map. Deletes (position/equality/DV) stay applied in Rust via the live
   list; the C side never sees dead rows.
 - `batch_fill.c` maps each `(kind, atttypid, typmod)` to an exact fast
   Datum constructor; anything not provably identical to the old
   render+parse path (bpchar padding, name truncation, timestamp
-  precision < 6 rounding, numeric widths, float4 double-rounding edge)
+  precision < 6 rounding, numeric widths, the float4 double-rounding edge of
+  a 64-bit float)
   falls back to `pg_datalake_rows_batch_cell_text` + `InputFunctionCall`
   — byte-identical text to the old renderer. Never a misread.
 - The timestamp fast path is `timestamp_in`'s rule on the file's value

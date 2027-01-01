@@ -41,6 +41,7 @@ predicate_checks() {
     python3 "$fixtures/top-n-pruning-check.py"
     python3 "$fixtures/membership-reduction-check.py"
     python3 "$fixtures/role-dependent-filters-check.py"
+    python3 "$fixtures/narrow-kinds-check.py"
     # On the two shorter stock jobs the main suite covers the remaining
     # predicates. Only PG19 and the fork exercise Bloom writes.
     if [[ "$1" == fork || "$1" == pg19 ]]; then

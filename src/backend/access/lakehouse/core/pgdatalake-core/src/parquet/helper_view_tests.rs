@@ -179,7 +179,9 @@ fn the_callers_reservation_covers_every_row_and_travels_with_the_index() {
 
 #[test]
 fn helper_views_need_credit_for_each_occurrence_before_conversion() {
-    let bytes = 8 + 2 * (size_of::<BatchColumnView>() + 2 * (1 + size_of::<i64>()));
+    // The live index, then two slots and the NULL flags of two rows for each. The
+    // values are the array's own.
+    let bytes = 8 + 2 * (size_of::<BatchColumnView>() + 2);
     for exact in [false, true] {
         std::thread::spawn(move || {
             let available = bytes as u64 - u64::from(!exact);
@@ -276,7 +278,7 @@ fn helper_views_check_physical_text_before_conversion_and_refund_on_error() {
 fn helper_views_skip_private_keys_and_filter_with_no_extra_credit() {
     use crate::scan::ScanPredicate;
     std::thread::spawn(|| {
-        let bytes = 8 + 2 * (size_of::<BatchColumnView>() + 2 * (1 + size_of::<i64>()));
+        let bytes = 8 + 2 * (size_of::<BatchColumnView>() + 2);
         let credit = ReadBudget::for_test(bytes as u64);
         front::install_helper(Some(credit.clone()));
         let mut rows = duplicate();

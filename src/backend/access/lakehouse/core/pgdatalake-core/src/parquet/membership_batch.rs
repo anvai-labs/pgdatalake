@@ -129,7 +129,7 @@ fn membership_uses_live_physical_positions_and_projected_ordinals() {
     assert_eq!(batch.live_idx, [3, 7, 128, 256]);
     assert_eq!(batch.cols.len(), 2);
     assert_eq!(batch.cols[0].i64s()[7], 7 + (1_i64 << 32));
-    assert_eq!(batch.cols[1].i64s()[128], 1);
+    assert_eq!(batch.cols[1].i32s()[128], 1);
     assert_eq!(budget.free(), 1024);
     drop(batch);
     drop(index_credit);

@@ -423,8 +423,8 @@ does not fit stays in the queue. Stopping the pool drops what was collected.
 Without the host budget, charge the capacity of the live index vector
 and the Arrow buffers, including validity buffers and child arrays. Charge
 the converted columns that travel with the batch too, for each buffer they
-own: flags, widened values, spans and rendered text. A buffer that they share
-with the Arrow arrays counts once.
+own: flags, converted timestamps, spans and rendered text. A buffer that
+they share with the Arrow arrays counts once.
 A slice with no nulls can still retain the original bitmap. Read it
 from the live array. Repeated projections of one array share one charge.
 For flat columns count each
@@ -934,9 +934,9 @@ a projected field and all physical rows, including rows absent from the
 live index. Check each allocation size and the sum for overflow.
 
 * Include the Rust and C column descriptor vectors, null flags, expanded
-  booleans, widened values and timestamp conversions. Count binary spans
-  while borrowing their bytes. Already funded Arrow backing and the live
-  index keep their existing charge.
+  booleans and timestamp conversions. Count binary spans while borrowing
+  their bytes. Already funded Arrow backing and the live index keep their
+  existing charge.
 * Include spans, and for a decimal column in text form its string
   descriptors and rendered bytes. Count the text form if any non-null value
   of the batch cannot fit the narrow representation. The conversion looks at

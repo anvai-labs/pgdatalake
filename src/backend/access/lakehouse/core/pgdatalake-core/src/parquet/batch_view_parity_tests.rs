@@ -34,7 +34,8 @@ use arrow::datatypes::{
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-/// One value as PostgreSQL would take it.
+/// One value as PostgreSQL would take it. A 32-bit number is the 64-bit
+/// number of the same value, whichever of the two the view holds.
 #[derive(Debug, Clone, PartialEq)]
 enum Cell {
     Null,
@@ -96,6 +97,9 @@ fn decode_view(view: &BatchColumnView, row: usize) -> Cell {
             unscaled: view.i64s()[row],
             scale: view.decimal_scale(),
         },
+        BatchKind::Int32 => Cell::I64(i64::from(view.i32s()[row])),
+        BatchKind::Float32 => Cell::F64(f64::from(view.f32s()[row]).to_bits()),
+        BatchKind::Date32Days => Cell::DateDays(i64::from(view.i32s()[row])),
     }
 }
 
@@ -122,10 +126,10 @@ const DECIMAL: Pinned = Pinned::Decimal {
 /// A change that moves a type to another kind edits its line here.
 const KINDS: [(&str, Pinned); 37] = [
     ("boolean", Always(BatchKind::Bool)),
-    ("int32", Always(BatchKind::Int64)),
+    ("int32", Always(BatchKind::Int32)),
     ("int64", Always(BatchKind::Int64)),
     ("date64", Always(BatchKind::Int64)),
-    ("float32", Always(BatchKind::Float64)),
+    ("float32", Always(BatchKind::Float32)),
     ("float64", Always(BatchKind::Float64)),
     ("decimal128(18,0)", DECIMAL),
     ("decimal128(38,2)", DECIMAL),
@@ -146,7 +150,7 @@ const KINDS: [(&str, Pinned); 37] = [
     ("timestamp(ms, +05:30)", Always(BatchKind::TimestampUs)),
     ("timestamp(us, +05:30)", Always(BatchKind::TimestampUs)),
     ("timestamp(ns, +05:30)", Always(BatchKind::TimestampUs)),
-    ("date32", Always(BatchKind::Date32)),
+    ("date32", Always(BatchKind::Date32Days)),
     ("utf8", Always(BatchKind::Text)),
     ("large_utf8", Always(BatchKind::Text)),
     ("binary", Always(BatchKind::Bytes)),
@@ -921,15 +925,19 @@ fn assert_shape(view: &BatchColumnView, rows: usize, context: &str) {
         view.f64s().len(),
         view.spans().len(),
         view.rendered().len(),
+        view.i32s().len(),
+        view.f32s().len(),
     ];
     let expected = match view.kind() {
-        BatchKind::Bool => [rows, 0, 0, 0, 0],
+        BatchKind::Bool => [rows, 0, 0, 0, 0, 0, 0],
         BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32 | BatchKind::Decimal64 => {
-            [0, rows, 0, 0, 0]
+            [0, rows, 0, 0, 0, 0, 0]
         }
-        BatchKind::Float64 => [0, 0, rows, 0, 0],
-        BatchKind::Text | BatchKind::Bytes => [0, 0, 0, rows, 0],
-        BatchKind::Rendered => [0, 0, 0, rows, rows],
+        BatchKind::Float64 => [0, 0, rows, 0, 0, 0, 0],
+        BatchKind::Text | BatchKind::Bytes => [0, 0, 0, rows, 0, 0, 0],
+        BatchKind::Rendered => [0, 0, 0, rows, rows, 0, 0],
+        BatchKind::Int32 | BatchKind::Date32Days => [0, 0, 0, 0, 0, rows, 0],
+        BatchKind::Float32 => [0, 0, 0, 0, 0, 0, rows],
     };
     assert_eq!(filled, expected, "{context}");
     assert_eq!(view.nulls.len(), rows, "{context}");
@@ -1245,7 +1253,7 @@ fn every_arrow_type_reads_back_from_its_view_in_every_arrangement() {
 /// The columns of the batch of several columns, each with its NULLs. No two
 /// columns have the same NULLs, whatever their kinds: one has none, one has
 /// only NULLs, and every other has a generated mask of its own.
-const SEVERAL: [(&str, Nulls); 22] = [
+const SEVERAL: [(&str, Nulls); 26] = [
     ("boolean", Nulls::Some),
     ("int32", Nulls::Some),
     ("utf8", Nulls::Some),
@@ -1268,6 +1276,12 @@ const SEVERAL: [(&str, Nulls); 22] = [
     ("time32(ms)", Nulls::Some),
     ("timestamp(ns)", Nulls::Some),
     ("date64", Nulls::Some),
+    // Last, so that the generator gives every column above what it had: a
+    // second column of each kind that only one above has.
+    ("int32", Nulls::Some),
+    ("float32", Nulls::Some),
+    ("float64", Nulls::Some),
+    ("int64", Nulls::Some),
 ];
 
 const SEVERAL_ROWS: usize = 97;
@@ -1305,21 +1319,23 @@ fn several_lists() -> [Vec<u32>; 4] {
     [all, alternate, sparse, late]
 }
 
-const NINE_KINDS: [BatchKind; 9] = [
+/// The kinds an Arrow type converts to: every one but `Date32`.
+const PRODUCED_KINDS: [BatchKind; 11] = [
     BatchKind::Bool,
     BatchKind::Int64,
     BatchKind::Float64,
     BatchKind::TimestampUs,
     BatchKind::Text,
     BatchKind::Bytes,
-    BatchKind::Date32,
     BatchKind::Rendered,
     BatchKind::Decimal64,
+    BatchKind::Int32,
+    BatchKind::Float32,
+    BatchKind::Date32Days,
 ];
 
-/// A value as the bytes C reads, without its kind: one byte, 64 bits as an
-/// integer, 64 bits as a float, or a span. Two kinds whose values have the
-/// same form here have buffers of one type.
+/// A value as C reads it, without its kind: one byte, an integer, a float,
+/// or a span. Two kinds whose buffers are of one type have the same form here.
 #[derive(PartialEq)]
 enum Raw {
     Byte(bool),
@@ -1347,6 +1363,8 @@ fn one_buffer_type(one: BatchKind, other: BatchKind) -> bool {
         BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32 | BatchKind::Decimal64 => 1,
         BatchKind::Float64 => 2,
         BatchKind::Text | BatchKind::Bytes | BatchKind::Rendered => 3,
+        BatchKind::Int32 | BatchKind::Date32Days => 4,
+        BatchKind::Float32 => 5,
     };
     buffer(one) == buffer(other)
 }
@@ -1365,15 +1383,16 @@ fn scale_of(column: &[(usize, Cell)]) -> Option<i32> {
 /// that field of another column reads something wrong. It asserts exactly
 /// this:
 ///
-/// 1. each of the nine kinds has two or more columns with a value, a live
-///    row that is not NULL;
+/// 1. each kind of `PRODUCED_KINDS` has two or more columns with a value, a
+///    live row that is not NULL;
 /// 2. NULL bytes: every pair of columns, whatever their kinds, differs in
 ///    its NULLs on a live row;
 /// 3. values and spans: every pair of columns whose kinds have buffers of
 ///    one type (`one_buffer_type`: the four kinds of 64-bit integers
-///    together, the three kinds of spans together) and that both have a
-///    value differs in a value, read without its kind, on a live row that
-///    is NULL in neither. A decimal counts by its unscaled number;
+///    together, the two of 32-bit integers, the three kinds of spans) and
+///    that both have a value differs in a value, read without its kind, on a
+///    live row that is NULL in neither. A decimal counts by its unscaled
+///    number;
 /// 4. scale: every pair of decimal columns that both have a value differs
 ///    in scale, and two of the scales are not zero.
 ///
@@ -1387,7 +1406,7 @@ fn scale_of(column: &[(usize, Cell)]) -> Option<i32> {
 /// and of `values` and `spans` the one its kind does not use is null.
 fn assert_tells_columns_apart(kinds: &[BatchKind], expected: &[Vec<(usize, Cell)>], context: &str) {
     let valued = |column: usize| expected[column].iter().any(|(_, cell)| *cell != Cell::Null);
-    for kind in NINE_KINDS {
+    for kind in PRODUCED_KINDS {
         let with_values =
             (0..kinds.len()).filter(|&column| kinds[column] == kind && valued(column));
         assert!(
@@ -1505,7 +1524,7 @@ fn of<T: ArrowPrimitiveType>(values: &[T::Native]) -> ArrayRef {
 #[test]
 fn the_limits_of_integers_floats_and_dates_cross_unchanged() {
     let (kind, cells) = read(&of::<Int32Type>(&[i32::MIN, i32::MAX]));
-    assert_eq!(kind, BatchKind::Int64);
+    assert_eq!(kind, BatchKind::Int32);
     assert_eq!(cells, [Cell::I64(-2_147_483_648), Cell::I64(2_147_483_647)]);
     let (kind, cells) = read(&of::<Int64Type>(&[i64::MIN, i64::MAX]));
     assert_eq!(kind, BatchKind::Int64);
@@ -1519,7 +1538,7 @@ fn the_limits_of_integers_floats_and_dates_cross_unchanged() {
         0.1,
     ];
     let (kind, cells) = read(&of::<Float32Type>(&floats));
-    assert_eq!(kind, BatchKind::Float64);
+    assert_eq!(kind, BatchKind::Float32);
     let tenth = 0.100_000_001_490_116_12_f64;
     assert_ne!(tenth.to_bits(), 0.1_f64.to_bits());
     assert_eq!(
@@ -1552,7 +1571,7 @@ fn the_limits_of_integers_floats_and_dates_cross_unchanged() {
     // The day before the epoch, the two ends of 32 bits, and 9999-12-31.
     let days = [-1, i32::MIN, i32::MAX, 2_932_896];
     let (kind, cells) = read(&of::<Date32Type>(&days));
-    assert_eq!(kind, BatchKind::Date32);
+    assert_eq!(kind, BatchKind::Date32Days);
     assert_eq!(cells, days.map(|day| Cell::DateDays(i64::from(day))));
     // A date in milliseconds is a plain number to the host.
     let (kind, cells) = read(&of::<Date64Type>(&[-86_400_000, i64::MAX]));
@@ -1653,7 +1672,7 @@ fn calendar_edge_days_spell_as_postgresql_reads_them() {
     let texts = dates.map(|(_, text)| text);
     let array = of::<Date32Type>(&dates.map(|(day, _)| day));
     let (kind, cells) = read(&array);
-    assert_eq!(kind, BatchKind::Date32);
+    assert_eq!(kind, BatchKind::Date32Days);
     assert_eq!(cells, dates.map(|(day, _)| Cell::DateDays(i64::from(day))));
     for (row, text) in texts.iter().enumerate() {
         assert_eq!(
@@ -2253,16 +2272,124 @@ fn i64_start(view: &BatchColumnView) -> *const u8 {
     view.i64s().as_ptr().cast()
 }
 
+/// Where the values of a view of any kind that shares them start, which is
+/// the pointer C gets, and their number.
+fn shared_start(view: &BatchColumnView) -> (*const u8, usize) {
+    let (start, count) = match view.kind() {
+        BatchKind::Int64 => (view.i64s().as_ptr().cast(), view.i64s().len()),
+        BatchKind::Float64 => (view.f64s().as_ptr().cast(), view.f64s().len()),
+        BatchKind::Int32 | BatchKind::Date32Days => {
+            (view.i32s().as_ptr().cast(), view.i32s().len())
+        }
+        BatchKind::Float32 => (view.f32s().as_ptr().cast(), view.f32s().len()),
+        other => panic!("{other:?} shares no value buffer"),
+    };
+    assert_eq!(view.data.for_c().values.cast::<u8>(), start);
+    (start, count)
+}
+
 fn values_start<T: ArrowPrimitiveType>(array: &ArrayRef) -> *const u8 {
     array.as_primitive::<T>().values().as_ptr().cast()
 }
 
+/// The start of the values of an array of a shared type, and the bytes a
+/// value takes.
+fn array_start(name: &str, array: &ArrayRef) -> (*const u8, usize) {
+    match name {
+        "int64" => (values_start::<Int64Type>(array), 8),
+        "date64" => (values_start::<Date64Type>(array), 8),
+        "float64" => (values_start::<Float64Type>(array), 8),
+        "int32" => (values_start::<Int32Type>(array), 4),
+        "float32" => (values_start::<Float32Type>(array), 4),
+        "date32" => (values_start::<Date32Type>(array), 4),
+        other => panic!("{other} is not shared"),
+    }
+}
+
+const SHARED: [&str; 6] = ["int64", "date64", "float64", "int32", "float32", "date32"];
+
+/// The view of a fixed-width type that C reads as stored holds the buffer of
+/// its array: of the whole array and of a window of it, whatever its NULLs
+/// and whichever rows are live, and after the array itself is gone.
+#[test]
+fn a_type_read_as_stored_shares_its_buffer_in_every_arrangement() {
+    let mut rng = Rng(11);
+    for name in SHARED {
+        let source = sources().into_iter().find(|source| source.name == name);
+        let source = source.expect("a source");
+        for nulls in [Nulls::None, Nulls::Some, Nulls::All, Nulls::Valid] {
+            for (start, array) in &arrangements(&source, nulls, &mut rng) {
+                let mut lists = live_lists(array);
+                // No row live at all: the buffer is shared all the same.
+                lists.push(Vec::new());
+                for live in lists {
+                    let context = format!("{name}, {nulls:?}, from {start}, live {live:?}");
+                    let view = view_of(array, name, &live).expect("a view");
+                    let (held, _) = array_start(name, array);
+                    assert_eq!(shared_start(&view), (held, array.len()), "{context}");
+                }
+            }
+        }
+        // The view keeps the buffer alive by itself.
+        let array = (source.build)(&mut rng, 16).slice(5, 9);
+        let expected: Vec<Cell> = (0..9).map(|row| (source.cell)(&array, row)).collect();
+        let view = view_of(&array, name, &every_row(9)).expect("a view");
+        drop(array);
+        let kept: Vec<Cell> = (0..9).map(|row| decode_view(&view, row)).collect();
+        assert_eq!(kept, expected, "{name}");
+    }
+}
+
+/// The bits of a 32-bit NaN cross as they are, a signalling one and one with
+/// a sign among them. What PostgreSQL makes of them is for C to say.
+#[test]
+fn every_bit_of_a_32_bit_float_crosses_as_stored() {
+    let bits = [
+        0x7fc0_0000,
+        0xffc0_0000,
+        0x7f80_0001,
+        0xff80_0001,
+        0x7fff_ffff,
+        0xffff_ffff,
+        0x8000_0000,
+        0x0000_0001,
+        0x807f_ffff,
+        0x7f80_0000,
+    ];
+    let array = of::<Float32Type>(&bits.map(f32::from_bits));
+    let view = view_of(&array, "float32", &every_row(bits.len())).expect("a view");
+    let seen: Vec<u32> = view.f32s().iter().map(|value| value.to_bits()).collect();
+    assert_eq!(seen, bits);
+    // Every NaN has one text, and no sign.
+    assert_fallback(&array.slice(0, 6), &["NaN"; 6]);
+    assert_fallback(&array.slice(9, 1), &["inf"]);
+}
+
+/// The text of a 32-bit float is that of the same number in 64 bits, and it
+/// reads back in 32 bits as the same number: `float4in` rounds once, as
+/// `batch_fill.c` relies on when it takes the number itself.
+#[test]
+fn the_text_of_a_32_bit_float_reads_back_as_itself() {
+    let mut rng = Rng(0x2026);
+    let random = (0..20_000).map(|_| f32::from_bits(rng.i32().cast_unsigned()));
+    // Both sides of every power of two, where the spacing changes.
+    let powers = (0..=0xff_u32).flat_map(|exponent| {
+        let first = exponent << 23;
+        [first.saturating_sub(1), first, first + 1].map(f32::from_bits)
+    });
+    for value in FLOAT32_EDGES.into_iter().chain(powers).chain(random) {
+        let text = super::format_f64(f64::from(value));
+        let back: f32 = text.parse().expect("a number");
+        if value.is_nan() {
+            assert_eq!(text, "NaN");
+        } else {
+            assert_eq!(back.to_bits(), value.to_bits(), "{text}");
+        }
+    }
+}
+
 /// Which views hold the buffer of their Arrow array and which a copy.
-///
-/// THIS CHANGES IN THE NARROW-KINDS PR: the 32-bit types (`Int32`,
-/// `Float32`, `Date32`) are widened into a new buffer today and will share
-/// the array's then; `nulls` is one byte a row today even when the column
-/// has no NULL.
+/// `nulls` is one byte a row even when the column has no NULL.
 #[test]
 fn the_buffers_a_view_shares_with_its_array_today() {
     let rows = 16;
@@ -2273,49 +2400,17 @@ fn the_buffers_a_view_shares_with_its_array_today() {
         (source.expect("a source").build)(&mut rng, rows)
     };
 
-    // 64-bit numbers share the buffer, also from a window that starts past
-    // row 0: the view starts where the window does.
-    for name in ["int64", "date64"] {
+    // Numbers and dates that C reads as stored share the buffer, also from a
+    // window that starts past row 0: the view starts where the window does.
+    for name in SHARED {
         let whole = build(name);
         let window = whole.slice(3, rows - 3);
         let view = view_of(&window, name, &live).expect("a view");
-        let (start, first) = match name {
-            "int64" => (
-                values_start::<Int64Type>(&window),
-                values_start::<Int64Type>(&whole),
-            ),
-            _ => (
-                values_start::<Date64Type>(&window),
-                values_start::<Date64Type>(&whole),
-            ),
-        };
-        assert_eq!(i64_start(&view), start, "{name}");
-        assert_eq!(i64_start(&view), first.wrapping_add(3 * 8), "{name}");
-        assert_eq!(view.i64s().len(), rows - 3, "{name}");
+        let (start, _) = array_start(name, &window);
+        let (first, width) = array_start(name, &whole);
+        assert_eq!(shared_start(&view), (start, rows - 3), "{name}");
+        assert_eq!(start, first.wrapping_add(3 * width), "{name}");
     }
-    let whole = build("float64");
-    let window = whole.slice(3, rows - 3);
-    let view = view_of(&window, "float64", &live).expect("a view");
-    let first = values_start::<Float64Type>(&whole);
-    assert_eq!(
-        view.f64s().as_ptr().cast::<u8>(),
-        values_start::<Float64Type>(&window)
-    );
-    assert_eq!(view.f64s().as_ptr().cast::<u8>(), first.wrapping_add(3 * 8));
-
-    // Changes in the narrow-kinds PR: the 32-bit types do NOT share today.
-    let window = build("int32").slice(3, rows - 3);
-    let view = view_of(&window, "int32", &live).expect("a view");
-    assert_ne!(i64_start(&view), values_start::<Int32Type>(&window));
-    let window = build("date32").slice(3, rows - 3);
-    let view = view_of(&window, "date32", &live).expect("a view");
-    assert_ne!(i64_start(&view), values_start::<Date32Type>(&window));
-    let window = build("float32").slice(3, rows - 3);
-    let view = view_of(&window, "float32", &live).expect("a view");
-    assert_ne!(
-        view.f64s().as_ptr().cast::<u8>(),
-        values_start::<Float32Type>(&window)
-    );
 
     // A timestamp in microseconds needs no rescaling and is copied all the
     // same today.
@@ -2340,8 +2435,7 @@ fn the_buffers_a_view_shares_with_its_array_today() {
         assert_eq!(view.spans()[0].ptr, held, "{name}");
     }
 
-    // Changes in the narrow-kinds PR: a column without a NULL still gets
-    // one byte a row, all zero.
+    // A column without a NULL still gets one byte a row, all zero.
     for name in KINDS.map(|(name, _)| name) {
         let window = build(name).slice(3, rows - 3);
         assert_eq!(window.null_count(), 0, "{name}");

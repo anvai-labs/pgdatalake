@@ -130,7 +130,7 @@ fn read(
             let at = index as usize;
             kind = Some(view.cols[0].kind());
             assert_eq!(view.cols[0].nulls[at], 0);
-            found.push((view.cols[0].i64s()[at], view.cols[1].i64s()[at]));
+            found.push((i64::from(view.cols[0].i32s()[at]), view.cols[1].i64s()[at]));
         }
     }
     (kind, found)
@@ -176,12 +176,12 @@ fn a_date_column_is_in_days_whatever_its_arrow_schema_says() {
     let first: Vec<(i64, i64)> = DAYS[..4].iter().copied().zip(0..4).collect();
     assert_eq!(
         read(&io, "small.parquet", None),
-        (Some(BatchKind::Date32), whole)
+        (Some(BatchKind::Date32Days), whole)
     );
     for predicate in [condition("=", 7), condition("<", 600)] {
         assert_eq!(
             read(&io, "small.parquet", Some(&predicate)),
-            (Some(BatchKind::Date32), first.clone())
+            (Some(BatchKind::Date32Days), first.clone())
         );
     }
     // A condition in the scale of milliseconds: no day is that large.
@@ -192,10 +192,10 @@ fn a_date_column_is_in_days_whatever_its_arrow_schema_says() {
 
     // A file of many pages, whole and with its pages left out.
     let (kind, found) = read(&io, "paged.parquet", None);
-    assert_eq!((kind, found.len()), (Some(BatchKind::Date32), 1_000));
+    assert_eq!((kind, found.len()), (Some(BatchKind::Date32Days), 1_000));
     assert!(found.iter().all(|(day, key)| day == key));
     let (kind, found) = read(&io, "paged.parquet", Some(&condition("<", 5)));
-    assert_eq!(kind, Some(BatchKind::Date32));
+    assert_eq!(kind, Some(BatchKind::Date32Days));
     assert!(
         !found.is_empty() && found.len() < 1_000,
         "{} pages read",
@@ -215,7 +215,7 @@ fn a_declared_length_preserves_days_on_the_main_reader() {
     let expected = DAYS.into_iter().zip(0..8).collect();
     assert_eq!(
         read(&io, "small.parquet", None),
-        (Some(BatchKind::Date32), expected)
+        (Some(BatchKind::Date32Days), expected)
     );
 }
 
@@ -242,7 +242,7 @@ fn a_continued_group_decodes_days_with_its_own_reader() {
     let mut io = fixture.io.clone();
     io.read_coalescing = true;
     let (kind, found) = read(&io, "data", None);
-    assert_eq!(kind, Some(BatchKind::Date32));
+    assert_eq!(kind, Some(BatchKind::Date32Days));
     assert!(found.into_iter().eq((0..2_048).map(|day| (day, day))));
     // Only the continued reader combines both chunks of the second group.
     assert!(fixture.ranges().contains(&span));
@@ -319,7 +319,7 @@ fn mixed_int96_and_date_keep_independent_units() {
         let mut io = origin(dir.path()).with_declared_len(path.metadata().unwrap().len());
         io.read_coalescing = coalesce;
         let (kind, pairs) = read(&io, "mixed.parquet", None);
-        assert_eq!(kind, Some(BatchKind::Date32));
+        assert_eq!(kind, Some(BatchKind::Date32Days));
         assert_eq!(pairs, expected);
         let mut rows = ParquetRows::open_eager_with_field_ids(&io, "mixed.parquet", None).unwrap();
         for (_, us) in expected {
@@ -416,7 +416,7 @@ fn a_coalesced_read_does_too() {
     let first: Vec<(i64, i64)> = DAYS[..4].iter().copied().zip(0..4).collect();
     assert_eq!(
         read(&io, "small.parquet", Some(&condition("=", 7))),
-        (Some(BatchKind::Date32), first)
+        (Some(BatchKind::Date32Days), first)
     );
 }
 
@@ -438,7 +438,7 @@ fn a_group_read_by_selection_does_too() {
             day_condition("<", 5),
         ] {
             let (kind, found) = read(&io, key, Some(&predicate));
-            assert_eq!(kind, Some(BatchKind::Date32), "{key} {predicate:?}");
+            assert_eq!(kind, Some(BatchKind::Date32Days), "{key} {predicate:?}");
             assert!(
                 !found.is_empty() && found.len() < 8_192,
                 "{key} {predicate:?}: {} rows",

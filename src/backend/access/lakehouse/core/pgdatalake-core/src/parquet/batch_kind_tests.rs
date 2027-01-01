@@ -132,6 +132,8 @@ fn describe(live: &[u32]) -> Vec<String> {
             view.f64s().len(),
             view.spans().len(),
             view.rendered().len(),
+            view.i32s().len(),
+            view.f32s().len(),
         ];
         out.push(format!(
             "{name}: {:?} scale {} filled {filled:?}",
@@ -149,6 +151,8 @@ fn describe(live: &[u32]) -> Vec<String> {
                     | BatchKind::Date32
                     | BatchKind::Decimal64 => view.i64s()[row].to_string(),
                     BatchKind::Float64 => view.f64s()[row].to_string(),
+                    BatchKind::Int32 | BatchKind::Date32Days => view.i32s()[row].to_string(),
+                    BatchKind::Float32 => view.f32s()[row].to_string(),
                     BatchKind::Rendered => {
                         spanned(view, row, view.rendered()[row].as_bytes());
                         view.rendered()[row].clone()
@@ -169,24 +173,24 @@ fn describe(live: &[u32]) -> Vec<String> {
 }
 
 const KINDS: [&str; 18] = [
-    "bool: Bool scale 0 filled [8, 0, 0, 0, 0]",
-    "int32: Int64 scale 0 filled [0, 8, 0, 0, 0]",
-    "int64: Int64 scale 0 filled [0, 8, 0, 0, 0]",
-    "date64: Int64 scale 0 filled [0, 8, 0, 0, 0]",
-    "float32: Float64 scale 0 filled [0, 0, 8, 0, 0]",
-    "float64: Float64 scale 0 filled [0, 0, 8, 0, 0]",
-    "decimal: Decimal64 scale 2 filled [0, 8, 0, 0, 0]",
-    "wide_decimal: Rendered scale 0 filled [0, 0, 0, 8, 8]",
-    "ts_s: TimestampUs scale 0 filled [0, 8, 0, 0, 0]",
-    "ts_ms: TimestampUs scale 0 filled [0, 8, 0, 0, 0]",
-    "ts_us: TimestampUs scale 0 filled [0, 8, 0, 0, 0]",
-    "ts_ns: TimestampUs scale 0 filled [0, 8, 0, 0, 0]",
-    "date32: Date32 scale 0 filled [0, 8, 0, 0, 0]",
-    "utf8: Text scale 0 filled [0, 0, 0, 8, 0]",
-    "large_utf8: Text scale 0 filled [0, 0, 0, 8, 0]",
-    "binary: Bytes scale 0 filled [0, 0, 0, 8, 0]",
-    "large_binary: Bytes scale 0 filled [0, 0, 0, 8, 0]",
-    "time: Rendered scale 0 filled [0, 0, 0, 8, 8]",
+    "bool: Bool scale 0 filled [8, 0, 0, 0, 0, 0, 0]",
+    "int32: Int32 scale 0 filled [0, 0, 0, 0, 0, 8, 0]",
+    "int64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
+    "date64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
+    "float32: Float32 scale 0 filled [0, 0, 0, 0, 0, 0, 8]",
+    "float64: Float64 scale 0 filled [0, 0, 8, 0, 0, 0, 0]",
+    "decimal: Decimal64 scale 2 filled [0, 8, 0, 0, 0, 0, 0]",
+    "wide_decimal: Rendered scale 0 filled [0, 0, 0, 8, 8, 0, 0]",
+    "ts_s: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
+    "ts_ms: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
+    "ts_us: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
+    "ts_ns: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
+    "date32: Date32Days scale 0 filled [0, 0, 0, 0, 0, 8, 0]",
+    "utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0]",
+    "large_utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0]",
+    "binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0]",
+    "large_binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0]",
+    "time: Rendered scale 0 filled [0, 0, 0, 8, 8, 0, 0]",
 ];
 
 /// Row 5 of every column, in column order: `small(5)` is 10.

@@ -2530,9 +2530,9 @@ impl LoadedDeletes {
 pub enum BatchKind {
     /// u8 per row, 0/1
     Bool = 1,
-    /// i64 per row (Int64/Date64 raw, Int32 widened)
+    /// i64 per row (Int64/Date64 as stored)
     Int64 = 2,
-    /// f64 per row (Float64, Float32 widened)
+    /// f64 per row (Float64 as stored)
     Float64 = 3,
     /// i64 micros-since-epoch per row (any timestamp unit, doc 05 §4 rules)
     TimestampUs = 4,
@@ -2540,7 +2540,8 @@ pub enum BatchKind {
     Text = 5,
     /// zero-copy raw spans; interior NUL allowed
     Bytes = 6,
-    /// i64 days-since-1970 per row
+    /// i64 days-since-1970 per row. No Arrow type converts to it since
+    /// `Date32Days`; it keeps its number, and C still reads it.
     Date32 = 7,
     /// input-function-compatible text spans, rendered once per batch
     /// (date/time/decimal/uuid) — identical bytes to the per-row path
@@ -2549,6 +2550,12 @@ pub enum BatchKind {
     /// (value = `i64 * 10^(-decimal_scale)`), matching `Decimal128` cells that
     /// fit in `i64`
     Decimal64 = 9,
+    /// i32 per row (Int32 as stored)
+    Int32 = 10,
+    /// f32 per row (Float32 as stored)
+    Float32 = 11,
+    /// i32 days-since-1970 per row (Arrow Date32 as stored)
+    Date32Days = 12,
 }
 
 /// A length-delimited byte range pointing INTO the current arrow batch.
@@ -2562,8 +2569,8 @@ pub struct BatchSpan {
 }
 
 /// One column of a materialized batch. Matching fixed-width Arrow buffers
-/// share ownership, including the slice offset. Widening and conversions
-/// materialize a new buffer. C still borrows only until next pull or close.
+/// share ownership, including the slice offset. Conversions materialize a
+/// new buffer. C still borrows only until next pull or close.
 /// The kind is not stored: it is the variant of `data`.
 #[derive(Debug)]
 pub struct BatchColumnView {
@@ -7824,13 +7831,14 @@ mod tests {
         // Positions stay those of the file.
         assert_eq!((view.rows, view.start_abs), (40, 0));
         assert_eq!(view.live_idx, [7, 9]);
-        assert_eq!((view.cols[0].i64s()[7], view.cols[0].i64s()[9]), (7, 9));
+        assert_eq!((view.cols[0].i32s()[7], view.cols[0].i32s()[9]), (7, 9));
         assert_eq!(
             (view.cols[1].spans()[9].len, view.cols[2].spans()[9].len),
             (2, 1)
         );
-        // Nothing of the other rows was read or converted.
-        assert_eq!(view.cols[0].i64s()[8], 0);
+        // The numbers are the array's own, dead rows included. Nothing else of
+        // the other rows was read or converted.
+        assert_eq!(view.cols[0].i32s()[8], 8);
         assert_eq!(
             (view.cols[1].spans()[8].len, view.cols[2].spans()[8].len),
             (0, 0)
@@ -7955,7 +7963,7 @@ mod tests {
         while let Some(view) = rows.next_batch().unwrap() {
             for row in view.live_idx.iter().map(|&row| row as usize) {
                 assert_eq!(view.cols[0].spans()[row].len, 3);
-                got.push(view.cols[1].i64s()[row]);
+                got.push(i64::from(view.cols[1].i32s()[row]));
             }
         }
         let want: Vec<i64> = (0..i64::from(2 * ROWS))
@@ -18055,9 +18063,9 @@ mod pos_delete_applicability_tests {
         let mut total = 0usize;
         while let Some(view) = rows.next_batch().unwrap() {
             for &idx in &view.live_idx {
-                let r = i64::try_from(view.start_abs + u64::from(idx)).unwrap();
-                assert_eq!(view.cols[0].i64s()[idx as usize], 1_000_000 + r);
-                assert_eq!(view.cols[3].i64s()[idx as usize], r);
+                let r = i32::try_from(view.start_abs + u64::from(idx)).unwrap();
+                assert_eq!(view.cols[0].i32s()[idx as usize], 1_000_000 + r);
+                assert_eq!(view.cols[3].i32s()[idx as usize], r);
             }
             total += view.live_idx.len();
         }
