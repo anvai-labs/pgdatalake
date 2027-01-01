@@ -243,6 +243,12 @@ fn publish_holding(
     let list = build_manifest_list_bytes(&manifests).unwrap();
     write("list.avro", &list);
 
+    let metadata = table_metadata(shape);
+    write("metadata.json", &metadata);
+    (dir, hex_digest(sha256(&metadata)))
+}
+
+fn table_metadata(shape: Shape) -> Vec<u8> {
     let described = json!([
         {"id": KEY, "name": "k", "required": false, "type": shape.key_type},
         {"id": ROW, "name": "row", "required": false, "type": "long"},
@@ -252,15 +258,13 @@ fn publish_holding(
         .map(|id| json!({"type": "struct", "schema-id": id, "fields": described}))
         .collect();
     let current = shape.schemas.last().unwrap();
-    let metadata = serde_json::to_vec(&json!({
+    serde_json::to_vec(&json!({
         "format-version": shape.format, "table-uuid": TABLE, "location": ROOT, "schemas": schemas,
         "current-schema-id": current, "current-snapshot-id": PIN,
         "snapshots": [{"snapshot-id": PIN, "schema-id": current, "timestamp-ms": 1,
             "manifest-list": format!("{ROOT}/list.avro")}]
     }))
-    .unwrap();
-    write("metadata.json", &metadata);
-    (dir, hex_digest(sha256(&metadata)))
+    .unwrap()
 }
 
 fn count(n: usize) -> i64 {
@@ -756,6 +760,8 @@ fn a_reduced_stream_finds_the_same_keys_over_files_batches_and_deletes() {
 
             let mut table = open();
             assert!(table.stream.reduce_membership(KEY, ROW));
+            // A refused call leaves the accepted one.
+            assert!(!table.stream.reduce_membership(KEY, KEY));
             let kept = table.pairs();
             assert_eq!(with_two_values(&kept), with_two_values(&all));
             assert!(with_two_values(&all).len() > 100);

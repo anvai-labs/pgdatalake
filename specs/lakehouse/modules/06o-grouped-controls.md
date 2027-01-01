@@ -38,10 +38,9 @@ is enabled by these tests.
 
 2027-01-01 · The owner approved this contract for managed and foreign tables
 alike: both hold the same data and a query reads it the same way. It is built
-behind `lakehouse.membership_reduction`, off by default. [Rules and
-checks](06r-scan-predicates.md#rows-a-distinct-value-test-needs). The rewrite
-that gives a statement this shape still serves foreign tables alone. No
-measurement supports a default of on.
+behind `lakehouse.membership_reduction`, on by default. [Rules, checks and
+timings](06r-scan-predicates.md#rows-a-distinct-value-test-needs). The rewrite
+that gives a statement this shape serves both kinds of table too.
 
 **Two proofs, kept apart.** The [planner rewrite](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
 proves that consumers need only the keys. It edits the query tree before
@@ -101,16 +100,16 @@ can still spill, so a saving in rows is not a promise of memory.
 and declined batches, the first reason for declining, and peak scratch
 bytes. Report the sort from PostgreSQL's own counters.
 
-**Before a default of on.** Both adapters have regression cases for the shape
+**Met before the default of on, 2027-01-01.** Both adapters have regression cases for the shape
 check, other qualifications, a security barrier, a system column, a whole row, a
 third column, workers, helpers, a key that may be NULL and the batches that pass
 whole. Managed tables add row security and the changes of this transaction.
-Refused scratch is tested in the Reader alone. Not tested for this setting: a
-cached plan after a grant, role or relation changed, cancellation, and a read
-error. The switch is off by default. Compare
-full and reduced arms in balanced, repeated runs with equal cache states.
-A restart needs the owner to name it under the
-[planning stop](../12-roadmap.md#frozen-tracks).
+Foreign tables add a cached plan after the column lost its NOT NULL, a
+cancellation and a read error, and managed ones a cached plan after row security
+was turned on or the role changed. Refused scratch is tested in the Reader alone.
+[Full and reduced arms](06r-scan-predicates.md#rows-a-distinct-value-test-needs)
+were compared in balanced, repeated runs with equal cache states. The owner
+approved the default.
 
 ## Producer selection before conversion
 

@@ -867,7 +867,7 @@ had to move.
 
 ## Rows a distinct-value test needs
 
-`lakehouse.membership_reduction`, off by default, serves
+`lakehouse.membership_reduction`, on by default since 2027-01-01, serves
 `GROUP BY k HAVING count(DISTINCT v) > 1`. Any two rows of a key with different
 values decide it. So in each decoded batch the reader keeps, for each key, the
 first row and the first one with another value. A key with two values keeps
@@ -895,6 +895,8 @@ plan's cost does not change, so the setting never selects a plan.
 
 As with a top N, a row that is left out is not converted. A stored `bigint`
 that an `integer` column cannot take raises an error only if its row is kept.
+Of the filters that are on by default, this is the only one that can hide such
+an error in a row that no condition rejects.
 A plan that only a grant ties to the role keeps this filter, as after the
 [`grouped_membership`](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
 rewrite or with `lakehouse.group_estimates` on. One that reads a table under row
@@ -903,6 +905,36 @@ security through an inlined function is read in full.
 *(Until 2027-01-01 both kinds were read in full, and without the keys of a join
 build and a top N cutoff.)*
 [Checks](../../../src/test/lakehouse/fixtures/membership-reduction-check.py).
+
+**What it saves and costs · 2027-01-01.** The owner approved the default of on
+that day. One backend of an unmodified PostgreSQL 19 read foreign tables of
+6,000,000 rows in six files, serially, with all data in the cache and the sort in
+memory. Medians of three samples for each setting, in the order off, on, on, off,
+off, on:
+
+| Keys | Off | On | Elapsed | CPU |
+| --- | --- | --- | --- | --- |
+| Runs of 12, half with one value | 1.060 s | 0.229 s | −78.4% | −79.0% |
+| Runs of 200, one value | 0.856 s | 0.061 s | −92.9% | −94.0% |
+| 200 keys, shuffled | 3.398 s | 1.108 s | −67.4% | −67.5% |
+| Each key once, in order | 1.267 s | 1.288 s | +1.7% | −1.0% |
+| Far apart, shuffled | 2.591 s | 2.583 s | −0.3% | −0.3% |
+| Runs of 2, every row needed | 1.142 s | 1.163 s | +1.9% | +1.9% |
+| In order, but for a step back at the end of each batch | 0.963 s | 0.964 s | +0.1% | +0.1% |
+| 200 keys, with a far one at the end of each batch | 3.116 s | 3.159 s | +1.4% | +0.8% |
+| 1 key in 100 twice | 1.245 s | 1.254 s | +0.7% | +1.0% |
+
+So it costs up to about 2 percent where nothing can be saved. The limit was set
+before the first run: no median with the setting on may exceed the other by more
+than the larger spread of the two settings. All nine shapes passed.
+
+The workstation was shared. A pair of samples counted only below a one-minute
+load of 7 with at most three compilers, and four pairs were taken again. A
+stricter rule came first, a load below 4 and no compiler. It was loosened when
+two of the nine shapes had finished, both with a saving, and then all nine ran
+anew. Managed tables use the same path and were not timed. Nor were files in an
+object store.
+[Samples](fixtures/membership-reduction-cost-20270101.json).
 
 ## Adapter boundaries
 

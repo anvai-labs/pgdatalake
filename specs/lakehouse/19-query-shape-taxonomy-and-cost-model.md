@@ -1427,7 +1427,8 @@ guard are separate.
 
 **2027-01-01 · Owner decision.** A managed and a foreign table hold the
 same Iceberg data, and the same query takes the same path. Only the
-lifecycle differs: dropping a managed table drops its data. So one matcher,
+lifecycle differs. (Dropping a managed table removes its local state today. Its
+published data stays in the catalog and the object store.) So one matcher,
 one cost comparison and `lakehouse.grouped_membership` serve both, alone or
 mixed in one statement, on the fork and in the managed extension of the
 PostgreSQL 19 package.

@@ -1180,7 +1180,7 @@ impl VisibleBatchStream {
     ///
     /// Call this before the first pull. The stream must read exactly these two
     /// fields, each an `int` or a `long`. Otherwise this returns false and
-    /// changes nothing. It is off unless a host asks.
+    /// changes nothing, so an earlier call that was accepted holds. It is off unless a host asks.
     pub fn reduce_membership(&mut self, key_field: i64, value_field: i64) -> bool {
         let Some(scan) = self.scan.as_mut().filter(|scan| !scan.opened_task) else {
             return false;

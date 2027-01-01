@@ -908,7 +908,7 @@ every set of batches, files and tiles. It is off unless a host asks.
 | Who | Answers for |
 | --- | --- |
 | Host | It uses the rows for nothing else: no row count, sum or other column. NULL values do not count. It filters on nothing but the key, and adds or hides no rows between batches. An error in a row that is left out need not be seen |
-| Stream | It reads exactly these two fields, each an `int` or a `long`. A call that it refuses returns false and leaves an ordinary read. A batch that cannot be reduced [safely or cheaply](06r-scan-predicates.md#rows-a-distinct-value-test-needs) comes whole. Deletes are applied first |
+| Stream | It reads exactly these two fields, each an `int` or a `long`. A call that it refuses returns false and changes nothing: an ordinary read stays one, and a reduction accepted before stays on. A batch that cannot be reduced [safely or cheaply](06r-scan-predicates.md#rows-a-distinct-value-test-needs) comes whole. Deletes are applied first |
 
 `membership_reduction` gives the rows read and returned, the batches reduced
 and declined, the first reason for declining and the peak scratch memory, also

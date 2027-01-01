@@ -19,7 +19,11 @@ Pins:
   6. Managed tables, of the fork and of the PostgreSQL 19 package: the same answers and the same reduction, and
      none with rows this transaction staged, deleted or truncated, also once a
      cursor was declared. Reduced again after the rollback.
-  7. Off by default.
+  7. On by default.
+  8. A cached plan is decided anew after the relation, its row security or the
+     role changed. A cancelled or failed read leaves the session able to ask again.
+  9. A stored value that its column cannot take raises an error in a row that is
+     kept, and none in one that is left out.
 """
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
@@ -27,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import random
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -46,17 +51,18 @@ NAMES = list(COLUMNS)
 FIELDS = [pruning.fid(c, COLUMNS[c][0], n) for n, c in enumerate(NAMES, 1)]
 ICE = [{"id": n, "name": c, "required": False, "type": COLUMNS[c][1]} for n, c in enumerate(NAMES, 1)]
 SERIAL = "SET max_parallel_workers_per_gather = 0; "
-ON = SERIAL + "SET lakehouse.membership_reduction = on; "
-OFF = SERIAL
+ON = SERIAL    # by default
+OFF = SERIAL + "SET lakehouse.membership_reduction = off; "
 PARALLEL = ("SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; "
-            "SET max_parallel_workers_per_gather = 2; SET lakehouse.membership_reduction = on; ")
+            "SET max_parallel_workers_per_gather = 2; ")
 # A serial plan by its cost, since a limit of no workers also leaves no helper.
-HELPERS = ("SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; "
-           "SET lakehouse.membership_reduction = on; ")
+HELPERS = ("SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; ")
 READ, KEPT = "Iceberg membership rows read", "Iceberg membership rows kept"
 REDUCED, DECLINED = "Iceberg membership batches reduced", "Iceberg membership batches declined"
 WHY = "Iceberg membership first decline"
 FAR = 1 << 32
+# Reduced before the row security, under it neither for the owner nor for a role, and after it for both.
+CACHED = [True, False, False, True, True]
 
 
 def runs(files, rows, length, second):
@@ -75,13 +81,15 @@ TABLES = {
     "nulls": [[(None if n % 50 == 0 else n // 9, None if n % 31 == 0 else n % 3, 0.5) for n in range(2000)]],
     # The NULL group passes the test, and nothing else does.
     "null_key": [[(None if n < 20 else n // 9, n if n < 20 else 1, 0.5) for n in range(1500)]],
+    # Each key has its two values before one that no integer column takes.
+    "large": [[(n // 8, FAR if n % 8 == 5 else n % 2, 0.5) for n in range(2048)]],
     "deleted": [[(n // 300, 2 if n in (4, 1000) else 1, 0.5) for n in range(1500)]],
 }
 mixed = [row for rows in TABLES["runs"] for row in rows]
 random.Random(3).shuffle(mixed)
 TABLES["shuffled"] = [mixed[:4000], mixed[4000:]]
 GONE = {"deleted": {4}}
-REDUCES = ("runs", "split")
+REDUCES = ("runs", "split", "large")
 
 
 def groups(name, key="k", value="v"):
@@ -116,7 +124,13 @@ def main(db, root):
         "metadata-location": f"{location}/metadata.json",
         "metadata": json.loads((root / "deleted" / "metadata.json").read_bytes())}).encode()
 
-    with pruning.delayed_origins(objects, {}) as (endpoint, _):
+    def session(statements):
+        """One session that goes on after an error: its output, and its errors."""
+        done = subprocess.run(["psql", "-XqAt", "-d", db], input=statements, text=True, capture_output=True, timeout=120)
+        return done.stdout.strip(), done.stderr.strip()
+
+    delays = {}
+    with pruning.delayed_origins(objects, delays) as (endpoint, _):
         declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in NAMES)
         sql(db, f"""
             CREATE EXTENSION lakehouse;
@@ -307,7 +321,62 @@ def main(db, root):
                 assert sorted(sql(db, ON + f"SET ROLE {role}; " + ask("m_split")).split("\n")) == groups("split")
             finally:
                 sql(db, f"DROP POLICY p ON m_split; DROP OWNED BY {role}; DROP ROLE {role}")
-        assert sql(db, "SELECT count(*) FROM runs; SHOW lakehouse.membership_reduction").splitlines()[-1] == "off"
+        assert sql(db, "SELECT count(*) FROM runs; SHOW lakehouse.membership_reduction").splitlines()[-1] == "on"
+
+        # Pin 9.
+        sql(db, f"CREATE FOREIGN TABLE narrow (k int, v int) SERVER catalog OPTIONS (table '{db}.large'); "
+                f"CREATE FOREIGN TABLE witness (k int, v int) SERVER catalog OPTIONS (table '{db}.runs')")
+        assert sorted(sql(db, ON + ask("narrow")).split("\n")) == groups("large")
+        for settings, table in ((OFF, "narrow"), (ON, "witness"), (OFF, "witness")):
+            _, failed = session(settings + ask(table) + ";")
+            assert "out of range" in failed, (settings, table, failed)
+
+        # Pin 8. One session keeps its plan.
+        def decided(statements, want):
+            """Which scans of the explained statements were reduced, in order."""
+            seen, failed = session(SERIAL + "SET plan_cache_mode = force_generic_plan; " + statements)
+            assert not failed, failed
+            got = [READ in text for text in seen.split("plan\n")[1:]]
+            assert got == want, (statements, got, seen)
+
+        tell = "SELECT 'plan'; EXPLAIN (ANALYZE, VERBOSE) EXECUTE q; "
+        decided("SET lakehouse.instance_cache = on; PREPARE q AS " + ask("strict", where="") + f"; {tell}"
+                f"ALTER FOREIGN TABLE strict ALTER k DROP NOT NULL; {tell}"
+                f"ALTER FOREIGN TABLE strict ALTER k SET NOT NULL; {tell}", [True, False, True])
+        if managed:
+            role = f"cached_{os.getpid()}"
+            sql(db, f"CREATE ROLE {role}; GRANT SELECT ON m_split TO {role}; GRANT USAGE ON FOREIGN SERVER catalog TO {role}; "
+                    f"CREATE USER MAPPING FOR {role} SERVER catalog OPTIONS (s3_access_key 'fixture', s3_secret_key 'fixture-secret'); "
+                    "ALTER TABLE m_split DISABLE ROW LEVEL SECURITY; CREATE POLICY p ON m_split USING (k < 10)")
+            try:
+                decided(f"PREPARE q AS {ask('m_split')}; {tell} ALTER TABLE m_split ENABLE ROW LEVEL SECURITY; {tell}"
+                        f"SET ROLE {role}; {tell} RESET ROLE; ALTER TABLE m_split DISABLE ROW LEVEL SECURITY; {tell}"
+                        f"SET ROLE {role}; {tell}", CACHED)
+                seen, failed = session(SERIAL + f"SET plan_cache_mode = force_generic_plan; PREPARE q AS {ask('m_split')}; "
+                                       f"SET ROLE {role}; EXECUTE q; RESET ROLE; REVOKE SELECT ON m_split FROM {role}; SET ROLE {role}; "
+                                       "SELECT 'revoked'; EXECUTE q;")
+                assert sorted(seen.split("\nrevoked")[0].split("\n")) == groups("split") and seen.endswith("revoked"), seen
+                assert "permission denied" in failed, failed
+            finally:
+                sql(db, f"DROP POLICY p ON m_split; DROP OWNED BY {role}; DROP ROLE {role}")
+
+        # The last file answers late, and then not at all. Nothing of it is in a cache.
+        cold = SERIAL + "SET lakehouse.instance_cache = off; SET lakehouse.range_cache_memory_kb = 0; "
+        last = f"/warehouse/{db}/runs/part-2.parquet"
+        for face in faces:
+            delays[last] = 2
+            seen, failed = session(cold + f"SET statement_timeout = '700ms'; {ask(face + 'runs')}; SET statement_timeout = 0; "
+                                   f"SELECT 'again'; {ask(face + 'runs')};")
+            assert "statement timeout" in failed, (face, failed)
+            assert sorted(seen.split("again\n")[1].split("\n")) == groups("runs"), (face, seen[:200])
+            delays.clear()
+            kept = objects.pop(last)
+            try:
+                seen, failed = session(cold + ask(face + "runs") + ";")
+                assert not seen and "part-2.parquet" in failed, (face, seen[:200], failed)
+            finally:
+                objects[last] = kept
+            assert sorted(sql(db, cold + ask(face + "runs")).split("\n")) == groups("runs"), face
     print(json.dumps({"membership_reduction": "ok", "answers": checked, "faces": len(faces)}), flush=True)
 
 
