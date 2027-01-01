@@ -48,6 +48,7 @@ typedef struct LakehouseReadPolicy
 	bool		cache_enabled;
 	bool		join_pruning;
 	bool		top_n_pruning;
+	bool		membership_reduction;
 	bool		rowgroup_pruning;
 	bool		read_coalescing;
 } LakehouseReadPolicy;
@@ -97,6 +98,10 @@ struct LakehouseScanReport
 	bool		top_cutoff;
 	bool		top_ordered;
 	uint64		top_files_skipped;
+
+	/* What an Agg above did not need (membership_filter.c), if one asks. */
+	bool		membership;
+	PgDatalakeReduction reduction;
 
 	/* The runtime join filter (join_filter.c), when one is attached. */
 	bool		join;

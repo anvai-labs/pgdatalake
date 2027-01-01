@@ -34,9 +34,14 @@ external sort. Retain the ordinary cost when either estimate lacks
 evidence. No planner feedback, serving switch or public interface
 is enabled by these tests.
 
-### Proposed host contract
+### Host contract
 
-2026-12-31 · Proposal for an owner decision. Nothing here is enabled.
+2027-01-01 · The owner approved this contract for managed and foreign tables
+alike: both hold the same data and a query reads it the same way. It is built
+behind `lakehouse.membership_reduction`, off by default. [Rules and
+checks](06r-scan-predicates.md#rows-a-distinct-value-test-needs). The rewrite
+that gives a statement this shape still serves foreign tables alone. No
+measurement supports a default of on.
 
 **Two proofs, kept apart.** The [planner rewrite](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
 proves that consumers need only the keys. It edits the query tree before
@@ -48,7 +53,8 @@ proof, and the finished plan holds it: one aggregate that
 * has `count(DISTINCT v) > 1` as its only qualification, with `v` another
   int4 or int8 column and no FILTER or ORDER BY inside the aggregate,
 * returns `k` and constants, and computes no other aggregate, and
-* reads one scan, directly or through one sort on `k` and `v`.
+* reads one scan through one sort on `k`, and on `v` unless
+  `enable_presorted_aggregate` is off.
 
 Two different non-NULL values of `v` decide such a group, wherever they
 came from. The proof about `k` is a condition for a correct answer:
@@ -60,8 +66,8 @@ spells it out qualifies equally, so the scan needs no trace of the
 consumers. Key the mark to the plan node. A table name or relation ID
 would also match the outer scan, which must return every duplicate.
 
-**Check at planning and again at executor start.** The finished plan can
-differ from the one that was costed. Recheck the node, both columns, the
+**Check the finished plan at executor start.** It can differ from the one
+that was costed, and nothing is decided before. Check the node, both columns, the
 role and the relation, and treat a mismatch as an ordinary scan.
 
 | State | Outcome |
@@ -71,8 +77,8 @@ role and the relation, and treat a mismatch as an ordinary scan.
 | Staged rows, tombstones, a truncate intent or other changes of this transaction | Ordinary scan |
 | A system column, a whole-row reference or a third projected column | Ordinary scan |
 | Parallel workers or scan helpers | Ordinary scan until their own tests exist. The reduction composes across workers, but the mark does not travel with the exported plan |
-| Rescan | Ordinary scan when the plan can rescan. An unforeseen rescan after a reduced pass starts again from the first row with the same mark, which answers the same aggregate |
-| The scan captures join counts or other facts from its batches | Ordinary scan. A reduced batch would publish false counts |
+| Rescan | Starts again from the first row with the same mark, which answers the same aggregate. The Sort keeps its rows, and a parameter would be a qualification of the scan. *(2027-01-01: before, a plan that can rescan was to keep an ordinary scan)* |
+| The scan captures join counts or other facts from its batches | Cannot meet: a capture takes no statement with GROUP BY. Its end also refuses a marked scan, since a reduced batch would publish false counts |
 | `k` may be NULL by the plan | Ordinary scan |
 | The plan is cached and a grant, role or relation changed | Replan through the normal dependencies, then check again |
 | Columns of another width, or a projection the session did not confirm | Ordinary scan |
@@ -80,8 +86,7 @@ role and the relation, and treat a mismatch as an ordinary scan.
 | Sparse or short batches, NULL values, unordered keys, no scratch credit | The full visible batch. Later batches may still reduce |
 | No credit for the row indexes, cancellation, a read error | The statement fails as it does today |
 
-Every row above the batch rows is decided before the first pull, except
-the unforeseen rescan. No row in this table permits a retry with the
+Every row above the batch rows is decided before the first pull. No row in this table permits a retry with the
 other mode once a batch was returned.
 
 **Cost.** Estimate three quantities separately: live rows that reach the
@@ -96,8 +101,13 @@ can still spill, so a saving in rows is not a promise of memory.
 and declined batches, the first reason for declining, and peak scratch
 bytes. Report the sort from PostgreSQL's own counters.
 
-**Before serving.** Add the shape check and the table above as regression
-cases on both adapters. Keep a switch that is off by default. Compare
+**Before a default of on.** Both adapters have regression cases for the shape
+check, other qualifications, a security barrier, a system column, a whole row, a
+third column, workers, helpers, a key that may be NULL and the batches that pass
+whole. Managed tables add row security and the changes of this transaction.
+Refused scratch is tested in the Reader alone. Not tested for this setting: a
+cached plan after a grant, role or relation changed, cancellation, and a read
+error. The switch is off by default. Compare
 full and reduced arms in balanced, repeated runs with equal cache states.
 A restart needs the owner to name it under the
 [planning stop](../12-roadmap.md#frozen-tracks).

@@ -99,6 +99,7 @@
 
 #include "join_filter.h"
 #include "lakehouse.h"
+#include "membership_filter.h"
 #include "reader_quals.h"
 #include "top_filter.h"
 
@@ -577,6 +578,12 @@ lakehouse_join_filter_direct_scan(PlanState *node, AttrNumber att, AttrNumber *c
 	return face->filter_of(node);
 }
 
+LakehouseJoinFilter *
+lakehouse_join_filter_plain_scan(PlanState *node, const LakehouseJoinFilterFace **face)
+{
+	return lakehouse_scan(node, false, face) == NULL ? NULL : (*face)->filter_of(node);
+}
+
 static void
 attach_hash_join(HashJoinState *join)
 {
@@ -713,8 +720,8 @@ join_filter_start(QueryDesc *desc, int flags)
 	else
 		standard_ExecutorStart(desc, flags);
 
-	if ((lakehouse_join_key_pruning || lakehouse_top_n_pruning) &&
-		lakehouse_rowgroup_pruning &&
+	if ((((lakehouse_join_key_pruning || lakehouse_top_n_pruning) &&
+		  lakehouse_rowgroup_pruning) || lakehouse_membership_reduction) &&
 		!(flags & EXEC_FLAG_EXPLAIN_ONLY) &&
 		desc->operation == CMD_SELECT &&
 		!desc->plannedstmt->hasModifyingCTE &&
@@ -722,10 +729,12 @@ join_filter_start(QueryDesc *desc, int flags)
 		desc->plannedstmt->rowMarks == NIL &&
 		desc->planstate != NULL)
 	{
-		if (lakehouse_join_key_pruning)
+		if (lakehouse_join_key_pruning && lakehouse_rowgroup_pruning)
 			find_hash_joins(desc->planstate, NULL);
-		if (lakehouse_top_n_pruning)
+		if (lakehouse_top_n_pruning && lakehouse_rowgroup_pruning)
 			lakehouse_top_filter_attach(desc->planstate);
+		if (lakehouse_membership_reduction)
+			lakehouse_membership_filter_attach(desc->planstate);
 	}
 }
 
@@ -1082,6 +1091,7 @@ void
 lakehouse_join_filter_retire(LakehouseJoinFilter *filter)
 {
 	lakehouse_top_filter_retire(filter);
+	lakehouse_membership_filter_retire(filter);
 	if (filter->build_hook != NULL)
 		filter->build_hook->stopped = true;
 	if (filter->join_bound_active)
@@ -1222,6 +1232,7 @@ lakehouse_join_filter_init(void)
 							 NULL, &lakehouse_join_key_pruning, true,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
 	lakehouse_top_filter_init();
+	lakehouse_membership_filter_init();
 	previous_start = ExecutorStart_hook;
 	ExecutorStart_hook = join_filter_start;
 }

@@ -6,6 +6,7 @@
 #include "miscadmin.h"
 
 #include "batch_source.h"
+#include "membership_filter.h"
 #include "top_filter.h"
 
 void
@@ -56,6 +57,8 @@ close_file(LakehouseBatchSource *source)
 	source->rows = NULL;
 	source->valid = false;
 	source->decode_rows_skipped += pg_datalake_rows_decode_rows_skipped(rows);
+	if (source->join != NULL)
+		lakehouse_membership_filter_close(source->join, rows);
 	pg_datalake_rows_close(rows);
 }
 
@@ -183,6 +186,9 @@ open_task(LakehouseBatchSource *source)
 		lakehouse_batch_source_open_failed(source, source->task,
 										   pg_datalake_scan_open_failure_status(source->session),
 										   errbuf);
+	/* Only files of this process: a helper's reader knows nothing of it. */
+	if (source->join != NULL)
+		lakehouse_membership_filter_open(source->join, source->rows);
 	opened.bytes = Max(pg_datalake_scan_task_size(source->session, source->task), 0);
 	opened.groups = pg_datalake_rows_row_groups_total(source->rows);
 	opened.groups_pruned = pg_datalake_rows_row_groups_pruned(source->rows);

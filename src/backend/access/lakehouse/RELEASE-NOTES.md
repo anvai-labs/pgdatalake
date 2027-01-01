@@ -17,6 +17,13 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Rows that `GROUP BY k HAVING count(DISTINCT v) > 1` does not need can be
+  left out, if you ask.** Set `lakehouse.membership_reduction = on`. Both
+  columns are `integer` or `bigint`, and the query needs `k IS NOT NULL` or a
+  NOT NULL column. It works on foreign and managed tables, in serial scans,
+  and helps where equal keys stand together in the files. A stored value that
+  its column cannot take no longer raises an error if its row is left out.
+  [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
 - **Fixed: on an unmodified PostgreSQL, `lakehouse.top_n_pruning = on` could
   lose rows when a parallel subquery ran again with a larger `LIMIT` or
   `OFFSET`, or without a `LIMIT`.** The subquery has to hold `ORDER BY key LIMIT

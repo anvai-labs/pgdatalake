@@ -1,7 +1,6 @@
 //! Read-only observations over an already authorized Arrow scan. Keep one
 //! partial and one open tile. No batches or projected values are retained.
 
-#[cfg(test)]
 pub(crate) mod membership;
 pub mod overlap;
 
@@ -12,13 +11,13 @@ use anvai_io_plan::{tile_from, ReadTileLimits};
 use arrow::array::{Array, Int32Array, Int64Array};
 use arrow::record_batch::RecordBatch;
 
-enum Column<'a> {
+pub(crate) enum Column<'a> {
     Small(&'a Int32Array),
     Large(&'a Int64Array),
 }
 
 impl<'a> Column<'a> {
-    fn new(array: &'a dyn Array) -> Option<Self> {
+    pub(crate) fn new(array: &'a dyn Array) -> Option<Self> {
         let a = array.as_any();
         a.downcast_ref()
             .map(Self::Small)

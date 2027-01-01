@@ -3250,6 +3250,44 @@ pub unsafe extern "C" fn pg_datalake_rows_mask_rejected(rows: *const RowsHandle)
     unsafe { rows.as_ref() }.map_or(0, |rows| rows.rows.mask_rejected)
 }
 
+/// Leave out rows of this file that only repeat a key's value, for an
+/// aggregate that asks which keys have two distinct values. `key` and `value`
+/// name the two columns, and the projection holds just these. Call before the
+/// first batch. False leaves an ordinary scan. The caller has proved that nothing
+/// else looks at the rows, and adds no rows of its own to them.
+///
+/// # Safety
+/// `rows` is NULL or a live row handle that no other thread uses. Both names
+/// are NUL-terminated or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_reduce_membership(
+    rows: *mut RowsHandle,
+    key: *const c_char,
+    value: *const c_char,
+) -> bool {
+    let name = |text: *const c_char| {
+        (!text.is_null())
+            .then(|| unsafe { CStr::from_ptr(text) }.to_str().ok())
+            .flatten()
+    };
+    match (unsafe { rows.as_mut() }, name(key), name(value)) {
+        (Some(rows), Some(key), Some(value)) => rows.rows.reduce_membership(key, value),
+        _ => false,
+    }
+}
+
+/// What reduction did with this file so far. All zero for NULL and for an
+/// ordinary scan.
+///
+/// # Safety
+/// `rows` is NULL or a live row handle.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_rows_reduction(
+    rows: *const RowsHandle,
+) -> crate::parquet::PgDatalakeReduction {
+    unsafe { rows.as_ref() }.map_or_else(Default::default, |rows| rows.rows.reduction())
+}
+
 /// Number of row groups in this opened data file's footer.
 ///
 /// # Safety

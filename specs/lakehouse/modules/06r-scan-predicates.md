@@ -831,6 +831,40 @@ cannot be read, a query fails that had succeeded.
 had to move. Open: a cutoff shared by workers.
 [Checks](../../../src/test/lakehouse/fixtures/top-n-pruning-check.py).
 
+## Rows a distinct-value test needs
+
+`lakehouse.membership_reduction`, off by default, serves
+`GROUP BY k HAVING count(DISTINCT v) > 1`. Any two rows of a key with different
+values decide it. So in each decoded batch the reader keeps, for each key, the
+first row and the first one with another value. A key with two values keeps
+two, also when they come from different batches or files. The step follows all
+others of the [keep mask](#one-keep-mask-per-batch): a deleted or filtered row
+is never kept in place of a visible one.
+
+| Case | Rule |
+| --- | --- |
+| Statement | A sorted aggregate over one key. That test, or `>= 2`, is its only HAVING condition. It returns the key and constants |
+| Columns | `integer` or `bigint`, compared in full width. The plan proves the key not NULL, by `k IS NOT NULL` or a NOT NULL column |
+| Scan | Directly below the aggregate's own sort. It hands up these two columns and has no condition other than a NULL test on them. No row security, no other role |
+| Managed table | No row that this transaction staged, deleted or truncated, checked again at the first read. [Otherwise the same path](06o-grouped-controls.md#host-contract) as a foreign table |
+| Batch | If at least half of its first 128 rows repeat the key before, it is reduced only if its keys run in one direction, up or down. Otherwise it is reduced only if all its keys lie in a range shorter than a quarter of its rows. Any other batch passes whole, and so does one with a NULL key or value, a gap from a deleted or filtered row, fewer than 128 rows, or no scratch memory |
+| Workers and helpers | Read in full |
+| Another scan of the table | Keeps every row, such as the outer side of `k IN (SELECT ...)` |
+
+A Sort reads all its input before it returns a row. So no statement of a cursor
+can change the table between two rows of the scan. A scan that runs again
+starts from the first row and decides each key anew.
+
+`EXPLAIN ANALYZE` gives the rows read and kept, the batches reduced and
+declined, the first reason for declining, and the peak scratch memory. The
+plan's cost does not change, so the setting never selects a plan.
+
+As with a top N, a row that is left out is not converted. A stored `bigint`
+that an `integer` column cannot take raises an error only if its row is kept.
+With `lakehouse.group_estimates` on, a pinned foreign table's plan depends on
+the role, and its scan is then read in full.
+[Checks](../../../src/test/lakehouse/fixtures/membership-reduction-check.py).
+
 ## Adapter boundaries
 
 | Face | Allowed optimization after proof | Required control |

@@ -12,6 +12,7 @@
 #include "commands/explain.h"
 #include "utils/json.h"
 
+#include "membership_filter.h"
 #include "scan_report.h"
 
 void
@@ -49,6 +50,27 @@ lakehouse_scan_report_explain_join(const LakehouseScanReport *report,
 								report->top_files_skipped, es);
 		ExplainPropertyUInteger("Iceberg rows skipped by top N", NULL,
 								report->top_rows_skipped, es);
+	}
+	if (report->membership)
+	{
+		static const char *const reasons[] = {
+			[PgDatalakeReductionDecline_None] = "none",
+			[PgDatalakeReductionDecline_ColumnType] = "column type",
+			[PgDatalakeReductionDecline_NullKey] = "NULL key",
+			[PgDatalakeReductionDecline_NullValue] = "NULL value",
+			[PgDatalakeReductionDecline_FewRows] = "few rows",
+			[PgDatalakeReductionDecline_Gaps] = "gaps",
+			[PgDatalakeReductionDecline_NoMemory] = "no memory",
+			[PgDatalakeReductionDecline_NoSaving] = "no saving",
+		};
+		const PgDatalakeReduction *r = &report->reduction;
+
+		ExplainPropertyUInteger("Iceberg membership rows read", NULL, r->live, es);
+		ExplainPropertyUInteger("Iceberg membership rows kept", NULL, r->emitted, es);
+		ExplainPropertyUInteger("Iceberg membership batches reduced", NULL, r->batches_reduced, es);
+		ExplainPropertyUInteger("Iceberg membership batches declined", NULL, r->batches_declined, es);
+		ExplainPropertyText("Iceberg membership first decline", reasons[r->first_decline], es);
+		ExplainPropertyUInteger("Iceberg membership peak scratch", "B", r->peak_scratch_bytes, es);
 	}
 	if (!report->join)
 		return;
@@ -159,6 +181,11 @@ lakehouse_scan_report_join(LakehouseScanReport *report,
 		report->top_cutoff = filter->top_cutoff_installed;
 		report->top_ordered = filter->top_ordered;
 	}
+	if (filter->membership != NULL && filter->membership->used)
+	{
+		report->membership = true;
+		report->reduction = filter->membership->total;
+	}
 	if (filter->join_deps == NIL)
 		return;
 	report->join = true;
@@ -241,10 +268,10 @@ lakehouse_scan_report_json(const LakehouseScanReport *report, const Plan *plan,
 					 report->fixed_width_fields, report->variable_width_fields, report->nullable_fields);
 	appendStringInfo(json,
 					 ",\"policy\":{\"read_window\":\"%s\",\"parallel_small_ranges\":%s,"
-					 "\"cache\":%s,\"join_key_pruning\":%s,\"top_n_pruning\":%s,\"rowgroup_pruning\":%s,\"read_coalescing\":%s}",
+					 "\"cache\":%s,\"join_key_pruning\":%s,\"top_n_pruning\":%s,\"membership_reduction\":%s,\"rowgroup_pruning\":%s,\"read_coalescing\":%s}",
 					 window_mode_name(policy->window_mode), json_bool(policy->parallel_ranges),
 					 json_bool(policy->cache_enabled), json_bool(policy->join_pruning),
-					 json_bool(policy->top_n_pruning),
+					 json_bool(policy->top_n_pruning), json_bool(policy->membership_reduction),
 					 json_bool(policy->rowgroup_pruning), json_bool(policy->read_coalescing));
 	appendStringInfo(json,
 					 ",\"files\":{\"opened_manifest_bytes\":" UINT64_FORMAT ",\"tasks\":" UINT64_FORMAT

@@ -528,9 +528,9 @@ Three keys need care when the faces are compared:
   call that comes before its first read, because core opens that scan only then.
 - `policy` holds the settings a scan ran under. A foreign scan takes them at
   executor start. A managed scan takes them when it opens, except
-  `join_key_pruning`, `top_n_pruning` and, on a table without a capture binding,
+  `join_key_pruning`, `top_n_pruning`, `membership_reduction` and, on a table without a capture binding,
   `rowgroup_pruning`: the custom scan takes those at executor start, where
-  the join filter and the cutoff are attached. With `lakehouse.rowgroup_pruning = off`, both
+  the join filter, the cutoff and the reduction are attached. With `lakehouse.rowgroup_pruning = off`, both
   the foreign scan and the ordinary managed custom scan withhold the static
   predicate from the reader. PostgreSQL still evaluates the quals. Each
   execution of a prepared plan reads the switch again. For a cursor, the

@@ -100,8 +100,10 @@ mod membership;
 #[cfg(test)]
 mod membership_batch;
 mod pages;
+mod reduction;
 #[cfg(test)]
 pub(crate) use membership::TRUSTED_WRITER;
+pub use reduction::{PgDatalakeReduction, PgDatalakeReductionDecline};
 mod row_filter;
 mod row_positions;
 use anvai_io_contracts::predicate::date_literal;
@@ -3998,6 +4000,8 @@ pub struct ParquetRows {
     row_filter: Option<RowFilter>,
     /// Where the scan puts the cutoff of a top N, while this file is read.
     late: Option<Arc<RowCutoff>>,
+    /// The aggregate above asks only which keys have two distinct values.
+    reduction: Option<reduction::Reduction>,
     // Drop the filter before refunding its copied UTF-8 contents.
     #[cfg(feature = "host-integration")]
     _filter_text_credit: ExecutionPermit,
@@ -4245,6 +4249,7 @@ impl ParquetRows {
             mask_rejected: 0,
             row_filter: None,
             late: None,
+            reduction: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: ExecutionPermit::Free,
             num_rows_in_current: 0,
@@ -4991,6 +4996,7 @@ impl ParquetRows {
             mask_rejected: 0,
             row_filter: None,
             late: None,
+            reduction: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: ExecutionPermit::Free,
             batch_start_abs: 0,
@@ -5518,7 +5524,7 @@ impl ParquetRows {
             let keep = self
                 .keep_mask()
                 .map_err(|error| self.stop_after_error(error))?;
-            let live_idx = self
+            let mut live_idx = self
                 .live_indices(keep.rows.as_ref())
                 .map_err(|error| self.stop_after_error(error))?;
             // The list is the mask's set bits, so its cleared bits are the rest.
@@ -5531,6 +5537,9 @@ impl ParquetRows {
             if live_idx.is_empty() && self.deletes_cover_batch() {
                 continue;
             }
+            // Every row above was decided. Nothing below asks which are left.
+            self.reduce_live(&mut live_idx)
+                .map_err(|error| self.stop_after_error(error))?;
             return Ok(Some(LiveIndices {
                 rows: live_idx,
                 credit,
@@ -6441,6 +6450,7 @@ impl RowsLayout {
             mask_rejected: 0,
             row_filter,
             late: None,
+            reduction: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: filter_text_credit,
             null_columns,

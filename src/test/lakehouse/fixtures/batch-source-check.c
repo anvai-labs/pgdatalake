@@ -46,6 +46,8 @@ static bool settles;			/* the next question about the order settles it */
 static int	asked;
 static int	tightened;			/* asked for a newer cutoff */
 static int	counted;			/* asked to count the rows of an ended pass */
+static int	offered;			/* files opened that may be reduced */
+static int	collected;			/* files whose reduction was added up */
 
 static sigjmp_buf raised;
 static char message[1024];
@@ -160,6 +162,21 @@ void
 lakehouse_top_filter_count_rows(LakehouseJoinFilter *filter)
 {
 	counted++;
+}
+
+void
+lakehouse_membership_filter_open(LakehouseJoinFilter *filter, RowsHandle *rows)
+{
+	assert(rows->open && rows->pulls == 0);
+	offered++;
+}
+
+void
+lakehouse_membership_filter_close(LakehouseJoinFilter *filter, const RowsHandle *rows)
+{
+	/* Before the handle is gone. A close without a file brings nothing. */
+	assert(rows == NULL || rows->open);
+	collected += rows != NULL;
 }
 
 const char *
@@ -421,7 +438,7 @@ start(void)
 	groups_hidden = 0;
 	next_claim = 0;
 	turned = settles = false;
-	asked = tightened = counted = 0;
+	asked = tightened = counted = offered = collected = 0;
 	lakehouse_batch_source_bind(&source, session);
 	assert(source.tasks == TASKS && !source.valid);
 	return source;
@@ -543,6 +560,8 @@ main(void)
 	assert(asked == 1);
 	/* Each pull can bring a newer cutoff. The last one ends the count. */
 	assert(tightened == 4 && counted == 1);
+	/* Each file this process opens is offered for reduction, and added up. */
+	assert(offered == 3 && collected == 3);
 	/* A participant claims places of that order. */
 	source = start();
 	source.join = (LakehouseJoinFilter *) &readers;
