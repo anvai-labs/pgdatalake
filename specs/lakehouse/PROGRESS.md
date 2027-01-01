@@ -269,6 +269,12 @@ and installation are Outside, context and denied controls also flag,
 and warm copy is Within. Active work was recorded and no privacy or
 linking approval follows. No retry, serving, protocol or settings change.
 
+**C2y · 2027-01-01.** [Deferred retirement handles](modules/21d-payload-tests.md#deferred-retirement-handle)
+keep displaced bodies charged until explicit settlement. Ordinary commits
+still retire immediately. Stale, unlinked and two-reader controls check
+publication and exact refunds. No production queue, timing result, serving
+or settings changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)

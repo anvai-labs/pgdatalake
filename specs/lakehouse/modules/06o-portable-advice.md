@@ -164,7 +164,7 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | C0 Scope | 21a, 21b, 23, 06e | Separate access from immutable retention and quantify the limits of the churn example | Design only. No approved domain |
 | C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | [Offline fixture](fixtures/range-payloads/README.md) covers synthetic single-interval cases. Eighteen tests include three-grant removal orders, pressure and a changing reference limit, and retirement with live copies. Five more [sizing cases](fixtures/range-payloads/sizing.rs) check arithmetic only. [Drain replay](21e-cache-sizing.md#where-headroom-stops-today) remains a host concern. See C1b below for multi-extent checks. Real provider and host controls remain open |
 | C2a Scoped publication | C1 cases and 21a | [One charge calculation](21c-range-payloads.md#c2a--pricing-a-scoped-fill) for estimate and commit. Preserve independent file ownership and provider behavior | [Rust owner cases](21d-payload-tests.md#c2a-partitioned-owner-cases) cover maximum offset, competing fills, every interval in a small byte map and malformed input |
-| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e, C2f, C2g, C2h, C2i, C2j, C2k, C2l, C2m, C2n, C2o, C2p, C2q, C2r, C2s, C2t, C2u, C2v, C2w, C2x | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
+| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e, C2f, C2g, C2h, C2i, C2j, C2k, C2l, C2m, C2n, C2o, C2p, C2q, C2r, C2s, C2t, C2u, C2v, C2w, C2x, C2y | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
 | C3 PostgreSQL shadow | C2, 03b, 03c, 06b, 06c, 06e | Establish trusted scope and private protocol, qualify owner service limits and compare fork and stock adapters with observation off. A1–A9, R1–R6 and H1–H4 | Open, requires approved observation scope |
 | C4 RAM decision | C3, 06a | Require explicit domain, privacy and revocation decisions, provider proof, measured net benefit, rollback and independent authorization for any serving trial | Blocked |
 | Disk | C4, R7–R8 | Qualify scoped spill first, then any new durable format and crash recovery separately | Deferred |
@@ -206,6 +206,7 @@ ProximaDB behind separate restarts and pins.
                         -> C2v cold settlement and warm copy credit
                         -> C2w operation traces by request
                         -> C2x approved mechanism timing study
+                        -> C2y explicit displaced-body retirement
                         -> C2 exit checks below
                         -> C3 PostgreSQL shadow -> C4 RAM decision
                                                    |
@@ -247,6 +248,7 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 | C2v · Isolated | After C2u separate [cold comparison and settlement](21d-payload-tests.md#cold-comparison-and-settlement) from [warm copy credit](21d-payload-tests.md#warm-copy-at-equal-occupancy) | Zero fanout still compares. Equal occupancy cannot establish timing privacy |
 | C2w · Isolated | After C2v record [candidate and body operations](21d-payload-tests.md#operation-traces-by-request) with an empty observer on existing callers | Event counts describe work. They do not measure queue, copy or elapsed cost |
 | C2x · Diagnostic | After C2w implement the [mechanism study](21d-payload-tests.md#mechanism-timing-study): cyclic cold paths, padded warm copies and denied/context controls | [Owner-directed run](21d-payload-tests.md#c2x-diagnostic-result) completed. Cold paths and controls are Outside, warm copy is Within. No privacy or linking approval |
+| C2y · Isolated | After C2x make displaced-body retirement explicit with [deferred handles](21d-payload-tests.md#deferred-retirement-handle) and settlement controls | Ordinary commit is unchanged. No production queue, timing or privacy approval |
 | C3 · Open | Shadow only after approval. Compare with observation disabled and verify [each adapter](21c-range-payloads.md#one-implementation-in-anvai-lake-io) separately, including negative controls. Exercise ledger loss, peer authentication, revocation and cancellation | Preserve the current owner protocol for unsupported peers. No serving from shadow results |
 
 **2026-12-31 · Next C2 checks.** Keep the experiment test-only.
@@ -294,7 +296,7 @@ repeat applicable owner, privacy and adapter gates even if C4 passes.
 
 ### C2 exit checks
 
-**2027-01-01 · Open after the C2x diagnostic.** The untimed audit now covers the
+**2027-01-01 · Open after C2y.** The untimed audit now covers the
 five questions raised after C2s. Scope each result to the controls
 below and the [acceptance matrix](21d-payload-tests.md#authority-and-equality).
 The isolated linked experiment and partitioned Reader are distinct.
@@ -338,10 +340,11 @@ work descriptions. The owner-directed C2x diagnostic completed with
 active work recorded. Cold comparison and installation are Outside,
 and context and denied controls also flag. Warm copy is Within in this
 run. These observations cannot separate a match from contention or
-establish privacy. Next inspect whether comparison and settlement can
-avoid unnecessary work while preserving authority and logical accounting.
-Do not repeat or replace samples. None of these controls authorizes
-exposing a match.
+establish privacy. C2y keeps a displaced body charged until explicit
+settlement while preserving ordinary commit behavior. A production
+retirement queue still needs bounded capacity, cancellation, restart and
+backpressure controls. Do not repeat or replace samples. None of these
+controls authorizes exposing a match.
 
 Keep the [5% screen](21d-payload-tests.md#diagnostic-bounds) diagnostic
 only. Do not repeat the pilot or replace samples. A separate timing
