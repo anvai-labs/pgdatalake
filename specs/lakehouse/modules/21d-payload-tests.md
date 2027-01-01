@@ -1274,6 +1274,52 @@ Run `cargo test -p pgdatalake-core --lib experiment::paired::study` and
 repeat with `--no-default-features` before the filter. The manual test
 stays ignored in both profiles.
 
+### C2x diagnostic result
+
+**2027-01-01 · Owner-directed local run.** The owner directed execution
+below load 10 on the 32-vCPU host. Load was 1.77 before transfer and 1.73
+at the remote preflight. Active runner-state copying, container startup
+and PostgreSQL/SQL work were recorded privately. This was not a
+quiet-machine qualification and cannot establish timing privacy.
+
+The optimized default-profile build used commit `9c4abe14fc04d7325e413f1207eab85c1b1ea025`,
+source tree `66aabe3531a66f6a7469f0dca56fccbd95c8addb` and binary SHA-256
+`a1f927128ad10bd39ba104de47ca9fea2cffd4923b28c75e45d6ab054699c6e1`.
+All 39 trace preflights and measured requests completed with strictly
+increasing intervals. An independent parser reproduced all 14 printed
+metric decisions. No sample was replaced or retried.
+
+| Cell | Queue | Completion | Median completion difference in nanoseconds | Minimum–maximum difference |
+|---|---|---|---:|---:|
+| paths, unrelated-0 / matching-0 | 1/3 Outside | 1/3 Outside | -4,722 | -55,448 to +18,704 |
+| paths, matching-0 / matching-2 | 2/3 Outside | 1/3 Outside | -26,414 | -45,452 to -16,779 |
+| context-0, absent / evicted | 1/3 Outside | Within | +14,114 | -14,446 to +22,376 |
+| context-2, absent / evicted | 1/3 Outside | Within | +945 | -5,806 to +1,628 |
+| warm, matching padded / unrelated | Within | Within | -842 | -1,780 to +1,542 |
+| denied-0, matching / unrelated | 3/3 Outside | 3/3 Outside | +1,192 | -3,527 to +16,776 |
+| denied-2, matching / unrelated | 1/3 Outside | 1/3 Outside | +83 | -6,083 to +657 |
+
+Differences are left minus right, so a negative completion difference means
+the right arm took longer. The linked limit-two arm took longer in all
+three installation completion pairs. The matching limit-zero arm's
+comparison differences cross zero. Context and denied controls also flag,
+which prevents separating a match from ordinary contention or path effects.
+Warm copy is Within in this run and does not prove equal timing or exclude
+a smaller disclosure.
+
+Local transfer and execution ran from 12:35:31.188910 to 12:35:42.290490
+UTC. The remote test reported 12:35:41 UTC for both start and end and took
+0.12 seconds. There were no cloud launches or provider requests. Local host
+time is unpriced, so this result makes no execution-cost or cost-per-result
+claim.
+
+The diagnostic stops on the flagged comparisons and controls. Preserve the
+private receipt and do not repeat the study, alter thresholds or pool these
+observations with another run. Next inspect whether candidate comparison
+and physical settlement can avoid unnecessary work while preserving
+authority and logical accounting. Require a fresh design review before any
+further timing study. Linking and C3 remain off.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
