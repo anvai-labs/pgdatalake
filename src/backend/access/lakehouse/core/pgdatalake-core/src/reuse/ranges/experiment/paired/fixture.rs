@@ -86,14 +86,9 @@ pub(super) fn run_with_padding<T>(
     }
     let state = |o: &Owner| (o.order.clone(), o.logical.snapshot(), o.physical.snapshot());
     // Expose even transient credit taken by a denied request.
-    let delay = |o: &Owner, enabled| {
-        for book in [&o.logical, &o.physical, &o.pins] {
-            book.delay_releases(enabled);
-        }
-    };
     let before = state(&owner);
     if demand == Demand::Denied {
-        delay(&owner, true);
+        delay_denied(&owner, true);
     }
     let revision = Arc::clone(&owner.revision);
     let mut outcome = None;
@@ -105,7 +100,7 @@ pub(super) fn run_with_padding<T>(
     assert_eq!(calls, 1);
     let result = outcome.unwrap();
     if demand == Demand::Denied {
-        delay(&owner, false);
+        delay_denied(&owner, false);
         assert_eq!(result, Err(Error::Denied));
         assert_eq!(state(&owner), before);
         assert!(Arc::ptr_eq(&owner.revision, &revision));
@@ -127,6 +122,12 @@ pub(super) fn run_with_padding<T>(
     drop(padding);
     drain(owner);
     sample
+}
+
+pub(super) fn delay_denied(owner: &Owner, enabled: bool) {
+    for book in [&owner.logical, &owner.physical, &owner.pins] {
+        book.delay_releases(enabled);
+    }
 }
 
 pub(super) fn drain(mut owner: Owner) {

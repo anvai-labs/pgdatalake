@@ -5,6 +5,7 @@ use super::{bounds, Demand, Marks, Peer};
 use super::super::{Error, Operation};
 use super::fixture::{self, drain, request_with, setup};
 use std::sync::mpsc::channel;
+use std::sync::Arc;
 use std::time::Duration;
 
 const ROUNDS: usize = bounds::PAIRS;
@@ -49,12 +50,31 @@ impl Arm {
     fn check_trace(self) {
         let mut owner = setup(self.limit, self.peer, self.demand);
         let padding = self.pad.then(|| owner.physical.reserve(4).unwrap());
+        let before = (
+            owner.order.clone(),
+            owner.logical.snapshot(),
+            owner.physical.snapshot(),
+        );
+        let revision = Arc::clone(&owner.revision);
+        if self.demand == Demand::Denied {
+            fixture::delay_denied(&owner, true);
+        }
         let mut trace = Vec::new();
         let result = request_with(&mut owner, |event| {
             trace.push(event);
         });
         if self.demand == Demand::Denied {
+            fixture::delay_denied(&owner, false);
             assert_eq!(result, Err(Error::Denied));
+            assert_eq!(
+                (
+                    owner.order.clone(),
+                    owner.logical.snapshot(),
+                    owner.physical.snapshot()
+                ),
+                before
+            );
+            assert!(Arc::ptr_eq(&owner.revision, &revision));
         } else {
             let (cold, bytes) = result.unwrap();
             assert_eq!(cold, self.demand == Demand::Cold);
@@ -182,53 +202,145 @@ struct PairResult {
     completion: bounds::Decision,
 }
 
+struct Outcome {
+    samples: Vec<Sample>,
+    pairs: Vec<PairResult>,
+    failure: Option<String>,
+}
+
+impl Outcome {
+    fn expect_complete(self) -> (Vec<Sample>, Vec<PairResult>) {
+        assert!(self.failure.is_none(), "{:?}", self.failure);
+        (self.samples, self.pairs)
+    }
+}
+
+enum Progress {
+    Ready,
+    Failed(String),
+}
+
 fn run(now: impl Fn() -> u64 + Sync) -> (Vec<Sample>, Vec<PairResult>) {
+    run_outcome(now, |_| false, |_| false).expect_complete()
+}
+
+fn run_outcome(
+    now: impl Fn() -> u64 + Sync,
+    invalid: impl Fn(usize) -> bool + Sync,
+    fail: impl Fn(usize) -> bool + Sync,
+) -> Outcome {
     let visits = schedule();
     let expected = visits.len();
-    let samples = std::thread::scope(|threads| {
-        let (ready, prepared) = channel();
+    let (samples, mut failure) = std::thread::scope(|threads| {
+        let (events, progress) = channel();
         let (submit, requests) = channel();
         let now = &now;
+        let invalid = &invalid;
+        let fail = &fail;
         let worker = threads.spawn(move || {
             let mut samples = Vec::with_capacity(expected);
+            let mut failure = None;
             for visit in visits {
-                visit.arm.check_trace();
-                let mut marks = None;
-                visit.arm.run(|call| {
-                    ready.send(()).unwrap();
-                    let submitted = requests.recv_timeout(WATCHDOG).unwrap();
-                    let dispatched = now();
-                    call();
-                    let completed = now();
-                    marks = Some(Marks {
-                        submitted,
-                        dispatched,
-                        completed,
+                let index = samples.len();
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert!(!fail(index), "injected failure at {index}");
+                    visit.arm.check_trace();
+                    let mut marks = None;
+                    visit.arm.run(|call| {
+                        events.send(Progress::Ready).unwrap();
+                        let submitted = requests.recv_timeout(WATCHDOG).unwrap();
+                        let dispatched = now();
+                        call();
+                        let completed = now();
+                        marks = Some(Marks {
+                            submitted,
+                            dispatched,
+                            completed: if invalid(index) {
+                                dispatched
+                            } else {
+                                completed
+                            },
+                        });
                     });
-                });
-                samples.push(Sample {
-                    cell: visit.cell,
-                    round: visit.round,
-                    arm: visit.arm,
-                    marks: marks.unwrap(),
-                });
+                    Sample {
+                        cell: visit.cell,
+                        round: visit.round,
+                        arm: visit.arm,
+                        marks: marks.unwrap(),
+                    }
+                }));
+                match attempt {
+                    Ok(sample) => samples.push(sample),
+                    Err(payload) => {
+                        let message = if let Some(text) = payload.downcast_ref::<String>() {
+                            text.clone()
+                        } else if let Some(text) = payload.downcast_ref::<&str>() {
+                            (*text).to_owned()
+                        } else {
+                            "unknown panic".to_owned()
+                        };
+                        let _ = events.send(Progress::Failed(message.clone()));
+                        failure = Some(message);
+                        break;
+                    }
+                }
             }
-            samples
+            (samples, failure)
         });
+        let mut reported = None;
         for _ in 0..expected {
-            prepared.recv_timeout(WATCHDOG).unwrap();
-            submit.send(now()).unwrap();
+            match progress.recv_timeout(WATCHDOG) {
+                Ok(Progress::Ready) => submit.send(now()).unwrap(),
+                Ok(Progress::Failed(message)) => {
+                    reported = Some(message);
+                    break;
+                }
+                Err(_) => break,
+            }
         }
-        worker.join().unwrap()
+        let (samples, mut failure) = worker.join().unwrap();
+        if failure.is_none() {
+            failure = reported;
+        }
+        (samples, failure)
     });
-    let pairs = summarize(&samples);
-    (samples, pairs)
+    if samples.len() != expected && failure.is_none() {
+        failure = Some(format!("collected {} of {expected}", samples.len()));
+    }
+    let pairs = if failure.is_none() {
+        summarize(&samples)
+    } else {
+        incomplete_pairs()
+    };
+    Outcome {
+        samples,
+        pairs,
+        failure,
+    }
+}
+
+fn incomplete_pairs() -> Vec<PairResult> {
+    let mut pairs = Vec::new();
+    for cell in Cell::ALL {
+        for &(name, _, _) in cell.pairs() {
+            pairs.push(PairResult {
+                cell,
+                name,
+                queue: bounds::Decision::Inconclusive,
+                completion: bounds::Decision::Inconclusive,
+            });
+        }
+    }
+    pairs
 }
 
 fn summarize(samples: &[Sample]) -> Vec<PairResult> {
     assert_eq!(samples.len(), 39);
     let mut pairs = Vec::new();
     for cell in Cell::ALL {
+        let invalid = samples
+            .iter()
+            .any(|sample| sample.cell == cell && sample.marks.durations() == [0, 0]);
         let arms = cell.arms();
         let mut by_arm = Vec::new();
         for arm in arms {
@@ -252,8 +364,16 @@ fn summarize(samples: &[Sample]) -> Vec<PairResult> {
             pairs.push(PairResult {
                 cell,
                 name,
-                queue: bounds::screen(&metrics[0]),
-                completion: bounds::screen(&metrics[1]),
+                queue: if invalid {
+                    bounds::Decision::Inconclusive
+                } else {
+                    bounds::screen(&metrics[0])
+                },
+                completion: if invalid {
+                    bounds::Decision::Inconclusive
+                } else {
+                    bounds::screen(&metrics[1])
+                },
             });
         }
     }
@@ -344,14 +464,78 @@ fn comparisons_keep_comparison_installation_and_controls_separate() {
     }
 }
 
+#[test]
+fn an_invalid_interval_in_any_arm_invalidates_its_whole_cell() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let clock = AtomicU64::new(0);
+    for cell in Cell::ALL {
+        for arm in cell.arms() {
+            let target = schedule()
+                .iter()
+                .position(|visit| visit.cell == cell && visit.arm == *arm && visit.round == 1)
+                .unwrap();
+            let (_, pairs) = run_outcome(
+                || clock.fetch_add(1, Ordering::SeqCst),
+                |index| index == target,
+                |_| false,
+            )
+            .expect_complete();
+            for pair in pairs {
+                let expected = if pair.cell == cell {
+                    bounds::Decision::Inconclusive
+                } else {
+                    bounds::Decision::Within
+                };
+                assert_eq!(pair.queue, expected, "{cell:?} {arm:?}");
+                assert_eq!(pair.completion, expected, "{cell:?} {arm:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failure_preserves_the_prefix_and_marks_every_comparison_inconclusive() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let clock = AtomicU64::new(0);
+    let outcome = run_outcome(
+        || clock.fetch_add(1, Ordering::SeqCst),
+        |_| false,
+        |index| index == 5,
+    );
+    assert_eq!(outcome.samples.len(), 5);
+    assert!(outcome.failure.unwrap().contains("injected failure at 5"));
+    assert_eq!(outcome.pairs.len(), 7);
+    for pair in outcome.pairs {
+        assert_eq!(pair.queue, bounds::Decision::Inconclusive);
+        assert_eq!(pair.completion, bounds::Decision::Inconclusive);
+    }
+}
+
+#[test]
+fn denied_delay_holds_refunds_until_the_shared_barrier() {
+    let owner = setup(0, Peer::Resident, Demand::Denied);
+    fixture::delay_denied(&owner, true);
+    let receipt = owner.physical.reserve(4).unwrap();
+    drop(receipt);
+    assert_eq!(owner.physical.pending(), vec![4]);
+    fixture::delay_denied(&owner, false);
+    assert_eq!(owner.physical.retry_releases(), 1);
+    assert_eq!(owner.physical.pending(), Vec::<u64>::new());
+    drain(owner);
+}
+
 // Run only in a reserved window on the approved optimized artifact.
 #[test]
 #[ignore = "manual diagnostic, requires an approved build and quiet reservation"]
 fn reserved_mechanism_pilot() {
     assert_eq!(std::env::var("PGDL_A9_STUDY").as_deref(), Ok("reserved"));
     let start = std::time::Instant::now();
-    let (samples, pairs) = run(|| u64::try_from(start.elapsed().as_nanos()).unwrap());
-    for row in samples {
+    let outcome = run_outcome(
+        || u64::try_from(start.elapsed().as_nanos()).unwrap(),
+        |_| false,
+        |_| false,
+    );
+    for row in outcome.samples {
         let m = row.marks;
         println!(
             "observation {} {} {:?} {} {} {}",
@@ -363,7 +547,7 @@ fn reserved_mechanism_pilot() {
             m.completed
         );
     }
-    for pair in pairs {
+    for pair in outcome.pairs {
         println!(
             "screen {} {} {:?} {:?}",
             pair.cell.name(),
@@ -371,5 +555,8 @@ fn reserved_mechanism_pilot() {
             pair.queue,
             pair.completion
         );
+    }
+    if let Some(failure) = outcome.failure {
+        panic!("incomplete study: {failure}");
     }
 }

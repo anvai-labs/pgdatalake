@@ -1245,8 +1245,9 @@ grant or match information.
 The warm control holds one synthetic four-byte physical reservation for
 the matching arm. Logical and physical retention are both 4,104 bytes
 before lookup. The reservation adds no file, access or logical credit and
-is released before drain. The original pilot, its environment flag and its
-receipt remain unchanged.
+is released before drain. Denied preflight and timed owners share the
+same delayed-release preparation, state snapshots and revision checks.
+The original pilot, its environment flag and its receipt remain unchanged.
 
 Use one optimized Rust 1.100.0 default-profile test build from the merged
 C2x source. Record the commit, tree, binary SHA-256, feature profile and
@@ -1255,9 +1256,12 @@ Select only `experiment::paired::study::reserved_mechanism_pilot` with
 `--ignored --nocapture --test-threads=1` and `PGDL_A9_STUDY=reserved`.
 The flag prevents accidental invocation and grants no reservation.
 
-The existing 5% screen is diagnostic only. Any functional or trace
-mismatch, non-increasing interval, outside result or unexplained control
-difference stops the study. Test success means collection completed.
+The existing 5% screen is diagnostic only. A non-increasing interval in
+any arm makes every comparison in that cell inconclusive, including a
+pair that does not contain the bad arm. A later functional or trace
+failure, watchdog expiry or early worker exit preserves the collected
+prefix and marks all seven comparisons inconclusive. No incomplete run
+can produce a conclusive cell. Test success means collection completed.
 Keep all observations, signed differences, orders, medians, ranges, actual
 UTC intervals and host activity in a private receipt. Never replace,
 splice or automatically retry a sample. Three observations per arm cannot
