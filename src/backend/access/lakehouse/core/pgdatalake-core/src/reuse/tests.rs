@@ -71,6 +71,82 @@ fn a_statement_reads_one_snapshot_of_a_table_whether_it_shares_or_not() {
     }
 }
 
+/// A command that a function runs, such as COPY, is no part of the statement
+/// that called the function: each one asks, and leaves nothing behind.
+#[test]
+fn a_command_inside_a_statement_takes_nothing_from_it() {
+    for mode in [ReuseScope::Statement, ReuseScope::Off] {
+        let origin = Origin::start(table_objects(), METADATA);
+        let scan = || {
+            let _scope = scope::implicit();
+            origin.scan("", "secret-a", None).0
+        };
+        let command = |run: &dyn Fn() -> i64| {
+            scope::set_command(true);
+            let read = run();
+            scope::set_command(false);
+            read
+        };
+        scope::set_mode(mode);
+        scope::enter(1);
+        let commands = (command(&scan), {
+            origin.point(DEFAULT_ROUTE, METADATA_V2);
+            command(&scan)
+        });
+        origin.point(DEFAULT_ROUTE, METADATA);
+        let first = scan();
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        let inside = command(&|| scope::as_statement(2, scan));
+        let second = scan();
+        // Its statement waits for the command, and no cursor is open.
+        let paused = command(&|| i64::try_from(scope::paused()).unwrap());
+        // The transaction ends inside a command.
+        command(&|| {
+            scope::clear();
+            0
+        });
+        let after = (scan(), scope::paused());
+        assert_eq!(commands, (42, 43), "{mode:?}");
+        assert_eq!((first, inside, second), (42, 43, 42), "{mode:?}");
+        assert_eq!((paused, after), (0, (43, 0)), "{mode:?}");
+    }
+}
+
+/// A statement that does not share keeps no metadata: once the object is gone,
+/// its next scan fails and does not read another snapshot instead.
+#[test]
+fn a_statement_fails_when_the_metadata_it_read_is_gone() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(1);
+    let first = origin.scan("", "secret-a", None).0;
+    origin.remove(&object_path(METADATA));
+    origin.point(DEFAULT_ROUTE, METADATA_V2);
+    let second = origin.scan_named("", "secret-a", "events");
+    scope::leave(1);
+    assert_eq!(first, 42);
+    assert!(second.is_none(), "{second:?}");
+}
+
+/// A reload replaces the observation of a full statement too.
+#[test]
+fn a_full_statement_replaces_an_observation_it_keeps() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let client = |n| origin.client_in("smoke", "fixture", "", &format!("secret-{n}"));
+    let mut last = None;
+    for n in 0..scope::CAPACITY {
+        last = client(n).observe(&["analytics"], "events").ok();
+    }
+    let key = client(0).observation_key(&["analytics"], "events").unwrap();
+    let renewed = last.unwrap();
+    scope::remember_observation(key, METADATA, std::sync::Arc::clone(&renewed));
+    let kept = scope::observation(&key);
+    scope::leave(1);
+    assert!(std::sync::Arc::ptr_eq(&kept.unwrap(), &renewed));
+}
+
 /// A statement that is full still reads one snapshot of each table.
 #[test]
 fn a_statement_past_its_capacity_reads_one_snapshot_of_a_table() {

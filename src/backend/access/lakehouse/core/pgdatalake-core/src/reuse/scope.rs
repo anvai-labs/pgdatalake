@@ -58,6 +58,9 @@ thread_local! {
     /// The scopes whose statements the host is running, the one it took up
     /// last on top: that is the statement executing now.
     static RUNNING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// For each command the host runs now, one inside another ([`set_command`]),
+    /// the statements that were running when it began.
+    static ASIDE: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
     /// The planning cycles the host is in: how many nest, and the scope of
     /// the outermost. A nested cycle shares that scope, as it shares the
     /// outer cycle's statistics. It is not a statement and never runs:
@@ -320,6 +323,21 @@ pub(crate) fn set_asking(begin: bool) {
     });
 }
 
+/// The host begins (`true`) or ends a command that is no executor statement,
+/// such as COPY or ANALYZE. It asks ([`set_asking`]), and it is no part of a
+/// statement around it, one that called the function that runs it: until it
+/// ends, its scans share nothing with that statement, as if it stood alone.
+pub(crate) fn set_command(begin: bool) {
+    set_asking(begin);
+    if begin {
+        let around = RUNNING.take();
+        ASIDE.with_borrow_mut(|aside| aside.push(around));
+    } else if let Some(around) = ASIDE.with_borrow_mut(Vec::pop) {
+        // none where the transaction ended inside the command ([`clear`])
+        RUNNING.set(around);
+    }
+}
+
 /// Whether the host runs or plans a statement now. A scan opened at any
 /// other time (ANALYZE by autovacuum) serves no statement, and may be stored.
 fn in_a_statement_or_plan() -> bool {
@@ -376,6 +394,11 @@ fn is_running(id: u64) -> bool {
     RUNNING.with(|stack| stack.borrow().contains(&id))
 }
 
+/// Whether statement `id` waits for a command that runs inside it.
+fn is_aside(id: u64) -> bool {
+    ASIDE.with_borrow(|aside| aside.iter().flatten().any(|around| *around == id))
+}
+
 /// The scope of the statement being run, whether or not it shares: the one
 /// the host took up last.
 fn running_scope<R>(f: impl FnOnce(&Scope) -> R) -> Option<R> {
@@ -427,7 +450,7 @@ pub(crate) fn paused() -> usize {
         stack
             .borrow()
             .iter()
-            .filter(|scope| !is_running(scope.id))
+            .filter(|scope| !is_running(scope.id) && !is_aside(scope.id))
             .count()
     })
 }
@@ -438,6 +461,7 @@ pub(crate) fn paused() -> usize {
 pub(crate) fn clear() {
     let ended = (STACK.take(), PLAN.take(), PENDING.take());
     RUNNING.take();
+    ASIDE.take();
     PLAN_DEPTH.set(0);
     drop(ended);
 }
@@ -747,9 +771,11 @@ fn bootstrap(key: &[u8; 32]) -> Option<Arc<CatalogBootstrap>> {
 }
 
 /// Whether the host is running a statement's executor now: a scope other
-/// than the one of a scan opened outside the executor is on top.
+/// than the one of a scan opened outside the executor is on top, or a command
+/// runs inside one.
 fn in_a_statement() -> bool {
     RUNNING.with(|stack| stack.borrow().last().is_some_and(|id| *id != IMPLICIT))
+        || ASIDE.with_borrow(|aside| aside.iter().any(|around| !around.is_empty()))
 }
 
 /// Keep a configuration response where the walks that follow look for it:

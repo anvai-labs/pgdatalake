@@ -390,8 +390,19 @@ of one table in one statement could read two snapshots.
   inside this one, as in a function, and one that runs between two fetches of a
   cursor: with the setting on they ask for themselves too. A scan of the cursor
   itself that opens at a later fetch takes the cursor's answer.
+* A command that a function runs, such as `COPY` or `ANALYZE`, is no part of the
+  statement that called the function, in both modes. It reads the table as it is
+  then, as it would outside a function. (Before, with the setting on, a second
+  `COPY` in one function wrote the rows of the first.) A function that reads a
+  table without a query, called in an expression, is part of the statement
+  around it.
 * It is kept once the metadata at its pointer has been read. A refusal, or a
-  pointer that cannot be read, leaves nothing.
+  pointer that cannot be read, leaves nothing. If the metadata is removed after
+  that, a later scan of the statement fails. It does not take another
+  snapshot. A kept observation holds the metadata and is not affected.
+* Two principals are two reads: a table, and a view of it whose owner has
+  another user mapping, may still show two snapshots in one statement, in both
+  modes.
 * Planning is not part of it. With the setting off the planner's own walk and
   the statement may see two answers. The plan reads at execution what the
   statement finds, as a cached plan does.
@@ -2698,7 +2709,8 @@ for the workloads of every arm but `default`; on the way back it sets the
 two of this section off only to return to the defaults. #172's parallel
 fixtures set neither where they check the defaults: a parallel statement's
 leader loads the table once and no process sends a HEAD, on both faces;
-with the scope off each scan loads; and with `skip_file_head` off in a
+with the scope off it loads once too, and each scan reads the metadata (since
+2027-01-01; before, each scan loaded); and with `skip_file_head` off in a
 leader that opted out of reading, the workers send one HEAD per file, on
 the leader's setting.
 

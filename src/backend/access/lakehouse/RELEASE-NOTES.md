@@ -51,9 +51,14 @@ The [stock README](stock/README.md) describes the packages.
   engine committed between the two scans, so a self-join or two counts could
   disagree. It concerned foreign tables without a pinned snapshot and
   copy-on-write managed tables. Now the statement asks the catalog once for each
-  table, and every scan reads that snapshot. `off` still makes every scan read
+  table and each user mapping it reads it with, and those scans read one
+  snapshot. If that snapshot's metadata is removed meanwhile, the statement fails. `off` still makes every scan read
   the metadata itself.
   [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
+- **Fixed, and it concerns the default settings: `COPY` or `ANALYZE` run by a
+  function could read an old snapshot.** A function that ran `COPY table TO`
+  twice wrote the same rows both times, though another session had committed in
+  between. Each such command now reads the table as it is then.
 - **Fixed, and it concerns the default settings: a statement that reads more
   than 256 tables could see two snapshots of one.** It kept what it learned of
   the first 256 tables only. Two scans of any further table each asked the

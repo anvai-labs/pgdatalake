@@ -654,8 +654,12 @@ reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
 		: standard_ProcessUtility;
 	bool		asks = utility_asks(pstmt->utilityStmt, context);
 
+	/*
+	 * A function may run the command: it is no part of the caller's
+	 * statement.
+	 */
 	if (asks)
-		pg_datalake_core_table_answers_ask(true);
+		pg_datalake_core_read_scope_command(true);
 	PG_TRY();
 	{
 		run(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
@@ -663,7 +667,7 @@ reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
 	PG_FINALLY();
 	{
 		if (asks)
-			pg_datalake_core_table_answers_ask(false);
+			pg_datalake_core_read_scope_command(false);
 	}
 	PG_END_TRY();
 }
