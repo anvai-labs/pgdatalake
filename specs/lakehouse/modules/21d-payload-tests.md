@@ -1200,6 +1200,80 @@ Run `cargo test -p pgdatalake-core --lib experiment::paired::fixture::work`,
 then repeat with `--no-default-features` before the filter. The complete
 paired suite keeps its functional and synthetic-clock checks.
 
+### Mechanism timing study
+
+**2027-01-01 · C2x, approved design and diagnostic build.** The owner
+approved the study design and a new optimized build. Execution still
+requires a separate quiet reservation under
+[RULES §10.2](../RULES.md#102-reserving-shared-machines-owner-2026-12-27).
+The [study harness](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/study.rs)
+is separate from the original visibility pilot. It changes no serving,
+provider, SQL or operator behavior.
+
+```text
+  paths, three cyclic orders
+    A  limit 0, unrelated cold     probe
+    B  limit 0, matching cold      probe -> compare
+    C  limit 2, matching cold      probe -> compare -> swap
+
+    A -> B  comparison
+    B -> C  installation and physical settlement
+
+  context-0 and context-2   absent versus evicted, alternate first
+  warm                      matching with four-byte physical padding
+                            versus unrelated, alternate first
+  denied-0 and denied-2     matching versus unrelated, alternate first
+```
+
+Each arm supplies three observations in its cell, for **39 observations**
+and **seven comparisons**. The three-arm cell rotates left by attempt.
+Two-arm cells reverse on the second attempt. No sample is shared between
+cells or pooled into a wider estimate. Every observation first runs an
+identical fresh owner through the functional request and exact C2w trace.
+That owner and its receipts are gone before the timed owner is created.
+The control channel carries only a submission mark and carries no file,
+grant or match information.
+
+| Cell | Comparison | Purpose |
+|---|---|---|
+| paths | A/B | Byte comparison with independent backing |
+| paths | B/C | Backing installation and physical settlement |
+| context-0, context-2 | Absent/evicted | Order and occupancy context |
+| warm | Matching/unrelated at equal occupancy | Scoped copy with a shared or private body |
+| denied-0, denied-2 | Matching/unrelated | Foreign-work and contention control |
+
+The warm control holds one synthetic four-byte physical reservation for
+the matching arm. Logical and physical retention are both 4,104 bytes
+before lookup. The reservation adds no file, access or logical credit and
+is released before drain. Denied preflight and timed owners share the
+same delayed-release preparation, state snapshots and revision checks.
+The original pilot, its environment flag and its receipt remain unchanged.
+
+Use one optimized Rust 1.100.0 default-profile test build from the merged
+C2x source. Record the commit, tree, binary SHA-256, feature profile and
+command before requesting the reservation. Do not reuse the #903 artifact.
+Select only `experiment::paired::study::reserved_mechanism_pilot` with
+`--ignored --nocapture --test-threads=1` and `PGDL_A9_STUDY=reserved`.
+The flag prevents accidental invocation and grants no reservation.
+
+The existing 5% screen is diagnostic only. A non-increasing interval in
+any arm makes every comparison in that cell inconclusive, including a
+pair that does not contain the bad arm. A later functional or trace
+failure, watchdog expiry on either side, a submitter-side channel failure
+or early worker exit preserves the collected prefix and marks all seven
+comparisons inconclusive. No incomplete run
+can produce a conclusive cell. Test success means collection completed.
+Keep all observations, signed differences, orders, medians, ranges, actual
+UTC intervals and host activity in a private receipt. Never replace,
+splice or automatically retry a sample. Three observations per arm cannot
+establish tails, statistical equivalence, causation or a privacy bound.
+Even an all-within result keeps linking and C3 off pending the separate
+owner decisions in [the linking approval section](21c-range-payloads.md#approval-before-linking).
+
+Run `cargo test -p pgdatalake-core --lib experiment::paired::study` and
+repeat with `--no-default-features` before the filter. The manual test
+stays ignored in both profiles.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
