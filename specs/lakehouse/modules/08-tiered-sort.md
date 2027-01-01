@@ -118,7 +118,7 @@ The new value needs no change of the SQL function and no extension version.
 - Only the first key steers the selection. If it has few values, one value can
   fill many files and reads gain little.
 - One call after each append is the intended use. To clean up many groups that
-  overlap in part, call `sort` once. Repeated tiered calls also get there, but
+  overlap in part, call `sort` once. Repeated tiered calls get most of the way, but
   each is a commit and there can be hundreds. In a simulation, 2,513 files took
   217 calls until `noop`, which wrote 0.94 times the table in all.
 - Sorted groups that overlap only a little stay as they are until new data comes.
@@ -136,7 +136,7 @@ The new value needs no change of the SQL function and no extension version.
 | Agreement with the model | `tiers_tests.rs` repeats the model with the real selection for three of its four patterns, without the random one. Cost and files per key agree within 6% |
 | Correctness | `tiered-sort-check.py`: rows, order, claims, untouched files, lost reply, replay, stale call, managed tables, row security. `rewrite-crash-check.py` crashes a tiered sort at every request |
 | Cost | 30 appends of 1% to a real table: at most 10 times the new data written and at most 5 files per key. [Result](#measured) |
-| Reads | Open: bytes and row groups for one key, against `sort` and no sort |
+| Reads | `sort_read_cost.py`, by hand: files, row groups and bytes for one key, against `sort` and no sort. [Result](#reads-of-one-key) |
 
 ## Measured
 
@@ -152,6 +152,48 @@ files of 32 MB, then 30 appends of 1% with a tiered sort after each. CI runs 10.
 
 A full sort writes the whole table each time, at least 110.8 MB for 1.1 MB of new
 rows. Times were not measured, and no real workload was run.
+
+### Reads of one key
+
+`python3 scripts/perf/compaction/sort_read_cost.py 30 all`, then `same` and
+`rising`, on the same stack and with the same rows. Each figure is the mean of 8
+keys. A lookup has `WHERE scope = <key>`, a serial plan, a new session and no
+cache between backends. It reads either the wide text column too, or only the two
+integer columns. A relay in front of the object store counted the bytes of data
+files, footers included. Row groups hold 5,000 rows, about 5.5 MB, and nothing is
+compressed. "Never sorted" is one file of 20 row groups and then the 30 appends.
+The other layouts start with the sorted files.
+
+| New rows, and the key read | Layout | Files read | Row groups | Wide MB | Narrow MB |
+|---|---|---:|---:|---:|---:|
+| over all keys, any key | never sorted | 31.0 | 50.0 | 144.1 | 2.486 |
+| | sorted once, then 30 appends | 31.0 | 31.0 | 38.0 | 1.011 |
+| | tiered sort after each append | 4.0 | 4.0 | 9.5 | 0.281 |
+| | full sort at the end | 1.0 | 1.0 | 5.1 | 0.072 |
+| in the same 5%, a key there | never sorted | 13.0 | 32.0 | 124.1 | 1.929 |
+| | sorted once, then 30 appends | 13.0 | 13.0 | 17.6 | 0.454 |
+| | tiered sort after each append | 2.0 | 2.0 | 7.4 | 0.120 |
+| | full sort at the end | 1.0 | 1.0 | 4.7 | 0.045 |
+| rising, a key among them | never sorted | 1.0 | 1.0 | 1.1 | 0.016 |
+| | sorted once, then 30 appends | 1.0 | 1.0 | 1.1 | 0.016 |
+| | tiered sort after each append | 1.0 | 1.0 | 4.7 | 0.083 |
+| | full sort at the end | 1.0 | 1.0 | 4.7 | 0.083 |
+| in the same 5% or rising, another key | never sorted | 1.0 | 18.4 | 101.8 | 1.433 |
+| | each of the other three | 1.0 | 1.0 | 4.7 | 0.082 |
+
+- With new rows over all keys, a lookup after tiered sorts reads a quarter of the
+  bytes that it reads when the appends are left alone, and 1.9 times those after a
+  full sort. A narrow lookup reads 3.9 times those after a full sort. Most of that
+  is the integer columns of one more row group in each file. Footers and indexes
+  are the smaller part.
+- With rising keys a sort makes a lookup of a new key read more, 4.7 MB instead of
+  1.1. Each append is a small file with its own keys already, and its row group is
+  smaller. A sort only lowers the number of files there.
+- A file is read if its range holds the key, also when no row does. Of the 13 files
+  in the second group, 7 hold the key.
+- A parallel plan reads the same files and row groups, but the bytes can differ. The
+  7.4 MB above were 8.9 MB with one.
+- Larger ranges and joins were not measured. Bytes are not time.
 
 ## Alternatives
 
