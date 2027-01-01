@@ -55,7 +55,7 @@ The publisher selects all unpublished segments without claiming an exact set, co
 
 ### Lazy reads need an end-to-end resource contract
 
-P0b3 removes eager collection from the projected reader. The all-columns reader still fetches and decodes the entire file. PR #28 changes one Rust source file and adds no dedicated early-stop counter test. The prior ranged test checks projected bytes and cache hits and the row-equivalence test drains the reader. These checks establish different properties from bounded live memory, first-row cost and late-corruption handling. [Parquet readers and tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
+P0b3 removes eager collection from the projected reader. The all-columns reader still fetches and decodes the entire file. *(2027-01-01: it still fetches the entire file, and decodes a batch when it is asked for.)* PR #28 changes one Rust source file and adds no dedicated early-stop counter test. The prior ranged test checks projected bytes and cache hits and the row-equivalence test drains the reader. These checks establish different properties from bounded live memory, first-row cost and late-corruption handling. [Parquet readers and tests](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet.rs)
 
 **Required.** Use one fallible, incremental reader for projected, full-column and delete work with explicit cancellation and bounded buffers. Resolve FDW projection from target, local quals and delete keys. Represent zero output columns separately from “all columns”. Avoid one network request for each tiny sequential parser read. Account for fetch, decode, transport, and the backing allocations retained by slices.
 

@@ -295,10 +295,11 @@ this order:
    the final mask. A mask of another length than the batch ends the scan
    with an error, and nothing of that batch is counted.
 3. Position deletes and the deletion vector. Positions are 64 bits wide.
-   How they are found depends on the rows that steps 1 and 2 left:
-   nothing is done when they left none; each row is looked up when they
-   left at most one row in eight; otherwise the deleted positions of the
-   batch are walked once, and that is the case without a mask.
+   How they are found depends on the rows that steps 1 and 2 left and on
+   the number of deletes: nothing is done when they left none; each row
+   is looked up when [the counts](#lookups-or-a-walk) say that this costs
+   less; otherwise the deleted positions of the batch are walked once,
+   and that is the case without a mask.
 4. Equality deletes, compared only for rows that the earlier steps left.
 
 The row list is the set bits of that mask. It still reserves one slot
@@ -312,17 +313,27 @@ batch of 8,192 rows. So are the few masks of that size that step 2
 builds and combines. The final mask count of a batch is complete when
 the batch is handed over. No count is carried to a later batch.
 
-The rule of step 3 bounds the cost either way. A lookup costs a few
-steps of the walk, and the walk takes one step per delete in the batch,
-at most one per row. Below the share, the lookups cost what the row by
-row check paid for the same rows. Above it, the walk costs at most a
-small multiple of those lookups, and far less when deletes are few.
-The rule goes by the rows kept, not by the deletes in the batch. So one
-shape still walks where lookups would be cheaper: a vector that deletes
-about a third of a batch or more, under a filter that keeps more than
-one row in eight and fewer than about two thirds of the rows that the
-vector deletes in the batch. A rule that also counts the deletes of the
-batch is a follow-up for when deletes load into one structure.
+#### Lookups or a walk
+
+**2027-01-01.** A walk takes one step per delete in the batch. Step 3
+compares that with the lookups that the kept rows need, by counts alone.
+Both ways clear the same rows.
+
+| Deletes of the file | Deletes counted for the batch | Each row is looked up when |
+|---|---|---|
+| A deletion vector | Those it holds in the batch. The vector counts them without a walk | 3 × kept rows ≤ 2 × deletes |
+| Position deletes | At most all of the file, and at most one per row. They cannot be counted in a batch without a walk | 8 × kept rows ≤ that count |
+
+The factors are estimates of what a lookup costs in steps of a walk, and
+no benchmark in the tree measures them. The true costs depend on the
+machine, and a wrong choice costs time, never a row. So a
+file with few deletes is walked unless a filter keeps hardly a row, and a
+batch that a vector deletes almost whole is looked up unless a filter
+keeps most of it. Position deletes that are sparse in the batch and many
+in the file are still looked up where a filter keeps at most one row in
+eight.
+*(Superseded 2027-01-01: the rule went by the kept rows alone, one in
+eight.)*
 
 An empty batch is skipped unless its source gave it a place of its own.
 A batch that deletes cover in every physical row stays hidden. Any other
@@ -334,9 +345,9 @@ with one more walk, and stops at the first row that no delete covers,
 as it did before.
 
 The owned batches of the [embedded reader](02d-embedded-published-reader.md)
-take steps 2 to 4, as the scan has no conditions there. How deletes are
-loaded is unchanged: the positions and the vector of a file stay two
-structures, walked as one.
+take steps 2 to 4, as the scan has no conditions there. The positions and
+the vector of a file stay two structures, walked as one. How position
+deletes reach theirs is in [06-execution](../06-execution.md#loading-position-deletes).
 
 ## Published v2 masks
 

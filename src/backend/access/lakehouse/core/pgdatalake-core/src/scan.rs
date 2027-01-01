@@ -26,6 +26,8 @@ use anvai_io_contracts::predicate::{date_literal, decimal_literal, timestamp_lit
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod position_deletes;
+
 /// One planned scan task: a surviving data/delete file entry. The executor
 /// turns each task into a worker's parquet read (doc 06 §3).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2072,8 +2074,7 @@ struct RowDeleteLoad<'a> {
 impl RowDeleteLoad<'_> {
     /// The data file that a position delete row of `t` names, if the row
     /// applies to it: its row count, whether the scan selected it, and its
-    /// sequence number. Inlined into the row loop it was written in.
-    #[inline]
+    /// sequence number.
     fn position_target(
         &mut self,
         t: &ScanTask,
@@ -2113,108 +2114,6 @@ impl RowDeleteLoad<'_> {
             })?;
             (rows, true, target.sequence_number)
         }))
-    }
-
-    /// Load the rows of the position-delete file of `t`, opened at `key`.
-    fn position_deletes(
-        &mut self,
-        t: &ScanTask,
-        reader: RowFileReader,
-        io: &StorageIo,
-        key: &str,
-    ) -> Result<(), StorageError> {
-        use crate::parquet::CellValue;
-        let field_mode = self.field_mode;
-        let file = &t.entry.data_file;
-        // Iceberg's reserved IDs identify these columns independently
-        // of table fields and the optional deleted-row payload.
-        let fields = field_mode.map(|_| {
-            BTreeMap::from([
-                ("file_path".into(), (2_147_483_546, IcebergType::String)),
-                ("pos".into(), (2_147_483_545, IcebergType::Long)),
-            ])
-        });
-        let mut rows = reader.open_delete_rows(
-            io,
-            key,
-            fields.as_ref().map(|fields| ScopedFields {
-                fields,
-                mode: ScopedFieldMode::Stable,
-                absent: &crate::parquet::NO_ABSENT_FIELDS,
-            }),
-        )?;
-        let names = rows.column_names().to_vec();
-        let fp_i = names.iter().position(|n| n == "file_path").ok_or_else(|| {
-            StorageError::Decode(format!(
-                "position delete file {} has no file_path column",
-                t.entry.data_file.file_path
-            ))
-        })?;
-        let pos_i = names.iter().position(|n| n == "pos").ok_or_else(|| {
-            StorageError::Decode(format!(
-                "position delete file {} has no pos column",
-                t.entry.data_file.file_path
-            ))
-        })?;
-        while rows.advance()? {
-            let fp = match rows.checked_value(fp_i)? {
-                CellValue::Str(s) => s,
-                v => {
-                    return Err(StorageError::Decode(format!(
-                        "position delete file {}: file_path is not a string: {v:?}",
-                        t.entry.data_file.file_path
-                    )))
-                }
-            };
-            let pos = match rows.checked_value(pos_i)? {
-                CellValue::Int64(p) if p >= 0 => p.cast_unsigned(),
-                v => {
-                    return Err(StorageError::Decode(format!(
-                        "position delete file {}: pos is not a row number: {v:?}",
-                        t.entry.data_file.file_path
-                    )))
-                }
-            };
-            if file
-                .referenced_data_file
-                .as_ref()
-                .is_some_and(|path| *path != fp)
-            {
-                return Err(StorageError::Decode(
-                    "position delete path differs from the declared data file".into(),
-                ));
-            }
-            if self.loaded.deletion_vectors.contains_key(&fp) {
-                continue;
-            }
-            let Some((rows, selected, sequence)) = self.position_target(t, &fp)? else {
-                continue;
-            };
-            if !selected
-                && self
-                    .vector_sequences
-                    .get(fp.as_str())
-                    .is_some_and(|&v| v >= sequence)
-            {
-                continue;
-            }
-            if pos >= rows {
-                return Err(StorageError::Decode(
-                    "position delete exceeds the referenced data file row count".into(),
-                ));
-            }
-            if !selected {
-                continue;
-            }
-            self.loaded
-                .positions_by_file
-                .entry(fp)
-                .or_default()
-                .entry(t.sequence_number)
-                .or_default()
-                .insert(pos);
-        }
-        Ok(())
     }
 
     /// Load the rows of the equality-delete file of `t`, opened at `key`.
