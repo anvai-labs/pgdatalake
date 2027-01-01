@@ -292,3 +292,32 @@ fn socket_prefix_under_partition_pressure() {
     assert_eq!(memory["retention_bytes"], 0);
     assert_eq!(memory["records"], 0);
 }
+
+#[test]
+fn domain_pressure_preserves_socket_offers_and_retries() {
+    let domains = super::domains::Domains::fixed(8192, 2048, 8192, 2048);
+    let server = &domains.private;
+    let client = server.client();
+    let peer = domains.group.client();
+    let entry = client.reserve(GrantClass::Retention, 1024).unwrap();
+    let copy = client.reserve(GrantClass::Execution, 4).unwrap();
+    let replay = || {
+        check_prefix(server, &client, 0);
+        for bytes in [RETAINED, RETAINED + 1] {
+            let local = client.reserve(GrantClass::Retention, bytes).unwrap();
+            check_prefix(server, &client, bytes);
+            assert_eq!(client.release(local.id), Some(ReleaseOutcome::Released));
+        }
+    };
+    replay();
+    let held = peer.reserve(GrantClass::Retention, 6144).unwrap();
+    replay();
+    assert_eq!(domains.group.memory()["retention_bytes"], 6144);
+    assert_eq!(peer.release(held.id), Some(ReleaseOutcome::Released));
+    assert_eq!(domains.group.memory()["records"], 0);
+    replay();
+    for grant in [entry, copy] {
+        assert_eq!(client.release(grant.id), Some(ReleaseOutcome::Released));
+    }
+    assert_eq!(server.memory()["records"], 0);
+}

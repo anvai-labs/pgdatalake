@@ -42,6 +42,27 @@ fn staged_prefix_under_retention_pressure() {
     let cap = 3 * cost;
     let table = Table::new();
     let server = Server::start(1, OWN + cap as u64 + 4096, 4096, table.bytes(), &table);
+    replay(&server, cost);
+}
+
+#[test]
+fn domain_pressure_preserves_staged_prefix_and_overflow() {
+    let cost = batch_cost();
+    let pair = super::domains::Domains::fixed(OWN + (3 * cost) as u64 + 4096, 4096, 8192, 2048);
+    replay(&pair.private, cost);
+    let peer = pair.group.client();
+    for bytes in [1, 6144] {
+        let held = peer.reserve(GrantClass::Retention, bytes).unwrap();
+        replay(&pair.private, cost);
+        assert_eq!(pair.group.memory()["retention_bytes"], bytes);
+        assert_eq!(peer.release(held.id), Some(ReleaseOutcome::Released));
+        assert_eq!(pair.group.memory()["records"], 0);
+        replay(&pair.private, cost);
+    }
+}
+
+fn replay(server: &Server, cost: usize) {
+    let cap = 3 * cost;
     super::super::set_owner(Some(&server.path));
     front::set_enabled(true);
     let client = server.client();
@@ -102,6 +123,7 @@ fn staged_prefix_under_retention_pressure() {
     }
     assert_eq!(client.release(own.id), Some(ReleaseOutcome::Released));
     assert_eq!(server.memory()["records"], 0);
+    assert!(!front::has_pending_releases());
     front::set_enabled(false);
     super::super::set_owner(None);
 }
