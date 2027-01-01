@@ -149,6 +149,20 @@ struct Pending {
 
 struct Compared(Pending);
 
+struct Retirement {
+    body: Arc<Body>,
+}
+
+impl Retirement {
+    fn body(&self) -> &Arc<Body> {
+        &self.body
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.body.bytes.as_ref()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     CandidateProbe,
@@ -537,7 +551,13 @@ impl Owner {
         })
     }
 
-    fn commit(&mut self, Compared(plan): Compared) -> Result<(), Error> {
+    fn commit(&mut self, plan: Compared) -> Result<(), Error> {
+        self.commit_deferred(plan).map(|_| ())
+    }
+
+    // Existing callers retire immediately. A test can instead hold the
+    // displaced body past publication and measure settlement separately.
+    fn commit_deferred(&mut self, Compared(plan): Compared) -> Result<Option<Retirement>, Error> {
         self.authorized(plan.scope, &plan.binding)?;
         if !Arc::ptr_eq(&plan.revision, &self.revision) {
             return Err(Error::Stale);
@@ -552,8 +572,13 @@ impl Owner {
             _metadata: plan.header.unwrap(),
         });
         file.extents.extend(plan.extents);
+        let retirement = plan.candidate.and_then(|candidate| {
+            candidate.link.then_some(Retirement {
+                body: candidate.body,
+            })
+        });
         self.changed();
-        Ok(())
+        Ok(retirement)
     }
 
     fn touch(&mut self, scope: u8) {

@@ -1320,6 +1320,47 @@ and physical settlement can avoid unnecessary work while preserving
 authority and logical accounting. Require a fresh design review before any
 further timing study. Linking and C3 remain off.
 
+### Deferred retirement handle
+
+**2027-01-01 · C2y, untimed.** The isolated owner can return a displaced
+body from `commit_deferred` instead of retiring it during publication.
+The ordinary `commit` wrapper drops that handle immediately, so every
+existing caller keeps its current release schedule. No stored owner state,
+queue, scheduler, timing result or serving behavior changes.
+
+```text
+  ordinary commit   -> publish -> drop displaced body -> acknowledge
+  deferred commit   -> publish -> Retirement handle -> caller settles
+  stale or refused  -> no publication -> drop candidate -> acknowledge
+
+  handle alive       physical charge remains
+  handle dropped     body memory is released, refund follows acknowledgement
+```
+
+The [retirement tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/fixture/retirement.rs)
+check the body pointer and bytes, the donor remaining installed, delayed
+acknowledgements and final delivery. A linked fill retains 4,104 physical
+bytes while the handle lives. Dropping it produces a four-byte pending
+refund and 4,100 bytes after acknowledgement. Unlinked fills return no
+handle. A stale commit publishes nothing and refunds the body and two
+metadata receipts.
+
+Two linked readers retain 6,156 physical bytes while both handles live.
+The charges remain until both refunds are acknowledged, then fall to 6,148
+bytes. The logical total remains 6,156 bytes. Each displaced body is
+refunded once. Dropping a handle does not create credit while its
+acknowledgement is delayed.
+
+This is an explicit lifetime seam for later controlled experiments. It
+does not show that deferral is faster or safer and does not approve a
+production queue, asynchronous retirement or a new timing study. A real
+owner would need bounded capacity, cancellation, restart and backpressure
+controls before moving retirement off a request path. Keep comparison at
+zero fanout for conflict detection and keep linking and C3 off.
+
+Run `cargo test -p pgdatalake-core --lib experiment::paired::fixture::retirement`
+and repeat with `--no-default-features` before the filter.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

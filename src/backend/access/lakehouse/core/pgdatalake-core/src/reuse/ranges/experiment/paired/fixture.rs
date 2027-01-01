@@ -5,6 +5,7 @@ use super::{Demand, Peer};
 use std::sync::Arc;
 
 mod cold;
+mod retirement;
 mod warm;
 mod work;
 
