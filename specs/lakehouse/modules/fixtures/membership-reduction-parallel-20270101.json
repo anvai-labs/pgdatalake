@@ -1,0 +1,794 @@
+{
+ "what": "lakehouse.membership_reduction in scans that parallel workers share, off and on",
+ "server": "unmodified PostgreSQL 19.0, private, shared_buffers 1GB, autovacuum off",
+ "data": "7200000 generated rows of (k bigint, v bigint) in 12 files, all in the cache. The shape of TPC-DS query 99's self-join: 12 rows for each key, 10 values, 1 row in 4,000 without a value",
+ "query": "SELECT count(*) FROM (SELECT k FROM t WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1) x",
+ "run": "2027-01-01T22:52:34Z to 2027-01-01T22:58:27Z on a shared workstation with other builds running, at low priority. No machine was reserved",
+ "cost": "No execution cost receipt (RULES §10.1): a local workstation run with no billed or modeled launch, so its vCPU and memory shape, rates and running interval are missing inputs and no cost is claimed.",
+ "bar": "Fixed before the first run: in 99's shape at least 10 percent less processor time or the spill gone, and no case more than 2 percent worse beyond the spread, which is the larger range of the two settings",
+ "processor_seconds_note": "User and system time of all children of the postmaster, in ticks of 10 ms, in the order off, on, on, off, off, on after one warm-up each. wall is a note only",
+ "instructions_note": "Separate later run on the same commit: user-space instructions of the session and its workers, in the order off, on, on, off. They vary from run to run as well, since workers wait for each other",
+ "settings": "parallel costs 0, lakehouse.scan_parallelism = 8 so that four workers can start, jit off",
+ "cells": {
+  "99: keys of 12 rows, sorted in the files | 2 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     2.43,
+     2.43,
+     2.4
+    ],
+    "on": [
+     0.87,
+     0.84,
+     0.91
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.77,
+     1.686,
+     1.717
+    ],
+    "on": [
+     0.553,
+     0.601,
+     0.699
+    ]
+   },
+   "change_percent": -64.2,
+   "spread_percent": 2.9,
+   "rows_read": 7200000,
+   "rows_kept": 2550419,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 63.7
+   },
+   "instructions": {
+    "off": [
+     33976023559,
+     34032882448
+    ],
+    "on": [
+     11918767612,
+     11376747708
+    ]
+   }
+  },
+  "99: keys of 12 rows, sorted in the files | 2 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     2.5,
+     2.48,
+     2.54
+    ],
+    "on": [
+     0.8,
+     0.78,
+     0.85
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.263,
+     1.744,
+     1.558
+    ],
+    "on": [
+     0.496,
+     0.618,
+     0.555
+    ]
+   },
+   "change_percent": -68.0,
+   "spread_percent": 2.8,
+   "rows_read": 7200000,
+   "rows_kept": 2550419,
+   "temp_written_mb": {
+    "off": 178.9,
+    "on": 0.0
+   },
+   "instructions": {
+    "off": [
+     31094697565,
+     30690525151
+    ],
+    "on": [
+     9995578543,
+     10137846966
+    ]
+   }
+  },
+  "99: keys of 12 rows, sorted in the files | 4 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     2.53,
+     2.6,
+     2.58
+    ],
+    "on": [
+     0.9,
+     0.91,
+     0.89
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.738,
+     1.424,
+     1.116
+    ],
+    "on": [
+     0.654,
+     0.65,
+     0.43
+    ]
+   },
+   "change_percent": -65.1,
+   "spread_percent": 2.7,
+   "rows_read": 7200000,
+   "rows_kept": 2550419,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 63.7
+   }
+  },
+  "99: keys of 12 rows, sorted in the files | 4 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     2.5,
+     2.6,
+     2.65
+    ],
+    "on": [
+     0.85,
+     0.85,
+     0.87
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.546,
+     1.403,
+     1.566
+    ],
+    "on": [
+     0.63,
+     0.634,
+     0.484
+    ]
+   },
+   "change_percent": -67.3,
+   "spread_percent": 5.8,
+   "rows_read": 7200000,
+   "rows_kept": 2550419,
+   "temp_written_mb": {
+    "off": 164.0,
+    "on": 0.0
+   }
+  },
+  "99: the same rows, not sorted | 2 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     3.37,
+     3.32,
+     3.3
+    ],
+    "on": [
+     3.6,
+     3.43,
+     3.38
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     2.106,
+     5.061,
+     4.101
+    ],
+    "on": [
+     2.277,
+     2.229,
+     5.79
+    ]
+   },
+   "change_percent": 3.3,
+   "spread_percent": 6.6,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 358.6
+   },
+   "instructions": {
+    "off": [
+     36606810615,
+     37034881664
+    ],
+    "on": [
+     37527885602,
+     37089642482
+    ]
+   }
+  },
+  "99: the same rows, not sorted | 2 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     3.85,
+     4.04,
+     4.14
+    ],
+    "on": [
+     4.14,
+     3.98,
+     3.95
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     6.958,
+     2.456,
+     2.087
+    ],
+    "on": [
+     8.653,
+     6.54,
+     1.88
+    ]
+   },
+   "change_percent": -1.5,
+   "spread_percent": 7.2,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 178.9,
+    "on": 178.9
+   },
+   "instructions": {
+    "off": [
+     30462125856,
+     30460774042
+    ],
+    "on": [
+     30525697887,
+     31538690660
+    ]
+   }
+  },
+  "99: the same rows, not sorted | 4 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     3.62,
+     3.67,
+     3.66
+    ],
+    "on": [
+     3.64,
+     3.63,
+     3.76
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.729,
+     1.69,
+     1.591
+    ],
+    "on": [
+     1.594,
+     1.676,
+     1.65
+    ]
+   },
+   "change_percent": -0.5,
+   "spread_percent": 3.6,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 358.6
+   }
+  },
+  "99: the same rows, not sorted | 4 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     4.33,
+     4.07,
+     4.11
+    ],
+    "on": [
+     4.29,
+     4.22,
+     4.18
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.659,
+     1.586,
+     1.591
+    ],
+    "on": [
+     1.665,
+     1.633,
+     1.61
+    ]
+   },
+   "change_percent": 2.7,
+   "spread_percent": 6.3,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 178.9,
+    "on": 178.9
+   }
+  },
+  "nothing to save: unique sorted keys | 2 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     2.45,
+     2.53,
+     2.47
+    ],
+    "on": [
+     2.46,
+     2.56,
+     2.49
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.259,
+     1.413,
+     1.269
+    ],
+    "on": [
+     1.313,
+     1.352,
+     1.298
+    ]
+   },
+   "change_percent": 0.8,
+   "spread_percent": 4.0,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 358.6
+   },
+   "instructions": {
+    "off": [
+     34009491760,
+     34950181515
+    ],
+    "on": [
+     34752736479,
+     34752922548
+    ]
+   }
+  },
+  "nothing to save: unique sorted keys | 2 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     2.35,
+     2.4,
+     2.34
+    ],
+    "on": [
+     2.39,
+     2.5,
+     2.45
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     2.1,
+     1.852,
+     2.512
+    ],
+    "on": [
+     2.886,
+     1.945,
+     1.856
+    ]
+   },
+   "change_percent": 4.3,
+   "spread_percent": 4.7,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 179.0,
+    "on": 179.0
+   },
+   "instructions": {
+    "off": [
+     30576203852,
+     30651372268
+    ],
+    "on": [
+     30708143488,
+     30585482909
+    ]
+   }
+  },
+  "nothing to save: unique sorted keys | 4 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     2.61,
+     2.49,
+     2.47
+    ],
+    "on": [
+     2.61,
+     2.6,
+     2.66
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.383,
+     1.911,
+     1.522
+    ],
+    "on": [
+     1.816,
+     1.925,
+     1.612
+    ]
+   },
+   "change_percent": 4.8,
+   "spread_percent": 5.6,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 358.6
+   }
+  },
+  "nothing to save: unique sorted keys | 4 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     2.58,
+     2.73,
+     2.74
+    ],
+    "on": [
+     2.71,
+     2.63,
+     2.85
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.758,
+     1.447,
+     1.204
+    ],
+    "on": [
+     1.986,
+     1.653,
+     1.242
+    ]
+   },
+   "change_percent": -0.7,
+   "spread_percent": 8.1,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 178.9,
+    "on": 178.9
+   }
+  },
+  "nothing to save: every batch breaks at its end | 2 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     2.5,
+     2.41,
+     2.39
+    ],
+    "on": [
+     2.45,
+     2.47,
+     2.4
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.258,
+     1.192,
+     1.196
+    ],
+    "on": [
+     1.222,
+     1.241,
+     1.19
+    ]
+   },
+   "change_percent": 1.7,
+   "spread_percent": 4.6,
+   "rows_read": 7200000,
+   "rows_kept": 7199788,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 358.6
+   },
+   "instructions": {
+    "off": [
+     33880220932,
+     34249023162
+    ],
+    "on": [
+     34248412235,
+     34253032769
+    ]
+   }
+  },
+  "nothing to save: every batch breaks at its end | 2 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     2.58,
+     2.58,
+     2.62
+    ],
+    "on": [
+     2.47,
+     2.58,
+     2.57
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.27,
+     1.293,
+     1.397
+    ],
+    "on": [
+     1.178,
+     1.219,
+     1.255
+    ]
+   },
+   "change_percent": -0.4,
+   "spread_percent": 4.3,
+   "rows_read": 7200000,
+   "rows_kept": 7199788,
+   "temp_written_mb": {
+    "off": 179.0,
+    "on": 178.9
+   },
+   "instructions": {
+    "off": [
+     31030320714,
+     30725430563
+    ],
+    "on": [
+     30908098800,
+     30029744769
+    ]
+   }
+  },
+  "nothing to save: every batch breaks at its end | 4 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     2.56,
+     2.62,
+     2.68
+    ],
+    "on": [
+     2.62,
+     2.66,
+     2.72
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.123,
+     1.185,
+     1.185
+    ],
+    "on": [
+     1.152,
+     1.177,
+     1.181
+    ]
+   },
+   "change_percent": 1.5,
+   "spread_percent": 4.6,
+   "rows_read": 7200000,
+   "rows_kept": 7199788,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 358.6
+   }
+  },
+  "nothing to save: every batch breaks at its end | 4 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     2.82,
+     2.85,
+     2.87
+    ],
+    "on": [
+     2.75,
+     2.74,
+     2.78
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.177,
+     1.135,
+     1.116
+    ],
+    "on": [
+     1.093,
+     1.116,
+     1.125
+    ]
+   },
+   "change_percent": -3.5,
+   "spread_percent": 1.8,
+   "rows_read": 7200000,
+   "rows_kept": 7199788,
+   "temp_written_mb": {
+    "off": 178.9,
+    "on": 178.9
+   }
+  },
+  "nothing to save: runs of 2 | 2 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     2.35,
+     2.48,
+     2.34
+    ],
+    "on": [
+     2.55,
+     2.31,
+     2.43
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.931,
+     2.652,
+     2.812
+    ],
+    "on": [
+     2.495,
+     2.837,
+     2.455
+    ]
+   },
+   "change_percent": 3.4,
+   "spread_percent": 10.2,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 358.6
+   },
+   "instructions": {
+    "off": [
+     33946716704,
+     32940900820
+    ],
+    "on": [
+     33623911761,
+     34046739313
+    ]
+   }
+  },
+  "nothing to save: runs of 2 | 2 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     2.43,
+     2.55,
+     2.56
+    ],
+    "on": [
+     2.71,
+     2.54,
+     2.43
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     2.617,
+     1.758,
+     1.42
+    ],
+    "on": [
+     5.445,
+     3.51,
+     1.662
+    ]
+   },
+   "change_percent": -0.4,
+   "spread_percent": 11.0,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 179.0,
+    "on": 179.0
+   },
+   "instructions": {
+    "off": [
+     28979850485,
+     30195993352
+    ],
+    "on": [
+     29984879097,
+     29551056602
+    ]
+   }
+  },
+  "nothing to save: runs of 2 | 4 workers | 4MB": {
+   "processor_seconds": {
+    "off": [
+     2.49,
+     2.43,
+     2.54
+    ],
+    "on": [
+     2.43,
+     2.45,
+     2.55
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.19,
+     1.131,
+     1.237
+    ],
+    "on": [
+     1.151,
+     1.186,
+     1.132
+    ]
+   },
+   "change_percent": -1.6,
+   "spread_percent": 4.8,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 358.6,
+    "on": 358.6
+   }
+  },
+  "nothing to save: runs of 2 | 4 workers | 64MB": {
+   "processor_seconds": {
+    "off": [
+     2.57,
+     2.76,
+     2.68
+    ],
+    "on": [
+     2.59,
+     2.6,
+     2.79
+    ]
+   },
+   "wall_seconds": {
+    "off": [
+     1.098,
+     1.177,
+     1.143
+    ],
+    "on": [
+     1.098,
+     1.083,
+     1.283
+    ]
+   },
+   "change_percent": -3.0,
+   "spread_percent": 7.5,
+   "rows_read": 7200000,
+   "rows_kept": 7200000,
+   "temp_written_mb": {
+    "off": 178.9,
+    "on": 178.9
+   }
+  }
+ }
+}

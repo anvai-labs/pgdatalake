@@ -15,7 +15,8 @@ No latency was measured.
 converts them. Managed and foreign tables share
 [one path](modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
 A query on warm foreign tables took 67 to 93 percent less time where rows can be
-left out, and up to about 2 percent more where none can.
+left out, and up to about 2 percent more where none can. Parallel workers do the
+same, [if the leader proved the plan](modules/06r-scan-predicates.md#leaving-out-rows-in-workers).
 
 ## Support record for scan units
 

@@ -893,14 +893,15 @@ is never kept in place of a visible one.
 | --- | --- |
 | Statement | A sorted aggregate over one key. That test, or `>= 2`, is its only HAVING condition. It returns the key and constants |
 | Columns | `integer` or `bigint`, compared in full width. The plan proves the key not NULL, by `k IS NOT NULL` or a NOT NULL column |
-| Scan | Directly below the aggregate's own sort. It hands up these two columns and has no condition other than a NULL test on them. No row security, no other role |
+| Scan | Below the aggregate's own sort, and alone there. In a parallel plan a Gather stands between them, or a Gather Merge above the sort. It hands up these two columns and has no condition other than a NULL test on them. No row security, no other role |
 | Managed table | No row that this transaction staged, deleted or truncated, checked again at the first read. No test covers the second check, since a cursor does not see such rows anyway. [Otherwise the same path](06o-grouped-controls.md#host-contract) as a foreign table |
 | Batch | If at least half of its first 128 rows repeat the key before, it is reduced only if its keys run in one direction, up or down. Otherwise it is reduced only if all its keys lie in a range shorter than a quarter of its rows, and of at most 4,096 keys. Any other batch passes whole, and so does one with a NULL key or value, a gap from a deleted or filtered row, fewer than 128 rows, or no scratch memory |
-| Workers and helpers | Read in full |
+| Workers | Each process reduces [the batches that it reads](#leaving-out-rows-in-workers) |
+| Scan helpers | Read in full |
 | Another scan of the table | Keeps every row, such as the outer side of `k IN (SELECT ...)` |
 
-A Sort reads all its input before it returns a row. So no statement of a cursor
-can change the table between two rows of the scan. A scan that runs again
+A Sort reads all its input before it returns a row, and a Gather Merge waits for
+every sort below it. So no statement of a cursor can change the table between two rows of the scan. A scan that runs again
 starts from the first row and decides each key anew.
 
 `EXPLAIN ANALYZE` gives the rows read and kept, the batches reduced and
@@ -957,6 +958,57 @@ running, so the machine was not held alone. No execution cost receipt (RULES
 memory shape, rates and running interval are missing inputs, and no cost is
 claimed.
 [Samples](fixtures/membership-reduction-cost-20270101.json).
+
+### Leaving out rows in workers
+
+*(2027-01-01. Before, a scan that workers share was read in full.)*
+
+The rule holds for any split of the rows: each batch keeps what shows one or two
+values of a key, and one aggregate above all processes counts them. But the plan
+of a worker starts below the Gather and has no aggregate. So a worker proves
+nothing. The leader proves the whole plan and publishes the two columns in the
+shared state of the scan, or none. A worker follows only that.
+
+```text
+ leader   aggregate > Gather Merge > Sort > scan    proof
+             |
+             v   key and value column, or zero
+          shared state of the scan, written anew for each run of the Gather
+             |
+             v
+ worker   Sort > scan    zero: read in full, else reduce its own batches
+```
+
+| Case | Result |
+| --- | --- |
+| The leader only gathers, or no worker is free | The processes that read reduce |
+| A Gather that runs again | The leader publishes again, and every batch is decided anew |
+| Two scans below one Gather, as with `UNION ALL` | Read in full: neither is the whole input of the aggregate |
+| A table with rows that this transaction changed, or row security | Read in full, as in a serial plan |
+| `EXPLAIN ANALYZE` | One set of counters for all processes. Which process reads which file differs from run to run |
+
+**What it saves and costs.** An unmodified PostgreSQL 19 read 7,200,000 generated
+rows in 12 files, with the shape of TPC-DS query 99's self-join. Medians of three
+samples of the processor time of all processes, with 2 and 4 workers:
+
+| Rows | Off | On | Written to disk, `work_mem` 4 MB | 64 MB |
+| --- | --- | --- | --- | --- |
+| Sorted by key in the files | 2.43 to 2.60 s | 0.80 to 0.90 s, 64 to 68 percent less | 359 to 64 MB | 164 to 179 MB to none |
+| The same rows, not sorted | 3.32 to 4.11 s | 3.43 to 4.22 s, −1.5 to +3.3 percent | The same | The same |
+| Three shapes where nothing can be saved | 2.35 to 2.85 s | 2.43 to 2.75 s, −3.5 to +4.8 percent | The same | The same |
+
+The limit, set before the first run, asked for 10 percent less time in the first
+row and for no case more than 2 percent worse beyond its spread. Every case
+passed. The spread was 2 to 11 percent on a busy machine, too wide to show a small
+cost. So the instructions were counted as well, with 2 workers: 67 percent fewer
+in the first row, and in the eight other cases −2.3 to +2.2 percent, 0.8 percent
+more on average. Those counts vary by up to about 4 percent between equal runs.
+
+This is the self-join's part of query 99 and no measurement of the query. Managed
+tables were not timed. No machine was reserved. No execution cost receipt (RULES
+§10.1): a local workstation run with no billed or modeled launch, so its vCPU and
+memory shape, rates and running interval are missing inputs, and no cost is claimed.
+[Samples](fixtures/membership-reduction-parallel-20270101.json).
 
 ## Adapter boundaries
 
