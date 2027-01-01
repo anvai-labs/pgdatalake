@@ -1,5 +1,5 @@
-//! Real, pre-bound Reader HTTP requests with its own retention disabled.
-//! The test driver connects these responses to synthetic issued grants.
+//! Real, pre-bound Reader HTTP requests. Only the private replay retains
+//! in the Reader itself. Other tests feed responses to synthetic grants.
 use super::{unchanged, Arc, Binding, Error, Host, Opened};
 use crate::reuse::ranges::{
     bind_embedded, ranges_tests::recorded_handle, ReaderCache, RecordedData, ValidationMaxAge,
@@ -16,6 +16,8 @@ const BODY: &[u8; 16] = b"abcdefghijklmnop";
 mod fanout;
 #[path = "origin/partial.rs"]
 mod partial;
+#[path = "origin/private.rs"]
+mod private;
 #[path = "origin/restart.rs"]
 mod restart;
 #[path = "origin/timeout.rs"]
@@ -35,26 +37,38 @@ fn handle(origin: &Origin, file: Binding, key: &str, tag: &str) -> StorageIo {
 }
 
 fn bind(
-    mut io: StorageIo,
+    io: StorageIo,
     s3: &crate::storage::S3Options,
     file: Binding,
     key: &str,
     tag: &str,
 ) -> StorageIo {
     let probe = ValidationProbe::from_prefix(file.len > 2048);
-    let uri = format!("s3://fixture/{key}");
+    let data = RecordedData {
+        owner: ReaderCache::new_with_probe(0, 0, probe)
+            .with_validation_max_age(ValidationMaxAge::resolve(None, Some(0))),
+        domain: [1; 32],
+        validators: Some(BTreeMap::from([(
+            format!("s3://fixture/{key}"),
+            tag.into(),
+        )])),
+    };
+    bind_recorded(io, s3, key, &data)
+}
+
+fn bind_recorded(
+    mut io: StorageIo,
+    s3: &crate::storage::S3Options,
+    key: &str,
+    data: &RecordedData,
+) -> StorageIo {
     bind_embedded(
         &mut io,
         s3,
         key,
         (uuid::Uuid::from_u128(1), 1, 1),
-        &RecordedData {
-            owner: ReaderCache::new_with_probe(0, 0, probe)
-                .with_validation_max_age(ValidationMaxAge::resolve(None, Some(0))),
-            domain: [1; 32],
-            validators: Some(BTreeMap::from([(uri.clone(), tag.into())])),
-        },
-        &uri,
+        data,
+        &format!("s3://fixture/{key}"),
     )
     .unwrap();
     io

@@ -1394,6 +1394,42 @@ production isolation claim follows. Run
 `cargo test -p pgdatalake-core --lib experiment::issued` with defaults
 and again with `--no-default-features` before the filter.
 
+### Private pressure controls
+
+**2027-01-01 · C2aa, untimed.** Compare [independent demand](21c-range-payloads.md#independent-demand-under-group-pressure)
+with the same reader and allowances when the group is idle. Use
+two complementary controls. Neither changes the serving path.
+
+1. The [receipt replay](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/pressure.rs)
+   uses 16 slots per owner, zero execution reserve and combined copy
+   funding. For this fixture only, let F be two metadata charges plus
+   four bytes. C(n) is one payload reference and range plus n output
+   bytes. Reserve P = 2F + C(3) and G = 3F + 4 + C(4), plus both
+   hosted control floors. A one-byte shortfall must roll back the
+   first reservation. No spare byte is available to a third request.
+   These are modeled charges. Exclude allocator slack, tree growth,
+   policy data, outer instrumentation and provider buffers from any
+   claim about the covered allocations.
+2. The [loopback replay](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/private.rs)
+   uses the embedded Reader with three pinned files, no disk, zero
+   validation age and room for two files of 4,108 bytes each. Observe
+   the actual requests, responses, delivery counters, resident order
+   and retired bytes. This path has no synthetic refund IDs and
+   measures no combined memory peak.
+
+| Control | Required result |
+|---|---|
+| One context with three grants | Reject foreign contexts, handles on the other owner, wrong files, revocation and expiry. A four-byte file fits exactly without a comparison allowance |
+| One private file plus a held three-byte copy | A five-byte fill for B fails by one byte and rolls back. Four bytes fit. Delayed release still blocks another copy until settlement |
+| Idle, one resident, linked, peak, debt, closed and settled group | Each private trace keeps the same first fetch, same-lease reuse, validation, admission, refunds and victims. Touch A before admitting C and evict B |
+| Peak group funding | Two linked fills, one compared fill and one prepared copy consume G logical bytes in 11 records and G minus eight physical bytes in nine. Shrink to zero. Refuse publication and delivery on closure. Preserve pending charges through private refunds until the group settles |
+| Deliberately lend the four saved group bytes to P | The same returned bytes now need only validation. Fixed P needed validation and a conditional fetch. The oldest victim changes from A to B |
+| Embedded A, B, A, C | Three conditional four-byte reads per cold file. A repeat on the lease sends no GET. Reopening A probes one byte. C evicts B. Check the 403 denial and the 412 on replacement before recovery |
+
+Run `cargo test --locked -p pgdatalake-core --lib experiment::issued`
+from the core workspace. Repeat with `--no-default-features` before
+the filter for the receipt controls. The HTTP cases need host integration.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
