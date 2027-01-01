@@ -1759,21 +1759,41 @@ fn the_pool_counts_what_each_worker_queued_and_what_waited() {
     }
     let blocked = pool.work();
     assert!(blocked.full >= held_for, "{blocked:?}");
-    // Now the caller waits: the other worker holds its only batch back.
-    let waker = thread::spawn(move || {
-        thread::sleep(held_for);
-        release.send(()).unwrap();
+    // Now the caller waits: the other worker holds its only batch back. The
+    // probe runs before each wait, and a wait takes ten milliseconds unless
+    // something wakes it. So at the sixth look the caller has waited five times.
+    let (shared, since) = (pool.shared.clone(), Instant::now());
+    let mut looks = Vec::new();
+    let got = pool.next_interruptible(|| {
+        looks.push((Instant::now(), shared.lock().work.empty));
+        if looks.len() == 6 {
+            release.send(()).unwrap();
+        }
+        false
     });
-    let since = Instant::now();
-    assert_eq!(pool.next().unwrap().unwrap().file, 1);
-    waker.join().unwrap();
+    assert!(matches!(got.unwrap(), Pull::Batch(b) if b.file == 1));
+    // What was counted between two looks is never more than the time between
+    // them. Nor is it far less every time: a busy machine may take the
+    // processor between a wait and a look, but not at all five.
+    let waits = looks.windows(2).map(|w| {
+        let count = w[1].1.checked_sub(w[0].1);
+        (count.expect("the count went back"), w[1].0 - w[0].0)
+    });
+    assert!(
+        waits.clone().all(|(count, time)| count <= time),
+        "{looks:?}"
+    );
+    assert!(
+        waits.clone().any(|(count, time)| count > time / 2),
+        "{looks:?}"
+    );
     assert!(pool.next().unwrap().is_none());
     let whole = since.elapsed();
     let after = pool.work();
     assert_eq!(sorted(after.batches.clone()), [1, 3]);
     assert_eq!((after.peak_batches, after.peak_bytes), (2, bytes));
     assert_eq!(after.full, blocked.full);
-    assert!(after.empty >= held_for / 2, "{after:?}");
+    assert!(after.empty >= held_for, "{after:?}");
     assert!(after.empty <= blocked.empty + whole, "{after:?}");
     assert!(after.join > Duration::ZERO);
     // Reading it changes nothing, and an ended pool keeps it.

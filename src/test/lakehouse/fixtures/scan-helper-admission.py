@@ -2,7 +2,9 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+import os
 from pathlib import Path
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -71,6 +73,9 @@ def check_more_opens(params, a, b, pid, log):
         def holding(who):
             return log.read_text().count(f"fixture holding 1 opens for {who}\n")
 
+        def stopped(who):
+            return Path(f"/proc/{who}/stat").read_text().rpartition(")")[2].split()[0] == "T"
+
         def cancel(who, pending):
             expect(m, True, f"SELECT pg_cancel_backend({who})")
             try:
@@ -94,10 +99,19 @@ def check_more_opens(params, a, b, pid, log):
         # first may get no processor time until then.
         wait_until(lambda: f"fixture refused a permit at hand for {pid}\n" in log.read_text())
         # The freed permit goes to the queue, although the first keeps asking.
-        cancel(pids[1], first)
+        # Stop the waiting backend, or it may take the permit before the first
+        # asks again. The first asks at least once after the file is gone.
+        # If this driver is killed here, its cluster is left with a stopped
+        # backend: send that one SIGCONT, or a fast shutdown never ends.
+        os.kill(pids[0], signal.SIGSTOP)
+        try:
+            wait_until(lambda: stopped(pids[0]))
+            cancel(pids[1], first)
+            keep_asking.unlink()
+            assert asking.result(timeout=5) == 1, "a waiting backend was overtaken"
+        finally:
+            os.kill(pids[0], signal.SIGCONT)
         wait_until(lambda: holding(pids[0]) == 1)
-        keep_asking.unlink()
-        assert asking.result(timeout=5) == 1, "a waiting backend was overtaken"
         cancel(pids[0], waiting)
         third.rollback()
     b.connection.rollback()

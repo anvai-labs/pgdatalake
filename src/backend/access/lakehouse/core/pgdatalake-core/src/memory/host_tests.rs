@@ -831,11 +831,11 @@ fn a_stale_epoch_cannot_take_the_drain_record() {
         .is_ok());
 }
 
-/// Grant and release at normal and near-full occupancy go over the owner's
-/// indexes and look at no other record. The rates are printed for the
-/// record only: they depend on the machine.
+/// Grant and release, at normal and near-full occupancy, do no walk through
+/// `Record::read` or `funded`. Nothing counts a walk that uses neither. The
+/// rates are only printed: they depend on the machine.
 #[test]
-fn grants_and_releases_stay_fast_at_near_full_occupancy() {
+fn grants_and_releases_walk_no_counted_records_at_near_full_occupancy() {
     use std::time::Instant;
     fn rate(host: &mut Host<'_>, holder: Holder, rounds: u32) -> f64 {
         let started = Instant::now();

@@ -323,19 +323,20 @@ pg_datalake_scan_helpers_open(uint64_t id, uint32_t count, uint32_t (*more) (uin
 	if (open_mode == 5)
 	{
 		bool		refused = false;
+		bool		last;
 
 		elog(LOG, "fixture asking for more opens for %d", MyProcPid);
-		/* Until it gets one, or the driver has seen all it waits for. */
-		while (opened == count && access("hold_asking", F_OK) == 0 &&
-			   !lakehouse_read_interrupted())
+		/* Until it gets one, or once more after the driver removed the file. */
+		do
 		{
+			last = access("hold_asking", F_OK) != 0;
 			opened += more(1, opened);
 			if (more(1, 0) == 0 && !refused)
 			{
 				refused = true;
 				elog(LOG, "fixture refused a permit at hand for %d", MyProcPid);
 			}
-		}
+		} while (!last && opened == count && !lakehouse_read_interrupted());
 	}
 	return open_mode == 3 ? 2 : 0;
 }
