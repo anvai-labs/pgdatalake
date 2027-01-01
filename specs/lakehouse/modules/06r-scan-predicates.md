@@ -899,8 +899,9 @@ the role, and its scan is then read in full.
 
 *(2027-01-01: so does every plan that
 [`grouped_membership`](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
-has rewritten, since the rewrite checks function grants. The executor does not
-tell this from row security. It attaches no filter to such a statement: not
+has rewritten, or has left as it was after its check of function grants, for
+instance because of its cost. The executor does not tell this from row
+security. It attaches no filter to such a statement: not
 this one, not the keys of a [join build](#where-to-apply-a-predicate) and no
 top N cutoff. Answers stay right and only speed is lost. Found on foreign
 tables, where the rewrite is `auto`. Telling the two apart is open.)*
