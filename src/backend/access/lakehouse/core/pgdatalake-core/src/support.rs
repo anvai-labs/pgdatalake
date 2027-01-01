@@ -5,9 +5,6 @@ use anvai_io_contracts::support::{BuildIdentity, ScanUnitSupport, SupportRecord}
 
 /// The record of the loaded library. It performs no I/O and needs no grant.
 ///
-/// The list is empty, because no executor for scan units exists. An entry may
-/// be added only together with the tests of its complete profile.
-///
 /// The release build sets `ANVAI_LAKE_IO_SOURCE_COMMIT` and
 /// `ANVAI_LAKE_IO_BUILD_SETTINGS` when it compiles an unchanged tree. Any
 /// other build has no identity and lists nothing. A missing or malformed
@@ -24,7 +21,14 @@ pub fn support_record() -> SupportRecord {
         option_env!("ANVAI_LAKE_IO_SOURCE_COMMIT"),
         option_env!("ANVAI_LAKE_IO_BUILD_SETTINGS"),
     );
-    record(build, Vec::new())
+    record(build, entries())
+}
+
+/// What this source can run, whichever build it ends up in. The list is empty,
+/// because no executor for scan units exists. An entry may be added only
+/// together with the tests of its complete profile.
+fn entries() -> Vec<ScanUnitSupport> {
+    Vec::new()
 }
 
 fn record(build: Option<BuildIdentity>, mut entries: Vec<ScanUnitSupport>) -> SupportRecord {
@@ -93,6 +97,14 @@ mod tests {
         } else {
             assert_eq!(loaded.build(), None);
         }
+    }
+
+    // `record` leaves the entries out of a build without an identity, as in CI.
+    #[test]
+    fn the_entries_are_valid_and_there_are_none_yet() {
+        let build = identity(Some(COMMIT), Some(&"ab".repeat(32)));
+        assert!(build.is_some());
+        assert_eq!(record(build, entries()).scan_units(), []);
     }
 
     #[test]

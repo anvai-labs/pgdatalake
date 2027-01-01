@@ -912,8 +912,9 @@ does not prove where a build came from. Signing stays with [06a][m06h].
 
 One commit can give different binaries. The settings digest must cover
 at least the target triple, the Cargo profile and features, the toolchain
-version, the compiler flags and the native libraries linked in. Its exact
-encoding is open. Settle it, so that a consumer can compute the digest
+version, the compiler flags and the native libraries linked in. A library
+built against PostgreSQL also needs its major version and build flavor.
+The exact encoding is open. Settle it, so that a consumer can compute the digest
 from the listed settings, before any release passes an identity in. That
 release build must also check that the record it gets back names it.
 
