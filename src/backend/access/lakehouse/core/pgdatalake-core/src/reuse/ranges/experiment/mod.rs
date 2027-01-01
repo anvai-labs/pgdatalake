@@ -107,6 +107,20 @@ struct Candidate {
     link: bool,
 }
 
+// An authorized donor already occupies one seat. Each file can contribute
+// at most one edge at this offset, including a fenced but still attached edge.
+fn below_fanout_limit(limit: usize, mut edges: impl ExactSizeIterator<Item = bool>) -> bool {
+    if limit <= 1 {
+        return false;
+    }
+    // Stop when the limit is reached or even all remaining files cannot fill it.
+    let mut needed = limit;
+    while needed > 0 && needed <= edges.len() {
+        needed -= usize::from(edges.next().expect("nonempty file iterator"));
+    }
+    needed > 0
+}
+
 // The synthetic host remembers contradictions for the whole bound object,
 // including overlapping reads. If it loses room, stop the enrolled profile.
 struct Fences {
@@ -396,15 +410,14 @@ impl Owner {
             .then_some(&extent.payload.body)
         })?;
         // A fenced edge still occupies its seat until actual retirement.
-        let count = self
-            .files
-            .values()
-            .filter_map(|file| file.extents.get(&start))
-            .filter(|edge| Arc::ptr_eq(&edge.payload.body, body))
-            .count();
+        let edges = self.files.values().map(|file| {
+            file.extents
+                .get(&start)
+                .is_some_and(|edge| Arc::ptr_eq(&edge.payload.body, body))
+        });
         Some(Candidate {
             body: body.clone(),
-            link: count < limit,
+            link: below_fanout_limit(limit, edges),
         })
     }
 

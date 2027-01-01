@@ -1320,6 +1320,53 @@ and physical settlement can avoid unnecessary work while preserving
 authority and logical accounting. Require a fresh design review before any
 further timing study. Linking and C3 remain off.
 
+### Bounded fanout check
+
+**2027-01-01 · C2y, untimed test owner.** After
+[donor selection](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/mod.rs), the owner needs
+to know whether the body has room for one more link. Each file has
+at most one extent at the requested offset. The donor already counts
+once. Keep the full candidate search, authorization and byte comparison.
+Bound only the second walk over files.
+
+```text
+  authorized donor found
+    |
+    +-- limit 0 or 1 --------------------------> independent
+    +-- limit above file count ----------------> room
+    |
+    +-- inspect one file at a time
+         |   same body at offset? count one
+         +-- count reaches limit --------------> independent
+         +-- count + files left below limit ---> room
+         +-- otherwise continue
+
+  Either decision -> compare bytes -> conflict? fence and reject
+                                   -> equal? swap only with room
+```
+
+The [tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/links.rs)
+compare the result with a full count for all 255 nonempty patterns
+among eight files, at limits zero through nine and the maximum
+`usize`. Check the first decisive prefix separately. At limit two,
+two initial matches end the walk after two files. At zero or one,
+no second walk is necessary. An inconclusive prefix can still require
+every file.
+
+A scoped fence leaves its edge counted until retirement. A detached
+copy pin can keep bytes alive without occupying an edge. An independent
+body with equal bytes never counts against the donor. Even the maximum
+limit cannot qualify a fenced donor. Verify these cases in the owner
+and drain the receipts.
+
+Keep [settlement](#cold-comparison-and-settlement) synchronous. A swap
+still displaces a funded body. Releasing comparison credit early or
+skipping the empty batch barrier would change the accounting. The
+number of files inspected can depend on peer state. The visit bounds
+neither explain the C2x results nor establish a speedup or timing
+privacy. Run `cargo test -p pgdatalake-core --lib experiment::links`
+in both feature profiles. Keep both manual timers off.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
