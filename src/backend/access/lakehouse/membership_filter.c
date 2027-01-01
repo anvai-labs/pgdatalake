@@ -17,11 +17,13 @@
  * table in the statement, such as the outer side of a semijoin, has no such
  * Agg above it and keeps every row.
  *
- * A Sort reads its whole input before it returns a row, and keeps it for a
- * rescan.  So nothing the statement or a cursor does can come between two rows
- * of the scan.  What the face adds or hides itself after the reader, rows of
- * this transaction above all, keeps the scan out at ExecutorStart, and the
- * face retires the filter at the first pull if they came since.
+ * A Sort reads its whole input before it returns a row.  So nothing the
+ * statement or a cursor does can come between two rows of the scan.  A scan
+ * that runs again, as below a nested loop that passes parameters, starts from
+ * the first row and decides every key anew.  What the face adds or hides itself
+ * after the reader, rows of this transaction above all, keeps the scan out at
+ * ExecutorStart, and the face retires the filter at the first pull if they
+ * came since.
  *
  * Parallel scans and scan helpers read in full.  Costs do not change.  Join
  * counts are captured from statements over one relation without GROUP BY, so

@@ -880,7 +880,7 @@ is never kept in place of a visible one.
 | Columns | `integer` or `bigint`, compared in full width. The plan proves the key not NULL, by `k IS NOT NULL` or a NOT NULL column |
 | Scan | Directly below the aggregate's own sort. It hands up these two columns and has no condition other than a NULL test on them. No row security, no other role |
 | Managed table | No row that this transaction staged, deleted or truncated, checked again at the first read. [Otherwise the same path](06o-grouped-controls.md#host-contract) as a foreign table |
-| Batch | If at least half of its first 128 rows repeat the key before, it is reduced only if its keys run in one direction, up or down. Otherwise it is reduced only if all its keys lie in a range shorter than a quarter of its rows. Any other batch passes whole, and so does one with a NULL key or value, a gap from a deleted or filtered row, fewer than 128 rows, or no scratch memory |
+| Batch | If at least half of its first 128 rows repeat the key before, it is reduced only if its keys run in one direction, up or down. Otherwise it is reduced only if all its keys lie in a range shorter than a quarter of its rows, and of at most 4,096 keys. Any other batch passes whole, and so does one with a NULL key or value, a gap from a deleted or filtered row, fewer than 128 rows, or no scratch memory |
 | Workers and helpers | Read in full |
 | Another scan of the table | Keeps every row, such as the outer side of `k IN (SELECT ...)` |
 

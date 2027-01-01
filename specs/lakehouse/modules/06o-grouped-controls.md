@@ -72,16 +72,16 @@ role and the relation, and treat a mismatch as an ordinary scan.
 
 | State | Outcome |
 | --- | --- |
-| The scan keeps a qualification other than `k IS NOT NULL` for PostgreSQL to evaluate | Ordinary scan. A witness could fail that check after its duplicates were dropped |
+| The scan keeps a qualification other than `k IS NOT NULL` or `v IS NOT NULL` for PostgreSQL to evaluate | Ordinary scan. A witness could fail that check after its duplicates were dropped |
 | Row security, or a security barrier above the scan | Ordinary scan |
 | Staged rows, tombstones, a truncate intent or other changes of this transaction | Ordinary scan |
 | A system column, a whole-row reference or a third projected column | Ordinary scan |
 | Parallel workers or scan helpers | Ordinary scan until their own tests exist. The reduction composes across workers, but the mark does not travel with the exported plan |
-| Rescan | Starts again from the first row with the same mark, which answers the same aggregate. The Sort keeps its rows, and a parameter would be a qualification of the scan. *(2027-01-01: before, a plan that can rescan was to keep an ordinary scan)* |
+| Rescan | Starts again from the first row with the same mark, which answers the same aggregate. The Sort may keep its rows or read the scan again, and each pass decides every key anew. A parameter of the scan itself would be a qualification. *(2027-01-01: before, a plan that can rescan was to keep an ordinary scan)* |
 | The scan captures join counts or other facts from its batches | Cannot meet: a capture takes no statement with GROUP BY. Its end also refuses a marked scan, since a reduced batch would publish false counts |
 | `k` may be NULL by the plan | Ordinary scan |
 | The plan is cached and a grant, role or relation changed | Replan through the normal dependencies, then check again |
-| Columns of another width, or a projection the session did not confirm | Ordinary scan |
+| Columns of another type than `integer` or `bigint`, or a projection the session did not confirm | Ordinary scan |
 | A batch with a NULL key | The full visible batch. Required for a correct answer |
 | Sparse or short batches, NULL values, unordered keys, no scratch credit | The full visible batch. Later batches may still reduce |
 | No credit for the row indexes, cancellation, a read error | The statement fails as it does today |
