@@ -390,12 +390,14 @@ of one table in one statement could read two snapshots.
   inside this one, as in a function, and one that runs between two fetches of a
   cursor: with the setting on they ask for themselves too. A scan of the cursor
   itself that opens at a later fetch takes the cursor's answer.
-* A command that a function runs, such as `COPY` or `ANALYZE`, is no part of the
-  statement that called the function, in both modes. It reads the table as it is
-  then, as it would outside a function. (Before, with the setting on, a second
-  `COPY` in one function wrote the rows of the first.) A function that reads a
-  table without a query, called in an expression, is part of the statement
-  around it.
+* A command that a function runs, such as `COPY`, `ANALYZE` or `ALTER TABLE ...
+  ADD CHECK`, is no part of the statement that called the function, in both
+  modes. It reads the table as it is then, as it would outside a function.
+  (Before, with the setting on, a second `COPY` in one function wrote the rows of
+  the first.) `ANALYZE` of a foreign table asks twice, for the size and for the
+  sample, and may see two snapshots, as it does outside a function. A function
+  that reads a table without a query, called in an expression, is part of the
+  statement around it.
 * It is kept once the metadata at its pointer has been read. A refusal, or a
   pointer that cannot be read, leaves nothing. If the metadata is removed after
   that, a later scan of the statement fails. It does not take another

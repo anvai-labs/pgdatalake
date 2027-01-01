@@ -106,10 +106,36 @@ fn a_command_inside_a_statement_takes_nothing_from_it() {
             0
         });
         let after = (scan(), scope::paused());
+        // Nothing of the dead statement runs: a scope of its own holds.
+        let own = {
+            let _scope = scope::implicit();
+            let read = scan();
+            origin.point(DEFAULT_ROUTE, METADATA);
+            (read, scan())
+        };
         assert_eq!(commands, (42, 43), "{mode:?}");
         assert_eq!((first, inside, second), (42, 43, 42), "{mode:?}");
-        assert_eq!((paused, after), (0, (43, 0)), "{mode:?}");
+        assert_eq!((paused, after, own), (0, (43, 0), (43, 43)), "{mode:?}");
     }
+}
+
+/// A planning cycle in a command that a function runs: its walks share the
+/// configuration, and it takes over no answer, as inside any statement.
+#[test]
+fn planning_in_a_command_inside_a_statement_shares_the_configuration_alone() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    scope::set_command(true);
+    scope::enter_plan();
+    let first = origin.scan("", "secret-a", None).2;
+    let second = origin.scan("", "secret-a", None).2;
+    let batch = scope::batch_open();
+    scope::leave_plan();
+    scope::set_command(false);
+    scope::leave(1);
+    assert_eq!((first, second), (catalog(1, 1), catalog(0, 1)));
+    assert!(!batch);
 }
 
 /// A statement that does not share keeps no metadata: once the object is gone,

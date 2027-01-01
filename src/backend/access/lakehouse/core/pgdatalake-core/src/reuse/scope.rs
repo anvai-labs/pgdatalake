@@ -760,7 +760,7 @@ pub(crate) fn catalog(key: &[u8; 32]) -> Option<RestCatalog> {
 
 fn bootstrap(key: &[u8; 32]) -> Option<Arc<CatalogBootstrap>> {
     let in_scope = |scope: &mut Scope| scope.configs.get(key).cloned();
-    if in_a_statement() {
+    if a_statement_runs() {
         // an executor never finds the planning scope, even one that runs
         // while a planner evaluates a function
         return with_scope(in_scope).flatten();
@@ -771,11 +771,15 @@ fn bootstrap(key: &[u8; 32]) -> Option<Arc<CatalogBootstrap>> {
 }
 
 /// Whether the host is running a statement's executor now: a scope other
-/// than the one of a scan opened outside the executor is on top, or a command
-/// runs inside one.
-fn in_a_statement() -> bool {
+/// than the one of a scan opened outside the executor is on top.
+fn a_statement_runs() -> bool {
     RUNNING.with(|stack| stack.borrow().last().is_some_and(|id| *id != IMPLICIT))
-        || ASIDE.with_borrow(|aside| aside.iter().any(|around| !around.is_empty()))
+}
+
+/// Whether a statement's executor runs now, or a command inside one
+/// ([`set_command`]). What is planned in either takes over no answer.
+fn in_a_statement() -> bool {
+    a_statement_runs() || ASIDE.with_borrow(|aside| aside.iter().any(|around| !around.is_empty()))
 }
 
 /// Keep a configuration response where the walks that follow look for it:
@@ -789,7 +793,7 @@ pub(crate) fn remember_config(key: [u8; 32], config: Arc<CatalogConfig>, rest: R
             scope.configs.insert(key, Arc::clone(&known));
         }
     };
-    if !in_a_statement() && plan_open() {
+    if !a_statement_runs() && plan_open() {
         with_plan(keep);
     } else {
         with_scope(keep);

@@ -46,10 +46,16 @@ The [stock README](stock/README.md) describes the packages.
     copied right before. Values of a fixed length of 16 bytes were stored as
     the text of a UUID, which the search above does not find.
   [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
-- **Fixed, and it concerns the default settings: `COPY` or `ANALYZE` run by a
-  function could read an old snapshot.** A function that ran `COPY table TO`
-  twice wrote the same rows both times, though another session had committed in
-  between. Each such command now reads the table as it is then.
+- **Fixed, and it concerns the default settings: a command that a function runs
+  on a managed table could read an old snapshot.** The function has to be called
+  by a statement such as `SELECT f()`, not by a `DO` block. If it ran `COPY table
+  TO` twice, it wrote the same rows both times, though another session had
+  committed in between. `ALTER TABLE ... ADD CHECK` and `VALIDATE CONSTRAINT`
+  could accept a constraint that a newly committed row violated, and `ANALYZE`
+  could count old rows, also of a foreign table. Each command now reads the table
+  as it is then. If a function of yours adds or validates such a constraint,
+  check the constraint again with a query.
+  [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
 - **Fixed, and it concerns the default settings: a statement that reads more
   than 256 tables could see two snapshots of one.** It kept what it learned of
   the first 256 tables only. Two scans of any further table each asked the
@@ -60,8 +66,8 @@ The [stock README](stock/README.md) describes the packages.
   disagree. It concerned foreign tables without a pinned snapshot and
   copy-on-write managed tables. Now the statement asks the catalog once for each
   table and each user mapping it reads it with, and those scans read one
-  snapshot. If that snapshot's metadata is removed meanwhile, the statement fails. `off` still makes every scan read
-  the metadata itself.
+  snapshot. If that snapshot's metadata is removed meanwhile, the statement
+  fails. `off` still makes every scan read the metadata itself.
   [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
 - **Managed tables now take the grouped membership rewrite, by default.**
   `lakehouse.grouped_membership` is `auto`, and it covered foreign tables
