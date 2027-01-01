@@ -381,6 +381,8 @@ def main(db, root):
                 ("SELECT i, u FROM blind ORDER BY i, u LIMIT 5", "blind", [0, 5]),
                 ("SELECT i, u FROM deleted ORDER BY i, u LIMIT 34", "deleted", [0, 1]),
                 ("SELECT i, u FROM up WHERE u >= 38 ORDER BY i, u LIMIT 3", "up", [0, 1]),
+                # A list with a row in every file. The cutoff alone leaves files out.
+                (f"SELECT i, u FROM up WHERE u IN ({', '.join(str(part * 40 + 5) for part in range(PARTS))}) ORDER BY i, u LIMIT 1", "up", [0]),
                 # The planner computes this above the Sort, for the result alone.
                 ("SELECT i, random() >= 0 FROM up ORDER BY i, u LIMIT 5", "up", [0]),
                 # The plan has the worst keys first. The best file is read first all the same.

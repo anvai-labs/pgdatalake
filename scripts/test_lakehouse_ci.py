@@ -555,6 +555,7 @@ sh() {
             "condition-pushdown-check.py", "metadata-aggregates-check.py", "top-n-pruning-check.py",
             "membership-reduction-check.py", "managed-membership-check.py", "role-dependent-filters-check.py",
             "narrow-kinds-check.py", "start-value-pushdown-check.py",
+            "in-list-join-pruning-check.py",
             "bloom-pushdown-check.py", "bloom-writer-check.py", "page-skipping-check.py",
         ))
         self.assertCountEqual(re.findall(pattern, "\n".join(observed)), expected)

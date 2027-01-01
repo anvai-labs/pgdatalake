@@ -11,5 +11,6 @@
 #include "nodes/nodes.h"
 
 extern bool lakehouse_safe_reader_predicate(Node *n);
+extern bool lakehouse_safe_scan_predicate(Node *n);
 
 #endif							/* LAKEHOUSE_READER_QUALS_H */
