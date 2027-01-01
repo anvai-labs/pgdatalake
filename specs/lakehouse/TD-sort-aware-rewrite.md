@@ -11,13 +11,12 @@
 | 5 | Cost and scheduling require workload evidence. | Compare concentrated and distributed churn, reads, rewrites, retained bytes and recovery. Qualify opt-in scheduling separately. Requires steps 1–4 before governed rollout. |
 
 **2026-12-31.** The [operator slice](modules/08-sort-aware-rewrite.md#implemented-operator-slice)
-covers steps 1 to 3 on tables without row security, except for Iceberg Java.
-Steps 4 and 5 are open. New debt: a
-sort takes every selected file, so a small append can rewrite the whole table
-([measured](modules/fixtures/sort-rewrite-20261231.md)). Selecting only files
-whose key ranges overlap needs its own design. A repeated sort of very wide
-tables or rows may never become a `noop`. Both need an answer before step 5
-schedules this operation.
+covers steps 1 to 3 on tables without row security.
+Steps 4 and 5 are open. A sort takes every selected file, so a small append can
+rewrite the whole table ([measured](modules/fixtures/sort-rewrite-20261231.md)).
+[Tiers](modules/08-tiered-sort.md) answer that since 2027-01-01. Open debt: a
+repeated full sort of very wide tables or rows may never become a `noop`. That
+needs an answer before step 5 schedules this operation.
 
 Partition transforms, manifest file exclusion, dictionary-only pruning,
 ordered SQL execution and cross-engine shipping are independent follow-ups.

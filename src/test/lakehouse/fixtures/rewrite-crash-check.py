@@ -3,7 +3,7 @@
 Runs clusters of its own, with the PostgreSQL programs on PATH, against the
 Lakekeeper/SeaweedFS smoke stack. Gateways in front of the catalog and the
 store hold a reply, so each crash happens at a known request. The product has
-no fault points for this. Without arguments, three clusters share the cases.
+no fault points for this. Without arguments, four clusters share the cases.
 With arguments, one cluster runs the named cases.
 """
 from contextlib import contextmanager
@@ -337,6 +337,7 @@ CASES = {
     "foreign-sort": lambda *a: check_each_request(*a, False, "sort"),
     "managed-sort": lambda *a: check_each_request(*a, True, "sort"),
     "foreign-binpack": lambda *a: check_each_request(*a, False, "binpack"),
+    "foreign-tiered": lambda *a: check_each_request(*a, False, "sort_tiered"),
     "late-commit": lambda *a: [check(*a, managed) for check in (check_late_commit, check_overtaken_retry)
                                for managed in (False, True)],
     "local-pointer": check_local_pointer,
@@ -375,7 +376,8 @@ if __name__ == "__main__":
     if sys.argv[1:]:
         main(sys.argv[1:])
     else:
-        groups = [["foreign-sort"], ["foreign-binpack"], ["managed-sort", "late-commit", "local-pointer"]]
+        groups = [["foreign-sort"], ["foreign-binpack"], ["managed-sort"],
+                  ["foreign-tiered", "late-commit", "local-pointer"]]
         assert sorted(sum(groups, [])) == sorted(CASES)
         runs = [subprocess.Popen([sys.executable, __file__, *group]) for group in groups]
         if any([run.wait() for run in runs]):

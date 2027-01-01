@@ -1,0 +1,18 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
+<groupId>org.pgdatalake</groupId><artifactId>sorted-read</artifactId><version>1</version>
+<properties><maven.compiler.release>17</maven.compiler.release><iceberg>1.9.2</iceberg></properties>
+<build><sourceDirectory>.</sourceDirectory></build>
+<dependencies>
+<dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-core</artifactId><version>${iceberg}</version></dependency>
+<dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-data</artifactId><version>${iceberg}</version></dependency>
+<dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-parquet</artifactId><version>${iceberg}</version></dependency>
+<dependency><groupId>org.apache.iceberg</groupId><artifactId>iceberg-aws</artifactId><version>${iceberg}</version></dependency>
+<dependency><groupId>software.amazon.awssdk</groupId><artifactId>s3</artifactId><version>2.31.78</version></dependency>
+<dependency><groupId>software.amazon.awssdk</groupId><artifactId>sts</artifactId><version>2.31.78</version></dependency>
+<dependency><groupId>software.amazon.awssdk</groupId><artifactId>kms</artifactId><version>2.31.78</version></dependency>
+<dependency><groupId>software.amazon.awssdk</groupId><artifactId>url-connection-client</artifactId><version>2.31.78</version></dependency>
+<dependency><groupId>org.apache.hadoop</groupId><artifactId>hadoop-client-api</artifactId><version>3.4.1</version></dependency>
+<dependency><groupId>org.apache.hadoop</groupId><artifactId>hadoop-client-runtime</artifactId><version>3.4.1</version></dependency>
+<dependency><groupId>org.apache.parquet</groupId><artifactId>parquet-avro</artifactId><version>1.15.2</version></dependency>
+<dependency><groupId>org.slf4j</groupId><artifactId>slf4j-nop</artifactId><version>2.0.17</version></dependency>
+</dependencies></project>

@@ -270,6 +270,13 @@ The [stock README](stock/README.md) describes the packages.
   nothing. It takes files of all sizes by default, so a run after a small
   append can rewrite the whole table. Tables with row security, partitions or
   deletes are refused as before.
+- **New: `strategy => 'sort_tiered'` for a sort after each small append.** It
+  takes the unsorted files, and a larger sorted group only once the new data
+  weighs a quarter of what would be rewritten there. A small append then no
+  longer rewrites the whole table. Until groups are merged, one key can be in a
+  few files. Limits and refusals are those of `sort`. Pass `min_input_files => 1`
+  to sort a single new file.
+  [How it chooses](../../../../specs/lakehouse/modules/08-tiered-sort.md).
 - **A binpack now also fails with `40001`** if the table's sort orders or its
   default order change while the call runs, up to its last look at the catalog. A change
   between a dry run and the later call does not matter.

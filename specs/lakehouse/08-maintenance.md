@@ -39,7 +39,8 @@ is a future scheduling signal, and an empty table has no ratio.
 
 See [the SQL and recovery contract](modules/08-pinned-binpack.md).
 [Explicit sorted rewrite](modules/08-sort-aware-rewrite.md), an opt-in owner action,
-also puts the rows in the table's sort order.
+also puts the rows in the table's sort order. Its
+[tiered form](modules/08-tiered-sort.md) suits a sort after each small append.
 
 ```sql
 SELECT * FROM lakehouse.rewrite_data_files(
