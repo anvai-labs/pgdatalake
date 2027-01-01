@@ -42,7 +42,7 @@ impl Table {
         Self(Arc::new(std::sync::Mutex::new(Some(bytes))))
     }
 
-    fn bytes(&self) -> Option<&'static mut [u8]> {
+    pub(in crate::reuse::ranges) fn bytes(&self) -> Option<&'static mut [u8]> {
         self.0.lock().unwrap().take()
     }
 }
@@ -64,7 +64,7 @@ fn counting_store(word: &mut [u8; 8], value: u64) {
 /// The owner lives in a thread-local: `start` and every `tick` run on the
 /// thread that created it.
 pub(crate) struct Server {
-    path: String,
+    pub(in crate::reuse::ranges) path: String,
     stop: Arc<AtomicBool>,
     counts: std::sync::mpsc::Sender<std::sync::mpsc::Sender<usize>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -163,7 +163,7 @@ impl Server {
         (memory, count.recv_timeout(Duration::from_secs(4)).unwrap())
     }
 
-    fn memory(&self) -> serde_json::Value {
+    pub(in crate::reuse::ranges) fn memory(&self) -> serde_json::Value {
         self.status()["memory"].clone()
     }
 }
