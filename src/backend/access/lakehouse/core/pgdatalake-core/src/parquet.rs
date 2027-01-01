@@ -4281,6 +4281,17 @@ fn file_reader<T: ChunkReader + 'static>(
     ))
 }
 
+/// [`file_reader`] that gives text as bytes where the library would not check it.
+fn checked_text_reader(
+    source: Bytes,
+) -> Result<ParquetRecordBatchReaderBuilder<Bytes>, ParquetError> {
+    let physical = ParquetMetaDataReader::new().parse_and_finish(&source)?;
+    let metadata = decoder_metadata(Arc::new(unmarked_text::unchecked_as_bytes(physical)?))?;
+    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+        source, metadata,
+    ))
+}
+
 impl ParquetRows {
     #[cfg(all(test, feature = "host-integration"))]
     pub(crate) fn delete_first_row(&mut self) {
@@ -5042,16 +5053,29 @@ impl ParquetRows {
         Self::open_eager(io, key, binding, any_type, None)
     }
 
-    /// Open a whole file whose column `text` is an Iceberg string, which the
-    /// format says and not the file. A byte array without the annotation of
-    /// a string is read as one, and other types are refused.
+    /// Open a whole delete file whose column `text` is an Iceberg string, which
+    /// the format says and not the file. A byte array without the annotation
+    /// of a string is read as one, and other types are refused. Every error
+    /// of its content names the file.
     pub(crate) fn open_eager_with_text(
         io: &StorageIo,
         key: &str,
         binding: Option<ScopedFields<'_>>,
         text: &str,
     ) -> Result<Self, StorageError> {
-        Self::open_eager(io, key, binding, false, Some(text))
+        let file = key.to_owned();
+        let named = move |error| match error {
+            StorageError::Decode(what) => {
+                StorageError::Decode(format!("delete file {file}: {what}"))
+            }
+            other => other,
+        };
+        let mut rows = Self::open_eager(io, key, binding, false, Some(text)).map_err(&named)?;
+        if let BatchSource::Reading(batches) = rows.batches {
+            let batches = batches.map(move |batch| batch.map_err(&named));
+            rows.batches = BatchSource::Reading(Box::new(batches));
+        }
+        Ok(rows)
     }
 
     fn open_eager(
@@ -5078,8 +5102,11 @@ impl ParquetRows {
         if let Some(interrupt) = interrupt {
             interrupt.check()?;
         }
-        let builder = file_reader(raw.clone())
-            .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        let builder = match text {
+            Some(_) => checked_text_reader(raw.clone()),
+            None => file_reader(raw.clone()),
+        }
+        .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
         let logical_names =
             logical_parquet_names(builder.parquet_schema(), builder.schema(), binding)?;
         let mut columns = Vec::with_capacity(logical_names.len());
@@ -5095,8 +5122,7 @@ impl ParquetRows {
                     unmarked.push(names.len());
                 } else if *ty != arrow::datatypes::DataType::Utf8 {
                     return Err(StorageError::Decode(format!(
-                        "delete file {key}: field {name:?} has incompatible physical type {ty} \
-                         for Iceberg String"
+                        "field {name:?} has incompatible physical type {ty} for Iceberg String"
                     )));
                 }
             } else if binding.is_some() && !is_supported_arrow_type(ty) {
@@ -5113,10 +5139,8 @@ impl ParquetRows {
         let indices: Vec<usize> = (0..names.len()).collect();
         let mut batches = file_batches(raw, builder, &PhysicalProjection::new(columns), interrupt)?;
         if !unmarked.is_empty() {
-            let file = key.to_owned();
             batches = Box::new(batches.map(move |batch| {
-                unmarked_text::read(batch?, &unmarked)
-                    .map_err(|what| StorageError::Decode(format!("delete file {file}: {what}")))
+                unmarked_text::read(batch?, &unmarked).map_err(StorageError::Decode)
             }));
         }
         Ok(Self {

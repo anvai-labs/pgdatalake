@@ -630,7 +630,8 @@ fn damaged(mut bytes: Vec<u8>) -> Vec<u8> {
 }
 
 /// However the read can be interrupted, a file that is damaged after its
-/// first batch gives the error of the decoder and leaves nothing behind.
+/// first batch, or has a path there that is no text, gives that error and
+/// leaves nothing behind.
 #[test]
 fn a_damaged_batch_fails_the_whole_load() {
     let schema = serde_json::json!({
@@ -654,9 +655,30 @@ fn a_damaged_batch_fails_the_whole_load() {
         #[cfg(feature = "host-integration")]
         Some(ReadInterrupt::Probe(probe::cancelled)),
     ];
-    for (content, bytes) in [
-        (DataContent::PositionDeletes, positions),
-        (DataContent::EqualityDeletes, keys),
+    let known = path(0);
+    let late = |column| {
+        let mut paths = vec![known.as_bytes(); 3000];
+        paths[2999] = b"s3://bucket/\xff";
+        stored_paths(column, &paths)
+    };
+    let no_text = "field \"file_path\" is an Iceberg String and holds bytes that are not valid";
+    let damage = damaged(positions.clone());
+    for (content, bytes, broken) in [
+        (
+            DataContent::PositionDeletes,
+            positions,
+            vec![
+                (damage, DAMAGE),
+                (late("binary file_path"), no_text),
+                (late("binary file_path (JSON)"), no_text),
+                (late("binary file_path (STRING)"), "non UTF-8 data"),
+            ],
+        ),
+        (
+            DataContent::EqualityDeletes,
+            keys.clone(),
+            vec![(damaged(keys), DAMAGE)],
+        ),
     ] {
         let write = |name, bytes: &[u8]| {
             let mut delete = files.write(name, bytes, 2);
@@ -665,8 +687,11 @@ fn a_damaged_batch_fails_the_whole_load() {
             delete
         };
         let intact = write("intact.parquet", &bytes);
-        let broken = write("broken.parquet", &damaged(bytes));
-        for interrupt in &interrupts {
+        for (interrupt, (broken, fault)) in interrupts
+            .iter()
+            .flat_map(|by| broken.iter().map(move |file| (by, file)))
+        {
+            let broken = write("broken.parquet", broken);
             let load = |deletes: &[&ScanTask]| {
                 let mut plan = plan_of_files(1, 3000);
                 plan.delete_tasks = deletes.iter().map(|&task| task.clone()).collect();
@@ -682,7 +707,10 @@ fn a_damaged_batch_fails_the_whole_load() {
             let Err(StorageError::Decode(error)) = load(&[&intact, &broken]) else {
                 panic!("a damaged file was loaded");
             };
-            assert_eq!(error, DAMAGE);
+            assert!(error.contains(fault), "{error}");
+            if content == DataContent::PositionDeletes {
+                assert_eq!(error.matches("broken.parquet: ").count(), 1, "{error}");
+            }
             assert_eq!(load(&[&intact]).unwrap(), before);
         }
     }
@@ -802,7 +830,13 @@ fn the_first_row_that_breaks_a_rule_gives_the_error() {
 /// A delete file with one row: position 1 of the file whose path is stored
 /// as these bytes, in a column that the Parquet schema declares as `column`.
 fn stored_path(column: &str, path: &[u8]) -> Vec<u8> {
-    use parquet::data_type::{ByteArrayType, FixedLenByteArrayType, Int32Type, Int64Type};
+    stored_paths(column, &[path])
+}
+
+/// The same with these paths, one row group for each 1,024.
+fn stored_paths(column: &str, paths: &[&[u8]]) -> Vec<u8> {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::data_type::{FixedLenByteArrayType, Int32Type, Int64Type};
     let message = format!(
         "message deletes {{ required {column} = {PATH_ID}; required int64 pos = {POS_ID}; }}"
     );
@@ -813,25 +847,33 @@ fn stored_path(column: &str, path: &[u8]) -> Vec<u8> {
         Arc::default(),
     )
     .unwrap();
-    let mut group = writer.next_row_group().unwrap();
-    let mut out = group.next_column().unwrap().unwrap();
-    let bytes = parquet::data_type::ByteArray::from(path.to_vec());
-    if column.starts_with("fixed") {
-        let out = out.typed::<FixedLenByteArrayType>();
-        out.write_batch(&[bytes.into()], None, None).unwrap();
-    } else if column.starts_with("int32") {
-        let out = out.typed::<Int32Type>();
-        out.write_batch(&[10_957], None, None).unwrap();
-    } else {
-        let out = out.typed::<ByteArrayType>();
-        out.write_batch(&[bytes], None, None).unwrap();
+    let mut next = 1;
+    for paths in paths.chunks(1024) {
+        let mut group = writer.next_row_group().unwrap();
+        let mut out = group.next_column().unwrap().unwrap();
+        let bytes = paths.iter().map(|path| ByteArray::from(path.to_vec()));
+        if column.starts_with("fixed") {
+            let out = out.typed::<FixedLenByteArrayType>();
+            let bytes: Vec<_> = bytes.map(Into::into).collect();
+            out.write_batch(&bytes, None, None).unwrap();
+        } else if column.starts_with("int32") {
+            let out = out.typed::<Int32Type>();
+            out.write_batch(&vec![10_957; paths.len()], None, None)
+                .unwrap();
+        } else {
+            let out = out.typed::<ByteArrayType>();
+            let bytes: Vec<_> = bytes.collect();
+            out.write_batch(&bytes, None, None).unwrap();
+        }
+        out.close().unwrap();
+        let mut out = group.next_column().unwrap().unwrap();
+        let positions: Vec<i64> = (next..).take(paths.len()).collect();
+        next += i64::try_from(paths.len()).unwrap();
+        let typed = out.typed::<Int64Type>();
+        typed.write_batch(&positions, None, None).unwrap();
+        out.close().unwrap();
+        group.close().unwrap();
     }
-    out.close().unwrap();
-    let mut out = group.next_column().unwrap().unwrap();
-    let positions = out.typed::<Int64Type>();
-    positions.write_batch(&[1], None, None).unwrap();
-    out.close().unwrap();
-    group.close().unwrap();
     writer.into_inner().unwrap()
 }
 
@@ -854,6 +896,17 @@ fn a_path_without_the_annotation_of_a_string_is_read_as_one() {
         ("binary file_path (ENUM)", known, None),
         ("binary file_path (BSON)", known, None),
         ("binary file_path", b"s3://bucket/\xff", Some(no_text)),
+        (
+            "binary file_path (JSON)",
+            b"s3://bucket/\xff",
+            Some(no_text),
+        ),
+        (
+            "binary file_path (STRING)",
+            b"s3://bucket/\xff",
+            Some("non UTF-8 data"),
+        ),
+        ("binary file_path (UTF8)", b"\xc3", Some("non UTF-8 data")),
         ("binary file_path (ENUM)", b"\xc3", Some(no_text)),
         ("binary file_path (DECIMAL(9,2))", b"1", Some(no_type)),
         (

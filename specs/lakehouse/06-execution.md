@@ -456,16 +456,17 @@ before its first row, and was not interrupted while it did.)*
 The format defines `file_path` as a string, so its stored type decides only
 how it is read, with and without field IDs:
 
-- Text (`STRING`, `UTF8`, `JSON`) is the path.
-- A `BYTE_ARRAY` that the file does not mark as text (no annotation, `ENUM`
-  or `BSON`) is the path if it is valid UTF-8, checked for every row that is
-  loaded, as some writers leave the mark out. Other bytes are an error.
-- Any other type is an error, when the file is opened.
+- A `BYTE_ARRAY` is the path if it is valid UTF-8, whatever its annotation
+  says of it: `STRING`, `UTF8`, `JSON`, `ENUM`, `BSON` or none, since a writer
+  may leave the mark out. Every row that is loaded is checked. Other bytes are
+  an error. The Parquet library checks only the first two kinds, so the reader
+  takes the others as bytes and checks them itself.
+- Any other type is an error, when the file is opened. So is a decimal.
 
-Both errors name the file and the column. A path is never turned into other
-text, which would name no data file and drop the delete without a word. `pos`
-of another integer type is read cell by cell, where a read without field IDs
-admits one.
+These errors name the file. Those of the reader name the column as well. A
+path is never turned into other text, which would name no data file and drop
+the delete without a word. `pos` of another integer type is read cell by cell,
+where a read without field IDs admits one.
 
 The shared core does this for every caller: the foreign data wrapper,
 managed tables and the batch stream of the embedded reader.
