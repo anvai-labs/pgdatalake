@@ -342,6 +342,14 @@ def check_join_counts(sql, calls):
         assert plans("SET lakehouse.join_count_session=on;" + scans + "COMMIT;" + plain,
                      [query]) == baseline, during
     assert not observe_plans(probe + dates + moved("shadow", "mode=estimate", "mode=shadow"), [query])[1]
+    # A catalog change of an unrelated table also discards counts that are
+    # being collected. The plan then has its ordinary estimate.
+    sql("CREATE TABLE bystander (i int)")
+    for change, expected in [("", [actual]),
+                             ("ALTER TABLE bystander RENAME TO renamed;", baseline)]:
+        scans = (capture + dates + "DECLARE held CURSOR FOR SELECT sensor FROM sale_keys; "
+                 "MOVE 1 FROM held;" + change + "MOVE FORWARD ALL FROM held; CLOSE held;")
+        assert plans(scans, [query]) == expected, change
     # Invalidate either side even when the OID and column names survive.
     for rel in ["sale_keys", "calendar_keys"]:
         ddl = (f"ALTER FOREIGN TABLE {rel} RENAME TO changed; "
@@ -1017,7 +1025,11 @@ if __name__ == '__main__':
         objects.update(edge_objects(Path(tmp) / "edges", other))
         sketch = str(uuid4())
         objects.update(sparse_objects(Path(tmp) / "sketch", sketch))
-        with sampling.origins(objects) as (endpoint, calls), sampling.cluster(args.bindir, args.module, 4) as sql:
+        # A catalog change by autovacuum discards counts being collected, and
+        # the exact estimates below then fail. check_join_counts makes such a
+        # change itself.
+        with (sampling.origins(objects) as (endpoint, calls),
+              sampling.cluster(args.bindir, args.module, 4, autovacuum=False) as sql):
             if check(sql, endpoint, identity, calls, objects) is False:
                 print("distinct refresh: refused on PostgreSQL 17")
                 raise SystemExit(0)

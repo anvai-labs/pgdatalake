@@ -880,7 +880,7 @@ is never kept in place of a visible one.
 | Columns | `integer` or `bigint`, compared in full width. The plan proves the key not NULL, by `k IS NOT NULL` or a NOT NULL column |
 | Scan | Directly below the aggregate's own sort. It hands up these two columns and has no condition other than a NULL test on them. No row security, no other role |
 | Managed table | No row that this transaction staged, deleted or truncated, checked again at the first read. [Otherwise the same path](06o-grouped-controls.md#host-contract) as a foreign table |
-| Batch | If at least half of its first 128 rows repeat the key before, it is reduced only if its keys run in one direction, up or down. Otherwise it is reduced only if all its keys lie in a range shorter than a quarter of its rows. Any other batch passes whole, and so does one with a NULL key or value, a gap from a deleted or filtered row, fewer than 128 rows, or no scratch memory |
+| Batch | If at least half of its first 128 rows repeat the key before, it is reduced only if its keys run in one direction, up or down. Otherwise it is reduced only if all its keys lie in a range shorter than a quarter of its rows, and of at most 4,096 keys. Any other batch passes whole, and so does one with a NULL key or value, a gap from a deleted or filtered row, fewer than 128 rows, or no scratch memory |
 | Workers and helpers | Read in full |
 | Another scan of the table | Keeps every row, such as the outer side of `k IN (SELECT ...)` |
 
@@ -896,6 +896,15 @@ As with a top N, a row that is left out is not converted. A stored `bigint`
 that an `integer` column cannot take raises an error only if its row is kept.
 With `lakehouse.group_estimates` on, a pinned foreign table's plan depends on
 the role, and its scan is then read in full.
+
+*(2027-01-01: so does every plan that
+[`grouped_membership`](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
+has rewritten, or has left as it was after its check of function grants, for
+instance because of its cost. The executor does not tell this from row
+security. It attaches no filter to such a statement: not
+this one, not the keys of a [join build](#where-to-apply-a-predicate) and no
+top N cutoff. Answers stay right and only speed is lost. Found on foreign
+tables, where the rewrite is `auto`. Telling the two apart is open.)*
 [Checks](../../../src/test/lakehouse/fixtures/membership-reduction-check.py).
 
 ## Adapter boundaries

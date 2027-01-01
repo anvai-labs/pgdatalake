@@ -25,7 +25,7 @@ fdw_sql = "".join(line for line in (Path(__file__).resolve().parents[3]
 
 
 @contextmanager
-def cluster(bindir, module, limit, *, memory_budget=False):
+def cluster(bindir, module, limit, *, memory_budget=False, autovacuum=True):
     with TemporaryDirectory() as tmp:
         data = Path(tmp) / "data"
         subprocess.run([bindir / "initdb", "-D", data, "-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8"],
@@ -42,6 +42,8 @@ def cluster(bindir, module, limit, *, memory_budget=False):
             if memory_budget:
                 config.write("lakehouse.memory_budget=on\nlakehouse.memory_total_kb='64MB'\n"
                              "lakehouse.instance_cache_dirs='none'\n")
+            if not autovacuum:
+                config.write("autovacuum=off\n")
         ctl = [bindir / "pg_ctl", "-D", data, "-w"]
         subprocess.run(ctl + ["-l", Path(tmp) / "pg.log", "start"], check=True, stdout=subprocess.DEVNULL)
         try:
