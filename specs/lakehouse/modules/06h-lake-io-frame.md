@@ -910,6 +910,13 @@ of the binary. The release build passes them in only for an unchanged
 tree. Any other build has no identity and supports nothing. The identity
 does not prove where a build came from. Signing stays with [06a][m06h].
 
+One commit can give different binaries. The settings digest must cover
+at least the target triple, the Cargo profile and features, the toolchain
+version, the compiler flags and the native libraries linked in. Its exact
+encoding is open. Settle it, so that a consumer can compute the digest
+from the listed settings, before any release passes an identity in. That
+release build must also check that the record it gets back names it.
+
 The list of this library is empty, since no executor for scan units
 exists. Add an entry only together with the tests of that profile. No
 release build passes an identity in yet, no manifest holds a record, and
@@ -1806,7 +1813,9 @@ Everything else stays frozen.
 **Prerequisites recorded in December.** The
 [Reader vectors](#reader-vectors) now cover bucket isolation,
 catalog location and stream format version.
-The executor and version negotiation remain unimplemented.
+The executor and version negotiation remain unimplemented. *(2027-01-01: the
+[support record](#support-record-v1) compares versions. The executor remains
+unimplemented.)*
 
 * `scoped_data_authority` puts the bucket into the identity of the range
   cache. Preserve the two-bucket check when introducing `RangeLease`.

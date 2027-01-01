@@ -72,7 +72,8 @@ impl ReaderProfile {
 pub struct BuildIdentity {
     /// The full commit ID of an unchanged source tree, in lowercase.
     pub source_commit: String,
-    /// SHA-256 of the build settings that the release manifest lists.
+    /// SHA-256 of the build settings that the release manifest lists. The spec
+    /// says what they must cover. Their encoding is not settled yet.
     pub settings: String,
 }
 

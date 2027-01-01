@@ -1,7 +1,7 @@
 //! What this library says it can run
 //! (specs/lakehouse/modules/06h-lake-io-frame.md, "Support record v1").
 
-use anvai_io_contracts::support::{BuildIdentity, SupportRecord};
+use anvai_io_contracts::support::{BuildIdentity, ScanUnitSupport, SupportRecord};
 
 /// The record of the loaded library. It performs no I/O and needs no grant.
 ///
@@ -10,18 +10,28 @@ use anvai_io_contracts::support::{BuildIdentity, SupportRecord};
 ///
 /// The release build sets `ANVAI_LAKE_IO_SOURCE_COMMIT` and
 /// `ANVAI_LAKE_IO_BUILD_SETTINGS` when it compiles an unchanged tree. Any
-/// other build has no identity, and so could not be admitted even with entries.
+/// other build has no identity and lists nothing. A missing or malformed
+/// variable is not an error here, so the release build must check that the
+/// record names the build it meant.
 ///
 /// # Panics
 ///
-/// Never. An empty list is valid with and without an identity.
+/// Panics if an entry in this source breaks a rule of the record. There is
+/// none now.
 #[must_use]
 pub fn support_record() -> SupportRecord {
     let build = identity(
         option_env!("ANVAI_LAKE_IO_SOURCE_COMMIT"),
         option_env!("ANVAI_LAKE_IO_BUILD_SETTINGS"),
     );
-    SupportRecord::new(build, Vec::new()).expect("an empty list is valid")
+    record(build, Vec::new())
+}
+
+fn record(build: Option<BuildIdentity>, mut entries: Vec<ScanUnitSupport>) -> SupportRecord {
+    if build.is_none() {
+        entries.clear();
+    }
+    SupportRecord::new(build, entries).expect("the entries in this source are valid")
 }
 
 /// Both parts, well formed, or no identity at all.
@@ -40,7 +50,7 @@ fn identity(commit: Option<&str>, settings: Option<&str>) -> Option<BuildIdentit
 mod tests {
     use super::*;
     use anvai_io_contracts::scan_unit::SCAN_UNIT_VERSION;
-    use anvai_io_contracts::support::{admit, ReaderProfile, ScanUnitSupport, SupportRefusal};
+    use anvai_io_contracts::support::{admit, ReaderProfile, SupportRefusal};
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -64,6 +74,24 @@ mod tests {
             (Some(COMMIT), Some("")),
         ] {
             assert_eq!(identity(commit, settings), None, "{commit:?} {settings:?}");
+        }
+    }
+
+    // CI sets neither variable. Run this with both set to check their names.
+    #[test]
+    fn the_record_names_the_build_that_was_passed_in() {
+        let loaded = support_record();
+        if let (Some(commit), Some(settings)) = (
+            option_env!("ANVAI_LAKE_IO_SOURCE_COMMIT"),
+            option_env!("ANVAI_LAKE_IO_BUILD_SETTINGS"),
+        ) {
+            let build = loaded.build().unwrap();
+            assert_eq!(
+                (&*build.source_commit, &*build.settings),
+                (commit, settings)
+            );
+        } else {
+            assert_eq!(loaded.build(), None);
         }
     }
 
@@ -97,6 +125,14 @@ mod tests {
             profile: profile.clone(),
             versions: vec![SCAN_UNIT_VERSION],
         };
+        // Without an identity even a listed entry is left out.
+        assert_eq!(record(None, vec![entry.clone()]).scan_units(), []);
+        assert_eq!(
+            record(build.clone(), vec![entry.clone()])
+                .scan_units()
+                .len(),
+            1
+        );
         let qualified = SupportRecord::new(build.clone(), vec![entry]).unwrap();
         let loaded = SupportRecord::new(build, loaded.scan_units().to_vec()).unwrap();
         assert_eq!(

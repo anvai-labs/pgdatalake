@@ -128,6 +128,8 @@ For `support-record-v1.json`, decode each `record` from its exact text.
 Every record under `accepted` must be read, and written again as the
 same bytes. Every record under `refused` must fail with its `code`.
 Another record version is refused before its other members are read.
+Compare the two records of each `admission` case and expect its
+`outcome`. The build must match in both the commit and the settings.
 To run the version cases with it, turn `qualified` and `loaded` into one
 record each. Give the first the build that `pinned_generation` stands
 for and the second the build of `generation`.
