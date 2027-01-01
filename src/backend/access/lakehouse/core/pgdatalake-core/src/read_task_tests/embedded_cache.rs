@@ -12,6 +12,7 @@ use crate::ReaderCache;
 
 mod finite_tiles;
 mod inventory;
+pub(super) mod portable;
 mod scan_inventory;
 
 fn assignment(generation: i64, witness: &str, fields: &[i64]) -> (RunRequest, RunRecord) {

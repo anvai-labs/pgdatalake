@@ -554,7 +554,7 @@ pub(crate) fn ffi_fixture(
 ) -> (PreparedReadPlan, impl Fn() -> usize) {
     let fixture = if let Some((cancellation, release)) = held {
         SignedFixture::new(
-            fixture_objects(Some(7)),
+            embedded_cache::portable::portable_table().0,
             ProviderResponse::Held {
                 object: FIRST,
                 cancellation,

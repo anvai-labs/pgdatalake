@@ -33,6 +33,7 @@ PORT_VECTORS = {
         ("anvai-io-contracts", "scan-unit-versions-v1.json"),
         ("pgdatalake-core", "scan-unit-host-v1.json"),
         ("pgdatalake-core", "scan-unit-bindings-v1.json"),
+        ("pgdatalake-core", "scan-unit-table-v1.json"),
         ("pgdatalake-core", "reader-f1-v1.json"),
         ("pgdatalake-core", "reader-f5-ledger-v1.json"),
         ("pgdatalake-core", "reader-f5-helper-v1.json"),
@@ -60,7 +61,7 @@ INPUTS = {
             "run_input.py", "test_run_input.py", "governed_read.py", "test_governed_read.py",
         )),
         *(f"{FIXTURES}/{name}" for name in (
-            "embedded_reader_fixture.py", "embedded-reader-physical-check.py",
+            "embedded_reader_fixture.py", "embedded-reader-physical-check.py", "scan_unit_table.py",
             "EmbeddedReaderApacheCheck.java", "local-run-arrow-check.py",
             "embedded-package-check.py", "glue-emulator-read-check.py",
             "recorded_stream_check.py", "validation_origin.py", "validator_restart.py", "release_selection.py",

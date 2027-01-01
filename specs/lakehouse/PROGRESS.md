@@ -1,5 +1,12 @@
 # Lakehouse progress and release gates
 
+## Portable F2 table and F5 and F6 evidence
+
+2026-12-31 · The [kit](modules/reader-conformance.md) carries 22 portable
+JSON inputs. The new one holds the F2 table and two units that Python
+wrote and the Rust test hosts replay. [F5 and F6](modules/06h-lake-io-frame.md#f5-evidence-by-clause)
+list their evidence by clause. Runs on real hosts remain open.
+
 ## Parallel snapshot and F2 evidence
 
 2026-12-31 · [F2 evidence](modules/06h-lake-io-frame.md#f2-evidence-by-clause)

@@ -1045,7 +1045,7 @@ ScanUnits that they may consume later. Only the second is a unit check.
 | Each refusal before any payload request | One synthetic Rust host with a request record | An executor and an independent recorder, Group 5 |
 | PostgreSQL workers use the leader's plan and ask no catalog | The [foreign](../../../src/test/lakehouse/fixtures/fdw-parallel-check.py) and [managed](../../../src/test/lakehouse/fixtures/managed-parallel-check.py) fixtures. A commit between the leader's plan and the workers' opens changes neither rows nor files | A managed table with staged changes, whose leader exports later, and a restarted Gather |
 | PostgreSQL workers execute ScanUnits | None | Blocks the Group 8 release |
-| The same unit on another executor | Two synthetic hosts in one process | Two real executors, Group 5 |
+| The same unit on another executor | Two synthetic hosts in one process. The [kit](reader-conformance.md) carries the table's bytes and both units, written without the Rust crates | Two real executors, Group 5 |
 
 A worker imports the plan from memory that its leader wrote. It refuses a
 plan with incomplete preferences or scope, or with a task it cannot read,
@@ -1053,6 +1053,42 @@ before any request. It does not authenticate the plan and does not
 compare it with a digest. That memory belongs to one statement of one
 server, which is why this export never replaces a tagged unit between
 hosts.
+
+### F5 evidence by clause
+
+2026-12-31 · Every clause of the F5 vector has a portable input with its
+steps in the [replay guide](reader-conformance.md), and a Rust test host.
+Real reads use the table in `scan-unit-table-v1.json`. No clause has run
+with the admission port of a real host. That is the work of
+[Group 4](#revised-delivery-order).
+
+The rows marked † are tested only with the default `host-integration`
+feature. For them the embedded profile has no evidence yet.
+
+| Clause | Input and test | Still open |
+| --- | --- | --- |
+| A refused reservation leaves zero tracked bytes | `reader-f5-v1.json`, [admission port](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/admission_port.rs). A refusal changes no balance | Embedded Rust and PostgreSQL hosts |
+| A slice keeps the charge of its batch until dropped † | `reader-f5-f6-v1.json`, [recorded sessions](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs), through a real read | The same hosts |
+| A copy is reserved before it is made, and the batch counts once after the last reference drops | `copy` in `reader-f5-output-v1.json`, [funding](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/retained_batch/funding_tests.rs) | A host that copies, such as a Frame operator |
+| A sort over `N` retained batches reports a bound of at least their capacity | `sort` in the same file, 16 batches, peak 4,352 bytes. The test reads the peak from the Reader's admission owner | A host that keeps Reader batches and reports this bound in its own Admission port evidence |
+| Retained output never reaches the 21a ledger † | `reader-f5-ledger-v1.json`, [instance owner](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests.rs) on Linux, with a full and an idle ledger | The PostgreSQL port |
+| Helper threads never contact the ledger owner † | `reader-f5-helper-v1.json`, [helper output](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/helper_output_tests.rs) on Linux. The helper knows the owner's address, and the owner counts its connections | The PostgreSQL port |
+
+### F6 evidence by clause
+
+2026-12-31 · The same holds for F6, and all three rows need the
+`host-integration` feature.
+
+| Clause | Input and test | Still open |
+| --- | --- | --- |
+| No nested runtime panics | `reader-f6-nested-v1.json`, [recorded sessions](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs). Two pulls inside a runtime refuse without a grant or a request | Embedded Rust host |
+| No backend call occurs on a helper thread | `reader-f6-probe-v1.json`, [scan helpers](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/ffi/scan_helpers_tests.rs). The host's interrupt probe marks any call from another thread. The ledger half is under F5 | PostgreSQL's own interrupt check, which C code supplies |
+| Cancellation during a fill ends the scan with a cancellation error and releases its reservation | `reader-f6-v1.json` and `reader-f5-f6-v1.json`, [recorded sessions](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs), on both bindings and before the origin replies. Two pulls return the same error | Both hosts |
+
+`reader-f5-helper-terminal-v1.json`, `reader-f6-refund-v1.json`,
+`reader-f6-failed-open-v1.json` and `reader-f5-f6-delivery-v1.json` cover
+recovery beyond these clauses. The refund and failed-open cases read a
+four-file table that exists only in the Rust tests.
 
 ### Reader vectors
 
@@ -1635,7 +1671,9 @@ So did direct imports of shared types, with the claim records in their own
 module `publication_claim` (#581). No host mints or executes a unit, and the
 Reader reserves only `Output`.
 
-**Left from step 1.** Only the ScanUnit record has a fixture file. The F1
+**Left from step 1.** *Superseded on 2026-12-31 by the lists of evidence
+for [F2](#f2-evidence-by-clause), [F5](#f5-evidence-by-clause) and
+[F6](#f6-evidence-by-clause).* Only the ScanUnit record has a fixture file. The F1
 vector has nothing to run against until a C Stream port exists. The rest of
 the F2 vector needs an executor. The F5 and F6 vectors are Rust tests, and
 two F5 tests are missing: the bound on double charging for a sort over

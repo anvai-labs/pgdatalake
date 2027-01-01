@@ -1,5 +1,11 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [Reader kit](reader-conformance.md) carries the table and
+both units of the F2 handoff, written without the Rust crates. The
+recorded F5 and F6 cases read the same table. Both
+[list their evidence by clause](06h-lake-io-frame.md#f5-evidence-by-clause).
+Real hosts remain open.
+
 2026-12-31 · The [parallel fixtures](06h-lake-io-frame.md#f2-evidence-by-clause)
 move the catalog after the leader plans. Workers keep the leader's rows
 and files on both table faces. F2 now lists its evidence by clause.
