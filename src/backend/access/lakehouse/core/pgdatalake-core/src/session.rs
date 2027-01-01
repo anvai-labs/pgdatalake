@@ -33,6 +33,9 @@ pub struct TableWriteState {
     pub s3: S3Options,
     pub field_ids: std::collections::BTreeMap<String, i64>,
     pub required_ids: std::collections::BTreeSet<i64>,
+    /// How a read finds the table's columns in its files. A statement that
+    /// copies rows of such a file finds them in the same way.
+    pub(crate) read_columns: std::collections::BTreeMap<String, crate::parquet::SchemaColumn>,
 }
 
 impl TableWriteState {
@@ -276,6 +279,7 @@ impl CatalogClient {
                 .filter(|f| f.required)
                 .map(|f| f.id)
                 .collect(),
+            read_columns: crate::read_binding::column_schema_map(schema),
         })
     }
 
@@ -1257,6 +1261,7 @@ mod tests {
             s3: S3Options::default(),
             field_ids: std::collections::BTreeMap::new(),
             required_ids: std::collections::BTreeSet::new(),
+            read_columns: std::collections::BTreeMap::new(),
         };
         let identity = PublicationIdentity {
             operation_id: uuid::Uuid::from_u128(2),

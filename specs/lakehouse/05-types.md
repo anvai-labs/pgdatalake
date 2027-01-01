@@ -238,6 +238,14 @@ admitted when it is optional and without an initial default in every
 retained schema, and a file written before it reads NULL for it there as
 well. A later addition does not affect an earlier snapshot.
 
+**Copies of rows (2027-01-01).** An `UPDATE`, `DELETE` or `MERGE` on a managed
+table copies the rows it keeps of a file. The copy finds the columns as the
+unscoped read does, with the same rules for field IDs, absence and initial
+defaults, from the schema that the write session has pinned. It stores what
+the read gives: `NULL` in a column whose name a dropped one had before. What
+the read refuses, the copy refuses. The check of the stored type (§2) looks at
+the field that was found, and not at one that only has its name.
+
 **Dropped and restored columns (2026-12-12).** A catalog can reuse an older
 schema ID after a drop. Bound reads consider both lower-ID schemas and
 schemas recorded by the pin’s retained ancestors. An optional column

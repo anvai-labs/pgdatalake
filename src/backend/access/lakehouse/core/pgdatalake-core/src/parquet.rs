@@ -4408,24 +4408,28 @@ impl ParquetRows {
     }
 
     /// Open a file whose rows are copied into a new file of the table through
-    /// their text. A column whose text would be another value there is an
-    /// error that names it.
+    /// their text. `read_columns` is what a scan of the table finds its columns
+    /// by, so the copy has the values that the scan reads. A column whose text
+    /// would be another value there is an error that names it.
     #[cfg(feature = "host-integration")]
     pub(crate) fn open_to_copy(
         io: &StorageIo,
         key: &str,
         projection: &[&str],
         columns: &[crate::writer::WriteColumn],
+        read_columns: SchemaColumns<'_>,
     ) -> Result<Self, StorageError> {
         let read_budget = ReadBudget::start(io.read_interrupt())?;
         let mut ranged = RangedReader::new(io, crate::cache::global(), key, io.stat_len(key)?);
         ranged.read_budget = read_budget;
         let builder = ranged.finish_read(file_reader(ranged.clone()), "parquet open")?;
+        let schema = builder.schema();
+        let names = logical_parquet_names(builder.parquet_schema(), schema, None)?;
+        let found =
+            |name| logical_field_index(name, &names, builder.parquet_schema(), Some(read_columns));
         for column in columns {
-            // The read finds a column by its name as well, and reports one
-            // that the file lacks.
-            if let Some((_, field)) = builder.schema().column_with_name(&column.name) {
-                check_copied_type(column, field.data_type())?;
+            if let Some(index) = found(&column.name)? {
+                check_copied_type(column, schema.field(index).data_type())?;
             }
         }
         let read = FileRead {
@@ -4433,7 +4437,7 @@ impl ParquetRows {
             deletes: RowDeletes::default(),
             predicate: FilePredicates::default(),
             binding: None,
-            columns: None,
+            columns: Some(read_columns),
             guarded: None,
         };
         Self::open_projected(ranged, builder, read)

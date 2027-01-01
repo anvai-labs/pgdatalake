@@ -32,6 +32,8 @@ pub(crate) use crate::read_root::{
 #[cfg(feature = "host-integration")]
 use crate::{catalog::metadata::SnapshotSelector, storage::ReadInterruptProbe};
 #[cfg(feature = "host-integration")]
+pub(crate) use read_task::column_schema_map;
+#[cfg(feature = "host-integration")]
 pub(crate) use read_task::PlanExport;
 pub(crate) use read_task::{PreparedReadPlan, ReadTaskOptions};
 

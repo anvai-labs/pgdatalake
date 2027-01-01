@@ -449,6 +449,7 @@ jobs:
                 python3 src/test/lakehouse/fixtures/timestamptz-footer-check.py
                 python3 src/test/lakehouse/fixtures/writer-emission-check.py
                 python3 src/test/lakehouse/fixtures/cow-stored-type-check.py
+                python3 src/test/lakehouse/fixtures/cow-field-id-check.py
                 python3 src/test/lakehouse/fixtures/rewrite-data-files-check.py
                 # the sorted rewrite: order and claims read back with PyArrow and
                 # Avro, a lost reply, a moved catalog, restore and the refusals
@@ -851,6 +852,7 @@ jobs:
             python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
             python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py --stock
             python3 src/test/lakehouse/fixtures/cow-stored-type-check.py --stock
+            python3 src/test/lakehouse/fixtures/cow-field-id-check.py --stock
             python3 scripts/perf/parallel_window_probe.py --validated
             python3 scripts/perf/instance_cache_probe.py --identity
             python3 scripts/perf/instance_cache_probe.py
