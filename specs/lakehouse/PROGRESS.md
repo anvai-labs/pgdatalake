@@ -283,6 +283,13 @@ Authorization, byte comparison and synchronous settlement stay intact.
 These are untimed work bounds. [A9 and C3](modules/06o-portable-advice.md#c2-exit-checks)
 remain open. No serving or settings change.
 
+**C2z · 2027-01-01.** The [synthetic host](modules/21c-range-payloads.md#one-trusted-occupancy-group)
+requires explicit enrollment in one group that accepts mutual occupancy
+visibility. An [authorized outsider](modules/21d-payload-tests.md#occupancy-enrollment-controls)
+gets no group handle. Closing the group fences pending work.
+[A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) remain open.
+No serving, settings, adapter or timing change.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
