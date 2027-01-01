@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 # catalog requests and, on a backend's first look, a walk to a statement.
 # The default source itself is pinned once, through `sql_default`.
 from publication_fixture import PSQL, sql as sql_default, sql_recorded as sql  # noqa: E402
+from scan_parallelism import MovableObjects, check_budget, check_leader_plan_survives_a_move  # noqa: E402
 from validation_origin import revocable_origins  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
@@ -85,7 +86,7 @@ def exercise(db, directory):
     # parallelising and workers really split the task list.
     analyze.materialize(directory, location, table_uuid, files=6, rows_per_file=40000)
     total = 6 * 40000
-    objects = {f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()}
+    objects = MovableObjects((f"/warehouse/{db}/{p.name}", p.read_bytes()) for p in directory.iterdir())
     objects["/v1/config?warehouse=smoke"] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
     ns = f"/v1/enrolled/namespaces/{db}"
     route = f"{ns}/tables/events"
@@ -111,7 +112,6 @@ def exercise(db, directory):
         n_serial_gets = len(calls)
 
         scan = "SELECT count(*), sum(score), count(DISTINCT label) FROM events"
-        from scan_parallelism import check_budget
         expected_workers = check_budget(db, scan, serial)
         if not expected_workers:
             return
@@ -143,6 +143,7 @@ def exercise(db, directory):
         parallel_calls = calls[n_before:]
         analyze_plan = sql(db, PARALLEL + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + scan)
         assert "Workers Launched" in analyze_plan and "Foreign Scan on events" in analyze_plan, analyze_plan
+        assert "Workers Launched: 0" not in analyze_plan, analyze_plan
 
         # A trivial count(*) is answered from the manifests and stays so
         # whatever the parallel costs say.  With a parallel twin present and
@@ -176,10 +177,10 @@ def exercise(db, directory):
         sql(db, "DROP VIEW events_v")
 
         # The catalog contract: the parallel execution made NO catalog request
-        # beyond what the leader does per statement (one loadTable + config),
-        # and the workers contributed zero.
+        # beyond what the leader does per statement (config and one loadTable,
+        # in a new backend), and the workers contributed zero.
         cat = [p for (m, p) in parallel_calls if m == "GET" and p in catalog_gets]
-        assert len(cat) <= 2, cat   # leader only: config (cached) + loadTable
+        assert cat == catalog_gets, cat
         # Every file a worker read was one the leader planned.
         planned = {f"{location}/{p.name}" for p in directory.iterdir() if p.suffix == ".parquet"}
         file_gets = [p for (m, p) in parallel_calls if m == "GET" and p.endswith(".parquet")]
@@ -443,6 +444,21 @@ def exercise(db, directory):
              "refetch per stored object", walked)
         assert sql(db, PARALLEL + validate + skip_head) == serial
 
+        # A commit that lands between the leader's plan and the workers' opens
+        # changes neither their rows nor their files.
+        later = directory / "later"
+        later.mkdir()
+        later_location = f"s3://warehouse/{db}-later"
+        analyze.materialize(later, later_location, table_uuid, files=7, rows_per_file=40000,
+                            snapshot=analyze.HEAD + 1)
+        objects.update({f"/warehouse/{db}-later/{p.name}": p.read_bytes() for p in later.iterdir()})
+        committed = json.dumps({"metadata-location": f"{later_location}/metadata.json",
+                                "metadata": json.loads((later / "metadata.json").read_bytes())}).encode()
+        moved = check_leader_plan_survives_a_move(
+            db, objects, calls, route, committed, old=f"/warehouse/{db}", new=f"/warehouse/{db}-later",
+            rows=(total, 7 * 40000), catalog_gets=catalog_gets,
+            scopes=("", "SET lakehouse.reuse_scope = off; "))
+
         # S0-1: request up to four workers and a leader.
         plan4 = sql(db, PARALLEL4 + "EXPLAIN (COSTS OFF) " + scan)
         assert f"Workers Planned: {expected_workers}" in plan4, plan4
@@ -547,6 +563,7 @@ def exercise(db, directory):
                           "workers_planned_4": "Workers Planned: 4" in plan4,
                           "dsm_server_origin_stats_exact": dsm_stats_checked,
                           "parallel_revocation_fail_closed": True,
+                          "moved_mid_statement": moved,
                           "result_matches_serial": actual == serial,
                           "leader_opt_out_exact": True,
                           "two_scans_one_load_under_defaults": True,

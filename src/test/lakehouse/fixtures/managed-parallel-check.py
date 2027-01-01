@@ -12,6 +12,8 @@ immutable task list).  Observable contract:
     without a pushed predicate;
   * the fake REST catalog sees exactly the leader's loadTable — one, however
     many workers ran;
+  * a commit between the leader's plan and the workers' opens changes neither
+    the rows nor the files they read;
   * a managed shape the CustomScan declines (a system column reference) never
     gets a parallel plan: core's partial SeqScan over this AM would fail at
     executor start instead of running;
@@ -80,6 +82,7 @@ from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import PSQL, sql  # noqa: E402
+from scan_parallelism import MovableObjects, check_budget, check_leader_plan_survives_a_move  # noqa: E402
 
 analyze = import_module("managed-analyze-check")
 
@@ -430,7 +433,7 @@ def exercise(db, directory):
     analyze.materialize(directory, location, table_uuid, files=files, rows_per_file=rows_per_file)
     total = files * rows_per_file
     per_label = total // 3
-    objects = {f"/warehouse/{db}/{p.name}": p.read_bytes() for p in directory.iterdir()}
+    objects = MovableObjects((f"/warehouse/{db}/{p.name}", p.read_bytes()) for p in directory.iterdir())
     objects["/v1/config?warehouse=smoke"] = b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'
     route = f"/v1/enrolled/namespaces/{db}/tables/events"
     inline = json.dumps({"metadata-location": f"{location}/metadata.json",
@@ -466,7 +469,6 @@ def exercise(db, directory):
         check_cursor_overlay(db, calls, route, total)
         receipt["cursor_overlay_across_rescan_and_rollback"] = True
 
-        from scan_parallelism import check_budget
         if not check_budget(db, SCAN, serial):
             return
 
@@ -1684,6 +1686,14 @@ def exercise(db, directory):
         assert taken == 1, ("Bind plans the one load; the first Execute takes it", taken)
         assert sql(db, SERIAL + SCAN) == serial
         receipt["serial_portal_first_fetch"] = {"loads": taken, "rows": len(values)}
+
+        # 5d. The same commit, landing between the leader's plan and the
+        #     workers' opens, changes neither their rows nor their files.
+        #     Recorded statistics leave the one catalog load to the scan.
+        receipt["moved_mid_statement"] = check_leader_plan_survives_a_move(
+            db, objects, calls, route, committed, old=f"/warehouse/{db}", new=f"/warehouse/{db}-later",
+            rows=(total, total + rows_per_file), catalog_gets=["/v1/config?warehouse=smoke", route],
+            scopes=("", "SET lakehouse.reuse_scope = off; "))
 
         sql(db, "DROP TABLE evst; DROP TABLE tiny; DROP TABLE events2; DROP TABLE eventssmall")
     # 6. The ExecutorRun hook runs for every parallel statement of every
