@@ -83,6 +83,9 @@ SELECT * FROM lakehouse.rewrite_data_files(
   transforms on top-level `int` and `long` columns, each direction and NULL
   place. Any other or no order is `0A000` before the first upload, or `40001`
   if the pin is no longer the current snapshot.
+- **Tiers.** `strategy => 'sort_tiered'` takes only the files that are
+  [due](08-tiered-sort.md). All else here holds for it too, except that it stops
+  with `noop` when no file is due.
 - **Selection.** Files of every size unless `max_input_file_bytes` says
   otherwise. `min_input_files` may be 1 and keeps its default of three. The
   output may hold as many files as the input or more. Files outside the
@@ -129,7 +132,7 @@ SELECT * FROM lakehouse.rewrite_data_files(
 | Gate | State |
 | --- | --- |
 | Shared Arrow comparator and merge | Rust tests in `anvai-io-writer`, without PostgreSQL |
-| Native metadata truth | `sort-rewrite-check.py` with PyArrow and Avro. PyIceberg reads and plans the output in the [receipt](fixtures/sort-rewrite-20261231.md). Iceberg Java: open |
+| Native metadata truth | `sort-rewrite-check.py` with PyArrow and Avro. PyIceberg reads and plans the output in the [receipt](fixtures/sort-rewrite-20261231.md). [Iceberg Java 1.9.2](../../../scripts/perf/compaction/iceberg-java/check.py) reads the rows, the order ID and, by its own comparator, the order within each file. It does not read the footer's claim. Run by hand, not in CI |
 | Durable replacement | The same fixture: a sort order that changes during the commit, a stale source, lost reply, commit that never arrived, replay and restore of `main`. `rewrite-crash-check.py` crashes the server after every request from the first upload on, and on both sides of the local commit. Loss of the machine or of its unsynced writes: not tested |
 | Protected consumer | Open. Tables with row security refuse every mode (same fixture). Partitions, deletes and bound history are refused by the checks that binpack uses |
 | Cost and latency | [Receipt](fixtures/sort-rewrite-20261231.md) on one machine with synthetic rows. CPU time and a real workload: open |

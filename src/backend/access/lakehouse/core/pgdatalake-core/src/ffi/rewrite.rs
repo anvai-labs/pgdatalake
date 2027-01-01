@@ -12,7 +12,10 @@ use crate::session::{AppendOutcome, CommitIntent};
 use crate::snapshot_write::DeletedDataFile;
 use crate::storage::{ReadInterrupt, StorageError};
 use crate::writer::emission::Encoded;
-use anvai_io_writer::{SortField, SortLimits, Sorter, SORT_LIMIT};
+use anvai_io_writer::{
+    select_tier, KeyRange, KeyStats, SortField, SortLimits, Sorter, TierFile, SORT_LIMIT,
+    TIER_RATIO,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_char;
 
@@ -97,6 +100,14 @@ pub(super) fn sort_order(md: &TableMetadata) -> Result<Order> {
     })
 }
 
+/// How a sorted rewrite goes about it. `tiered` takes only the files that
+/// [`select_tier`] names, instead of all.
+#[derive(Clone, Copy)]
+struct Sort {
+    limits: SortLimits,
+    tiered: bool,
+}
+
 #[derive(serde::Serialize)]
 pub(super) struct Limits {
     pub(super) min_files: i32,
@@ -131,10 +142,52 @@ type FileSet = BTreeMap<String, (i64, i64)>;
 struct Output {
     path: String,
     counts: (i64, i64),
+    /// Data sequence number, zero for a file that is not committed yet.
+    sequence: i64,
     sort_order: Option<i32>,
     /// Bounds of every column, of which a sort binds those of its first key.
     lower: BTreeMap<i64, Vec<u8>>,
     upper: BTreeMap<i64, Vec<u8>>,
+    nulls: BTreeMap<i64, i64>,
+}
+
+/// An `int` or `long` bound. A column that was widened keeps the short form.
+fn integer(bound: Option<&Vec<u8>>) -> Option<i64> {
+    let bytes = bound?.as_slice();
+    if let Ok(long) = bytes.try_into() {
+        return Some(i64::from_le_bytes(long));
+    }
+    Some(i32::from_le_bytes(bytes.try_into().ok()?).into())
+}
+
+/// The paths that a tiered sort of these files takes.
+fn tier(files: &[Output], order: &Order, target: usize) -> Result<BTreeSet<String>> {
+    let key = order.fields.first().ok_or_else(conflict)?;
+    let view = files
+        .iter()
+        .map(|f| {
+            let stats = KeyStats {
+                rows: f.counts.0,
+                nulls: f.nulls.get(&key.field_id).copied(),
+                lower: integer(f.lower.get(&key.field_id)),
+                upper: integer(f.upper.get(&key.field_id)),
+            };
+            Ok(TierFile {
+                path: &f.path,
+                bytes: u64::try_from(f.counts.1).map_err(|_| conflict())?,
+                sequence: f.sequence,
+                claimed: f.sort_order == Some(order.id),
+                range: KeyRange::new(stats, key.descending, key.nulls_first),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let taken = select_tier(&view, target as u64);
+    Ok(files
+        .iter()
+        .zip(taken)
+        .filter(|(_, taken)| *taken)
+        .map(|(f, _)| f.path.clone())
+        .collect())
 }
 
 fn output_digest(files: &[Output], order: Option<&Order>) -> Result<String> {
@@ -578,9 +631,11 @@ fn live_files(
         files.push(Output {
             path: file.file_path,
             counts: (file.record_count, file.file_size_in_bytes),
+            sequence: task.sequence_number,
             sort_order: file.sort_order_id,
             lower: file.lower_bounds,
             upper: file.upper_bounds,
+            nulls: file.null_value_counts,
         });
     }
     Ok(files)
@@ -601,12 +656,13 @@ fn operation_id(
     parent: &crate::catalog::metadata::Snapshot,
     limits: &Limits,
     order: Option<&Order>,
+    tiered: bool,
 ) -> Result<String> {
     let identity = (
-        if order.is_some() {
-            "sort/v1"
-        } else {
-            "binpack/v1"
+        match (order, tiered) {
+            (Some(_), true) => "sort_tiered/v1",
+            (Some(_), false) => "sort/v1",
+            (None, _) => "binpack/v1",
         },
         md.table_uuid,
         parent.snapshot_id,
@@ -619,6 +675,7 @@ fn operation_id(
     // The sort limits stay out: they decide whether the sort can finish and
     // never what it writes, so a retry may raise them.
     let identity = match order {
+        Some(order) if tiered => serde_json::to_vec(&(identity, order, TIER_RATIO)),
         Some(order) => serde_json::to_vec(&(identity, order)),
         None => serde_json::to_vec(&identity),
     }
@@ -631,10 +688,11 @@ fn prepare(
     source: i64,
     local_base: i64,
     limits: &Limits,
-    sort: Option<SortLimits>,
+    sort: Option<Sort>,
     dry: bool,
     exact: bool,
 ) -> Result<Prepared> {
+    let tiered = sort.is_some_and(|sort| sort.tiered);
     let md = std::sync::Arc::new(metadata(ws)?);
     if local_base > 0 && local_base != source && md.current_snapshot_id != Some(local_base) {
         return Err(conflict());
@@ -650,7 +708,7 @@ fn prepare(
                 _ => e,
             })?;
     let mut report = Report {
-        operation_id: operation_id(ws, &md, parent, limits, order.as_ref())?,
+        operation_id: operation_id(ws, &md, parent, limits, order.as_ref(), tiered)?,
         source_snapshot: source,
         new_snapshot: None,
         files_in: 0,
@@ -670,23 +728,32 @@ fn prepare(
     }
     let mut retained = FileSet::new();
     let mut deleted = Vec::new();
-    let mut declared = true;
-    for file in live_files(ws, &md, source, None)? {
+    // A tiered selection has found a reason to rewrite. Files that arrive in
+    // order are then no reason to stop.
+    let mut declared = !tiered;
+    let (mut files, large): (Vec<_>, Vec<_>) = live_files(ws, &md, source, None)?
+        .into_iter()
+        .partition(|f| limits.select(f.counts.1));
+    retained.extend(large.into_iter().map(|f| (f.path, f.counts)));
+    if let (true, Some(order)) = (tiered, &order) {
+        let taken = tier(&files, order, ws.writer.policy.target_bytes())?;
+        let (chosen, rest): (Vec<_>, Vec<_>) =
+            files.into_iter().partition(|f| taken.contains(&f.path));
+        retained.extend(rest.into_iter().map(|f| (f.path, f.counts)));
+        files = chosen;
+    }
+    for file in files {
         let (record_count, file_size_in_bytes) = file.counts;
-        if limits.select(file_size_in_bytes) {
-            report.bytes_in = report
-                .bytes_in
-                .checked_add(file_size_in_bytes)
-                .ok_or_else(|| invalid("input overflow"))?;
-            declared &= file.sort_order == order.as_ref().map(|o| o.id);
-            deleted.push(DeletedDataFile {
-                file_path: file.path,
-                record_count,
-                file_size_in_bytes,
-            });
-        } else {
-            retained.insert(file.path, file.counts);
-        }
+        report.bytes_in = report
+            .bytes_in
+            .checked_add(file_size_in_bytes)
+            .ok_or_else(|| invalid("input overflow"))?;
+        declared &= file.sort_order == order.as_ref().map(|o| o.id);
+        deleted.push(DeletedDataFile {
+            file_path: file.path,
+            record_count,
+            file_size_in_bytes,
+        });
     }
     report.files_in = deleted.len();
     let eligible = limits.eligible(report.files_in, report.bytes_in);
@@ -706,7 +773,7 @@ fn prepare(
             .map_err(|_| invalid("output overflow"))?;
         } else {
             let replaces = if let (Some(sort), Some(order)) = (sort, &order) {
-                report.encode_sorted(ws, &md, &deleted, (order, declared), sort, dry)?
+                report.encode_sorted(ws, &md, &deleted, (order, declared), sort.limits, dry)?
             } else {
                 report.encode(ws, &md, &deleted, dry)?;
                 report.files_out < report.files_in
@@ -748,9 +815,11 @@ fn commit(ws: &mut WriteSession, mut prepared: Prepared) -> Result<Report> {
             .map(|f| Output {
                 path: f.file_path.clone(),
                 counts: (f.record_count, f.file_size_in_bytes),
+                sequence: 0,
                 sort_order: f.sort_order_id,
                 lower: f.lower_bounds.clone(),
                 upper: f.upper_bounds.clone(),
+                nulls: f.null_value_counts.clone(),
             })
             .collect::<Vec<_>>();
         let digest = output_digest(&outputs, prepared.order.as_ref())?;
@@ -826,7 +895,8 @@ unsafe fn reply(
 
 /// Plan or encode one replacement. A dry run never arms commit. A positive
 /// `sort_memory` selects the sorted rewrite and bounds its memory in bytes;
-/// `sort_spill` then bounds its temporary files, unless it is negative.
+/// `sort_spill` then bounds its temporary files, unless it is negative, and
+/// `sort_tiered` takes only the files that are due.
 ///
 /// # Safety
 /// The caller owns a fresh write handle and valid, disjoint output buffers
@@ -841,6 +911,7 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
     max_file: i64,
     sort_memory: i64,
     sort_spill: i64,
+    sort_tiered: bool,
     dry: bool,
     exact: bool,
     result: *mut c_char,
@@ -858,6 +929,7 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
                 || source <= 0
                 || min_files < if sort_memory > 0 { 1 } else { 2 }
                 || sort_memory < 0
+                || (sort_tiered && sort_memory == 0)
                 || min_bytes < 0
                 || max_file < 0
             {
@@ -879,10 +951,13 @@ pub unsafe extern "C" fn pg_datalake_rewrite_prepare(
             let sort = usize::try_from(sort_memory)
                 .ok()
                 .filter(|&memory| memory > 0)
-                .map(|memory_bytes| SortLimits {
-                    memory_bytes,
-                    spill_bytes: u64::try_from(sort_spill).unwrap_or(u64::MAX),
-                    runs: SORT_RUNS,
+                .map(|memory_bytes| Sort {
+                    limits: SortLimits {
+                        memory_bytes,
+                        spill_bytes: u64::try_from(sort_spill).unwrap_or(u64::MAX),
+                        runs: SORT_RUNS,
+                    },
+                    tiered: sort_tiered,
                 });
             let prepared = prepare(ws, source, local_base, &limits, sort, dry, exact)?;
             let json =
@@ -966,6 +1041,47 @@ mod digest_tests {
     }
 
     #[test]
+    fn a_tier_reads_the_bounds_and_claims_of_the_manifest() {
+        assert_eq!(integer(Some(&(-7_i64).to_le_bytes().to_vec())), Some(-7));
+        assert_eq!(integer(Some(&(-7_i32).to_le_bytes().to_vec())), Some(-7));
+        assert_eq!(integer(Some(&vec![1, 2, 3])), None);
+        assert_eq!(integer(None), None);
+        let order = Order {
+            id: 4,
+            fields: vec![SortField {
+                field_id: 1,
+                descending: false,
+                nulls_first: true,
+            }],
+        };
+        let file = |path: &str, bytes, sequence, sort_order, (low, high): (i64, i64)| Output {
+            path: path.into(),
+            counts: (3, bytes),
+            sequence,
+            sort_order,
+            lower: BTreeMap::from([(1, low.to_le_bytes().to_vec())]),
+            upper: BTreeMap::from([(1, high.to_le_bytes().to_vec())]),
+            nulls: BTreeMap::from([(1, 0)]),
+        };
+        let mut files = vec![
+            file("a", 100, 1, Some(4), (0, 9)),
+            file("b", 100, 1, Some(4), (10, 19)),
+            file("c", 25, 2, None, (12, 13)),
+        ];
+        let taken = |files: &[Output]| {
+            let taken = tier(files, &order, 100).unwrap();
+            taken.into_iter().collect::<String>()
+        };
+        assert_eq!(taken(&files), "bc");
+        // Without statistics the new file may reach both files of the run.
+        files[2].nulls.clear();
+        assert_eq!(taken(&files), "c");
+        // The claim of another order is no claim.
+        files[0].sort_order = Some(3);
+        assert_eq!(taken(&files), "abc");
+    }
+
+    #[test]
     fn a_sorted_receipt_binds_the_order_and_the_range() {
         let field = SortField {
             field_id: 1,
@@ -979,9 +1095,11 @@ mod digest_tests {
         let file = |sort_order, low: u8| Output {
             path: "a".into(),
             counts: (3, 9),
+            sequence: 2,
             sort_order,
             lower: BTreeMap::from([(1, vec![low]), (2, vec![7])]),
             upper: BTreeMap::from([(1, vec![8])]),
+            nulls: BTreeMap::new(),
         };
         let digest = output_digest(&[file(Some(4), 1)], Some(&order)).unwrap();
         let moved = output_digest(&[file(Some(4), 2)], Some(&order)).unwrap();

@@ -1,6 +1,6 @@
 # Tiered sorted rewrite
 
-**Proposed · 2027-01-01. Not implemented.** Extends the
+**Implemented · 2027-01-01** for explicit calls by the owner. Extends the
 [sorted rewrite](08-sort-aware-rewrite.md#implemented-operator-slice) ·
 [Technical debt](../TD-sort-aware-rewrite.md)
 
@@ -14,9 +14,15 @@ Taking only the files whose key ranges overlap does not solve this. New rows
 that are spread over all keys overlap every file, so the whole table is taken
 again.
 
-## Decision proposed
+## Decision
 
-Add `strategy => 'sort_tiered'`. It merges new data into a larger sorted group
+```sql
+SELECT * FROM lakehouse.rewrite_data_files(
+  'sales.orders', snapshot_id => 123456789, strategy => 'sort_tiered',
+  min_input_files => 1, dry_run => false);
+```
+
+`strategy => 'sort_tiered'` merges new data into a larger sorted group
 only when the new data weighs at least a quarter of what would be rewritten.
 Until then a key may be in a few files instead of one. `sort` and `binpack`
 stay as they are.
@@ -48,21 +54,24 @@ All inputs come from the manifests at the pin: size, data sequence number,
 1. **Range.** The closed range of the first key. NULLs extend it to the end
    where the order puts them. Without bounds or a NULL count that end is open.
 2. **Run.** Files that carry the order ID, share a data sequence number and do
-   not overlap form one sorted run. They may share an end point, since a key can
-   continue in the next file. Any other file is a run of its own.
+   not overlap form one sorted run. Any other file is a run of its own. Ranges
+   that share only an end point do not overlap, since a sort can split a key over
+   two files. Two files that both hold just one and the same key do.
 3. **Start.** All files without the order ID. If there is none, the smallest run.
-4. **Merge.** Go through the other runs, smallest first. Take the files of a run
+4. **Merge.** Go through the larger runs, smallest first. Take the files of a run
    that overlap the range taken so far, if the bytes taken are at least a quarter
    of those files. Stop at the first run that is too large.
 5. **Neighbours.** Take the next file below or above under the same ratio if one
    output file can hold the result and no other file lies in the gap. This keeps
    rising keys from leaving a trail of small files.
-6. **Nothing to do.** If a start from a sorted run joins nothing, try the next
-   larger run. If none joins anything, the status is `noop`.
+6. **Nothing to do.** If nothing joins a sorted run, start from the next larger
+   one. A start never takes a smaller run: that would rewrite much for little. If none joins anything, the status is `noop`.
 
 Equal sizes are ordered by sequence number and then by path, so the same pin
-always gives the same selection. `max_input_file_bytes` removes files before
+always gives the same selection. The code is `select_tier` in
+`anvai-io-writer`, without PostgreSQL. `max_input_file_bytes` removes files before
 step 2. `min_input_files` and `min_input_bytes` apply to the result.
+The default of three files leaves a single new file alone.
 
 ## What stays true
 
@@ -98,10 +107,25 @@ The new value needs no change of the SQL function and no extension version.
 | Gate | Witness |
 |---|---|
 | Selection | Rust tests without PostgreSQL: order independence, ties, NULLs at both ends, missing and wrong statistics, shared end points, one key over many files, limits of `bigint` |
-| Agreement with the model | The Rust selection and the model choose the same files over the model's patterns |
-| Correctness | `sort-rewrite-check.py` with the new strategy: rows, order, claims, untouched files, replay, lost reply, refusals. `rewrite-crash-check.py` with one tiered case |
-| Cost | On a real table, 30 appends of 1%, over all keys and in one range: at most 10 times the new data written and at most 5 files per key |
-| Reads | Bytes and row groups for one key after each step, against `sort` and no sort |
+| Agreement with the model | `tiers_tests.rs` repeats the model with the real selection for three of its four patterns, without the random one. Cost and files per key agree within 6% |
+| Correctness | `tiered-sort-check.py`: rows, order, claims, untouched files, lost reply, replay, stale call, managed tables, row security. `rewrite-crash-check.py` crashes a tiered sort at every request |
+| Cost | 30 appends of 1% to a real table: at most 10 times the new data written and at most 5 files per key. [Result](#measured) |
+| Reads | Open: bytes and row groups for one key, against `sort` and no sort |
+
+## Measured
+
+`python3 src/test/lakehouse/fixtures/tiered-sort-check.py 30` on one arm64 macOS
+machine with the local smoke stack. 100,000 synthetic rows, 110.8 MB in sorted
+files of 32 MB, then 30 appends of 1% with a tiered sort after each. CI runs 10.
+
+| New rows | Appended MB | Written MB | Written / appended | Most files for one key |
+|---|---:|---:|---:|---:|
+| over all keys | 33.3 | 156.2 | 4.7 | 4 |
+| in the same 5% of the keys | 33.3 | 153.7 | 4.6 | 3 |
+| rising keys | 33.3 | 168.4 | 5.1 | 1 |
+
+A full sort writes the whole table each time, at least 110.8 MB for 1.1 MB of new
+rows. Times were not measured, and no real workload was run.
 
 ## Alternatives
 

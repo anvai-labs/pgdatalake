@@ -14,6 +14,7 @@ mod order;
 mod policy;
 mod sort;
 mod stream;
+mod tiers;
 use anvai_io_plan::parquet::BLOOM_FILTER_MIN_PAYLOAD;
 use arrow::{
     datatypes::{DataType, SchemaRef, TimeUnit},
@@ -30,12 +31,15 @@ pub use sort::{Probe, SortLimits, Sorted, Sorter, SORT_LIMIT};
 use std::collections::BTreeMap;
 use std::fs::File;
 pub use stream::{emit_batches, emit_parquet};
+pub use tiers::{select_tier, KeyRange, KeyStats, TierFile, TIER_RATIO};
 #[cfg(test)]
 mod bloom_tests;
 #[cfg(test)]
 mod sort_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tiers_tests;
 
 #[cfg(test)]
 #[path = "sections_tests.rs"]
