@@ -48,6 +48,12 @@ impl BoundSnapshotPlan {
         }
         let format_version = self.format_version();
         let mut plan = self.prepare_owned(cancellation)?;
+        // The host filters by each of them, also if none binds.
+        let filtered = match coverage {
+            Some(Coverage::Join(field, _)) => vec![field],
+            Some(Coverage::Filter(terms)) => terms.iter().map(|term| term.field_id).collect(),
+            None => Vec::new(),
+        };
         let coverage = match coverage {
             Some(Coverage::Join(field, domain)) => {
                 CoverageStats::Join(plan.restrict_integer_join(field, domain, cancellation)?)
@@ -81,7 +87,7 @@ impl BoundSnapshotPlan {
             schema,
             RetainedBatchBudget::new(max_batches, max_bytes),
             preferences,
-            coverage,
+            (coverage, filtered),
         ))
     }
 

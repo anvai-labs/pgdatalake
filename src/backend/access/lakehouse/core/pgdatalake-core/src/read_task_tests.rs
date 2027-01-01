@@ -34,6 +34,7 @@ mod integer_filter;
 mod late_stream;
 mod optional_bloom;
 mod partitioned_join;
+mod row_hints;
 pub(crate) mod scan_helpers;
 
 const UUID: &str = "2a830328-da37-4b0b-a867-78912e62c620";
@@ -648,6 +649,8 @@ fn answer_object(
     response.add_header(Header::from_bytes("ETag", r#""fixture""#).unwrap());
     response
         .add_header(Header::from_bytes("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT").unwrap());
+    // Every answer states its length, also a large one.
+    let response = response.with_chunked_threshold(usize::MAX);
     request.respond(response).unwrap();
 }
 
@@ -816,15 +819,15 @@ fn lookahead_reader(fixture: &SignedFixture, token: ReadCancellation) -> Visible
     tile.open(token).unwrap()
 }
 
-/// The first file has an equality delete. Only surviving output followed by
-/// EOF can authorize a suffix on the second file under the default PG policy.
+/// Rows followed by EOF authorize a suffix on the second file under the
+/// default policy, even if an equality delete took all of them.
 #[test]
-fn visible_continuation_depends_on_delivery_even_with_footer_lookahead() {
+fn a_read_file_allows_a_footer_suffix_even_if_deletes_took_its_rows() {
     let _turn = wave_test_turn();
     let _forced = crate::read_parallel::test_skip_file_head(true);
     for (mode, empty_first, suffix) in [
         (ReadWindowGrowth::Budgeted, false, true),
-        (ReadWindowGrowth::Budgeted, true, false),
+        (ReadWindowGrowth::Budgeted, true, true),
         (ReadWindowGrowth::Bulk, true, true),
         (ReadWindowGrowth::Off, false, false),
     ] {

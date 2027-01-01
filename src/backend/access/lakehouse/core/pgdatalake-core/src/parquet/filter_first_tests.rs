@@ -831,3 +831,50 @@ fn repeated_decimal_output_cannot_replace_an_omitted_field_or_missing_ids() {
         assert_eq!((rows.decode_rows_skipped(), rows.mask_examined), (0, 0));
     }
 }
+
+/// A batch that the host will own takes the same way: the same rows, every
+/// value, and the other columns of the rows left out are not decoded.
+#[test]
+fn an_owned_batch_holds_the_rows_of_the_borrowed_one() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    let io = memory(file(1_000));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, true),
+        Field::new("number", DataType::Int64, true),
+        Field::new("far", DataType::Int64, true),
+    ]));
+    let far = |value| compare(eq, "far", value);
+    let conditions = [
+        (far(7), true),
+        (far(1_000), true),
+        (ScanPredicate::Or(vec![far(3), far(41)]), true),
+        (compare(below, "far", 95), false),
+    ];
+    for (predicate, pays) in conditions {
+        // Row 21 of every thousand is deleted, whether or not it passes.
+        let gone = |row: usize| row % 1_000 == 21;
+        let deletes = || RowDeletes {
+            positions: (0..ROWS as u64).filter(|row| row % 1_000 == 21).collect(),
+            ..RowDeletes::default()
+        };
+        let mut rows = open(&io, &["text", "number", "far"], &predicate, deletes());
+        let mut found = Vec::new();
+        while let Some(batch) = rows.next_visible_batch(&schema).unwrap() {
+            let number = batch.column(1).as_primitive::<Int64Type>();
+            let far = batch.column(2).as_primitive::<Int64Type>();
+            let text = batch.column(0).as_string::<i32>();
+            for at in 0..batch.num_rows() {
+                let row = usize::try_from(number.value(at)).unwrap();
+                assert_eq!(Some(far.value(at)), value("far", row));
+                assert_eq!(text.value(at), format!("{row:020}{:020}", mixed(row)));
+                found.push(row);
+            }
+        }
+        let wanted: Vec<usize> = (0..ROWS)
+            .filter(|&row| holds(&predicate, row) && !gone(row))
+            .collect();
+        assert_eq!(found, wanted, "{predicate:?}");
+        assert_eq!(rows.decode_rows_skipped() > 0, pays, "{predicate:?}");
+    }
+}

@@ -281,12 +281,11 @@ def check_recorded_coverage(scan, generation, full):
         expected = None if not terms else {"bound": bound, "files_considered": 2, "files_selected": 2}
         assert report["filter"] == expected, report
         assert values == candidates, values
-        return values
 
     check([], None, 0, full)
     above = IntegerComparison(7, "gt", 20)
-    rows = check([above], True, 1, [12, 20, 30])
-    assert [n for n in rows if n is not None and n > 20] == [30]
+    # Rows that fail a hint stay away, also from a group that is read.
+    check([above], True, 1, [30])
     check([IntegerComparison(7, "gt", 30)], True, 2, [])
     check([above, IntegerComparison(11, "eq", 1)], False, 0, full)
 
@@ -295,17 +294,15 @@ def check_recorded_coverage(scan, generation, full):
     keys = [30, -1, 30]
     sparse = IntegerIn(7, keys)
     keys.clear()
-    rows = check([sparse], True, 1, [12, 20, 30])
-    assert [n for n in rows if n in sparse.values] == [30]
+    check([sparse], True, 1, [30])
     check([IntegerIn(7, (-(2**63), 2**63 - 1))], True, 2, [])
     # Each conjunct rules out a different group.
     check([above, IntegerIn(7, (10, 11))], True, 2, [])
     check([sparse, IntegerIn(11, [1])], False, 0, full)
     # The old file has a renamed column, deleted 11 and 12, and a NULL.
-    rows = check([IntegerIn(7, [10, 11])], True, 1, [10, 20, None])
-    assert [n for n in rows if n in (10, 11)] == [10]
-    rows = check([IntegerIn(7, [20] * 64)], True, 0, full)
-    assert [n for n in rows if n == 20] == [20, 20]
+    # NULL still comes: the host's own filter decides about it.
+    check([IntegerIn(7, [10, 11])], True, 1, [10, None])
+    check([IntegerIn(7, [20] * 64)], True, 0, [20, None, 20])
 
 
 def manifest_with_bounds():

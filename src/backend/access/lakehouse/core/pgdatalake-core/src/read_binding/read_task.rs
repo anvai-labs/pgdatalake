@@ -168,6 +168,8 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) continued_file: bool,
     pub(crate) rows_given: bool,
     pub(crate) join_predicate: Option<&'a Arc<ScanPredicate>>,
+    /// A condition on single rows, for a host that rechecks each row it gets.
+    pub(crate) row_predicate: Option<&'a ScanPredicate>,
     /// Where the file finds the cutoff of a top N for its rows.
     pub(crate) cutoff: Option<&'a Arc<RowCutoff>>,
     /// The manifest entry holds none of the key pairs of a join.
@@ -188,6 +190,7 @@ impl Default for ReadTaskOptions<'_> {
             continued_file: false,
             rows_given: false,
             join_predicate: None,
+            row_predicate: None,
             cutoff: None,
             paired_out: false,
         }
@@ -779,6 +782,11 @@ impl PreparedReadPlan {
             && fields.iter().filter(same).count() == 1
     }
 
+    /// The coverage hints, as a condition on single rows.
+    pub(crate) fn row_condition(&self) -> Option<ScanPredicate> {
+        (self.inventory.predicate.as_ref()).map(anvai_io_contracts::predicate::row_condition)
+    }
+
     /// Evaluate a late join hint without changing physical task indexes. A
     /// range on a column that is not proved leaves the file to its open.
     pub(crate) fn join_keeps_task(&self, index: usize, hint: Option<&ScanPredicate>) -> bool {
@@ -927,6 +935,7 @@ impl PreparedReadPlan {
             self.inventory.predicate.as_ref(),
             options.join_predicate.map(Arc::as_ref),
         )
+        .with_rows(options.row_predicate)
         .with_decimal_batch_mask(self.inventory.decimal_batch_mask.as_deref())
         .with_ruled_out(ruled_out.then_some(&self.schema().fields[..]));
         let open = |index: usize| {

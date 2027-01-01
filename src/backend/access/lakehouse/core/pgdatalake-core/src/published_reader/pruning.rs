@@ -1,4 +1,5 @@
-//! Coverage hints from a trusted host. These never supply a row-level filter.
+//! Coverage hints from a trusted host. A stream also leaves out single rows by
+//! them, since its host rechecks every row it gets.
 pub(crate) use anvai_io_contracts::predicate::{bind, IntegerBuildDomain};
 pub use anvai_io_contracts::predicate::{
     IntegerComparison, IntegerCondition, IntegerPredicate, IntegerSet,

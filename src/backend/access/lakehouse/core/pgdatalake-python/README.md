@@ -93,6 +93,14 @@ or tuple. Use the logical Iceberg field ID and one of `eq`, `lt`, `le`,
 for the result. Use only predicates that are valid at this scan. For
 example, with a projection containing only field 7, retain the full
 `score > 20` filter even when statistics let the Reader skip a group.
+The Reader also leaves out the rows that fail a condition on a projected
+field. Rows with NULL there can still come, so the host's filter stays necessary.
+Files without a matching row give no batch. The Reader calls the generation
+callback in between, up to once for each batch or opened file without a matching
+row. A file with many row groups can ask several times, so keep the callback
+cheap. Use the cancellation token to stop a scan during that time.
+The report does not count these rows. For a row count or a digest of the batches
+as a receipt, read without `integer_pruning`.
 
 ```python
 import pyarrow.compute as pc

@@ -383,6 +383,30 @@ impl IntegerBuildDomain {
     }
 }
 
+/// What a coverage hint says about single rows: the same condition, with each
+/// list as the equalities it stands for. A row for which it is false cannot
+/// pass the host's own condition either. Use it only where the host rechecks
+/// every row it gets.
+#[must_use]
+pub fn row_condition(hint: &ScanPredicate) -> ScanPredicate {
+    let each = |parts: &[ScanPredicate]| parts.iter().map(row_condition).collect();
+    match hint {
+        ScanPredicate::PruningOnly(inner) => row_condition(inner),
+        ScanPredicate::And(parts) => ScanPredicate::And(each(parts)),
+        ScanPredicate::Or(parts) => ScanPredicate::Or(each(parts)),
+        ScanPredicate::IntegerIn { field, keys } => ScanPredicate::Or(
+            keys.values()
+                .iter()
+                .map(|&key| ScanPredicate::Eq {
+                    field: field.clone(),
+                    value: key.into(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// Resolve IDs before converting to the internal logical names used by
 /// manifest and Parquet statistics. Decline the entire hint on any mismatch.
 #[must_use]
@@ -702,6 +726,33 @@ pub fn bind_typed_filter(schema: &Schema, hint: &str) -> Option<ScanPredicate> {
 mod tests {
     use super::{decimal_literal, timestamp_literal, DecimalLiteral, IntegerBuildDomain};
     use serde_json::json;
+
+    /// No part may be lost, and none may become stricter than it was.
+    #[test]
+    fn a_hint_keeps_its_shape_as_a_condition_on_rows() {
+        use super::{row_condition, IntegerSet, ScanPredicate as P};
+        let is = |key: i64| P::Eq {
+            field: "k".into(),
+            value: key.into(),
+        };
+        let low = P::Lt {
+            field: "n".into(),
+            value: 4.into(),
+        };
+        let null = P::IsNull { field: "k".into() };
+        let list = P::IntegerIn {
+            field: "k".into(),
+            keys: IntegerSet::try_from(vec![9, 3]).unwrap(),
+        };
+        let hint = |part: P| P::PruningOnly(Box::new(part));
+        let either = P::Or(vec![null.clone(), hint(list)]);
+        let whole = hint(P::And(vec![low.clone(), either]));
+        let keys = P::Or(vec![is(3), is(9)]);
+        assert_eq!(
+            row_condition(&whole),
+            P::And(vec![low, P::Or(vec![null, keys])])
+        );
+    }
 
     #[test]
     fn ordinary_scan_decoding_preserves_shape_and_refuses_invalid_children() {

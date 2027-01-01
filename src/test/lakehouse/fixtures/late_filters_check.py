@@ -560,4 +560,3 @@ def check_late_filters(root):
     with glue_route(root / "glue") as (glue, opened):
         assert check_results(glue, opened) == cases
     return ["late_filters_local", "late_filters_glue", *checks]
-

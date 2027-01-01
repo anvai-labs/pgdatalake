@@ -242,7 +242,7 @@ Do not put Arrow dependencies in the contracts or planning crates.
 | --- | --- | --- |
 | Use array comparisons and bitmap composition | Batch operations share work across physical rows. CPU SIMD depends on the kernel, build and hardware. | Compare masked results with exact SQL including sliced arrays, NULLs and incompatible types |
 | Use typed membership strategies | Text lookup and longer integer lists still use per-value hash or binary search. A batch interface alone proves no SIMD. | Keep unsupported OR alternatives, admit independent safe AND terms |
-| Keep pruning-only expressions out of row masks | A file exclusion proof grants no authority over individual rows. | No final mask from a join domain, protected hint or coverage-only cut |
+| Keep pruning-only expressions out of row masks. Streams for a host that rechecks every row are [the one exception](#arrow-text-comparisons) | A file exclusion proof grants no authority over individual rows. | No final mask from a join domain, protected hint or coverage-only cut |
 | Apply one execution switch to ordinary scans | Operators need a reliable off control even on a reused plan. | Compare the same prepared restriction on FDW and plain managed scans with pruning off and on |
 | Report observed final masks separately | A predicate may reach a reader without matching an Arrow kernel. Filter-first work, deletes and page skips have different denominators. | Count physical input bits and clear bits before deletes, including a partially consumed open file |
 | Apply deletes as [one mask per batch](#one-keep-mask-per-batch) | Every row that the conditions kept was looked up in the deleted positions, one at a time, also where a walk over the deletes of the batch costs less. | Compare the live rows, the counts and the hidden batches with the row by row check on generated batches, sliced ones among them, and count which way each batch took |
@@ -556,6 +556,9 @@ column into one membership lookup. Keep NULLs for the host. Slices,
 inline and out-of-line text, embedded zero bytes and Unicode must agree
 with byte comparison. Unsupported types and pruning-only hints cannot
 discard rows. This adds no SQL regex or collation translation.
+*(2027-01-01: one exception. A stream for a host that rechecks every row
+[leaves out single rows by its integer hints](02d-embedded-published-reader.md#python-recorded-coverage--2026-12-14).
+It compiles them apart from the hint, which still cannot discard a row by itself.)*
 
 ## Aggregates from file statistics
 

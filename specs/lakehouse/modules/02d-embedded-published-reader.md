@@ -908,7 +908,19 @@ every set of batches, files and tiles. It is off unless a host asks.
 | Who | Answers for |
 | --- | --- |
 | Host | It uses the rows for nothing else: no row count, sum or other column. NULL values do not count. It filters on nothing but the key, and adds or hides no rows between batches. An error in a row that is left out need not be seen |
-| Stream | It reads exactly these two fields, each an `int` or a `long`. A call that it refuses returns false and changes nothing: an ordinary read stays one, and a reduction accepted before stays on. A batch that cannot be reduced [safely or cheaply](06r-scan-predicates.md#rows-a-distinct-value-test-needs) comes whole. Deletes are applied first |
+| Stream | It reads exactly these two fields, each an `int` or a `long`. A call that it refuses returns false and changes nothing: an ordinary read stays one, and a reduction accepted before stays on. A batch that cannot be reduced [safely or cheaply](06r-scan-predicates.md#rows-a-distinct-value-test-needs) comes whole. Hints, late conditions and deletes are applied first |
+
+A filter on the key keeps all rows of a key or none. A filter on the value could
+drop just the rows that the reduction kept. So the stream refuses a reduction
+once it was told a hint, a late condition or a top N on any field but the key,
+whether that applied or not. Told later, before the first pull, it ends the
+reduction. After the first pull, rows are gone that the host needs, so a range or
+keys on another field end the stream, and the next pull fails. A top N is refused
+then, as always. After the last pull it is too late to tell a filter: read again.
+PostgreSQL proves the same from its plan: the scan may have no
+condition except `IS NOT NULL`. A filter that the host keeps to itself stays its
+own responsibility. With a top N on the key, offer a key once, when both of its
+values were seen.
 
 `membership_reduction` gives the rows read and returned, the batches reduced
 and declined, the first reason for declining and the peak scratch memory, also
@@ -1238,7 +1250,8 @@ ProximaDB and embedded callers now share the Rust file decision. A host
 supplies terms through its adapter and retains the exact predicate. Managed scans bind strict integer hints from PostgreSQL against
 the enrolled schema and retain SQL quals over the visible cut, including
 staged rows. The published and recorded Rust routes accept field IDs.
-Published field-ID hints stay pruning-only. Ordinary managed cuts may
+Published field-ID hints judge files and row groups. Since 2027-01-01 a stream
+also [leaves out single rows](#python-recorded-coverage--2026-12-14) by them. Ordinary managed cuts may
 use [published v2 masks](06r-scan-predicates.md#published-v2-masks)
 after the additional schema and visibility proof.
 [Mixed cuts](06r-scan-predicates.md#mixed-v2-masks) retain every file
@@ -1280,8 +1293,8 @@ The signed two-file fixture has one group per data file. For values above
 
 | File bounds | Files considered | Files selected | Groups examined | Groups pruned | Candidate rows |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Absent | 2 | 2 | 2 | 1 | 3 |
-| Present | 2 | 1 | 1 | 0 | 3 |
+| Absent | 2 | 2 | 2 | 1 | 2 |
+| Present | 2 | 1 | 1 | 0 | 2 |
 
 A group in an excluded file never enters the group denominator. The host
 keeps 21 and 22 in both cases. A cache hit can supply the same bytes with
@@ -1293,7 +1306,7 @@ and billed cost independently. See the [audit requirements](02g-predicate-eviden
 Use `cargo test --locked -p pgdatalake-core --lib -- integer_filter recorded_filter --nocapture`
 in `src/backend/access/lakehouse/core`. The signed fixture includes a renamed
 field, an equality delete and a group containing 20, 21 and 22. For values
-above 20, the host must discard 20. In the two-file fixture the unfiltered
+above 20, the reader leaves out 20 and the host still rechecks. In the two-file fixture the unfiltered
 reader made seven data requests. Parquet group pruning alone reduced that
 to five. With file bounds the first file stayed unopened and three requests
 remained. These range GETs returned 2,250, 2,128 and 1,076 data bytes respectively.
@@ -1503,8 +1516,27 @@ uses the sorted keys to detect gaps in candidate file and group ranges.
 Never approximate a longer set by taking its first 64 values. Withhold
 the hint for unsupported filters, including NOT IN.
 
+**2027-01-01 · Single rows too.** A hint now also leaves out the rows that
+fail it, before they are copied into the batch. This holds for every stream
+that `VisibleBatchStream` serves: `prepare_pruned`, the recorded local and Glue
+scans, and the integer joins. The host code stays as it is.
+
+| Question | Answer |
+| --- | --- |
+| Which rows can still come | Those that pass and those with NULL in the hinted field. If one hint is on a field outside the transport projection, or does not bind, no hint leaves out anything |
+| Does the host still recheck | Yes. It must, as the list above shows |
+| Deletes | Found by the true place of a row in its file, as before |
+| Files without a row to give | One pull passes over all of them. A recorded run checks its grant after each such batch, and before the next file if a file gave no batch. Only a cancellation token stops a pull between these checks, and a stream without a recorded run has no other way |
+| Requests | A file of which rows were read [counts as read](02e-read-window-policy.md#explicit-bulk-consumption-2026-12-13), even if none was left, so the next one starts with the larger reads of a later file. One whose row groups were all ruled out does not count, as before |
+| Cost of the grant | At most one callback for each batch without a row and each opened file without a batch. Files ruled out by the manifest ask for none. Keep the callback cheap |
+| Errors | An invalid value in a row that is left out raises none |
+| Recorded runs | Their digests cover the request, the metadata and the manifest list, not the rows delivered. File and row group counts stay as they were. No count says how many single rows were left out |
+
+Hints hold integers only. Text, dates and decimals in a stream come later.
+[Checks](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/row_hints.rs).
+
 Use the same sparse, negative and duplicate-key cases on local and Glue
-scans. Check the candidate groups and the host's exact rows separately.
+scans. Check the groups read and the host's exact rows separately.
 A disjoint set can exclude all groups only under the original grant.
 When ranges overlap every key, a successful binding can save no work.
 
@@ -1522,7 +1554,8 @@ requires retry equivalence must bind the exact predicate to its job.
 `RunStream` passes `narrow_to_range`, `narrow_to_keys`, `start_top` and
 `offer_top` on to its [stream](#late-conditions-of-a-stream), for directory,
 S3 and REST runs. They read nothing and ask for no grant. Each pull checks grant
-and cancellation as before, also when every file left is skipped. `share_cutoff`
+and cancellation as before, also when every file left is skipped, and again after
+each batch or file without a row to give. `share_cutoff`
 is not passed on: a recorded run is one stream over the whole table, so it has no
 tiles to share with.
 
@@ -1561,9 +1594,9 @@ files before any late filter, so it is no longer the number of files read, and
 `scan.groups.pruned` includes the groups that a late filter left out. The
 observation therefore has `late`: null if the run took no late filter, and
 otherwise `files_skipped` and `rows_skipped`. Rows can be missing even where both
-are zero, because a row group or page was left out. A host that wants a row
-count or a digest of the batches as a receipt for the pin has to read without
-late filters. The validator map still has to cover every live file, and is checked
+are zero, because a row group or page was left out, or by `integer_pruning`. A
+host that wants a row count or a digest of the batches as a receipt for the pin
+has to read without both. The validator map still has to cover every live file, and is checked
 in full at the open. A skipped object itself is never requested, as with
 `integer_pruning`.
 

@@ -1,8 +1,10 @@
 //! Late conditions of a planned read, driven as a host without PostgreSQL
 //! would. The files that a stream must leave out are deleted before the read.
+use super::pruning::Coverage;
 use super::{
-    KeyOrder, MembershipDecline, MembershipReduction, ReadCancellation, ReadPreferences,
-    VisibleBatchStream, NO_CUTOFF, TOP_KEYS_MAX,
+    IntegerComparison, IntegerCondition, IntegerPredicate, KeyOrder, MembershipDecline,
+    MembershipReduction, ReadCancellation, ReadPreferences, VisibleBatchStream, VisibleReadError,
+    NO_CUTOFF, TOP_KEYS_MAX,
 };
 use crate::catalog::digest::{hex_digest, sha256};
 use crate::manifest::encode::{build_manifest_bytes_entries, build_manifest_list_bytes};
@@ -71,10 +73,22 @@ impl Table {
     /// position deletes name: the file, and the position in it.
     fn holding(
         fields: &[i64],
-        files: &[Rows; 4],
-        values: &[Rows; 4],
+        files: &[Rows],
+        values: &[Rows],
         places: &[(usize, i64)],
         shape: Shape,
+    ) -> Self {
+        Self::hinted(fields, files, values, places, shape, &[])
+    }
+
+    /// As [`Self::holding`], with the hints of a host.
+    fn hinted(
+        fields: &[i64],
+        files: &[Rows],
+        values: &[Rows],
+        places: &[(usize, i64)],
+        shape: Shape,
+        hints: &[IntegerPredicate],
     ) -> Self {
         let (dir, digest) = publish_holding(files, values, shape, &[], places);
         let root =
@@ -96,7 +110,7 @@ impl Table {
             1 << 20,
             &token,
             ReadPreferences::default(),
-            None,
+            (!hints.is_empty()).then_some(Coverage::Filter(hints)),
         )
         .unwrap()
         .open_all(token)
@@ -134,26 +148,24 @@ impl Table {
     }
 }
 
-/// Writes the table: four files of the given keys, without the rows of the
+/// Writes the table: files of the given keys, without the rows of the
 /// numbers in `deleted`. Returns its directory and the digest of its metadata.
-fn publish(files: &[Rows; 4], shape: Shape, deleted: &[i64]) -> (tempfile::TempDir, String) {
+fn publish(files: &[Rows], shape: Shape, deleted: &[i64]) -> (tempfile::TempDir, String) {
     publish_holding(files, &numbered(files), shape, deleted, &[])
 }
 
 /// The rows of a table, numbered through its files.
-fn numbered(files: &[Rows; 4]) -> [Rows; 4] {
+fn numbered(files: &[Rows]) -> Vec<Rows> {
     let mut numbers = 0..;
-    files.each_ref().map(|keys| {
-        let numbers = numbers.by_ref().take(keys.len());
-        numbers.map(Some).collect()
-    })
+    let number = |keys: &Rows| numbers.by_ref().take(keys.len()).map(Some).collect();
+    files.iter().map(number).collect()
 }
 
 /// As [`publish`], with these values as `row`, and with rows that position
 /// deletes name.
 fn publish_holding(
-    files: &[Rows; 4],
-    values: &[Rows; 4],
+    files: &[Rows],
+    values: &[Rows],
     shape: Shape,
     deleted: &[i64],
     places: &[(usize, i64)],
@@ -180,7 +192,7 @@ fn publish_holding(
         partition_spec_id: 0,
         content: Some(0),
         added_snapshot_id: PIN,
-        added_files_count: Some(4),
+        added_files_count: Some(count(files.len())),
         existing_files_count: Some(0),
         deleted_files_count: Some(0),
         added_rows_count: Some(row),
@@ -817,4 +829,136 @@ fn a_stream_reduces_only_two_integer_fields_and_before_its_first_pull() {
         ..PLAIN
     };
     refused(&mut Table::new(&stairs(), days), KEY, ROW);
+}
+
+/// Reducing first would choose rows that go afterwards, and lose their key.
+#[test]
+fn a_reduction_chooses_only_among_rows_that_hints_and_deletes_leave() {
+    // Runs of ten rows. Each has one value, then another, then a third.
+    let n = 1_000;
+    let keys = vec![(0..n).map(|i| Some(i / 10)).collect::<Rows>()];
+    let value = |i: i64| Some([0, 0, 0, 0, 0, 0, 1, 2, 2, 2][usize::try_from(i % 10).unwrap()]);
+    let values = vec![(0..n).map(value).collect::<Rows>()];
+    let hint = IntegerPredicate {
+        field_id: KEY,
+        test: IntegerCondition::Compare(IntegerComparison::Ge, 20),
+    };
+    // The first value of the first key that passes, so no gap comes up.
+    let deleted: Vec<_> = (200..206).map(|i| (0, i)).collect();
+    let mut table = Table::hinted(&[KEY, ROW], &keys, &values, &deleted, PLAIN, &[hint]);
+    assert!(table.stream.reduce_membership(KEY, ROW));
+    let kept = table.pairs();
+    let counts = table.stream.membership_reduction();
+    // It saw just the rows that are left, and did leave out some of them.
+    assert_eq!((counts.live, counts.batches_reduced), (794, 1));
+    assert_eq!(counts.emitted, kept.len() as u64);
+    assert!(counts.emitted < 200, "{counts:?}");
+    assert_eq!(kept[..2], [(Some(20), Some(1)), (Some(20), Some(2))]);
+    let want: Rows = (20..100).map(Some).collect();
+    assert_eq!(with_two_values(&kept), want);
+}
+
+/// The least keys with two values. The host offers a key once it has seen both
+/// of them, in rows that deletes, the cutoff and the reduction left.
+#[test]
+fn a_top_of_reduced_keys_finds_the_best_ones() {
+    const BEST: usize = 5;
+    let n = 3_000_i64;
+    // The later files have the lower keys, and only every fourth key counts.
+    let files = [600, 400, 200, 0].map(|low| (0..n).map(|i| Some(low + i / 7)).collect::<Rows>());
+    let value = |i: i64| Some(i64::from(i / 7 % 4 == 0 && i % 7 >= 5));
+    let values = [0; 4].map(|_| (0..n).map(value).collect::<Rows>());
+    // The least key is deleted, and without a gap between the rows left.
+    let deleted: Vec<_> = (0..7).map(|i| (3, i)).collect();
+    let mut whole = Table::holding(&[KEY, ROW], &files, &values, &deleted, PLAIN);
+    let want = with_two_values(&whole.pairs())[..BEST].to_vec();
+    assert_ne!(want[0], Some(0));
+
+    let mut table = Table::holding(&[KEY, ROW], &files, &values, &deleted, PLAIN);
+    assert!(table.stream.start_top(KEY, BEST, RISING));
+    assert!(table.stream.reduce_membership(KEY, ROW));
+    let mut seen = Pairs::new();
+    let mut offered = Vec::new();
+    while let Some(batch) = table.stream.next_batch().unwrap() {
+        let batch = batch.record_batch();
+        let column = |n: usize| batch.column(n).as_primitive::<Int64Type>();
+        seen.extend(column(0).iter().zip(column(1)));
+        let new: Vec<_> = (with_two_values(&seen).into_iter().flatten())
+            .filter(|key| !offered.contains(key))
+            .collect();
+        assert!(table.stream.offer_top(&new, 0));
+        offered.extend(new);
+    }
+    assert_eq!(with_two_values(&seen)[..BEST], want);
+    assert!(table.stream.rows_skipped_late() > 0);
+    assert!(table.stream.membership_reduction().batches_reduced > 0);
+}
+
+/// A key with the values 5, 6 and 7, for a host that wants those above 5. The
+/// reduction would keep 5 and 6, and the host would then see one value.
+#[test]
+fn a_filter_on_the_value_and_a_reduction_exclude_each_other() {
+    let keys = vec![(0..600).map(|i| Some(i / 3)).collect::<Rows>(); 2];
+    let values = vec![(0..600).map(|i| Some(5 + i % 3)).collect::<Rows>(); 2];
+    let open =
+        |hints: &[IntegerPredicate]| Table::hinted(&[KEY, ROW], &keys, &values, &[], PLAIN, hints);
+    let found = |table: &mut Table| {
+        let mut rows = table.pairs();
+        rows.retain(|(_, value)| *value > Some(5));
+        with_two_values(&rows).len()
+    };
+    let above = |field_id| IntegerPredicate {
+        field_id,
+        test: IntegerCondition::Compare(IntegerComparison::Gt, 5),
+    };
+    // A hint, and one that leaves out nothing because another does not bind.
+    for hints in [vec![above(ROW)], vec![above(ROW), above(NOTE)]] {
+        let mut table = open(&hints);
+        assert!(!table.stream.reduce_membership(KEY, ROW), "{hints:?}");
+        assert_eq!(found(&mut table), 200);
+    }
+    // A late condition before it, also one that the stream cannot use.
+    for (lo, hi) in [(6, 9), (9, 6)] {
+        let mut table = open(&[]);
+        assert_eq!(table.stream.narrow_to_range(ROW, lo, hi), lo < hi);
+        assert!(!table.stream.reduce_membership(KEY, ROW));
+        assert_eq!(found(&mut table), 200);
+    }
+    let mut table = open(&[]);
+    assert!(table.stream.narrow_to_keys(ROW, &[6, 7]));
+    assert!(!table.stream.reduce_membership(KEY, ROW));
+    let mut table = open(&[]);
+    assert!(table.stream.start_top(ROW, 3, RISING));
+    assert!(!table.stream.reduce_membership(KEY, ROW));
+
+    // After it, the condition ends the reduction.
+    let mut table = open(&[]);
+    assert!(table.stream.reduce_membership(KEY, ROW));
+    assert!(table.stream.narrow_to_range(ROW, 6, 9));
+    assert_eq!(found(&mut table), 200);
+    // Too late for the rows that are gone: an error and no wrong answer.
+    let mut table = open(&[]);
+    assert!(table.stream.reduce_membership(KEY, ROW));
+    assert!(table.stream.next_batch().unwrap().is_some());
+    let counts = table.stream.membership_reduction();
+    assert!(counts.batches_reduced > 0);
+    assert!(!table.stream.narrow_to_range(ROW, 6, 9));
+    // What it did so far can still be asked.
+    assert_eq!(table.stream.membership_reduction(), counts);
+    for _ in 0..2 {
+        let refused = table.stream.next_batch().unwrap_err();
+        assert!(
+            matches!(refused, VisibleReadError::Unsupported(_)),
+            "{refused:?}"
+        );
+    }
+
+    // The same on the key is harmless: all rows of a key pass, or none does.
+    let mut table = open(&[above(KEY)]);
+    assert!(table.stream.narrow_to_range(KEY, 0, 99));
+    assert!(table.stream.reduce_membership(KEY, ROW));
+    let mut rows = table.pairs();
+    rows.retain(|(key, _)| (Some(6)..=Some(99)).contains(key));
+    assert_eq!(with_two_values(&rows).len(), 94);
+    assert!(table.stream.membership_reduction().batches_reduced > 0);
 }
