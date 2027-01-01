@@ -254,11 +254,11 @@ and warm requests emit none of those events. These untimed descriptions
 leave [A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) open.
 No serving, protocol, settings or timing-run changes.
 
-**C2x · 2027-01-01.** The owner approved the [mechanism timing study](modules/21d-payload-tests.md#mechanism-timing-study)
-design and a new optimized diagnostic build. The separate harness checks
-39 observations across seven comparisons with exact trace preflights.
-Manual execution still needs a quiet reservation. No timing result,
-serving change, protocol or settings change is included.
+**C2x · 2027-01-01.** The owner-directed [mechanism diagnostic](modules/21d-payload-tests.md#c2x-diagnostic-result)
+completed with 39 observations and seven comparisons. Cold comparison
+and installation are Outside, context and denied controls also flag,
+and warm copy is Within. Active work was recorded and no privacy or
+linking approval follows. No retry, serving, protocol or settings change.
 
 ## Shared range accounting
 

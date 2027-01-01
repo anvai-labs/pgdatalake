@@ -245,7 +245,7 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 | C2u · Isolated | After C2t rehearse [paired requests](21d-payload-tests.md#paired-visibility-dry-run) at equal peer load with synthetic clock marks. Test [diagnostic bounds](21d-payload-tests.md#diagnostic-bounds) separately | The [manual pilot](21d-payload-tests.md#manual-pilot) needs a quiet reservation. No privacy approval |
 | C2v · Isolated | After C2u separate [cold comparison and settlement](21d-payload-tests.md#cold-comparison-and-settlement) from [warm copy credit](21d-payload-tests.md#warm-copy-at-equal-occupancy) | Zero fanout still compares. Equal occupancy cannot establish timing privacy |
 | C2w · Isolated | After C2v record [candidate and body operations](21d-payload-tests.md#operation-traces-by-request) with an empty observer on existing callers | Event counts describe work. They do not measure queue, copy or elapsed cost |
-| C2x · Approved build | After C2w implement the [mechanism study](21d-payload-tests.md#mechanism-timing-study): cyclic cold paths, padded warm copies and denied/context controls | Design and new optimized build approved 2027-01-01. Timed execution still needs a quiet reservation and cannot approve linking |
+| C2x · Diagnostic | After C2w implement the [mechanism study](21d-payload-tests.md#mechanism-timing-study): cyclic cold paths, padded warm copies and denied/context controls | [Owner-directed run](21d-payload-tests.md#c2x-diagnostic-result) completed. Cold paths and controls are Outside, warm copy is Within. No privacy or linking approval |
 | C3 · Open | Shadow only after approval. Compare with observation disabled and verify [each adapter](21c-range-payloads.md#one-implementation-in-anvai-lake-io) separately, including negative controls. Exercise ledger loss, peer authentication, revocation and cancellation | Preserve the current owner protocol for unsupported peers. No serving from shadow results |
 
 **2026-12-31 · Next C2 checks.** Keep the experiment test-only.
@@ -293,7 +293,7 @@ repeat applicable owner, privacy and adapter gates even if C4 passes.
 
 ### C2 exit checks
 
-**2026-12-31 · Open after C2x.** The untimed audit now covers the
+**2027-01-01 · Open after the C2x diagnostic.** The untimed audit now covers the
 five questions raised after C2s. Scope each result to the controls
 below and the [acceptance matrix](21d-payload-tests.md#authority-and-equality).
 The isolated linked experiment and partitioned Reader are distinct.
@@ -312,7 +312,7 @@ The isolated linked experiment and partitioned Reader are distinct.
                                                         |
                                   C2w exact operation traces
                                                         |
-                                  C2x approved mechanism study, quiet execution only
+                                  C2x owner-directed diagnostic, flagged controls
                                                         |
                                   approved quiet timing comparison
                                                         |
@@ -333,10 +333,14 @@ can compare without linking. A warm hit already has its own entry.
 Equalizing physical occupancy preserves its copy charge. C2w separates
 candidate probes, byte comparisons and backing swaps by request.
 Denied and warm traces contain none of those events. These are fixed
-work descriptions. The owner approved the C2x design and diagnostic
-build. Its manual execution still needs a quiet reservation. None of
-these controls explains the elapsed differences or authorizes exposing
-a match.
+work descriptions. The owner-directed C2x diagnostic completed with
+active work recorded. Cold comparison and installation are Outside,
+and context and denied controls also flag. Warm copy is Within in this
+run. These observations cannot separate a match from contention or
+establish privacy. Next inspect whether comparison and settlement can
+avoid unnecessary work while preserving authority and logical accounting.
+Do not repeat or replace samples. None of these controls authorizes
+exposing a match.
 
 Keep the [5% screen](21d-payload-tests.md#diagnostic-bounds) diagnostic
 only. Do not repeat the pilot or replace samples. A separate timing
