@@ -27,6 +27,7 @@ mod privacy;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
 mod private_index_cost;
 mod recovery;
+mod retirement;
 mod sweep;
 mod traces;
 #[cfg(all(feature = "host-integration", target_os = "linux"))]
@@ -40,6 +41,7 @@ use copies::{CopyBudget, CopyPin};
 use funding::{Book, Receipt};
 use identity::Binding;
 use index::RangeIndex;
+use retirement::Retirement;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Error {
@@ -148,29 +150,6 @@ struct Pending {
 }
 
 struct Compared(Pending);
-
-struct Retirement {
-    displaced: Option<Arc<Body>>,
-    comparison: Option<Receipt>,
-}
-
-impl Retirement {
-    fn body(&self) -> Option<&Body> {
-        self.displaced.as_deref()
-    }
-
-    fn bytes(&self) -> Option<&[u8]> {
-        self.displaced.as_ref().map(|body| body.bytes.as_ref())
-    }
-}
-
-impl Drop for Retirement {
-    fn drop(&mut self) {
-        // Preserve Pending's candidate-before-comparison release order.
-        self.displaced = None;
-        self.comparison = None;
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
@@ -589,10 +568,7 @@ impl Owner {
             .and_then(|candidate| candidate.link.then_some(candidate.body));
         let comparison = plan.comparison.take();
         let retirement = if displaced.is_some() || comparison.is_some() {
-            Some(Retirement {
-                displaced,
-                comparison,
-            })
+            Some(Retirement::new(displaced, comparison))
         } else {
             None
         };
