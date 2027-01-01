@@ -621,9 +621,11 @@ from `ReaderCache`, PostgreSQL, Python, Rust applications or ProximaDB.
    overlap within its own file and funds the remaining gaps independently.
    It cannot establish agreement with another scope. Compare complete
    candidates outside the owner borrow. At full fanout
-   keep an independently funded copy. The fixture scans live edges
-   to avoid stale directory state. It does not qualify an indexed
-   directory or its performance.
+   keep an independently funded copy. The fixture scans attached
+   edges without a separate index. Once an authorized donor exists,
+   [bound the second scan](21d-payload-tests.md#bounded-fanout-check)
+   by the number of possible references left. Never exclude a still
+   attached edge from the count solely because its scope is fenced.
 4. **Recheck.** A new reference-counted revision invalidates all
    pending plans on publication, removal or configuration change.
    Restart also replaces the delivery epoch. A trusted revocation

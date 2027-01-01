@@ -496,3 +496,69 @@ fn fanout_never_controls_evidence_comparison() {
         }
     }
 }
+
+#[test]
+fn fanout_uses_only_the_decisive_prefix_after_finding_a_donor() {
+    // Every nonempty pattern of edges sharing a donor among eight files.
+    for pattern in 1..=u8::MAX {
+        let matches = pattern.count_ones() as usize;
+        for limit in (0..=9).chain([usize::MAX]) {
+            let mut visits = 0;
+            let edges = (0..8).map(|i| {
+                visits += 1;
+                pattern & (1 << i) != 0
+            });
+            let link = below_fanout_limit(limit, edges);
+            assert_eq!(link, matches < limit);
+            // Before any visit the donor supplies a lower bound of one.
+            // Afterwards the seen matches and unseen files bound the count.
+            let decisive = (0..=8).find(|&n| {
+                let seen = (u16::from(pattern) & ((1_u16 << n) - 1)).count_ones() as usize;
+                seen.max(1) >= limit || seen + (8 - n) < limit
+            });
+            assert_eq!(
+                Some(visits),
+                decisive,
+                "pattern {pattern:08b}, limit {limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fenced_edge_counts_until_retirement_but_a_detached_pin_does_not() {
+    let mut owner = experiment(2);
+    fill(&mut owner, 1, 0, b"abcd").unwrap();
+    fill(&mut owner, 2, 0, b"abcd").unwrap();
+    let held = owner.hold(1, 0, 4).unwrap();
+    // Model a scoped fence before removal. Only scope 2 may donate.
+    owner.conflict.lock().unwrap().isolated[1] = true;
+    let binding = Binding::approved();
+    let full = owner.stage(3, &binding, 0, b"abcd").unwrap();
+    assert!(!full.candidate.as_ref().unwrap().link);
+    owner.commit(full.compare()).unwrap();
+    let body = |scope| Arc::as_ptr(&owner.files[&scope].extents[&0].payload.body);
+    assert_eq!(body(1), body(2));
+    assert_ne!(body(2), body(3));
+
+    // The independent copy has the same coordinates but a different body.
+    owner.discard(1);
+    fill(&mut owner, 4, 0, b"abcd").unwrap();
+    assert!(Arc::ptr_eq(
+        &owner.files[&2].extents[&0].payload.body,
+        &owner.files[&4].extents[&0].payload.body,
+    ));
+    assert!(owner.deliver(held).is_none());
+    // Even an unlimited fanout cannot turn a fenced file into a donor.
+    owner.set_limit(usize::MAX);
+    owner.conflict.lock().unwrap().isolated[2..=4].fill(true);
+    let independent = owner.stage(5, &binding, 0, b"abcd").unwrap();
+    assert!(independent.candidate.is_none());
+    drop(independent);
+    for scope in 2..=4 {
+        owner.discard(scope);
+    }
+    for book in [&owner.logical, &owner.physical, &owner.pins] {
+        assert_eq!(book.snapshot(), Vec::new());
+    }
+}
