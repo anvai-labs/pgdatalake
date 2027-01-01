@@ -41,8 +41,8 @@ use crate::read_binding::{
     PreparedReadPlan, ReadBinding, ReadError, ReadTaskOptions, TaskOpenError,
 };
 pub use crate::read_controls::ReadProfileV1;
-use crate::read_parallel::FileOpenQueue;
 pub use crate::read_parallel::FileOpenStats;
+use crate::read_parallel::{FileOpenQueue, Lookahead};
 pub use crate::read_policy::{ReadPolicy, ReadPreferences};
 pub use crate::read_tile::{ReadTileCoverage, ReadTileLimits};
 pub use crate::retained_batch::port::{Credit, CreditClass, CreditUnavailable, HostGrant};
@@ -56,6 +56,7 @@ pub use crate::storage::{
     ReadCancellation, ReaderIoRuntime, S3Operation, S3RequestAttempt, S3RequestMeter,
     S3RequestMetrics, S3ResponseBytes,
 };
+use crate::visit_order::{task_at, VisitOrder};
 
 /// Locally trusted binding. The host authenticates its caller and chooses the enrolled
 /// routes, root and credentials applicable to that caller.
@@ -941,6 +942,9 @@ struct Scan {
     delivered_batch: bool,
     file: Option<ParquetRows>,
     late: LateCoverage,
+    /// How the positions in `tasks` map to tasks, once a top N asks for its
+    /// best files first.
+    order: Option<VisitOrder>,
 }
 
 impl Scan {
@@ -1021,6 +1025,7 @@ impl VisibleBatchStream {
                 tasks,
                 file: None,
                 late: LateCoverage::default(),
+                order: None,
                 preferences: read.preferences,
                 opened_task: false,
                 delivered_batch: false,
@@ -1087,8 +1092,9 @@ impl VisibleBatchStream {
     /// has offered that many with [`Self::offer_top`], the stream leaves out
     /// what lies strictly beyond the worst of them, on the terms of
     /// [`Self::narrow_to_range`] and beside its ranges and keys. Rows that tie
-    /// with the worst still come. The host sorts the rows it kept: they arrive
-    /// in no order.
+    /// with the worst still come. The stream reads the files with the best keys
+    /// first, by their manifest entries. The host still sorts the rows it kept:
+    /// they arrive in no order.
     ///
     /// Call this before the first pull. Another call before it replaces this
     /// one. Returns false when the stream can have no cutoff: also for a bound
@@ -1098,9 +1104,16 @@ impl VisibleBatchStream {
         if self.scan.as_ref().is_none_or(|scan| scan.opened_task) {
             return false;
         }
-        self.with_late(field_id, |late, schema, name, is_date| {
+        let started = self.with_late(field_id, |late, schema, name, is_date| {
             late.start_top(schema, name, is_date, bound, order)
-        })
+        });
+        if let Some(scan) = self.scan.as_mut().filter(|_| started) {
+            scan.order = scan.late_field(field_id).and_then(|(schema, name, _)| {
+                let tasks = &scan.plan.plan().tasks;
+                VisitOrder::by_key(tasks, scan.tasks.clone(), schema, name, order)
+            });
+        }
+        started
     }
 
     /// Count rows of this stream that the host keeps: their keys, and how many
@@ -1235,9 +1248,10 @@ impl VisibleBatchStream {
                     None => scan.file = None,
                 }
             }
-            let Some(task) = scan.tasks.next() else {
+            let Some(position) = scan.tasks.next() else {
                 return Ok(None);
             };
+            let task = task_at(scan.order.as_ref(), position);
             scan.late.install_cutoff(scan.plan.schema());
             let late = scan.late.hint();
             if !scan.plan.join_keeps_task(task, late.map(Arc::as_ref)) {
@@ -1254,8 +1268,12 @@ impl VisibleBatchStream {
                         join_predicate: late,
                         ..file_options(scan.delivered_batch, scan.preferences, token)
                     },
-                    scan.opened_task
-                        .then_some((&mut *file_open, scan.tasks.end)),
+                    scan.opened_task.then_some(Lookahead {
+                        queue: &mut *file_open,
+                        position,
+                        end: scan.tasks.end,
+                        order: scan.order.as_ref(),
+                    }),
                 )
                 .map_err(|err| match err {
                     TaskOpenError::Storage(error) => VisibleReadError::Storage(error),

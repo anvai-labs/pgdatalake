@@ -799,7 +799,8 @@ offer a row once, and only after the row passed every condition of the query.
 Otherwise the cutoff leaves out rows of the result. So the host has to know all
 of a join build before the first offer. The stream refuses a range or keys
 after it, but it cannot take the offer back: if the query has that condition,
-the host has to read again.
+the host has to read again. `start_top` also makes the stream read the files of
+its tile with the best keys first.
 
 A row that is left out raises no error either, so do not use a late condition
 where the query has to see one. Each tile has its own conditions. A file left
@@ -811,7 +812,8 @@ Python and ProximaDB do not call these methods yet.
 ### Bounded Parquet file opens
 
 The shared file-open coordinator can overlap HEAD and footer-range requests
-for adjacent files in an authorized tile. PostgreSQL opts in with
+for files that follow each other in an authorized tile, by the plan or by the
+[order of a top N](06r-scan-predicates.md#best-files-first). PostgreSQL opts in with
 `lakehouse.file_open_concurrency` from 1 through 32. Embedded readers use
 `PublishedReadPlan::with_file_open_concurrency`. A width of 1 is the default.
 The first file of a cursor opens on demand, even when join pruning skips

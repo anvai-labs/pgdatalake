@@ -27,6 +27,10 @@
  * no NULL either.  Once NULLs fill all n, no other key can be in the result.
  * The scan must pass the rules of a join's probe.
  *
+ * The scan also reads the files with the best keys first, by their manifest
+ * entries, so that the cutoff is tight early.  Rows that tie can then come up
+ * in another order, and the Sort may keep others of them.
+ *
  * Each participant of a parallel plan sorts its own rows with the same bound,
  * so each uses the cutoff of its own rows and shares none.  A worker takes one
  * only where the leader did: the statement it gets no longer says that it
@@ -59,6 +63,7 @@ struct LakehouseTopFilter
 	SortState  *sort;
 	ExecProcNodeMtd child_next; /* the scan's own tuple source */
 	const char *column;			/* the relation's attribute name */
+	AttrNumber	column_att;		/* and number */
 	AttrNumber	att;			/* the key in the scan's output */
 	Oid			type;
 	bool		descending;
@@ -73,6 +78,13 @@ struct LakehouseTopFilter
 	int64		keys[TOP_BATCH];
 };
 
+static bool
+has_bound(const LakehouseTopFilter * top)
+{
+	return !top->retired && top->sort->bounded &&
+		top->sort->bound > 0 && top->sort->bound <= PG_DATALAKE_TOP_KEYS_MAX;
+}
+
 /*
  * Limit sets the Sort's bound before the Sort's first pull, and may change it
  * for a later pass.
@@ -83,8 +95,7 @@ start_pass(LakehouseTopFilter * top)
 	/* A row of an earlier pass would count twice. */
 	Assert(top->count == 0 && top->nulls == 0);
 	top->started = true;
-	top->watching = !top->retired && top->sort->bounded &&
-		top->sort->bound > 0 && top->sort->bound <= PG_DATALAKE_TOP_KEYS_MAX;
+	top->watching = has_bound(top);
 	if (top->watching)
 		top->bound = (uint32) top->sort->bound;
 }
@@ -189,6 +200,64 @@ lakehouse_top_filter_rescan(LakehouseJoinFilter *filter)
 	top->nulls = 0;
 }
 
+/*
+ * Limit has set the Sort's bound by now: it runs before the Gather below it
+ * starts workers.  This runs again for each pass that does.
+ */
+void
+lakehouse_top_filter_publish_order(LakehouseJoinFilter *filter,
+								   LakehouseJoinFilterShared *shared)
+{
+	const		LakehouseTopFilter *top = filter->top;
+
+	shared->top_order = 0;
+	if (top == NULL)
+		return;
+	shared->top_order_att = top->column_att;
+	shared->top_order_descending = top->descending;
+	shared->top_order_nulls_first = top->nulls_first;
+	/* Without a column the session goes back to the order of the plan. */
+	shared->top_order =
+		pg_datalake_scan_order_by_key(filter->face->session_of(filter->node),
+									  has_bound(top) ? top->column : NULL,
+									  top->descending, top->nulls_first);
+	if (shared->top_order != 0)
+		filter->top_ordered = true;
+}
+
+bool
+lakehouse_top_filter_order(LakehouseJoinFilter *filter)
+{
+	LakehouseJoinFilterShared *shared = filter->face->shared_of(filter->node);
+	const		LakehouseTopFilter *top = filter->top;
+	ScanSession *session = filter->face->session_of(filter->node);
+
+	if (shared != NULL)
+	{
+		TupleDesc	desc;
+
+		/* A worker follows even where it attached no filter of its own. */
+		if (shared->top_order == 0)
+			return false;
+		desc = RelationGetDescr(filter->face->relation_of(filter->node));
+		if (pg_datalake_scan_order_by_key(session,
+										  NameStr(TupleDescAttr(desc, shared->top_order_att - 1)->attname),
+										  shared->top_order_descending,
+										  shared->top_order_nulls_first) != shared->top_order)
+			elog(ERROR, "lakehouse: a parallel scan does not agree on the order of its files");
+	}
+	else
+	{
+		if (top == NULL || !has_bound(top))
+			return false;
+		if (pg_datalake_scan_order_by_key(session, top->column, top->descending,
+										  top->nulls_first) == 0)
+			return true;
+	}
+	filter->top_ordered = true;
+	return true;
+}
+
 bool
 lakehouse_top_filter_usable(const LakehouseJoinFilter *filter)
 {
@@ -260,6 +329,7 @@ attach_sort(SortState *sort)
 	top->sort = sort;
 	top->child_next = scan->ExecProcNodeReal;
 	top->column = NameStr(attr->attname);
+	top->column_att = column;
 	top->att = plan->sortColIdx[0];
 	top->type = attr->atttypid;
 	top->descending = descending;

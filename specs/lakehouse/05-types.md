@@ -65,6 +65,45 @@ known upstream quirk, not a reader bug.
   1,000,000 and milliseconds by 1,000. Widen to 64 bits before multiplying.
   Render six fractional digits even when the input has lower precision.
   For example, 5 ms after midnight reads as `00:00:00.005000`.
+- For an Arrow timestamp in seconds or milliseconds, multiply the same way
+  and never wrap. A Parquet file can hold milliseconds (`TIMESTAMP_MILLIS`),
+  so it can hold a count whose product is outside 64-bit microseconds. Such a
+  count has no value. In a row that a scan returns it fails the read as a
+  decode error that names the column, the stored count and its unit and ends
+  in `timestamp out of range`, by batches and by rows with one message. In a
+  scan, a NULL, a row that a delete removed and a row that the row filter
+  excluded fail nothing. The row filter applies only the conditions the host
+  sends it; a condition that the host alone evaluates sees the row after the
+  reader has converted it, so that read fails.
+  - Who meets such a count. A read that binds a file to the table's schema
+    refuses to read a timestamp column that is not in microseconds, when it
+    opens the file. It converts no such column: a read that leaves the column
+    out may open the file. A read that is bound to no schema converts the
+    column. That is a foreign table on a server that names none of the bound
+    options (`expected_table_uuid`, `storage_root`, `catalog_prefix` and
+    `s3_region`), and a managed table that is not enrolled for capture, with
+    or without a server. The managed writer writes microseconds only, so a
+    managed table holds such a file only if one was brought in from
+    elsewhere.
+  - The two rewrites differ. The rewrite of data files binds: it refuses
+    such a file when it opens it and writes nothing. The copy-on-write
+    rewrite of an `UPDATE` or `DELETE` on a managed table reads each file it
+    replaces by its path, bound to no schema and with no delete set, every
+    column of every row. Such a count in any row of the file fails the
+    rewrite, also when its row is the one being deleted. The rewrite runs at
+    pre-commit: an autocommit `UPDATE` or `DELETE` fails; inside a
+    transaction block the error surfaces at `COMMIT`. Before this rule a
+    release build could stage the wrapped product into the replacement file.
+  - The row filter keeps such a row for a comparison with the column itself,
+    as it keeps a NULL; `IS NULL` drops it, because it is not NULL. Row-group
+    and page statistics are compared exactly and may skip the group first, so
+    the same query fails or succeeds by the layout of the file. No row that
+    the condition holds for is lost either way.
+  - An equality delete matches such a count with no key, and a delete file
+    whose own key is such a count fails the load. That delete leaves the row
+    live: a read that projects the column fails, and one that does not
+    returns the row. A delete that a writer keyed by the wrapped product
+    therefore no longer removes it.
 
 - `timestamptz`: PG stores µs since epoch UTC. Iceberg `timestamptz` (v2) is µs;
   v3 adds `nanotimestamptz`. Read: if ns field ≠ 0 and `lakehouse.nanosecond_mode =

@@ -107,6 +107,52 @@ fn a_file_that_is_known_to_be_left_out_is_not_read_ahead() {
 }
 
 #[test]
+fn footers_are_read_ahead_in_the_order_of_the_visit() {
+    let _turn = wave_test_turn();
+    // The plan has the best keys in its third file, and the worst in its first.
+    let [a, b, c, d] = stairs();
+    let fixture = table_of(&[d, b, a, c], true);
+    let mut stream = stream(&fixture, 2);
+    let order = KeyOrder {
+        descending: false,
+        nulls_first: false,
+    };
+    assert!(stream.start_top(KEY, 7, order));
+    let mut rows = Vec::new();
+    while let Some(batch) = next(&mut stream) {
+        let keys: Vec<_> = batch.iter().filter_map(|&(key, _)| key).collect();
+        assert!(stream.offer_top(&keys, 0));
+        rows.extend(keys);
+    }
+    assert_eq!(rows, [0, 1, 2, 10, 11, 12, 20, 21, 22]);
+    assert_eq!(stream.files_skipped_late(), 1);
+    // The second visit brought the footer of the third.
+    let queue = stream.file_open_stats();
+    assert_eq!((queue.lookahead_started, queue.lookahead_reused), (1, 1));
+    assert_eq!(opened(&fixture), [1, 2, 3]);
+}
+
+#[test]
+fn a_file_left_out_ends_the_footers_read_ahead_in_any_order() {
+    let _turn = wave_test_turn();
+    let [a, b, c, d] = stairs();
+    let fixture = table_of(&[d, b, a, c], true);
+    let mut stream = stream(&fixture, 4);
+    let order = KeyOrder {
+        descending: false,
+        nulls_first: false,
+    };
+    // The keys leave out the third visit, which is the last file of the plan.
+    assert!(stream.narrow_to_keys(KEY, &[1, 11, 31]));
+    assert!(stream.start_top(KEY, 12, order));
+    let rows: Vec<_> = std::iter::from_fn(|| next(&mut stream)).flatten().collect();
+    let keys: Vec<_> = rows.iter().filter_map(|&(key, _)| key).collect();
+    assert_eq!(keys, [0, 1, 2, 10, 11, 12, 30, 31, 32]);
+    assert_eq!(opened(&fixture), [0, 1, 2]);
+    assert_eq!(stream.file_open_stats().lookahead_started, 0);
+}
+
+#[test]
 fn files_opened_ahead_are_dropped_when_a_cutoff_rules_them_out() {
     let _turn = wave_test_turn();
     let fixture = table_of(&stairs(), true);

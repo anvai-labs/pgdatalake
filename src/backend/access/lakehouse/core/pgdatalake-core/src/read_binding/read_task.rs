@@ -11,13 +11,14 @@ use crate::parquet::{
     Absence, AbsentFields, CellValue, FilePredicates, GuardedRowGroups, IcebergFields,
     LoadedDeletes, ParquetRows, ReadWindowGrowth, SchemaColumn, ScopedFieldMode, ScopedFields,
 };
-use crate::read_parallel::{skip_file_head, FileOpenQueue};
+use crate::read_parallel::{skip_file_head, Lookahead};
 use crate::reuse::authority::ReadAuthority;
 use crate::row_file::RowFileReader;
 use crate::scan::{load_row_deletes_with_root, ScanPlan, ScanPredicate};
 #[cfg(feature = "host-integration")]
 use crate::storage::ReadInterruptProbe;
 use crate::storage::{ReadCancellation, RowDemand, S3Options, StorageError, StorageIo};
+use crate::visit_order::task_at;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -885,7 +886,7 @@ impl PreparedReadPlan {
         task_index: u64,
         projection: &[&str],
         options: ReadTaskOptions<'_>,
-        lookahead: Option<(&mut FileOpenQueue, usize)>,
+        lookahead: Option<Lookahead<'_>>,
     ) -> Result<ParquetRows, TaskOpenError> {
         let plan = self.plan();
         let invalid = || TaskOpenError::IndexOutOfRange(task_index);
@@ -953,7 +954,7 @@ impl PreparedReadPlan {
                         });
                 // Speculative footers would bypass the recorded data lease.
                 // Start its pin at the first demanded read of each file.
-                if let Some((queue, end)) = lookahead.filter(|_| {
+                if let Some(ahead) = lookahead.filter(|_| {
                     !crate::memory::front::enabled()
                         && scope.is_some_and(|s| s.recorded_cache.is_none())
                 }) {
@@ -962,12 +963,17 @@ impl PreparedReadPlan {
                     // or the first that the late conditions leave out: the
                     // stream will not open it.
                     let join = options.join_predicate.map(Arc::as_ref);
-                    let wanted = |next| {
+                    let order = ahead.order;
+                    let wanted = |position| {
+                        let next = task_at(order, position);
                         self.same_file_format(index, next) && self.join_keeps_task(next, join)
                     };
-                    if let Some(mut footer) =
-                        queue.take(index, end.min(plan.tasks.len()), wanted, open)?
-                    {
+                    if let Some(mut footer) = ahead.queue.take(
+                        ahead.position,
+                        ahead.end.min(plan.tasks.len()),
+                        wanted,
+                        |position| open(task_at(order, position)),
+                    )? {
                         footer.io = configure_io(footer.io, options);
                         return Ok(ParquetRows::open_with_footer(
                             footer, projection, deletes, predicate, fields, columns, guarded,

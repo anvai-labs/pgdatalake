@@ -2496,6 +2496,69 @@ fn per_row<T: Copy + Default>(rows: usize, live: &[u32], value: impl Fn(usize) -
     out
 }
 
+/// A stored timestamp that microseconds cannot hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimestampOverflow {
+    stored: i64,
+    unit: &'static str,
+}
+
+impl TimestampOverflow {
+    /// What fails the read, by batches and by rows alike.
+    fn refusal(self, column: Option<&String>) -> StorageError {
+        StorageError::Decode(format!(
+            "column {:?} value {} {}: timestamp out of range",
+            column.map_or("", String::as_str),
+            self.stored,
+            self.unit
+        ))
+    }
+}
+
+/// A unit coarser than microseconds: how many it holds, and its name in a
+/// refusal.
+type CoarseUnit = (i64, &'static str);
+const SECONDS: CoarseUnit = (1_000_000, "s");
+const MILLISECONDS: CoarseUnit = (1_000, "ms");
+
+/// One stored value in microseconds. The product never wraps.
+fn to_micros(stored: i64, (factor, unit): CoarseUnit) -> Result<i64, TimestampOverflow> {
+    stored
+        .checked_mul(factor)
+        .ok_or(TimestampOverflow { stored, unit })
+}
+
+/// Whether every slot, of a dead or NULL row too, fits in microseconds. One
+/// pass without a branch per value, so a batch of ordinary values pays no
+/// more than this for the check.
+fn all_fit_micros(values: &[i64], factor: i64) -> bool {
+    let fits = i64::MIN / factor..=i64::MAX / factor;
+    values
+        .iter()
+        .fold(true, |all, value| all & fits.contains(value))
+}
+
+/// Every row of a coarser unit in microseconds. A live value that is not NULL
+/// and does not fit fails the batch. The slot of any other row may hold a
+/// wrapped product, which never becomes a value of the host.
+fn column_micros(
+    values: &[i64],
+    unit: CoarseUnit,
+    nulls: &[u8],
+    live: &[u32],
+) -> Result<Vec<i64>, TimestampOverflow> {
+    if !all_fit_micros(values, unit.0) {
+        for row in live.iter().map(|&row| row as usize) {
+            if nulls[row] == 0 {
+                to_micros(values[row], unit)?;
+            }
+        }
+    }
+    Ok(per_row(values.len(), live, |row| {
+        values[row].wrapping_mul(unit.0)
+    }))
+}
+
 fn rendered_spans(rendered: &[String]) -> Vec<BatchSpan> {
     rendered
         .iter()
@@ -4911,7 +4974,7 @@ impl ParquetRows {
 
     /// Advance to the next row across batch boundaries. `Ok(false)` means
     /// EOF. An error terminates the cursor and is returned on every
-    /// subsequent advance. After `Ok(true)`, `value()` accesses the row.
+    /// subsequent advance. After `Ok(true)`, `checked_value()` accesses the row.
     ///
     /// # Errors
     ///
@@ -4956,14 +5019,22 @@ impl ParquetRows {
         let mut start = 0;
         for layout in &self.eq_col_indices {
             let keys = &self.deletes.equality[start..layout.end];
-            if equality::matches(keys, &layout.indices, |index| {
+            // A timestamp that microseconds cannot hold equals no key, so
+            // this key list leaves its row live. The read fails only if it
+            // projects that column; otherwise the row is returned without it.
+            let mut beyond = false;
+            let matched = equality::matches(keys, &layout.indices, |index| {
                 let col = self.current.as_ref().expect("current row").column(index);
                 if col.is_null(row) {
                     CellValue::Null
                 } else {
-                    cell_from_arrow(col, row)
+                    cell_from_arrow(col, row).unwrap_or_else(|_| {
+                        beyond = true;
+                        CellValue::Null
+                    })
                 }
-            }) {
+            });
+            if matched && !beyond {
                 return true;
             }
             start = layout.end;
@@ -5215,7 +5286,8 @@ impl ParquetRows {
                 DT::Decimal128(_, scale) if *scale >= 0 => {
                     decimal_column(&mut view, col, *scale, nrows, live);
                 }
-                DT::Timestamp(unit, _) => timestamp_column(&mut view, col, *unit, nrows, live),
+                DT::Timestamp(unit, _) => timestamp_column(&mut view, col, *unit, nrows, live)
+                    .map_err(|beyond| beyond.refusal(names.get(c)))?,
                 DT::Date32 => date32_column(&mut view, col, nrows, live),
                 DT::Utf8 => utf8_column(&mut view, col, live, names.get(c))?,
                 DT::LargeUtf8 => large_utf8_column(&mut view, col, live, names.get(c))?,
@@ -5310,7 +5382,9 @@ impl ParquetRows {
         if let Some(bytes) = column.as_any().downcast_ref::<BinaryArray>() {
             return Ok(CellValue::Bytes(bytes.value(self.row).to_vec()));
         }
-        match cell_from_arrow(column, self.row) {
+        let cell = cell_from_arrow(column, self.row)
+            .map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))?;
+        match cell {
             CellValue::Null => Err(StorageError::Decode(
                 "unsupported non-null rewrite value".into(),
             )),
@@ -5320,24 +5394,35 @@ impl ParquetRows {
 
     /// Cell `col_idx` of the current row. Out-of-range column or a call
     /// before `advance()` returns Null (the FDW drives `advance()` first).
-    #[must_use]
-    pub fn value(&self, col_idx: usize) -> CellValue {
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::Decode` when the cell is a timestamp in seconds
+    /// or milliseconds that microseconds cannot hold, with the message a read
+    /// by batches gives for the same row.
+    pub fn checked_value(&self, col_idx: usize) -> Result<CellValue, StorageError> {
         use arrow::array::Array as _;
         let Some(batch) = &self.current else {
-            return CellValue::Null;
+            return Ok(CellValue::Null);
         };
         let Some(arr_idx) = self.column_indices.get(col_idx) else {
-            return CellValue::Null;
+            return Ok(CellValue::Null);
         };
         if self.row >= self.num_rows_in_current {
-            return CellValue::Null;
+            return Ok(CellValue::Null);
         }
         let col = batch.column(*arr_idx);
         if col.is_null(self.row) {
-            return CellValue::Null;
+            return Ok(CellValue::Null);
         }
-        let row = self.row;
-        cell_from_arrow(col, row)
+        cell_from_arrow(col, self.row)
+            .map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))
+    }
+
+    /// [`Self::checked_value`], for a test whose cells all have a value.
+    #[cfg(test)]
+    pub(crate) fn value(&self, col_idx: usize) -> CellValue {
+        self.checked_value(col_idx).expect("a cell with a value")
     }
 }
 
@@ -6779,7 +6864,7 @@ fn timestamp_column(
     unit: arrow::datatypes::TimeUnit,
     nrows: usize,
     live: &[u32],
-) {
+) -> Result<(), TimestampOverflow> {
     use arrow::array::Array as _;
     use arrow::array::{
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
@@ -6795,16 +6880,14 @@ fn timestamp_column(
                     .as_any()
                     .downcast_ref::<TimestampSecondArray>()
                     .expect("timestamp array");
-                let v = a.values();
-                per_row(nrows, live, |r| v[r] * 1_000_000)
+                column_micros(a.values(), SECONDS, &view.nulls, live)?
             }
             arrow::datatypes::TimeUnit::Millisecond => {
                 let a = col
                     .as_any()
                     .downcast_ref::<TimestampMillisecondArray>()
                     .expect("timestamp array");
-                let v = a.values();
-                per_row(nrows, live, |r| v[r] * 1_000)
+                column_micros(a.values(), MILLISECONDS, &view.nulls, live)?
             }
             arrow::datatypes::TimeUnit::Microsecond => {
                 let a = col
@@ -6824,6 +6907,7 @@ fn timestamp_column(
         };
         view.i64s = scaled.into();
     }
+    Ok(())
 }
 
 /// Days since the epoch.
@@ -6915,7 +6999,7 @@ fn rendered_column(
     view.kind = BatchKind::Rendered;
     view.rendered = vec![String::new(); nrows];
     for r in live.iter().map(|&r| r as usize) {
-        let s = match cell_from_arrow(col, r) {
+        let s = match cell_from_arrow(col, r).map_err(|beyond| beyond.refusal(name))? {
             CellValue::Str(s) => s,
             CellValue::Null => String::new(),
             other => {
@@ -6933,7 +7017,10 @@ fn rendered_column(
     Ok(())
 }
 
-fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
+fn cell_from_arrow(
+    col: &dyn arrow::array::Array,
+    row: usize,
+) -> Result<CellValue, TimestampOverflow> {
     use arrow::array::{
         BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
         Float32Array, Float64Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
@@ -6944,7 +7031,7 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
             .downcast_ref::<arrow::array::PrimitiveArray<arrow::datatypes::Int32Type>>()
             .map(|a| a.value(row))
     };
-    match col.data_type() {
+    Ok(match col.data_type() {
         DT::Boolean => col
             .as_any()
             .downcast_ref::<BooleanArray>()
@@ -6972,7 +7059,7 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
             }),
         DT::Time32(unit) => time32_cell(col, *unit, row),
         DT::Time64(unit) => time64_cell(col, *unit, row),
-        DT::Timestamp(unit, _) => timestamp_cell(col, *unit, row),
+        DT::Timestamp(unit, _) => return timestamp_cell(col, *unit, row),
         DT::Float32 => col
             .as_any()
             .downcast_ref::<Float32Array>()
@@ -7038,7 +7125,7 @@ fn cell_from_arrow(col: &dyn arrow::array::Array, row: usize) -> CellValue {
             .map_or(CellValue::Null, |a| CellValue::Bytes(a.value(row).to_vec())),
         // nested types land with the type-matrix slice (doc 05)
         _ => CellValue::Null,
-    }
+    })
 }
 
 /// Times of second or millisecond precision, as text.
@@ -7099,24 +7186,24 @@ fn timestamp_cell(
     col: &dyn arrow::array::Array,
     unit: arrow::datatypes::TimeUnit,
     row: usize,
-) -> CellValue {
+) -> Result<CellValue, TimestampOverflow> {
     use arrow::array::{
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         TimestampSecondArray,
     };
-    match unit {
-        arrow::datatypes::TimeUnit::Second => col
-            .as_any()
-            .downcast_ref::<TimestampSecondArray>()
-            .map_or(CellValue::Null, |a| {
-                CellValue::TimestampMicros(a.value(row) * 1_000_000)
-            }),
-        arrow::datatypes::TimeUnit::Millisecond => col
-            .as_any()
-            .downcast_ref::<TimestampMillisecondArray>()
-            .map_or(CellValue::Null, |a| {
-                CellValue::TimestampMicros(a.value(row) * 1_000)
-            }),
+    Ok(match unit {
+        arrow::datatypes::TimeUnit::Second => {
+            match col.as_any().downcast_ref::<TimestampSecondArray>() {
+                Some(a) => CellValue::TimestampMicros(to_micros(a.value(row), SECONDS)?),
+                None => CellValue::Null,
+            }
+        }
+        arrow::datatypes::TimeUnit::Millisecond => {
+            match col.as_any().downcast_ref::<TimestampMillisecondArray>() {
+                Some(a) => CellValue::TimestampMicros(to_micros(a.value(row), MILLISECONDS)?),
+                None => CellValue::Null,
+            }
+        }
         arrow::datatypes::TimeUnit::Microsecond => col
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
@@ -7130,7 +7217,7 @@ fn timestamp_cell(
             .map_or(CellValue::Null, |a| {
                 CellValue::TimestampMicros(a.value(row) / 1_000)
             }),
-    }
+    })
 }
 
 /// Exact UTF-8 length, including sign, leading zero and decimal point.

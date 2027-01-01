@@ -17,18 +17,22 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
-- **New: `rewrite_data_files` takes `strategy => 'sort'`.** It rewrites the
-  selected files in the table's default Iceberg sort order, so that filters on
-  the first key can skip files and row groups. The order must consist of plain
-  `int` or `long` columns. The sort uses `maintenance_work_mem` and spills up to
-  `temp_file_limit`; if that is not enough it stops with `53400` and changes
-  nothing. It takes files of all sizes by default, so a run after a small
-  append can rewrite the whole table. Tables with row security, partitions or
-  deletes are refused as before.
-- **A binpack now also fails with `40001`** if the table's sort orders or its
-  default order change while the call runs, up to its last look at the catalog. A change
-  between a dry run and the later call does not matter.
-
+- **Fixed: a timestamp in milliseconds beyond the range of microseconds read
+  as a wrong timestamp.** Iceberg stores microseconds, so this takes a data
+  file from elsewhere, such as an imported file with `TIMESTAMP_MILLIS`. Two
+  kinds of table convert such a column: a foreign table on a server that
+  names none of the bound options (`storage_root` and the three beside it),
+  and a managed table that is not enrolled for capture. Any other read
+  refuses to read the column when it opens the file, as before. The product
+  wrapped around, and a condition on the column compared the wrapped value.
+  A query that reads such a row now fails with `timestamp out of range` and
+  names the column and the stored value, also when a condition that
+  PostgreSQL alone evaluates would have excluded the row. A NULL and a
+  deleted row do not fail a query. An `UPDATE` or `DELETE` on a managed
+  table that rewrites such a file now fails with the same message, whichever
+  row it changes; inside a transaction block the error comes at `COMMIT`.
+  Before, it could write the wrapped timestamp into the new file.
+  [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
 - **The release candidates `v0.1.0-rc.1` and `v0.1.0-rc.2` lack the fix of
   the next entry** ([#884](https://github.com/anvai-labs/pgdatalake/pull/884)).
   So does every build of a commit that does not hold #884. On either
@@ -84,6 +88,17 @@ The [stock README](stock/README.md) describes the packages.
 
   [The rule](../../../../specs/lakehouse/modules/06r-scan-predicates.md#column-identity-in-manifests).
 
+- **With `lakehouse.top_n_pruning`, the files with the best keys are read
+  first.** The setting is off by default. `ORDER BY key LIMIT n` then skips
+  files also where the table lists its worst keys first. The result has the
+  same keys. Rows that tie on every sort column can be others than before, as
+  SQL allows: add a unique column to the sort where that matters. With
+  `NULLS LAST`, files without statistics for the key are read after those
+  with them. With `NULLS FIRST`, the default of `DESC`, they are read before
+  files that are known to hold no NULL. If a file that is read later holds
+  the best keys, the query can read more files than before. A file that
+  cannot be read can therefore fail a query that had succeeded, as well as
+  the reverse.
 - **`ORDER BY key LIMIT n` can skip files that cannot reach the result, if
   you ask.** Set `lakehouse.top_n_pruning = on`. It works for a first sort
   column of an integer or date type, up or down. With `NULLS FIRST`, the
@@ -237,6 +252,17 @@ The [stock README](stock/README.md) describes the packages.
   - A `LIMIT` that its first batch of rows satisfies reads about what it read
     before. One that needs more rows may read the filter columns of a row group
     to its end, and in a later file up to one row group.
+- **New: `rewrite_data_files` takes `strategy => 'sort'`.** It rewrites the
+  selected files in the table's default Iceberg sort order, so that filters on
+  the first key can skip files and row groups. The order must consist of plain
+  `int` or `long` columns. The sort uses `maintenance_work_mem` and spills up to
+  `temp_file_limit`; if that is not enough it stops with `53400` and changes
+  nothing. It takes files of all sizes by default, so a run after a small
+  append can rewrite the whole table. Tables with row security, partitions or
+  deletes are refused as before.
+- **A binpack now also fails with `40001`** if the table's sort orders or its
+  default order change while the call runs, up to its last look at the catalog. A change
+  between a dry run and the later call does not matter.
 
 ## Extension 0.16 (December 2026)
 

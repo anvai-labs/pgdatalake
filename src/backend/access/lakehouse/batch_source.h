@@ -78,7 +78,7 @@ struct LakehouseBatchSource
 
 	/*
 	 * Participants of a parallel scan take the next unread task from shared
-	 * memory. NULL reads every task in order.
+	 * memory, by its position. NULL reads every task in order.
 	 */
 	uint64		(*claim) (void *claim_state);
 	void	   *claim_state;
@@ -90,6 +90,14 @@ struct LakehouseBatchSource
 	LakehouseBatchPass pass;
 
 	uint64		tasks;
+
+	/*
+	 * How far this process's pass is, up to "tasks". Position and task differ
+	 * once a Sort above wants the files with the best keys first.
+	 */
+	uint64		position;
+	bool		order_asked;	/* in this pass */
+	bool		order_settled;	/* for this session */
 
 	/* The file being read. "file" is owned by the session. */
 	RowsHandle *rows;

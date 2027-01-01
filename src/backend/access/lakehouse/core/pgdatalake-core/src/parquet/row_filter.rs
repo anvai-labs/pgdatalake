@@ -10,9 +10,10 @@ use anvai_io_contracts::predicate::{
     date_literal, decimal_literal, timestamp_literal, ComparisonOperator as Op, DecimalLiteral,
 };
 use arrow::array::{
-    Array, ArrayAccessor, BooleanArray, Date32Array, Datum, Decimal128Array, Int32Array,
-    Int64Array, LargeStringArray, Scalar, StringArray, StringViewArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+    Array, ArrayAccessor, ArrowPrimitiveType, BooleanArray, Date32Array, Datum, Decimal128Array,
+    Int32Array, Int64Array, LargeStringArray, PrimitiveArray, Scalar, StringArray, StringViewArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
 };
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp;
@@ -405,6 +406,20 @@ where
     })
 }
 
+/// Each value times `factor`. One whose product does not fit becomes NULL:
+/// like a NULL it is compared with nothing, so its row is kept and the host
+/// refuses it. A batch without such a value pays one pass over it to learn so.
+fn scaled_or_null<T>(array: &PrimitiveArray<T>, factor: i64) -> Int64Array
+where
+    T: ArrowPrimitiveType<Native = i64>,
+{
+    if super::all_fit_micros(array.values(), factor) {
+        array.unary(|v| v.wrapping_mul(factor))
+    } else {
+        array.unary_opt(|v| v.checked_mul(factor))
+    }
+}
+
 impl Condition {
     fn keeps(&self, column: &dyn Array) -> Option<BooleanBuffer> {
         let holds = match (column.data_type(), &self.literal) {
@@ -430,17 +445,18 @@ impl Condition {
             }
             (DataType::Timestamp(unit, _), Literal::Timestamp(micros)) => {
                 // What the host makes of each value, in microseconds. It cuts
-                // a nanosecond value toward zero.
+                // a nanosecond value toward zero, and refuses a second or
+                // millisecond count that microseconds cannot hold.
                 let as_micros = match unit {
                     TimeUnit::Second => {
                         let a = column.as_any().downcast_ref::<TimestampSecondArray>()?;
-                        a.unary::<_, Int64Type>(|v| v.wrapping_mul(1_000_000))
+                        scaled_or_null(a, 1_000_000)
                     }
                     TimeUnit::Millisecond => {
                         let a = column
                             .as_any()
                             .downcast_ref::<TimestampMillisecondArray>()?;
-                        a.unary::<_, Int64Type>(|v| v.wrapping_mul(1_000))
+                        scaled_or_null(a, 1_000)
                     }
                     TimeUnit::Microsecond => {
                         let a = column
@@ -744,6 +760,48 @@ mod tests {
                 &literals.map(Host),
                 |moment: &Host| json!({ "timestamp": moment.0 }),
             );
+        }
+    }
+
+    /// The host refuses a second or millisecond count that microseconds
+    /// cannot hold. No comparison may drop its row before the host sees it.
+    #[test]
+    fn a_moment_beyond_microseconds_is_kept_whatever_it_is_compared_with() {
+        type Moments = fn(Vec<Option<i64>>) -> ArrayRef;
+        let units: [(i64, Moments); 2] = [
+            (1_000_000, |v| Arc::new(TimestampSecondArray::from(v))),
+            (1_000, |v| Arc::new(TimestampMillisecondArray::from(v))),
+        ];
+        for (factor, make) in units {
+            let (last, first) = (i64::MAX / factor, i64::MIN / factor);
+            let every = vec![
+                Some(last),
+                Some(last + 1),
+                None,
+                Some(first - 1),
+                Some(i64::MAX),
+                Some(i64::MIN),
+                Some(first),
+                Some(-1),
+            ];
+            // The pass that looks for such a count must find one that is
+            // alone, and only just beyond the bound of its own unit.
+            let above = vec![Some(0), Some(last + 1), Some(-1), None, Some(last)];
+            let below = vec![Some(first), None, Some(1), Some(first - 1)];
+            // A column without a NULL has no validity of its own to keep.
+            let full = vec![Some(0), Some(last + 1), Some(-1), Some(first - 1)];
+            let fits = |v: i64| v.checked_mul(factor);
+            let literals = [i64::MIN, first * factor, -1, 0, 1, last * factor, i64::MAX];
+            for stored in [every, above, below, full] {
+                for (op, literal) in OPS.into_iter().flat_map(|op| literals.map(|l| (op, l))) {
+                    let want: Vec<bool> = stored
+                        .iter()
+                        .map(|v| v.and_then(fits).is_none_or(|v| holds(op, &v, &literal)))
+                        .collect();
+                    let got = kept(make(stored.clone()), op, json!({ "timestamp": literal }));
+                    assert_eq!(got, Some(want), "{factor} {op:?} {literal} {stored:?}");
+                }
+            }
         }
     }
 

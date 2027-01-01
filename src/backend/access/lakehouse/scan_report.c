@@ -44,6 +44,7 @@ lakehouse_scan_report_explain_join(const LakehouseScanReport *report,
 	if (report->top)
 	{
 		ExplainPropertyBool("Iceberg top N cutoff", report->top_cutoff, es);
+		ExplainPropertyBool("Iceberg top N best files first", report->top_ordered, es);
 		ExplainPropertyUInteger("Iceberg files skipped by top N", NULL,
 								report->top_files_skipped, es);
 	}
@@ -153,6 +154,7 @@ lakehouse_scan_report_join(LakehouseScanReport *report,
 		report->top = true;
 		report->top_files_skipped = filter->join_files_skipped;
 		report->top_cutoff = filter->top_cutoff_installed;
+		report->top_ordered = filter->top_ordered;
 	}
 	if (filter->join_deps == NIL)
 		return;

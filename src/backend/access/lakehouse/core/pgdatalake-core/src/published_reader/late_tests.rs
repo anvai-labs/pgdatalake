@@ -255,6 +255,7 @@ fn sort(rows: &mut [(Option<i64>, i64)], order: KeyOrder) {
 }
 
 /// The files that a read of the `bound` best rows needs, from the rows alone.
+/// Files whose best key is better come first.
 fn needed(
     files: &[Rows; 4],
     bounds: bool,
@@ -262,10 +263,19 @@ fn needed(
     order: KeyOrder,
     keeps: impl Fn(i64) -> bool,
 ) -> Vec<usize> {
-    let (mut kept, mut read, mut first) = (Vec::new(), Vec::new(), 0);
-    for (n, keys) in files.iter().enumerate() {
+    let rank = |key: i64| if order.descending { !key } else { key };
+    let mut visits: Vec<_> = (0..files.len()).collect();
+    visits.sort_by_key(|&n| {
+        let ranks = || files[n].iter().flatten().map(|&key| rank(key));
+        let ends = bounds.then(|| ranks().min().zip(ranks().max())).flatten();
+        let null = files[n].contains(&None);
+        (!(null && order.nulls_first), ends.is_none(), ends)
+    });
+    let (mut kept, mut read) = (Vec::new(), Vec::new());
+    for n in visits {
+        let keys = &files[n];
+        let first = count(files[..n].iter().map(Vec::len).sum());
         let rows: Vec<_> = keys.iter().copied().zip(first..).collect();
-        first += count(keys.len());
         sort(&mut kept, order);
         let worst = kept.get(bound - 1).map(|&(key, _)| key);
         let reaches = match worst {
@@ -300,7 +310,7 @@ fn a_host_gets_the_best_rows_and_skips_the_files_beyond_them() {
     };
     // The host's own condition. A row it drops is never offered.
     let keeps = |row: i64| row % 5 != 0;
-    let mut left_out = 0;
+    let (mut left_out, mut moved) = (0, 0);
     for round in 0..24 {
         let files: [Rows; 4] = std::array::from_fn(|_| {
             let low = random(30);
@@ -323,6 +333,7 @@ fn a_host_gets_the_best_rows_and_skips_the_files_beyond_them() {
             let bound = usize::try_from(1 + random(9)).unwrap();
             let case = format!("{order:?} {bound} {files:?}");
             let read = needed(&files, shape.bounds, bound, order, keeps);
+            moved += usize::from(!read.is_sorted());
             let beyond: Vec<_> = (0..4).filter(|n| !read.contains(n)).collect();
             let mut table = Table::new(&files, shape).without(&beyond);
             assert!(table.stream.start_top(KEY, bound, order));
@@ -348,7 +359,7 @@ fn a_host_gets_the_best_rows_and_skips_the_files_beyond_them() {
             left_out += beyond.len();
         }
     }
-    assert!(left_out > 40, "{left_out}");
+    assert!(left_out > 40 && moved > 20, "{left_out} {moved}");
 }
 
 #[test]
