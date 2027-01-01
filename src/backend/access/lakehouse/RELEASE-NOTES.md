@@ -37,6 +37,10 @@ The [stock README](stock/README.md) describes the packages.
   and helps where equal keys stand together in the files. A stored value that
   its column cannot take no longer raises an error if its row is left out.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
+- **Join key pruning works beside an `IN` list.** A condition such as
+  `store IN (3, 5)` on the large table no longer turns it off. Nor does it turn
+  off `lakehouse.top_n_pruning`, if you use that.
+  [Which lists](../../../../specs/lakehouse/modules/02d-embedded-published-reader.md#a-list-in-a-condition-of-the-scan).
 - **Fixed: some queries read more files than needed.** A query that
   `lakehouse.grouped_membership` rewrote, or could not rewrite because a
   function grant was missing, lost join key pruning, and the two filters that

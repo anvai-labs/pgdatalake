@@ -576,7 +576,8 @@ probes can also prune gaps after checking the open column map.
   without row security or `checkAsUser`. The build can use an external or
   InitPlan parameter. Only a Gather's generated rescan dependency is allowed
   on a parallel probe. Require native probe input types, plain column or
-  constant projections and safe built-in comparisons. A skipped expression
+  constant projections, safe built-in comparisons and
+  [lists of constants](#a-list-in-a-condition-of-the-scan). A skipped expression
   can hide an exception even when immutable. Custom hash operators, computed
   keys, preserved outer inputs, anti joins and unproved edges keep ordinary
   coverage. The host retains the ordinary exact join and local residuals.
@@ -825,6 +826,29 @@ The leader decides. The copy of the plan that a worker gets never carries the
 mark, so a worker retires what the leader did not attach. A function that runs
 its own statement is judged by itself.
 [Checks](../../../src/test/lakehouse/fixtures/role-dependent-filters-check.py).
+
+### A list in a condition of the scan
+
+A runtime join skips files with their rows unseen. So no condition of that scan
+may raise an error or call something volatile. Until 2027-01-01 only plain
+comparisons passed, and an `IN` list on the large table kept the join from
+skipping files. The cutoff of a top N follows the same rule.
+
+Now `column IN (list)` passes too, which is `column = ANY (array)`:
+
+| Question | Answer |
+| --- | --- |
+| Which columns | The types of a plain `=`: smallint, integer, bigint, text, varchar, date, numeric |
+| Why no error | Each element runs that same built-in `=`. A list of nine or more is hashed instead if both sides have the same type, by the built-in hash function of that type. Neither fails for a stored value, with the exception below |
+| NULL in the list | A part that would be false is NULL instead. In a condition both have the same effect |
+| Array from a parameter | Passes if the plan holds its value, as a custom plan does. Otherwise refused, like a plain parameter |
+| Another operator | Refused: by its object ID, and if it is not the `=` of the type's btree family |
+| Nondeterministic collation | `=` and the hash both ask ICU. The hash of a text above about 512 MB fails there, because it needs more than 1 GB in one piece, where `=` still works. A skipped file can hide that error |
+| `NOT IN`, a computed element or column, a float | Refused, as before |
+
+The rule for a rewritten `count` with `EXISTS` is a separate one and still takes
+plain comparisons only.
+[Checks](../../../src/test/lakehouse/fixtures/in-list-join-pruning-check.py).
 
 ### Late conditions of a stream
 

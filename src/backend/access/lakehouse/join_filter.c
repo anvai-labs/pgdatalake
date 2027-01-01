@@ -361,7 +361,7 @@ skippable_node(PlanState *node)
 			return false;
 	}
 	foreach(lc, node->plan->qual)
-		if (!lakehouse_safe_reader_predicate(lfirst(lc)))
+		if (!lakehouse_safe_scan_predicate(lfirst(lc)))
 		return false;
 	return true;
 }
@@ -408,7 +408,7 @@ skippable_hash_step(PlanState *node, bool parallel_hash)
 		!native_hash_keys(join, (Hash *) hash->plan))
 		return false;
 	foreach(lc, join->join.joinqual)
-		if (!lakehouse_safe_reader_predicate(lfirst(lc)))
+		if (!lakehouse_safe_scan_predicate(lfirst(lc)))
 		return false;
 	return true;
 }
