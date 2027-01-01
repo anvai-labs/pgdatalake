@@ -128,7 +128,9 @@ and the source archive. A manual run on such a tag with the input
 `push_image` also pushes each major's image (`image (pg<major>)`) to
 `ghcr.io/anvai-labs/anvai-lake` as `<version>-pg<major>` and no other
 tag. Neither job runs on a pull request, so no run has yet shown them
-working; the
+working *(Superseded 2027-01-01: `release-draft` passed for the tags
+`v0.1.0-rc.2` to `v0.1.0-rc.4`, and `image` for `v0.1.0-rc.4`, in
+[run 53114519874](https://github.com/anvai-labs/pgdatalake/actions/runs/53114519874))*; the
 [stock README](../../src/backend/access/lakehouse/stock/README.md#releases)
 has the details.
 `scripts/test_stock_package_workflow.py` is a tripwire for review, not a

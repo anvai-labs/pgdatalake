@@ -230,6 +230,32 @@ this entry. The SF10 repeat and the run of the `image` job, both still
 owed, are to be done on that candidate. The draft release of
 `v0.1.0-rc.2` was deleted on this date; its tag stays.
 
+**2027-01-01, later · Recorded on the owner's decision of this date.**
+`v0.1.0-rc.4` was cut from `45bcee8cf28`, and two things followed.
+
+- The `image` job ran on it for the first time
+  ([run 53114519874](https://github.com/anvai-labs/pgdatalake/actions/runs/53114519874))
+  and pushed the images `0.1.0-rc.4-pg17`, `-pg18` and `-pg19`. The
+  same day each was pulled by hand, with the digest that the job had
+  printed, and the quickstart passed on it, also after a restart on the
+  data it had kept, on PostgreSQL 17.12, 18.7 and 19.0. The record of
+  that test is not in the tree.
+  The registry created the package as private, so the sentence above that
+  calls the image public does not hold yet. The owner keeps it private
+  until the release.
+- With `lakehouse.top_n_pruning = on`, `v0.1.0-rc.4` can lose rows on an
+  unmodified PostgreSQL that the same query returns with the setting off.
+  It takes a parallel `ORDER BY key LIMIT n` subquery that runs again with
+  a larger `LIMIT` or `OFFSET`, or without a `LIMIT`. #930 fixes that, and
+  the
+  [notes for operators](../../src/backend/access/lakehouse/RELEASE-NOTES.md)
+  name the queries and the candidates. The setting is off by default.
+
+The next candidate, `v0.1.0-rc.5`, is therefore cut from a commit that
+holds #930 and this entry. The SF10 repeat is still owed, and it is to be
+done on that candidate instead of `v0.1.0-rc.4`. The `image` job is not
+repeated on it.
+
 [identity884]: modules/06r-scan-predicates.md#column-identity-in-manifests
 
 ### Where each milestone item goes
@@ -277,7 +303,7 @@ owed, are to be done on that candidate. The draft release of
 | M5 · `count` from metadata | R1, landed. |
 | M5 · Metadata cache tuning | After R2. Pull requests open on 2026-12-22 land under their own gates. |
 | M5 · `min` and `max` from statistics | R1, off by default. *(2026-12-30: the owner moved the opt-in path from "After R2" that day. It gates no train. The default stays off until [a receipt against other writers](modules/06r-scan-predicates.md#aggregates-from-file-statistics).)* *(2026-12-31: [the receipt](modules/06r-scan-predicates.md#aggregates-from-file-statistics) is in. Files imported with another writer’s footer keep the default off.)* |
-| No milestone item · Files beyond a top N cutoff (`lakehouse.top_n_pruning`) | R1, off by default. *(2026-12-31, recorded on the owner's instruction of that day: #871 landed the opt-in path without a row here and named no train. The R1 packages hold it from `v0.1.0-rc.2` on; `v0.1.0-rc.1` does not. It gates no train. [Rules](modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff). On a build without #884, keep it off.)* *(2026-12-31: from #901 on, which none of the release candidates up to `v0.1.0-rc.3` holds, the same setting also serves `NULLS FIRST`, the default of `DESC`. Still off by default.)* |
+| No milestone item · Files beyond a top N cutoff (`lakehouse.top_n_pruning`) | R1, off by default. *(2026-12-31, recorded on the owner's instruction of that day: #871 landed the opt-in path without a row here and named no train. The R1 packages hold it from `v0.1.0-rc.2` on; `v0.1.0-rc.1` does not. It gates no train. [Rules](modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff). On a build without #884, keep it off.)* *(2026-12-31: from #901 on, which none of the release candidates up to `v0.1.0-rc.3` holds, the same setting also serves `NULLS FIRST`, the default of `DESC`. Still off by default.)* *(2027-01-01: on an unmodified PostgreSQL, a build without #930 can lose rows of [some parallel subqueries](#before-the-final-010-tag) with the setting on. Keep it off there.)* |
 | M5 · Variant, `map` and `struct` types | Frozen |
 | M5 · Logical decoding from the commit journal | Frozen |
 | M5 · `lakehouse.migrate_table` | R3 |
