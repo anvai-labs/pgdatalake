@@ -1,5 +1,14 @@
 # Lakehouse progress and release gates
 
+## Portable Reader cases and producer credit
+
+2026-12-31 · The [kit](modules/reader-conformance.md) carries 21
+portable JSON inputs. New checks cover exact profile and version
+pairs, the F1 delivery oracle and F2 retry order. Actual cross-major
+delivery, runtime announcements and execution across hosts remain
+open. The [membership test](modules/06o-grouped-controls.md#producer-selection-before-conversion)
+holds physical index credit separately from reducer scratch.
+
 ## Reader and adapter membership controls
 
 2026-12-31 · The [two PostgreSQL adapters](modules/06o-grouped-controls.md#pinned-postgresql-controls)

@@ -200,6 +200,8 @@ fn only_the_producer_exports_reduced_live_positions() {
     ]);
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), &input);
+    // Keep the permit alive across the borrow, including early handle drop.
+    let mut index_credit = None;
     let mut producer = open(dir.path());
     let mut outer = open(dir.path());
     let budget = ReadBudget::for_test(1 << 20);
@@ -209,8 +211,11 @@ fn only_the_producer_exports_reduced_live_positions() {
     while let Some(raw) = producer
         .advance(
             |h| {
+                // advance invalidated the preceding borrowed view.
+                assert!(h.current_batch.is_none());
+                drop(index_credit.take());
                 // Projected order is source, device. The physical order is different.
-                let Some(view) = h
+                let Some((view, credit)) = h
                     .rows
                     .next_membership_batch(1, 0, &budget, || cancel.check())
                     .map_err(|error| RowsFailure::storage(&error))?
@@ -223,6 +228,7 @@ fn only_the_producer_exports_reduced_live_positions() {
                 }
                 let batch = batch_for_c(&view, &mut h.batch_cols);
                 h.current_batch = Some(view);
+                index_credit = Some(credit);
                 Ok(Some(batch))
             },
             panic_message,
@@ -231,6 +237,7 @@ fn only_the_producer_exports_reduced_live_positions() {
     {
         let all = outer.advance_batch().unwrap().unwrap();
         assert_eq!((raw.start_abs, raw.rows), (all.start_abs, all.rows));
+        assert_eq!(budget.free(), (1 << 20) - raw.rows * 4);
         let positions = &producer.current_batch.as_ref().unwrap().live_idx;
         let original = &outer.current_batch.as_ref().unwrap().live_idx;
         if raw.start_abs == 0 {
@@ -243,6 +250,7 @@ fn only_the_producer_exports_reduced_live_positions() {
         witnesses.extend(c_rows(&producer, &raw, positions));
         visible.extend(c_rows(&outer, &all, original));
     }
+    assert!(index_credit.is_none());
     assert!(outer.advance_batch().unwrap().is_none());
     assert_eq!(budget.free(), 1 << 20);
     let expected = expected_visible(&input);
