@@ -37,12 +37,15 @@ pub(crate) fn required(
         let rows = col.len();
         bytes.add::<u8>(rows)?; // per-row null flags, including deleted rows
         match col.data_type() {
-            DataType::Int64 | DataType::Date64 | DataType::Float64 => {}
+            // Shared with the array, which is paid for already.
+            DataType::Int64
+            | DataType::Date64
+            | DataType::Float64
+            | DataType::Int32
+            | DataType::Float32
+            | DataType::Date32 => {}
             DataType::Boolean => bytes.add::<u8>(rows)?,
-            DataType::Int32 | DataType::Date32 | DataType::Timestamp(_, _) => {
-                bytes.add::<i64>(rows)?;
-            }
-            DataType::Float32 => bytes.add::<f64>(rows)?,
+            DataType::Timestamp(_, _) => bytes.add::<i64>(rows)?,
             DataType::Binary | DataType::LargeBinary | DataType::Utf8 | DataType::LargeUtf8 => {
                 bytes.add::<BatchSpan>(rows)?;
             }

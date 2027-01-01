@@ -411,10 +411,14 @@ lakehouse_capture_batch(LakehouseExecState *state)
 		c->overflow = true;
 		return;
 	}
+
+	/*
+	 * The counts come from the integers of the live rows. A live value that
+	 * does not fit the column's type fails the scan, so no counts are kept.
+	 */
 	for (int i = 0; i < state->row.ncolumns; i++)
 	{
-		if (state->source.batch.cols[i].kind != LAKE_BATCH_INT64 ||
-			state->row.maps[state->row.attnos[i]].target == LAKE_FAST_NONE)
+		if (!lakehouse_batch_is_integer(&state->source.batch.cols[i]))
 		{
 			c->overflow = true;
 			return;
@@ -500,9 +504,13 @@ lakehouse_counts_bind(LakehouseJoinCounts *c, ScanSession *session,
 	return key_id > 0 && (!filter || (filter_id > 0 && key_id != filter_id));
 }
 
-/* Both collectors validate the integer batch layout before calling. */
-void
-lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
+/*
+ * Count the rows of one batch. `narrow` says which of its columns hold 32-bit
+ * integers.
+ */
+static pg_always_inline void
+counts_add_rows(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch,
+				bool narrow0, bool narrow1, bool narrow2)
 {
 	const PgDatalakeBatchColumn *cols = batch->cols;
 
@@ -526,23 +534,24 @@ lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
 			 * + nulls above guarantees the two ends cannot cross.
 			 */
 			if (c->triples && !cols[2].nulls[r])
-				c->triples[PG_DATALAKE_FILTERED_LIMIT - ++c->nnull_selectors].selector = ((const int64 *) cols[2].values)[r];
+				c->triples[PG_DATALAKE_FILTERED_LIMIT - ++c->nnull_selectors].selector =
+					lakehouse_batch_integer(&cols[2], narrow2, r);
 			c->nulls++;
 			continue;
 		}
-		key = ((const int64 *) cols[0].values)[r];
+		key = lakehouse_batch_integer(&cols[0], narrow0, r);
 		if (c->triples)
 		{
 			PgDatalakeFilteredKey *row = &c->triples[c->used++];
 
 			row->first = key;
-			row->second = ((const int64 *) cols[1].values)[r];
-			row->selector = ((const int64 *) cols[2].values)[r];
+			row->second = lakehouse_batch_integer(&cols[1], narrow1, r);
+			row->selector = lakehouse_batch_integer(&cols[2], narrow2, r);
 		}
 		else if (c->groups)
 		{
 			bool		found;
-			int64		pair[2] = {key, c->composite ? ((const int64 *) cols[1].values)[r] : 0};
+			int64		pair[2] = {key, c->composite ? lakehouse_batch_integer(&cols[1], narrow1, r) : 0};
 			CountEntry *entry = hash_search(c->groups, pair, HASH_ENTER, &found);
 
 			if (!found)
@@ -557,10 +566,27 @@ lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
 			else
 				c->rows[c->used++] = (DimensionRow)
 			{
-				key, ((const int64 *) cols[1].values)[r]
+				key, lakehouse_batch_integer(&cols[1], narrow1, r)
 			};
 		}
 	}
+}
+
+/*
+ * Both collectors validate the integer batch layout before calling. A batch
+ * of 64-bit columns only takes a loop of its own, compiled for that width.
+ */
+void
+lakehouse_counts_add(LakehouseJoinCounts *c, const PgDatalakeRowBatch *batch)
+{
+	bool		narrow[3] = {false, false, false};
+
+	for (int i = 0; i < lengthof(narrow) && i < batch->n_cols; i++)
+		narrow[i] = batch->cols[i].kind == LAKE_BATCH_INT32;
+	if (narrow[0] || narrow[1] || narrow[2])
+		counts_add_rows(c, batch, narrow[0], narrow[1], narrow[2]);
+	else
+		counts_add_rows(c, batch, false, false, false);
 }
 
 /* Serialize once. Scalar counts still need the filtered build keys. */

@@ -78,7 +78,9 @@ fn wide_helper_view_uses_bounded_pointer_probes() {
 
 #[test]
 fn a_converted_batch_is_charged_for_its_columns_once() {
-    use arrow::array::{BooleanArray, Decimal128Array, Float32Array, StringArray};
+    use arrow::array::{
+        BooleanArray, Decimal128Array, Float32Array, StringArray, TimestampMillisecondArray,
+    };
     let views = |b: &FileBatch| {
         let cols = crate::parquet::ParquetRows::batch_columns(
             &b.data,
@@ -94,16 +96,22 @@ fn a_converted_batch_is_charged_for_its_columns_once() {
     // The view shares the 64-bit values. Its own are the null flags.
     let column = size_of::<crate::parquet::BatchColumnView>();
     assert_eq!(b.charge().unwrap(), bare + column + 1);
-    // 32-bit values are widened into a buffer of the view's own.
-    let narrow = Arc::new(arrow::array::Int32Array::from(vec![42; 1000])) as ArrayRef;
-    b.view = None;
-    b.data = RecordBatch::try_from_iter([("n", narrow)]).unwrap();
-    let bare = b.charge().unwrap();
-    b.view = views(&b);
-    assert!(b.charge().unwrap() >= bare + column + 1000 + 8000);
+    // It shares the 32-bit values too, whole or a window of them.
+    let ints = arrow::array::Int32Array::from(vec![42; 1003]);
+    for narrow in [
+        Arc::new(ints.slice(3, 1000)) as ArrayRef,
+        Arc::new(arrow::array::Date32Array::from(vec![42; 1000])),
+        Arc::new(Float32Array::from(vec![1.5; 1000])),
+    ] {
+        b.view = None;
+        b.data = RecordBatch::try_from_iter([("n", narrow)]).unwrap();
+        let bare = b.charge().unwrap();
+        b.view = views(&b);
+        assert_eq!(b.charge().unwrap(), bare + column + 1000);
+    }
 
-    // Every other buffer of a view's own: flags, widened floats, spans, and
-    // rendered text with its headers. `least` counts what 1,000 rows need.
+    // Every other buffer of a view's own: flags, rescaled timestamps, spans,
+    // and rendered text with its headers. `least` counts what 1,000 rows need.
     let rendered = 30;
     let wide = Decimal128Array::from(vec![10_i128.pow(29); 1000])
         .with_precision_and_scale(38, 0)
@@ -114,7 +122,7 @@ fn a_converted_batch_is_charged_for_its_columns_once() {
             Arc::new(BooleanArray::from(vec![true; 1000])) as ArrayRef,
             1,
         ),
-        (Arc::new(Float32Array::from(vec![1.5; 1000])), 8),
+        (Arc::new(TimestampMillisecondArray::from(vec![1; 1000])), 8),
         (Arc::new(StringArray::from(vec!["text"; 1000])), span),
         (Arc::new(wide), span + size_of::<String>() + rendered),
     ] {

@@ -24,8 +24,8 @@
 //!   `helper_text_follows_the_current_live_batch_without_advancing` in
 //!   `ffi/scan_helpers_tests.rs`;
 //! - `pg_datalake_delta_cell_text` in `ffi/staged.rs` looks its column up
-//!   too, and reads the 64-bit values of the view itself for a staged date
-//!   and a staged time without going through `render_batch_cell`. Its test
+//!   too, and reads the integers of the view itself for a staged date and a
+//!   staged time without going through `render_batch_cell`. Its test
 //!   is `staged_cell_text_reads_dates_and_times_from_the_view` there;
 //! - `ColumnViews::charge` reads the buffers of a view for their sizes. It
 //!   gives PostgreSQL no value and has tests of its own.
@@ -93,6 +93,9 @@ unsafe fn decode(column: &PgDatalakeBatchColumn, row: usize) -> Cell {
                 unscaled: value(column, row),
                 scale: column.decimal_scale,
             },
+            10 => Cell::I64(i64::from(value::<i32>(column, row))),
+            11 => Cell::F64(f64::from(value::<f32>(column, row)).to_bits()),
+            12 => Cell::DateDays(i64::from(value::<i32>(column, row))),
             other => panic!("kind {other} is not one C knows"),
         }
     }

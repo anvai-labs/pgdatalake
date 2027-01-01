@@ -13,6 +13,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
+#include "utils/float.h"
 #include "utils/numeric.h"
 #include "datatype/timestamp.h"
 #include "varatt.h"
@@ -96,7 +97,10 @@ StaticAssertDecl(PG_DATALAKE_BATCH_KIND_BOOL == 1 &&
 				 PG_DATALAKE_BATCH_KIND_DATE32 == 7 &&
 				 PG_DATALAKE_BATCH_KIND_RENDERED == 8 &&
 				 PG_DATALAKE_BATCH_KIND_DECIMAL64 == 9 &&
-				 LAKE_BATCH_INT64 == 2,
+				 PG_DATALAKE_BATCH_KIND_INT32 == 10 &&
+				 PG_DATALAKE_BATCH_KIND_FLOAT32 == 11 &&
+				 PG_DATALAKE_BATCH_KIND_DATE32_DAYS == 12 &&
+				 LAKE_BATCH_INT64 == 2 && LAKE_BATCH_INT32 == 10,
 				 "batch kinds keep their numbers");
 StaticAssertDecl(sizeof(BatchSpan) == 16 &&
 				 offsetof(BatchSpan, ptr) == 0 &&
@@ -177,7 +181,7 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 				map->target = LAKE_FAST_BOOL;
 			break;
 
-		case PG_DATALAKE_BATCH_KIND_INT64:	/* Int64/Date64 raw, Int32 widened */
+		case PG_DATALAKE_BATCH_KIND_INT64:	/* Int64/Date64 */
 			if (attr->atttypid == INT8OID)
 				map->target = LAKE_FAST_INT8;
 			else if (attr->atttypid == INT4OID || attr->atttypid == INT2OID)
@@ -210,6 +214,33 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 			}
 			break;
 
+		case PG_DATALAKE_BATCH_KIND_INT32:
+			if (attr->atttypid == INT8OID)
+				map->target = LAKE_FAST_INT32_INT8;
+			else if (attr->atttypid == INT4OID)
+				map->target = LAKE_FAST_INT32_INT4;
+			else if (attr->atttypid == INT2OID)
+			{
+				/*
+				 * int2in's range rule over every physical row, as above: a
+				 * value outside makes the batch fall back. Live values then
+				 * get int2in's error or its result. A deleted row can only
+				 * cost the faster path.
+				 */
+				const int32 *v = (const int32 *) col->values;
+
+				map->target = LAKE_FAST_INT32_INT2;
+				for (uint64 i = 0; i < nrows; i++)
+				{
+					if (v[i] < PG_INT16_MIN || v[i] > PG_INT16_MAX)
+					{
+						map->target = LAKE_FAST_NONE;
+						break;
+					}
+				}
+			}
+			break;
+
 		case PG_DATALAKE_BATCH_KIND_FLOAT64:
 			if (attr->atttypid == FLOAT8OID)
 				map->target = LAKE_FAST_FLOAT8;
@@ -218,6 +249,13 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 			 * float4: the f64->f32 cast can double-round against
 			 * float4in(repr(f64)) in edge cases — fallback
 			 */
+			break;
+
+		case PG_DATALAKE_BATCH_KIND_FLOAT32:
+			if (attr->atttypid == FLOAT8OID)
+				map->target = LAKE_FAST_FLOAT32_FLOAT8;
+			else if (attr->atttypid == FLOAT4OID)
+				map->target = LAKE_FAST_FLOAT32_FLOAT4;
 			break;
 
 		case PG_DATALAKE_BATCH_KIND_TIMESTAMP_US:	/* epoch micros */
@@ -240,6 +278,11 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 		case PG_DATALAKE_BATCH_KIND_DATE32: /* days since 1970-01-01 */
 			if (attr->atttypid == DATEOID && attr->atttypmod == -1)
 				map->target = LAKE_FAST_DATE;
+			break;
+
+		case PG_DATALAKE_BATCH_KIND_DATE32_DAYS:	/* the same in 32 bits */
+			if (attr->atttypid == DATEOID && attr->atttypmod == -1)
+				map->target = LAKE_FAST_DATE32_DAYS;
 			break;
 
 		case PG_DATALAKE_BATCH_KIND_TEXT:	/* UTF-8 span */
@@ -390,6 +433,36 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 		case LAKE_FAST_FLOAT8:
 			return Float8GetDatum(((const double *) col->values)[r]);
 
+		case LAKE_FAST_INT32_INT8:
+			return Int64GetDatum((int64) ((const int32 *) col->values)[r]);
+
+		case LAKE_FAST_INT32_INT4:
+			return Int32GetDatum(((const int32 *) col->values)[r]);
+
+		case LAKE_FAST_INT32_INT2:
+			return Int16GetDatum((int16) ((const int32 *) col->values)[r]);
+
+		case LAKE_FAST_FLOAT32_FLOAT8:
+			return Float8GetDatum((float8) ((const float4 *) col->values)[r]);
+
+		case LAKE_FAST_FLOAT32_FLOAT4:
+			{
+				float4		v = ((const float4 *) col->values)[r];
+
+				/*
+				 * Exactly float4in of the text that the fallback renders. The
+				 * text is the shortest that reads back as the same number in
+				 * 64 bits, so it is far closer to the number than half a
+				 * float4 step, and float4in rounds it to the number itself:
+				 * subnormals, both zeros and both infinities included. Every
+				 * NaN is the text "NaN", which reads as the one NaN below,
+				 * whatever sign and payload the file holds.
+				 */
+				if (unlikely(isnan(v)))
+					v = get_float4_nan();
+				return Float4GetDatum(v);
+			}
+
 		case LAKE_FAST_DECIMAL64:
 			return NumericGetDatum(int64_div_fast_to_numeric(((const int64 *) col->values)[r],
 															 map->decimal_scale));
@@ -427,11 +500,15 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 			}
 
 		case LAKE_FAST_DATE:
+		case LAKE_FAST_DATE32_DAYS:
 			{
+				int64		days = map->target == LAKE_FAST_DATE
+					? ((const int64 *) col->values)[r]
+					: ((const int32 *) col->values)[r];
 				int32		d;
 
 				/* date_in's range (IS_VALID_DATE), not the Datum's (#204) */
-				if (!lakehouse_date_to_pg(((const int64 *) col->values)[r], &d))
+				if (!lakehouse_date_to_pg(days, &d))
 					ereport(ERROR,
 							(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
 							 errmsg("lakehouse: date value out of range for column \"%s\"",

@@ -2570,8 +2570,9 @@ pub(crate) fn batch_parts_for_c(
 /// C view of one materialized batch column (M3-R1). `kind` selects the
 /// buffer: Bool → `values` as *const u8 (0/1 per row); Int64/TimestampUs/
 /// Date32 → `values` as *const i64; Float64 → `values` as *const f64;
-/// Decimal64 → `values` as *const i64 unscaled, with `decimal_scale` the
-/// power of ten to divide by (0 or more); Text/Bytes/Rendered → `spans`.
+/// Int32/Date32Days → `values` as *const i32; Float32 → `values` as *const
+/// f32; Decimal64 → `values` as *const i64 unscaled, with `decimal_scale`
+/// the power of ten to divide by (0 or more); Text/Bytes/Rendered → `spans`.
 /// `nulls` is a byte per batch row (1 = NULL). All pointers are valid until
 /// the next advance or close.
 #[repr(C)]
@@ -2612,6 +2613,9 @@ pub const PG_DATALAKE_BATCH_KIND_BYTES: i32 = 6;
 pub const PG_DATALAKE_BATCH_KIND_DATE32: i32 = 7;
 pub const PG_DATALAKE_BATCH_KIND_RENDERED: i32 = 8;
 pub const PG_DATALAKE_BATCH_KIND_DECIMAL64: i32 = 9;
+pub const PG_DATALAKE_BATCH_KIND_INT32: i32 = 10;
+pub const PG_DATALAKE_BATCH_KIND_FLOAT32: i32 = 11;
+pub const PG_DATALAKE_BATCH_KIND_DATE32_DAYS: i32 = 12;
 
 // The batch interface is fixed: C was compiled against these numbers and
 // this layout. A new kind takes a new number; none of these may move.
@@ -2627,6 +2631,9 @@ const _: () = {
     assert!(BatchKind::Date32 as i32 == 7 && PG_DATALAKE_BATCH_KIND_DATE32 == 7);
     assert!(BatchKind::Rendered as i32 == 8 && PG_DATALAKE_BATCH_KIND_RENDERED == 8);
     assert!(BatchKind::Decimal64 as i32 == 9 && PG_DATALAKE_BATCH_KIND_DECIMAL64 == 9);
+    assert!(BatchKind::Int32 as i32 == 10 && PG_DATALAKE_BATCH_KIND_INT32 == 10);
+    assert!(BatchKind::Float32 as i32 == 11 && PG_DATALAKE_BATCH_KIND_FLOAT32 == 11);
+    assert!(BatchKind::Date32Days as i32 == 12 && PG_DATALAKE_BATCH_KIND_DATE32_DAYS == 12);
     assert!(size_of::<BatchKind>() == 4);
 
     assert!(size_of::<BatchSpan>() == 16 && align_of::<BatchSpan>() == 8);
@@ -3057,6 +3064,11 @@ pub(crate) unsafe fn render_batch_cell(
             crate::parquet::format_decimal128(i128::from(unscaled[r]), scale.cast_signed())
         }
         ColumnData::Float64(values) => crate::parquet::format_f64(values[r]),
+        ColumnData::Int32(values) => values[r].to_string(),
+        // The shortest text of the same number in 64 bits, as ever: a tenth in
+        // 32 bits reads 0.10000000149011612.
+        ColumnData::Float32(values) => crate::parquet::format_f64(f64::from(values[r])),
+        ColumnData::Date32Days(values) => crate::parquet::format_date32(values[r]),
         ColumnData::Text(spans) | ColumnData::Rendered { spans, .. } => {
             let sp = &spans[r];
             let len = usize::try_from(sp.len).unwrap_or(0);
@@ -9129,8 +9141,8 @@ mod tests {
         let cols =
             unsafe { std::slice::from_raw_parts(rb.cols, usize::try_from(rb.n_cols).unwrap()) };
 
-        // kinds: bool, widened i32, i64, f64, text, ts_us, bytes, date32, rendered(time)
-        let expect_kinds = [1i32, 2, 2, 3, 5, 4, 6, 7, 8];
+        // kinds: bool, i32, i64, f64, text, ts_us, bytes, date in i32 days, rendered(time)
+        let expect_kinds = [1i32, 10, 2, 3, 5, 4, 6, 12, 8];
         for (i, k) in expect_kinds.iter().enumerate() {
             assert_eq!(cols[i].kind, *k, "column {i} kind");
         }
@@ -9141,8 +9153,8 @@ mod tests {
         let s_nulls = unsafe { std::slice::from_raw_parts(cols[4].nulls, 3) };
         assert_eq!(s_nulls, &[0, 1, 0]);
 
-        // widened int32 buffer
-        let i4 = unsafe { std::slice::from_raw_parts(cols[1].values.cast::<i64>(), 3) };
+        // the int32 buffer as stored
+        let i4 = unsafe { std::slice::from_raw_parts(cols[1].values.cast::<i32>(), 3) };
         assert_eq!(i4, &[10, 20, 30]);
         let i8 = unsafe { std::slice::from_raw_parts(cols[2].values.cast::<i64>(), 3) };
         assert_eq!(i8, &[1, 2, 3]);
@@ -9150,7 +9162,7 @@ mod tests {
         assert_eq!(f8, &[1.5, 2.5, 3.5]);
         let ts = unsafe { std::slice::from_raw_parts(cols[5].values.cast::<i64>(), 3) };
         assert_eq!(ts, &[1_600_000_000_000_000i64; 3]);
-        let d32 = unsafe { std::slice::from_raw_parts(cols[7].values.cast::<i64>(), 3) };
+        let d32 = unsafe { std::slice::from_raw_parts(cols[7].values.cast::<i32>(), 3) };
         assert_eq!(d32, &[19000, 19001, 19002]);
 
         // text spans (zero-copy) + binary spans incl. EMPTY NON-NULL and

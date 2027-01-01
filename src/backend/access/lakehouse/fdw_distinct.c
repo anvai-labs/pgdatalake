@@ -94,7 +94,8 @@ distinct_largest(DistinctColumn *column)
  * the 64-bit domain, so ranks cannot collide for different integer keys.
  */
 static inline void
-distinct_add(DistinctColumn *column, int64 value, const PgDatalakeBatchColumn *disc, uint32 r)
+distinct_add(DistinctColumn *column, int64 value, const PgDatalakeBatchColumn *disc,
+			 bool disc_narrow, uint32 r)
 {
 	uint64		rank = murmurhash64(((uint64) value) ^ UINT64CONST(0x9e3779b97f4a7c15));
 	bool		full = binaryheap_size(column->heap) == DISTINCT_K;
@@ -105,7 +106,7 @@ distinct_add(DistinctColumn *column, int64 value, const PgDatalakeBatchColumn *d
 	/* Feed every live non-NULL key, including ranks outside bottom-k. */
 	if (column->pairs)
 		lakehouse_pair_add(column->pairs, rank,
-						   disc->nulls[r] ? 0 : ((const int64 *) disc->values)[r],
+						   disc->nulls[r] ? 0 : lakehouse_batch_integer(disc, disc_narrow, r),
 						   disc->nulls[r]);
 	if (full && rank > distinct_largest(column))
 	{
@@ -129,7 +130,7 @@ distinct_add(DistinctColumn *column, int64 value, const PgDatalakeBatchColumn *d
 		group->rows++;
 		if (!disc->nulls[r] && group->used <= GROUP_VALUES)
 		{
-			int64		v = ((const int64 *) disc->values)[r];
+			int64		v = lakehouse_batch_integer(disc, disc_narrow, r);
 			int			i;
 
 			for (i = 0; i < group->used; i++)
@@ -242,6 +243,40 @@ distinct_init(Relation rel, DistinctColumn *columns, int ncols, ArrayType *names
 	appendStringInfoChar(projection, ']');
 }
 
+/*
+ * Add one column of a batch. The width of its values is a constant in each
+ * of the two calls below, so a column of 64-bit keys is read as before there
+ * was another.
+ */
+static pg_always_inline void
+distinct_column(DistinctColumn *column, const PgDatalakeRowBatch *batch,
+				const PgDatalakeBatchColumn *src, bool narrow)
+{
+	const PgDatalakeBatchColumn *disc = column->pairs ? &batch->cols[1] : NULL;
+	bool		disc_narrow = disc != NULL && disc->kind == LAKE_BATCH_INT32;
+	Oid			type = column->attr->atttypid;
+
+	/*
+	 * The ordinary fast map checks every physical slot. Only live non-NULL
+	 * inputs need to fit a narrower integer here.
+	 */
+	for (uint64 j = 0; j < batch->live_count; j++)
+	{
+		uint32		r = batch->live_idx[j];
+		int64		v;
+
+		if (src->nulls[r])
+			continue;
+		v = lakehouse_batch_integer(src, narrow, r);
+		if ((type == INT2OID && (v < PG_INT16_MIN || v > PG_INT16_MAX)) ||
+			(type == INT4OID && (v < PG_INT32_MIN || v > PG_INT32_MAX)))
+			ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+							errmsg("integer out of range for distinct column \"%s\"",
+								   NameStr(column->attr->attname))));
+		distinct_add(column, v, disc, disc_narrow, r);
+	}
+}
+
 static void
 distinct_batch(DistinctColumn *columns, int ncols, const PgDatalakeRowBatch *batch)
 {
@@ -250,36 +285,18 @@ distinct_batch(DistinctColumn *columns, int ncols, const PgDatalakeRowBatch *bat
 						errmsg("lakehouse distinct projection width changed")));
 	/* Validate both physical kinds before following a paired value. */
 	for (int i = 0; i < ncols; i++)
-		if (batch->cols[i].kind != LAKE_BATCH_INT64)
+		if (!lakehouse_batch_is_integer(&batch->cols[i]))
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("distinct column \"%s\" requires native integer batches",
 								   NameStr(columns[i].attr->attname))));
 	for (int i = 0; i < ncols; i++)
 	{
-		DistinctColumn *column = &columns[i];
 		const PgDatalakeBatchColumn *src = &batch->cols[i];
-		Oid			type = column->attr->atttypid;
-		const int64 *values = (const int64 *) src->values;
 
-		/*
-		 * The ordinary fast map checks every physical slot. Only live
-		 * non-NULL inputs need to fit a narrower integer here.
-		 */
-		for (uint64 j = 0; j < batch->live_count; j++)
-		{
-			uint32		r = batch->live_idx[j];
-			int64		v;
-
-			if (src->nulls[r])
-				continue;
-			v = values[r];
-			if ((type == INT2OID && (v < PG_INT16_MIN || v > PG_INT16_MAX)) ||
-				(type == INT4OID && (v < PG_INT32_MIN || v > PG_INT32_MAX)))
-				ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-								errmsg("integer out of range for distinct column \"%s\"",
-									   NameStr(column->attr->attname))));
-			distinct_add(column, v, column->pairs ? &batch->cols[1] : NULL, r);
-		}
+		if (src->kind == LAKE_BATCH_INT32)
+			distinct_column(&columns[i], batch, src, true);
+		else
+			distinct_column(&columns[i], batch, src, false);
 	}
 }
 

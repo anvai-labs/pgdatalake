@@ -3016,9 +3016,10 @@ Larger pulls increase work between demand checks and can exhaust retained
 byte budgets. Authorization, cancellation and release still apply per pull.
 
 The FDW batch view shares the Arrow value buffers for Int64, Date64 and
-Float64 through the lifetime of the view. Rust consumers of `BatchColumnView`
+Float64, and since 2027-01-01 for Int32, Float32 and Date32, through the
+lifetime of the view. Rust consumers of `BatchColumnView`
 now see `ScalarBuffer` for these value arrays. The C view layout is unchanged.
-Validity mapping, widening and unsupported conversions still require work.
+Validity mapping and unsupported conversions still require work.
 PostgreSQL consumes projected values as Datums in tuple slots. Embedded
 visible batches keep their own compaction and admission accounting.
 
@@ -3028,7 +3029,8 @@ Since 2027-01-01 a `BatchColumnView` holds the NULL bytes of a column and
 one `ColumnData`. A variant of `ColumnData` is a kind of the C interface
 together with the one buffer that kind reads: `Bool`, `Int64`, `Float64`,
 `TimestampUs`, `Text`, `Bytes`, `Date32`, `Rendered` (the spans and the
-text they lead into) and `Decimal64` (the unscaled values and the scale).
+text they lead into), `Decimal64` (the unscaled values and the scale),
+`Int32`, `Float32` and `Date32Days`.
 The view stores no kind, so a kind cannot disagree with its buffer.
 
 Follow these rules when adding a kind:
@@ -3044,7 +3046,7 @@ Follow these rules when adding a kind:
   [`column_data.rs`](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/column_data.rs).
   `array_columns` only walks the projection, makes the NULL bytes and
   names the column in an error.
-- The numbers of the kinds, 1 through 9, and the layouts of `BatchSpan`,
+- The numbers of the kinds, 1 through 12, and the layouts of `BatchSpan`,
   `PgDatalakeBatchColumn` and `PgDatalakeRowBatch` are fixed. Rust asserts
   each number, size, alignment and field offset at compile time beside the
   structures in `ffi.rs`. `batch_fill.c` asserts the same numbers, sizes
@@ -3053,7 +3055,8 @@ Follow these rules when adding a kind:
   compares `kind` with those names, never with a number.
 - The views of `batch_view_parity_tests` pin what every Arrow type hands
   to C. Change how a test reads a view when the view changes, never what
-  it expects.
+  it expects. A type that moves to a new kind changes the kind and the
+  buffer that its rows expect, never a value or a text.
 
 The change that introduced `ColumnData` left every batch as it was: the
 kinds, values, NULL bytes, spans, scales, shared buffers, cell texts and
@@ -3077,6 +3080,71 @@ One number that PostgreSQL prints did change. The view itself shrank from
 A test pins the 72 bytes and the charge of a column without rows, which is
 its slot alone. A change of that size moves the line of `EXPLAIN` again:
 state it in the same change.
+
+#### 32-bit values as stored
+
+An Arrow `Int32`, `Float32` or `Date32` column crosses to C as it is, in
+the buffer of the array with its slice offset, as `Int64` does. Before, Rust
+copied it into 64 bits and C narrowed it again. Three kinds name the 32-bit
+buffers:
+
+| Arrow type | Kind | C reads | PostgreSQL types read without text |
+|---|---|---|---|
+| `Int32` | `Int32` = 10 | `int32` | `integer`, `bigint`, `smallint` |
+| `Float32` | `Float32` = 11 | `float` | `real`, `double precision` |
+| `Date32` | `Date32Days` = 12 | `int32` days since 1970 | `date` |
+
+Kinds 1 through 9 keep their numbers and meanings. `Int64` holds `Int64`
+and `Date64`, and every integer, date and time of a staged batch. `Float64`
+holds `Float64` and the floats of a staged batch. No Arrow type gives
+`Date32` (7, days in 64 bits) any more. It keeps its number.
+
+The values, errors and SQLSTATEs of a query are the same as before:
+
+- `smallint` takes the values directly if every row of the batch fits,
+  deleted and NULL rows included. If one does not, the whole batch goes
+  through the text and the input function, which accepts or refuses each
+  live value as before. The 64-bit kind has the same rule. Before, a batch
+  with less than a quarter of its rows live had zeros in its other rows, so
+  a deleted value out of range did not send it that way. Now it does, and
+  the results are the same.
+- `real` takes the bits of the file. Before, `float4in` read them back from
+  the shortest text of the number in 64 bits. That text rounds to the same
+  `float`, for subnormals, both zeros and both infinities too. Every NaN had
+  become the one NaN of `float4in`, so C still returns that one. All 2^32
+  patterns were compared. `double precision` takes the same conversion in C
+  that Rust made, which keeps the sign and the payload of a NaN.
+- A 64-bit float still reaches `real` through its text.
+- A date keeps the range check and its message. Any other target type, a
+  domain among them, goes through the text, which is unchanged.
+- A dead or NULL row of a shared buffer holds what the decoder left there,
+  not zero. Nothing may read such a row as a value.
+
+`lakehouse_batch_is_integer` and `lakehouse_batch_integer` in `batch_fill.h`
+read both integer kinds. `refresh_distinct` and the join counts use them, and
+choose the width outside the loop over the rows.
+
+With `lakehouse.join_count_capture` on (off by default), a scan now also
+records its counts if a deleted value out of range sends a `smallint` or
+`integer` column through the text. Before, it did not for such a column over
+64-bit values, or for a `smallint` column over 32-bit values in a batch with
+at least a quarter of its rows live.
+
+Two numbers change, because these columns have no buffer of their own:
+
+- A batch that waits in a helper queue with its converted columns counts 8
+  bytes less for each row, deleted ones included, of each projected column of
+  these types. `Lakehouse Helper Queue Peak Bytes` in `EXPLAIN (ANALYZE)` is
+  lower by that much for the same batches, and the byte limit of the queue
+  has that much more room.
+- `column_budget::required` is lower by the same 8 bytes. PostgreSQL starts
+  no helper under a memory budget today, so no scan shows it.
+
+[`narrow-kinds-check.py`](../../src/test/lakehouse/fixtures/narrow-kinds-check.py)
+reads the three types as every type above, on the fork and on stock
+PostgreSQL 17, 18 and 19. `batch-pull-check.c` checks each pair of kind and
+type, and `fdw-distinct-check.py` compares the statistics and join counts of
+int keys with those of equal bigint ones.
 
 ## REST configuration lifetime (2026-12-20)
 

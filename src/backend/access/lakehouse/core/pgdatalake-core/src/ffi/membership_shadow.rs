@@ -76,8 +76,13 @@ fn c_rows(handle: &RowsHandle, raw: &PgDatalakeRowBatch, indices: &[u32]) -> Vec
     assert_eq!(raw.cols, handle.batch_cols.as_ptr());
     assert_eq!(raw.live_count, u64::try_from(view.live_idx.len()).unwrap());
     assert_eq!(raw.live_idx, view.live_idx.as_ptr());
-    for (column, buffer) in handle.batch_cols.iter().zip(&view.cols) {
-        assert_eq!(column.values, buffer.i64s().as_ptr().cast());
+    // The source is an int64 and the device an int32.
+    let values = [
+        view.cols[0].i64s().as_ptr().cast(),
+        view.cols[1].i32s().as_ptr().cast(),
+    ];
+    for ((column, buffer), values) in handle.batch_cols.iter().zip(&view.cols).zip(values) {
+        assert_eq!(column.values, values);
         assert_eq!(column.nulls, buffer.nulls.as_ptr());
     }
     let row = |&index: &u32| {
@@ -85,7 +90,7 @@ fn c_rows(handle: &RowsHandle, raw: &PgDatalakeRowBatch, indices: &[u32]) -> Vec
         assert_eq!((view.cols[0].nulls[i], view.cols[1].nulls[i]), (0, 0));
         (
             raw.start_abs + u64::from(index),
-            view.cols[1].i64s()[i],
+            i64::from(view.cols[1].i32s()[i]),
             view.cols[0].i64s()[i],
         )
     };

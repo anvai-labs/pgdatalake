@@ -404,17 +404,26 @@ mod tests {
         let schema = cr#"[{"name":"d","type":"date"},{"name":"t","type":"time"},
             {"name":"n","type":"long"},{"name":"s","type":"string"},
             {"name":"at","type":"timestamp"},{"name":"b","type":"boolean"},
-            {"name":"f","type":"double"}]"#;
-        let payload = br#"[[{"d":0},{"t":0},7,"first",{"ts":0},true,1.5],
-            [null,null,null,null,null,null,null],
-            [{"d":11016},{"t":3723000004},-5,"",{"ts":951782400000001},false,-0.25],
-            [{"d":-1},{"t":86399999999},9223372036854775807,"last",{"ts":-1},true,2.0]]"#;
+            {"name":"f","type":"double"},
+            {"name":"i","type":"int"},{"name":"g","type":"float"}]"#;
+        let payload = br#"[[{"d":0},{"t":0},7,"first",{"ts":0},true,1.5,-2147483648,0.1],
+            [null,null,null,null,null,null,null,null,null],
+            [{"d":11016},{"t":3723000004},-5,"",{"ts":951782400000001},false,-0.25,-1,-0.25],
+            [{"d":-1},{"t":86399999999},9223372036854775807,"last",{"ts":-1},true,2.0,
+             2147483647,16777216]]"#;
         let no_cell = (None, String::new());
-        let decoder = holding(schema, 7, payload);
+        let decoder = holding(schema, 9, payload);
         // No batch yet: there is no cell to read.
         assert_eq!(answer(decoder, 0, 0), no_cell);
         let out = first_batch(decoder);
-        assert_eq!((out.rows, out.live_count, out.n_cols), (4, 4, 7));
+        assert_eq!((out.rows, out.live_count, out.n_cols), (4, 4, 9));
+        // A staged batch holds every integer, a date and a time in 64 bits and
+        // every float in 64: no staged column has one of the 32-bit kinds.
+        let kinds: Vec<i32> = unsafe { std::slice::from_raw_parts(out.cols, 9) }
+            .iter()
+            .map(|column| column.kind)
+            .collect();
+        assert_eq!(kinds, [2, 2, 2, 5, 4, 1, 3, 2, 3]);
         let column = |column: usize| {
             (0..4)
                 .map(|row| text(decoder, column, row))
@@ -448,13 +457,15 @@ mod tests {
         );
         assert_eq!(column(5), ["t", "f", "f", "t"]);
         assert_eq!(column(6), ["1.5", "0", "-0.25", "2"]);
+        assert_eq!(column(7), ["-2147483648", "0", "-1", "2147483647"]);
+        assert_eq!(column(8), ["0.1", "0", "-0.25", "16777216"]);
         let view = unsafe { (*decoder).view.as_ref().unwrap() };
         for nulls in view.cols.iter().map(|col| &col.nulls) {
             assert_eq!(nulls, &[0, 1, 0, 0]);
         }
         // A row or a column outside the batch, and no decoder, give no text
         // and no error: nothing was read.
-        for (column, row) in [(0, 4), (1, usize::MAX), (3, 4), (7, 0), (usize::MAX, 0)] {
+        for (column, row) in [(0, 4), (1, usize::MAX), (3, 4), (9, 0), (usize::MAX, 0)] {
             assert_eq!(answer(decoder, column, row), no_cell, "{column}, {row}");
         }
         assert_eq!(answer(std::ptr::null_mut(), 0, 0), no_cell);
@@ -480,6 +491,9 @@ mod tests {
         assert_eq!(first_batch(decoder).rows, 4);
         for column in [0, 1] {
             for data in [
+                ColumnData::Int32(vec![1; 4].into()),
+                ColumnData::Float32(vec![1.5; 4].into()),
+                ColumnData::Date32Days(vec![1; 4].into()),
                 ColumnData::Bool(vec![1; 4]),
                 ColumnData::Float64(vec![1.5; 4].into()),
                 ColumnData::Text(Vec::new()),
