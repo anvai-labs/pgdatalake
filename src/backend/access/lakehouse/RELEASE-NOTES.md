@@ -52,9 +52,25 @@ The [stock README](stock/README.md) describes the packages.
   TO` twice, it wrote the same rows both times, though another session had
   committed in between. `ALTER TABLE ... ADD CHECK` and `VALIDATE CONSTRAINT`
   could accept a constraint that a newly committed row violated, and `ANALYZE`
-  could count old rows, also of a foreign table. Each command now reads the table
-  as it is then. If a function of yours adds or validates such a constraint,
-  check the constraint again with a query.
+  could count old rows, also of a foreign table, until the next one. Each command
+  now reads the table as it is then.
+  - A constraint that was accepted wrongly stays so after the upgrade. Check it
+    again if a function may have added or validated it. PostgreSQL does not
+    record that, so this `psql` statement counts the rows that violate each
+    checked constraint of every managed table in the database. It reads each
+    table once for each constraint:
+
+    ```sql
+    SELECT format('SELECT %L AS table_name, %L AS constraint_name, count(*) AS violations FROM %s WHERE (%s) IS FALSE',
+                  c.conrelid::regclass, c.conname, c.conrelid::regclass,
+                  pg_get_expr(c.conbin, c.conrelid))
+      FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+           JOIN pg_am a ON a.oid = t.relam
+     WHERE a.amname = 'lakehouse' AND c.contype = 'c' AND c.convalidated
+    \gexec
+    ```
+
+  - If it finds rows, correct them, then drop the constraint and add it again.
   [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
 - **Fixed, and it concerns the default settings: a statement that reads more
   than 256 tables could see two snapshots of one.** It kept what it learned of

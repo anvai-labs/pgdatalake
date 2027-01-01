@@ -1999,7 +1999,11 @@ def one_snapshot(c, stock):
         # called it: each reads the table as it is then.
         c.sql("CREATE FUNCTION two_copies(a text, b text) RETURNS bigint LANGUAGE plpgsql VOLATILE AS "
               "$$ BEGIN EXECUTE format('COPY one_cow TO %L', a); EXECUTE format('COPY one_cow TO %L', b); "
-              "RETURN (SELECT count(score) FROM one_cow); END $$")
+              "RETURN (SELECT count(score) FROM one_cow); END $$; "
+              "CREATE FUNCTION late_check(a text, late bigint) RETURNS text LANGUAGE plpgsql VOLATILE AS "
+              "$$ BEGIN EXECUTE format('COPY one_cow TO %L', a); "
+              "EXECUTE format('ALTER TABLE one_cow ADD CONSTRAINT no_late CHECK (score <> %s)', late); "
+              "RETURN 'accepted'; EXCEPTION WHEN check_violation THEN RETURN 'refused'; END $$")
         with TemporaryDirectory() as tmp:
             Path(tmp).chmod(0o777)
             for scope in ("statement", "off"):
@@ -2011,6 +2015,11 @@ def one_snapshot(c, stock):
                              f"SELECT two_copies('{a}', '{b}')")
                 copied = [len(path.read_text().splitlines()) for path in (a, b)]
                 assert copied == [rows, rows + 1] and late == str(rows + 1), (scope, rows, copied, late)
+                rows += 1
+                # A check sees the row that was committed after the COPY read.
+                hooks["before_data"] = lambda: c.sql(f"INSERT INTO one_far VALUES ({1000 + rows}, 'late')")
+                assert c.sql(f"SET lakehouse.reuse_scope = {scope}; SET lakehouse.catalog_table_ttl_sec = 0; "
+                             f"SELECT late_check('{a}', {1000 + rows})") == "refused", scope
                 rows += 1
         for scope in ("statement", "off"):
             out = c.sql(f"SET lakehouse.reuse_scope = {scope}; BEGIN; DECLARE held CURSOR FOR TABLE one_far; "
