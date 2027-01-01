@@ -780,7 +780,8 @@ appropriate to its worker pool. [Existing file-open limits](#setting-scope-and-c
 ### Late conditions of a stream
 
 A host can learn during a read which rows still matter. It tells the stream,
-which applies the condition from the next file on:
+which applies the condition from the next file on, and a cutoff from the next
+batch on:
 
 | Method of `VisibleBatchStream` | Says |
 | --- | --- |
@@ -788,11 +789,14 @@ which applies the condition from the next file on:
 | `narrow_to_keys` | Only rows with an integer field equal to one of these keys matter: a complete join build |
 | `start_top`, `offer_top` | The host wants the n best rows by an integer or date field, and has kept these |
 | `files_skipped_late` | How many files these conditions left out. None of their rows was read |
+| `rows_skipped_late` | How many rows of the files read the cutoff left out |
 
 Fields are named by ID. A refused call returns false, changes nothing, and the
 read goes on without that condition. Ranges, keys and the cutoff add up. The
-stream only leaves out whole files, row groups and pages. It still returns rows
-that do not match, so the host keeps its own join, filter and sort.
+stream leaves out whole files, row groups and pages. The cutoff also leaves out
+[rows of a batch](06r-scan-predicates.md#rows-beyond-the-cutoff), from the next
+pull on, if the key is among the fields read. The stream still returns rows that
+do not match, so the host keeps its own join, filter and sort.
 
 Call `start_top` before the first pull, with n of at most 10,000. The host must
 offer a row once, and only after the row passed every condition of the query.

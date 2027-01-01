@@ -232,6 +232,16 @@ def check_join_counts(sql, calls):
                        "SELECT sum(sensor) FROM sale_keys WHERE sensor > 0;",
                        "SAVEPOINT nested;" + sales + "RELEASE nested;"]:
         assert plans(capture + dates + incomplete, [query]) == baseline
+    # A top N leaves out rows of the files it reads. The same scan is complete without it.
+    best = "SELECT sensor FROM sale_keys ORDER BY sensor LIMIT 5"
+    cut = capture + "SET LOCAL lakehouse.top_n_pruning=on;"
+    scan = json.loads(sql(cut + "SELECT 'plan-start'; EXPLAIN (ANALYZE, FORMAT JSON) " + best).split("plan-start\n")[1])[0]["Plan"]
+    while "Plans" in scan:
+        scan, = scan["Plans"]
+    # Nothing but the rows tells that this scan is not complete.
+    assert scan["Iceberg rows skipped by top N"] > 0 == scan["Iceberg files skipped by top N"] == scan["Iceberg row groups pruned"], scan
+    assert plans(capture + dates + best + ";", [query]) == [actual]
+    assert plans(cut + dates + best + ";", [query]) == baseline
     start = len(calls)
     plans(plain + sales + dates, [])
     reads = len(calls) - start

@@ -236,10 +236,9 @@ next_provided(LakehouseBatchSource *source)
 	}
 }
 
-bool
-lakehouse_batch_source_next(LakehouseBatchSource *source)
+static bool
+next_batch(LakehouseBatchSource *source)
 {
-	source->valid = false;
 	/* Before the pass takes its first place, and never within it. */
 	if (!source->order_asked)
 	{
@@ -276,6 +275,19 @@ lakehouse_batch_source_next(LakehouseBatchSource *source)
 		if (source->claim == NULL)
 			source->position++;
 	}
+}
+
+bool
+lakehouse_batch_source_next(LakehouseBatchSource *source)
+{
+	source->valid = false;
+	if (source->join != NULL)
+		lakehouse_top_filter_before_batch(source->join);
+	if (next_batch(source))
+		return true;
+	if (source->join != NULL)
+		lakehouse_top_filter_count_rows(source->join);
+	return false;
 }
 
 bool

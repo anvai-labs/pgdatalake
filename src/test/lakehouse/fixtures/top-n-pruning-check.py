@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from functools import partial
 from importlib import import_module
+from itertools import product
 import json
 import os
 import random
@@ -62,6 +63,8 @@ SERIAL = "SET max_parallel_workers_per_gather = 0; "
 MODES = {"serial": SERIAL + ALONE, "ahead": SERIAL + "SET lakehouse.file_open_concurrency = 4; ",
          "helpers": "SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; ", "parallel": PARALLEL}
 SAYS = "Iceberg files skipped by top N"
+CUT = "Iceberg rows skipped by top N"
+DEEP = 9000
 FIRST = "Iceberg top N best files first"
 # Only a server that names its storage opens files ahead.
 ROOTED = ("up", "down", "scattered", "holes")
@@ -168,6 +171,17 @@ def ordered(rows, key, descending, nulls_first=False):
     return empty + known if nulls_first else known + empty
 
 
+def visit_key(table, part, key, descending, nulls_first):
+    """Files whose best key is better are read first."""
+    at, sign = NAMES.index(key), -1 if descending else 1
+    rows = TABLES[table][part]
+    known = sorted(sign * row[at] for row in rows if row[at] is not None)
+    untold = (table, part) == ("blind", 5) or table in ("added", "renewed") and part in WITHOUT and key == "i"
+    # Without metrics a file may hold a NULL, and its keys are unknown.
+    best = (untold or not known, *([] if untold else known[:1] + known[-1:]))
+    return not (nulls_first and (untold or len(known) < len(rows))), best, part
+
+
 def needed(table, limit, key, descending, nulls_first=False):
     """The files a serial scan has to read: each but those beyond the keys before it.
     The metrics speak of every row in a file, the keys held only of those not deleted.
@@ -178,16 +192,8 @@ def needed(table, limit, key, descending, nulls_first=False):
         known = [(1, sign * row[at]) for row in rows if row[at] is not None]
         return sorted(known + [(0, 0)] * (nulls_first * (len(rows) - len(known))))
 
-    def visit(part):
-        rows = TABLES[table][part]
-        known = sorted(sign * row[at] for row in rows if row[at] is not None)
-        untold = (table, part) == ("blind", 5) or table in ("added", "renewed") and part in WITHOUT and key == "i"
-        # Without metrics a file may hold a NULL, and its keys are unknown.
-        best = (untold or not known, *([] if untold else known[:1] + known[-1:]))
-        return not (nulls_first and (untold or len(known) < len(rows))), best, part
-
     files = list(zip(TABLES[table], left(table), strict=True))
-    for part in sorted(range(len(files)), key=visit):
+    for part in sorted(range(len(files)), key=lambda part: visit_key(table, part, key, descending, nulls_first)):
         rows, kept = files[part]
         stored = ranks(rows)
         # Without bounds, or of NULLs alone, there is nothing to compare.
@@ -196,6 +202,25 @@ def needed(table, limit, key, descending, nulls_first=False):
         read.append(part)
         held = sorted(held + ranks(kept))[:limit]
     return sorted(read)
+
+
+def passing(table, limit, key, descending, nulls_first=False):
+    """The rows a serial scan hands over, and those it cuts from the files it reads."""
+    at, sign = NAMES.index(key), -1 if descending else 1
+    read = needed(table, limit, key, descending, nulls_first)
+    files = left(table)
+
+    def rank(row):
+        return (0 if nulls_first else 2, 0) if row[at] is None else (1, sign * row[at])
+
+    held, came = [], 0
+    for part in sorted(read, key=lambda part: visit_key(table, part, key, descending, nulls_first)):
+        rows = [rank(row) for row in files[part]]
+        kept = [one for one in rows if len(held) < limit or one <= held[-1]]
+        came += len(kept)
+        # NULL last never fills a place.
+        held = sorted(held + [one for one in kept if one[0] < 2])[:limit]
+    return came, sum(len(files[part]) for part in read) - came
 
 
 def text(rows, key):
@@ -232,6 +257,10 @@ def main(db, root):
     write(root, db, objects, "long", FIELDS, ICE, [
         (f"part-{part}.parquet", [pa.array([row[n] for row in rows], field.type) for n, field in enumerate(FIELDS)],
          bounds_of(rows)) for part, rows in enumerate(long)])
+    # One file of several batches.
+    deep = [(n, n, 0, n) for n in range(DEEP)]
+    write(root, db, objects, "deep", FIELDS, ICE, [
+        ("part-0.parquet", [pa.array([row[n] for row in deep], field.type) for n, field in enumerate(FIELDS)], bounds_of(deep))])
     location = f"s3://warehouse/{db}/deleted"
     # The helper takes the first data file it finds.
     found = Path.glob
@@ -251,7 +280,7 @@ def main(db, root):
                 (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", *BARE.values()))}""")
+            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", "deep", *BARE.values()))}""")
         for name in ROOTED:
             metadata = json.loads((root / name / "metadata.json").read_bytes())
             sql(db, f"""
@@ -419,6 +448,52 @@ def main(db, root):
                                       "SELECT i, u FROM up ORDER BY i, u LIMIT 5"))[0]["Plan"]
             ran = [node for node in pruning.iter_plans(plan) if SAYS in node]
             assert len(ran) == 1 and ran[0]["Lakehouse Helpers Started"] > 0 and ran[0][SAYS] == PARTS - 1, plan
+
+        # A file that is open gives no row beyond the cutoff either, from its next batch on.
+        def rows_of(settings, query):
+            plan = json.loads(sql(db, COLD + settings + "EXPLAIN (ANALYZE, FORMAT JSON) " + query))[0]["Plan"]
+            scan, = (node for node in pruning.iter_plans(plan) if CUT in node)
+            return round(scan["Actual Rows"] * scan["Actual Loops"]), scan[CUT], plan
+
+        for mode, settings in MODES.items():
+            came, cut, plan = rows_of(settings + ON, "SELECT i, u FROM deep ORDER BY i, u LIMIT 5")
+            # Helpers can have decoded the whole file before its first row is seen, but not each time.
+            for _ in range(20 * (mode == "helpers")):
+                if cut > 0:
+                    break
+                came, cut, plan = rows_of(settings + ON, "SELECT i, u FROM deep ORDER BY i, u LIMIT 5")
+            assert cut > 0 and came + cut == DEEP, (mode, came, cut, plan)
+            # The scan ends with its worst keys: each batch moves the cutoff, and none is cut.
+            came, cut, plan = rows_of(settings + ON, "SELECT i, u FROM deep ORDER BY i DESC, u LIMIT 5")
+            assert (came, cut) == (DEEP, 0), (mode, came, cut, plan)
+        # What workers cut is counted without the leader's help too. Two of them make a parallel plan cheaper.
+        if fork:
+            came, cut, plan = rows_of(PARALLEL + "SET parallel_leader_participation = off; "
+                                      "SET lakehouse.stats_source = recorded; SET lakehouse.plan_rows_mode = metadata; " + ON, "SELECT i, u FROM long ORDER BY i, u LIMIT 5")
+            scan, = (node for node in pruning.iter_plans(plan) if CUT in node)
+            launched = [node["Workers Launched"] for node in pruning.iter_plans(plan) if "Workers Launched" in node]
+            assert launched and launched[0] > 0 and scan["Parallel Aware"], plan
+            assert cut > 0 and came + cut == scan["Iceberg rows (parquet metadata)"] * (3 - scan[SAYS]) // 3, (came, cut, plan)
+        # Every pass has its own cutoff, also after one that had none to use.
+        once = rows_of(MODES["serial"] + ON, "SELECT i, u FROM deep ORDER BY i, u LIMIT 5")[1]
+        for settings in (MODES["serial"], PARALLEL) if fork else (MODES["serial"],):
+            _, cut, plan = rows_of(settings + ON, "SELECT n, q.* FROM (VALUES (5), (NULL), (5)) v (n), LATERAL "
+                                                  "(SELECT i, u FROM deep ORDER BY i, u LIMIT n) q")
+            assert cut == 2 * once if settings != PARALLEL else cut > 0, (cut, once, plan)
+        # Nor does a pass that never fills its bound leave its file state to the next one.
+        _, cut, plan = rows_of(MODES["serial"] + ON, "SELECT n, q.* FROM (VALUES (9999), (5)) v (n), LATERAL "
+                                                     "(SELECT i, u FROM deep ORDER BY i, u LIMIT n) q")
+        assert cut == once > 0, (cut, once, plan)
+        # A serial scan gives exactly the rows that could still count. These files hold one batch each.
+        seen = 0
+        for table in TABLES:
+            for way, nulls, limit in product(("ASC", "DESC"), ("LAST", "FIRST"), (5, 30, 70)):
+                came, cut, plan = rows_of(MODES["serial"] + ON, f"SELECT i, u FROM {table} ORDER BY i {way} NULLS {nulls}, u LIMIT {limit}")
+                want = passing(table, limit, "i", way == "DESC", nulls == "FIRST")
+                # The footer of the file without bounds can rule out its rows first.
+                assert came == want[0] and (cut == want[1] or table == "blind" and cut < want[1]), (table, way, nulls, limit, came, cut, want)
+                seen += cut > 0
+        assert seen > 30, seen
 
         # Pin 3.
         for query in ("SELECT i, u FROM up ORDER BY i, u", "SELECT i, u FROM up ORDER BY i FETCH FIRST 5 ROWS WITH TIES",

@@ -54,6 +54,10 @@ struct Table {
 impl Table {
     /// Four files of the given keys. Rows are numbered through the table.
     fn new(files: &[Rows; 4], shape: Shape) -> Self {
+        Self::reading(&[KEY, ROW], files, shape)
+    }
+
+    fn reading(fields: &[i64], files: &[Rows; 4], shape: Shape) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, bytes: &[u8]| {
             std::fs::write(dir.path().join(name), bytes).unwrap();
@@ -88,13 +92,13 @@ impl Table {
         .unwrap();
         write("list.avro", &list);
 
-        let fields = json!([
+        let described = json!([
             {"id": KEY, "name": "k", "required": false, "type": shape.key_type},
             {"id": ROW, "name": "row", "required": false, "type": "long"},
             {"id": NOTE, "name": "note", "required": false, "type": "string"},
         ]);
         let schemas: Vec<Value> = (shape.schemas.iter())
-            .map(|id| json!({"type": "struct", "schema-id": id, "fields": fields}))
+            .map(|id| json!({"type": "struct", "schema-id": id, "fields": described}))
             .collect();
         let current = shape.schemas.last().unwrap();
         let uuid = uuid::Uuid::from_u128(7);
@@ -121,7 +125,7 @@ impl Table {
         .plan_for_host(PIN, &token)
         .unwrap()
         .prepare_visible(
-            (&[KEY, ROW], None),
+            (fields, None),
             1,
             1 << 20,
             &token,
@@ -310,7 +314,7 @@ fn a_host_gets_the_best_rows_and_skips_the_files_beyond_them() {
     };
     // The host's own condition. A row it drops is never offered.
     let keeps = |row: i64| row % 5 != 0;
-    let (mut left_out, mut moved) = (0, 0);
+    let (mut left_out, mut moved, mut rows_left_out) = (0, 0, 0);
     for round in 0..24 {
         let files: [Rows; 4] = std::array::from_fn(|_| {
             let low = random(30);
@@ -337,8 +341,18 @@ fn a_host_gets_the_best_rows_and_skips_the_files_beyond_them() {
             let beyond: Vec<_> = (0..4).filter(|n| !read.contains(n)).collect();
             let mut table = Table::new(&files, shape).without(&beyond);
             assert!(table.stream.start_top(KEY, bound, order));
-            let mut kept = Vec::new();
+            let (mut kept, mut arrived) = (Vec::new(), 0);
             while let Some(mut rows) = table.next() {
+                // Not even a file that is read brings a row beyond the cutoff.
+                sort(&mut kept, order);
+                let worst = kept.get(bound - 1).map(|&(key, _)| key);
+                let cut = worst.filter(|key| key.is_some() || nulls_first);
+                for &(key, _) in rows.iter().filter(|_| cut.is_some()) {
+                    let mut pair = [(key, 0), (cut.unwrap(), 1)];
+                    sort(&mut pair, order);
+                    assert_eq!(pair[0].1, 0, "{key:?} {cut:?} {case}");
+                }
+                arrived += rows.len();
                 rows.retain(|&(_, row)| keeps(row));
                 let keys: Vec<_> = rows.iter().filter_map(|&(key, _)| key).collect();
                 assert!(table.stream.offer_top(&keys, rows.len() - keys.len()));
@@ -357,9 +371,17 @@ fn a_host_gets_the_best_rows_and_skips_the_files_beyond_them() {
                 "{case}"
             );
             left_out += beyond.len();
+            // Every row of the files read came or was counted. Without bounds
+            // of the files, whole row groups are left out too.
+            let skipped = table.stream.rows_skipped_late();
+            let seen = arrived as u64 + skipped;
+            let all = 6 * read.len() as u64;
+            assert!(seen == all || (!shape.bounds && seen < all), "{case}");
+            rows_left_out += skipped;
         }
     }
     assert!(left_out > 40 && moved > 20, "{left_out} {moved}");
+    assert!(rows_left_out > 100, "{rows_left_out}");
 }
 
 #[test]
@@ -464,4 +486,64 @@ fn a_condition_that_cannot_apply_is_refused_and_every_row_comes() {
     assert!(!table.stream.start_top(KEY, 1, RISING));
     assert_eq!(table.rest().len(), 9);
     assert_eq!(table.stream.files_skipped_late(), 0);
+}
+
+/// Batches of one file: the cutoff of the first one cuts the second.
+#[test]
+fn a_cutoff_cuts_the_file_that_it_was_found_in() {
+    let keys: Rows = (0..20_000).map(Some).collect();
+    let mut table = Table::new(&[keys, vec![], vec![], vec![]], PLAIN);
+    assert!(table.stream.start_top(KEY, 2, RISING));
+    let first = table.next().unwrap();
+    assert!(first.len() < 20_000, "one batch proves nothing");
+    // The worse of the two lies behind this batch: some of the next is left.
+    let (last, _) = first[first.len() - 1];
+    assert!(table.stream.offer_top(&[0, last.unwrap() + 2], 0));
+    let next = count(first.len());
+    assert_eq!(table.rest(), [next, next + 1]);
+    assert_eq!(
+        table.stream.rows_skipped_late(),
+        20_000 - first.len() as u64 - 2
+    );
+}
+
+#[test]
+fn a_key_that_is_not_read_leaves_out_files_and_no_rows() {
+    let files = [
+        vec![Some(1), Some(9)],
+        vec![Some(2), Some(9)],
+        vec![Some(7)],
+        vec![Some(8)],
+    ];
+    let mut table = Table::reading(&[ROW], &files, PLAIN).without(&[2, 3]);
+    assert!(table.stream.start_top(KEY, 2, RISING));
+    assert_eq!(
+        table
+            .stream
+            .next_batch()
+            .unwrap()
+            .unwrap()
+            .record_batch()
+            .num_rows(),
+        2
+    );
+    assert!(table.stream.offer_top(&[1, 2], 0));
+    assert_eq!(
+        table
+            .stream
+            .next_batch()
+            .unwrap()
+            .unwrap()
+            .record_batch()
+            .num_rows(),
+        2
+    );
+    assert!(table.stream.next_batch().unwrap().is_none());
+    assert_eq!(
+        (
+            table.stream.files_skipped_late(),
+            table.stream.rows_skipped_late()
+        ),
+        (2, 0)
+    );
 }

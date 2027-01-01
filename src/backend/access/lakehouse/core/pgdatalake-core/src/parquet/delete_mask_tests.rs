@@ -535,8 +535,8 @@ fn assert_agrees(case: &Case, late: Option<LateMask>, what: &str) -> Seen {
     got
 }
 
-/// The owned path has no row filter and takes no late mask: deletes alone,
-/// whatever late mask there is.
+/// The owned path has no row filter. It takes the late mask and the deletes
+/// by the same steps, and hands over every batch, even without a row.
 fn assert_owned_agrees(case: &Case, late: Option<LateMask>, what: &str) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, true),
@@ -546,7 +546,9 @@ fn assert_owned_agrees(case: &Case, late: Option<LateMask>, what: &str) {
     let _late = probe::with_late(late);
     probe::take();
     for (start, batch) in &case.batches {
+        let mask = late.and_then(|late| late.of(batch, &[0, 1]));
         let want: Vec<Option<i64>> = (0..batch.num_rows())
+            .filter(|&row| mask.as_ref().is_none_or(|mask| mask.value(row)))
             .filter(|&row| !case.deleted(*start, batch, row))
             .map(|row| match cell(batch, "id", row) {
                 CellValue::Int64(id) => Some(id),
@@ -560,24 +562,13 @@ fn assert_owned_agrees(case: &Case, late: Option<LateMask>, what: &str) {
     }
     assert!(rows.next_visible_batch(&schema).unwrap().is_none());
     assert_eq!((rows.mask_examined, rows.mask_rejected), (0, 0), "{what}");
-    let walks = case
-        .batches
-        .iter()
-        .filter(|(_, batch)| batch.num_rows() != 0);
     let counts = probe::take();
-    assert_eq!(
-        counts,
-        Counts {
-            mask_walks: if case.with_positions() {
-                walks.count() as u64
-            } else {
-                0
-            },
-            mask_equality: counts.mask_equality,
-            ..Counts::default()
-        },
-        "{what}"
-    );
+    let steps = Counts {
+        cover_walks: 0,
+        cover_rows: 0,
+        ..model(case, late).counts
+    };
+    assert_eq!(counts, steps, "{what}");
 }
 
 /// Batches with their positions, and whether those are given.
@@ -767,9 +758,10 @@ fn random_batches_agree_with_the_per_row_model() {
         steps.mask_lookups.0 += seen.counts.mask_lookups.0;
         steps.mask_walks += seen.counts.mask_walks;
         if case.predicate.is_none() {
-            // A late mask is not for this path, whatever it would drop.
-            let late = (nth % 2 == 0).then_some(LateMask::NoRow);
-            assert_owned_agrees(&case, late, &what);
+            assert_owned_agrees(&case, None, &what);
+            for late in LATE {
+                assert_owned_agrees(&case, Some(late), &what);
+            }
         }
     }
     // The generator reaches what it is for.
@@ -1312,6 +1304,37 @@ fn a_late_mask_narrows_the_filter_and_counts_nothing() {
         (seen.batches, seen.mask),
         (vec![(0, 8, vec![0, 4, 6])], (0, 0))
     );
+}
+
+/// Rows that the filter dropped are not the cutoff's; deleted ones are, as
+/// the cutoff comes first.
+#[test]
+fn a_cutoff_counts_only_the_rows_that_the_filter_left() {
+    use crate::late_coverage::{CutoffChange, KeyOrder, LateCoverage};
+    use std::sync::atomic::Ordering;
+    let schema = serde_json::from_value(serde_json::json!({
+        "schema-id": 0, "type": "struct",
+        "fields": [{"id": 1, "name": "id", "required": false, "type": "long"}]
+    }))
+    .unwrap();
+    let order = KeyOrder {
+        descending: false,
+        nulls_first: false,
+    };
+    for (filtered, skipped) in [(false, 5), (true, 2)] {
+        let mut case = Case::reading([counted(8)]);
+        case.positions = [1, 4].into();
+        let case = if filtered { case.id_below(5) } else { case };
+        let mut late = LateCoverage::default();
+        assert!(late.start_top(&schema, "id", false, 1, order));
+        assert!(late.offer_top(&[2], 0));
+        assert_eq!(late.install_cutoff(&schema), CutoffChange::Installed);
+        let mut rows = case.rows();
+        rows.follow_cutoff(Some(late.rows()));
+        let view = rows.next_batch().unwrap().unwrap();
+        assert_eq!(view.live_idx, [0, 2], "{filtered}");
+        assert_eq!(late.rows_skipped().load(Ordering::Relaxed), skipped);
+    }
 }
 
 #[test]

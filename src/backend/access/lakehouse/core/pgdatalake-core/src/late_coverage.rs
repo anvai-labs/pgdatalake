@@ -1,11 +1,14 @@
 //! What a running read learns about the rows that can still matter: the keys
 //! of a completed join build, and the cutoff of an ordered, limited read.
 //!
-//! Every condition here only rules out whole files, row groups and pages. The
-//! host still decides each row with its own join or sort. Nothing here depends
-//! on a host: it supplies ranges, keys and the admission of the column.
+//! Every condition here rules out whole files, row groups and pages. The
+//! cutoff rules out rows of a decoded batch too, also in files opened before
+//! it was known. The host still decides each row it gets with its own join or
+//! sort. Nothing here depends on a host: it supplies ranges, keys and the
+//! admission of the column.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anvai_io_contracts::predicate::IntegerBuildDomain;
 pub use anvai_io_plan::top_n::KeyOrder;
@@ -25,6 +28,49 @@ struct TopN {
     offered: bool,
 }
 
+/// A cutoff with the column it is about.
+#[derive(Debug)]
+pub(crate) struct KeyCutoff {
+    pub(crate) field: String,
+    pub(crate) is_date: bool,
+    pub(crate) order: KeyOrder,
+    pub(crate) cutoff: Cutoff,
+}
+
+/// The newest cutoff of one pass, shared with the files the pass has open.
+/// They ask before each batch, on any thread.
+#[derive(Debug, Default)]
+pub(crate) struct RowCutoff {
+    newest: Mutex<Option<Arc<KeyCutoff>>>,
+    /// Rows that only the cutoff left out. Passes share the count.
+    rows_skipped: Arc<AtomicU64>,
+}
+
+impl RowCutoff {
+    pub(crate) fn newest(&self) -> Option<Arc<KeyCutoff>> {
+        self.newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, cutoff: Option<KeyCutoff>) {
+        *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = cutoff.map(Arc::new);
+    }
+
+    pub(crate) fn count_skipped(&self, rows: u64) {
+        self.rows_skipped.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    /// For the next pass: no cutoff yet, and the same count.
+    fn next_pass(&self) -> Arc<Self> {
+        Arc::new(Self {
+            newest: Mutex::default(),
+            rows_skipped: self.rows_skipped.clone(),
+        })
+    }
+}
+
 /// What asking for the current cutoff did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CutoffChange {
@@ -38,9 +84,11 @@ pub enum CutoffChange {
 
 /// The late conditions of one scan.
 ///
-/// An open file keeps the snapshot it was opened with. Within one pass an older
-/// snapshot is never too narrow. Across passes it can be: close every file
-/// opened before [`Self::clear`] or [`Self::start_top`].
+/// An open file keeps the ranges, keys and cutoff it was opened with for its
+/// row groups and pages, and asks for the newest cutoff before each batch.
+/// Within one pass an older one is never too narrow. Across passes it can be:
+/// close every file opened before [`Self::clear`], or before a second
+/// [`Self::start_top`].
 ///
 /// The field names are the caller's to admit. The first field of a name is
 /// taken, so refuse a name or ID that the current schema uses twice. One that
@@ -53,6 +101,7 @@ pub struct LateCoverage {
     /// The ranges and keys alone.
     joined: Option<Arc<ScanPredicate>>,
     top: Option<TopN>,
+    rows: Arc<RowCutoff>,
 }
 
 impl LateCoverage {
@@ -62,9 +111,31 @@ impl LateCoverage {
         self.hint.as_ref()
     }
 
-    /// Forget everything. The next file is read as planned.
+    /// What an open file asks for its rows. Give it to each file of the pass,
+    /// also before there is a cutoff.
+    pub(crate) fn rows(&self) -> &Arc<RowCutoff> {
+        &self.rows
+    }
+
+    /// Counts the rows of decoded batches that only the cutoff left out, in
+    /// every pass. It can outlive this.
+    pub(crate) fn rows_skipped(&self) -> Arc<AtomicU64> {
+        self.rows.rows_skipped.clone()
+    }
+
+    /// Those since the last call, for a host that adds them up itself.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn take_rows_skipped(&self) -> u64 {
+        self.rows.rows_skipped.swap(0, Ordering::Relaxed)
+    }
+
+    /// Forget everything but the count of rows. The next file is read as
+    /// planned.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            rows: self.rows.next_pass(),
+            ..Self::default()
+        };
     }
 
     /// Only rows whose `field` lies in `lo..=hi` still matter, on top of what
@@ -137,6 +208,10 @@ impl LateCoverage {
             return false;
         };
         self.hint.clone_from(&self.joined);
+        // Files opened in this pass may already hold the first one.
+        if self.top.is_some() {
+            self.rows = self.rows.next_pass();
+        }
         self.top = Some(TopN {
             field: field.to_owned(),
             is_date,
@@ -174,6 +249,12 @@ impl LateCoverage {
             return CutoffChange::Declined;
         };
         top.installed = cutoff;
+        self.rows.set(cutoff.map(|cutoff| KeyCutoff {
+            field: top.field.clone(),
+            is_date: top.is_date,
+            order: top.keys.order(),
+            cutoff,
+        }));
         self.hint = Some(Arc::new(match self.joined.as_deref().cloned() {
             None => hint,
             Some(ScanPredicate::And(mut parts)) => {
@@ -187,6 +268,7 @@ impl LateCoverage {
 
     fn drop_top(&mut self) {
         self.top = None;
+        self.rows.set(None);
         self.hint.clone_from(&self.joined);
     }
 }

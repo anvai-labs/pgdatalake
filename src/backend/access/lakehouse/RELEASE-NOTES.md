@@ -99,6 +99,15 @@ The [stock README](stock/README.md) describes the packages.
   the best keys, the query can read more files than before. A file that
   cannot be read can therefore fail a query that had succeeded, as well as
   the reverse.
+- **With `lakehouse.top_n_pruning = on`, rows that cannot reach the result are
+  dropped before PostgreSQL converts them.** Until now the setting only
+  skipped whole files and row groups. It now also drops rows of the files it
+  reads, from the second batch of a scan on. Results stay correct. A value
+  that raises an error when it is converted or filtered no longer does so in
+  such a row. `EXPLAIN ANALYZE` counts them as `Iceberg rows skipped by top
+  N`. The setting is still off by default.
+  [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#rows-beyond-the-cutoff).
+
 - **`ORDER BY key LIMIT n` can skip files that cannot reach the result, if
   you ask.** Set `lakehouse.top_n_pruning = on`. It works for a first sort
   column of an integer or date type, up or down. With `NULLS FIRST`, the

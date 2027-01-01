@@ -4,6 +4,7 @@
 use super::ReadError;
 use super::{BoundSnapshotPlan, ScopedReadRoot, TaskOpenError};
 use crate::catalog::metadata::Schema;
+use crate::late_coverage::RowCutoff;
 use crate::manifest::{DataContent, DataFile};
 #[cfg(feature = "host-integration")]
 use crate::memory::front;
@@ -167,6 +168,8 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) continued_file: bool,
     pub(crate) rows_given: bool,
     pub(crate) join_predicate: Option<&'a Arc<ScanPredicate>>,
+    /// Where the file finds the cutoff of a top N for its rows.
+    pub(crate) cutoff: Option<&'a Arc<RowCutoff>>,
     /// The manifest entry holds none of the key pairs of a join.
     pub(crate) paired_out: bool,
 }
@@ -185,6 +188,7 @@ impl Default for ReadTaskOptions<'_> {
             continued_file: false,
             rows_given: false,
             join_predicate: None,
+            cutoff: None,
             paired_out: false,
         }
     }
@@ -882,6 +886,18 @@ impl PreparedReadPlan {
     }
 
     pub(crate) fn open_task_with_lookahead(
+        &self,
+        task_index: u64,
+        projection: &[&str],
+        options: ReadTaskOptions<'_>,
+        lookahead: Option<Lookahead<'_>>,
+    ) -> Result<ParquetRows, TaskOpenError> {
+        let mut rows = self.open_file(task_index, projection, options, lookahead)?;
+        rows.follow_cutoff(options.cutoff);
+        Ok(rows)
+    }
+
+    fn open_file(
         &self,
         task_index: u64,
         projection: &[&str],

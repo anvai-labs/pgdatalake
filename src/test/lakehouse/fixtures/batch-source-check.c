@@ -44,6 +44,8 @@ static uint32 next_claim;
 static bool turned;				/* the session visits its tasks backwards */
 static bool settles;			/* the next question about the order settles it */
 static int	asked;
+static int	tightened;			/* asked for a newer cutoff */
+static int	counted;			/* asked to count the rows of an ended pass */
 
 static sigjmp_buf raised;
 static char message[1024];
@@ -146,6 +148,18 @@ lakehouse_top_filter_order(LakehouseJoinFilter *filter)
 	asked++;
 	turned = settles;
 	return settles;
+}
+
+void
+lakehouse_top_filter_before_batch(LakehouseJoinFilter *filter)
+{
+	tightened++;
+}
+
+void
+lakehouse_top_filter_count_rows(LakehouseJoinFilter *filter)
+{
+	counted++;
 }
 
 const char *
@@ -407,7 +421,7 @@ start(void)
 	groups_hidden = 0;
 	next_claim = 0;
 	turned = settles = false;
-	asked = 0;
+	asked = tightened = counted = 0;
 	lakehouse_batch_source_bind(&source, session);
 	assert(source.tasks == TASKS && !source.valid);
 	return source;
@@ -527,6 +541,8 @@ main(void)
 	drain(&source);
 	expect("open3 seen3 3:0 close3 open1 seen1 1:0 close1 open0 seen0 0:0 close0 ");
 	assert(asked == 1);
+	/* Each pull can bring a newer cutoff. The last one ends the count. */
+	assert(tightened == 4 && counted == 1);
 	/* A participant claims places of that order. */
 	source = start();
 	source.join = (LakehouseJoinFilter *) &readers;

@@ -112,6 +112,8 @@ use group_ranges::GroupReadPolicy;
 pub(crate) use group_ranges::PG_DATALAKE_GROUP_PREFETCH_OFF as GROUP_PREFETCH_OFF;
 use row_filter::RowFilter;
 
+use crate::late_coverage::RowCutoff;
+
 // A stream fetches one window at a time. It never speculates past the
 // projected column chunk. Exact page-body reads reuse any overlapping bytes
 // and fetch just the missing prefix or suffix.
@@ -3998,6 +4000,8 @@ pub struct ParquetRows {
     pub(crate) mask_rejected: u64,
     /// 2b: compiled row-level filter (None = no filter / nothing dropped)
     row_filter: Option<RowFilter>,
+    /// Where the scan puts the cutoff of a top N, while this file is read.
+    late: Option<Arc<RowCutoff>>,
     // Drop the filter before refunding its copied UTF-8 contents.
     #[cfg(feature = "host-integration")]
     _filter_text_credit: ExecutionPermit,
@@ -4244,6 +4248,7 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter: None,
+            late: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: ExecutionPermit::Free,
             num_rows_in_current: 0,
@@ -4989,6 +4994,7 @@ impl ParquetRows {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter: None,
+            late: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: ExecutionPermit::Free,
             batch_start_abs: 0,
@@ -5191,11 +5197,17 @@ impl ParquetRows {
         filter.keeps(batch, &self.column_indices[..self.projection_len])
     }
 
+    /// Leave out the rows that the newest cutoff rules out, from the next
+    /// batch on.
+    pub(crate) fn follow_cutoff(&mut self, cutoff: Option<&Arc<RowCutoff>>) {
+        self.late = cutoff.cloned();
+    }
+
     /// The rows that conditions found while the scan runs do not exclude:
-    /// the cutoff of a top N, the ranges of a late join. One bit for each
-    /// row of `batch`, or `None` to exclude nothing. `projection` maps a
-    /// projected column to its place in the batch. No condition of the
-    /// kind reaches the reader yet.
+    /// the cutoff of a top N. One bit for each row of `batch`, or `None` to
+    /// exclude nothing, as where the key is not projected or the file stores
+    /// another type under its name. `projection` maps a projected column to
+    /// its place in the batch.
     fn late_mask(
         &self,
         batch: &RecordBatch,
@@ -5207,7 +5219,11 @@ impl ParquetRows {
         if let Some(late) = delete_mask_tests::probe::late() {
             return late.of(batch, projection);
         }
-        None
+        let top = self.late.as_ref()?.newest()?;
+        let names = self.column_names.iter().take(projection.len());
+        let column = names.into_iter().position(|name| *name == top.field)?;
+        let stored = batch.columns().get(*projection.get(column)?)?.data_type();
+        RowFilter::up_to(column, stored, &top)?.keeps(batch, projection)
     }
 
     /// The file positions of the rows of `current`, unless it has none. No
@@ -5272,10 +5288,14 @@ impl ParquetRows {
                 self.num_rows_in_current
             )));
         }
-        Ok(Some(match keep {
-            Some(keep) => &keep & &late,
-            None => late,
-        }))
+        let (before, left) = match keep {
+            Some(keep) => (keep.count_set_bits(), &keep & &late),
+            None => (late.len(), late),
+        };
+        if let Some(cutoff) = &self.late {
+            cutoff.count_skipped((before - left.count_set_bits()) as u64);
+        }
+        Ok(Some(left))
     }
 
     /// `keep`, or every row of `current`, without the rows a delete covers.
@@ -5403,9 +5423,10 @@ impl ParquetRows {
         (indices, first)
     }
 
-    /// Pull one physical batch and compact the projected rows that survived
-    /// deletes into independent Arrow buffers. A zero-row batch gives the
-    /// host an opportunity to poll before requesting the next physical batch.
+    /// Pull one physical batch and compact the projected rows that neither
+    /// the cutoff of a top N nor a delete excludes into independent Arrow
+    /// buffers. A zero-row batch gives the host an opportunity to poll before
+    /// requesting the next physical batch.
     pub(crate) fn next_visible_batch(
         &mut self,
         schema: &SchemaRef,
@@ -5419,8 +5440,11 @@ impl ParquetRows {
             return Ok(None);
         }
         row_index(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
-        // This path has no condition of either kind: deletes alone.
-        let keep = self.without_deleted(None, None);
+        // This path has no condition of the scan: a cutoff and deletes alone.
+        let keep = self
+            .without_late(None)
+            .map_err(|error| self.stop_after_error(error))?;
+        let keep = self.without_deleted(keep, None);
         let live = self
             .live_indices(keep.as_ref())
             .map_err(|error| self.stop_after_error(error))?;
@@ -6443,6 +6467,7 @@ impl RowsLayout {
             mask_examined: 0,
             mask_rejected: 0,
             row_filter,
+            late: None,
             #[cfg(feature = "host-integration")]
             _filter_text_credit: filter_text_credit,
             null_columns,

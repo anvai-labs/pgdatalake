@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * top_filter.c
- *		Skip files that cannot reach the result of "ORDER BY key LIMIT n".
+ *		Skip files and rows that cannot reach the result of "ORDER BY key LIMIT n".
  *
  * A bounded Sort directly above a lakehouse scan keeps the best n rows.  This
  * module watches the rows the scan passes up, after the scan's own filter,
@@ -14,9 +14,11 @@
  * Which plans qualify, which rows count, n and the order are decided here.
  * The n best keys and the cutoff are the reader's.
  *
- * The Sort stays exact.  Nothing here drops a row, only files, row groups and
- * pages, and only through the range the runtime join filter offers a session.  The
- * two never meet on one scan: a scan below a Sort is no hash join's child.
+ * The Sort stays exact.  The reader leaves out files, row groups and pages
+ * through the range that the runtime join filter offers a session too.  The two
+ * never meet on one scan: a scan below a Sort is no hash join's child.  From the
+ * files it reads, it also leaves out the rows beyond the cutoff, batch by batch.
+ * So a scan that ends may not have passed up every row: see top_rows_skipped.
  *
  * lakehouse.top_n_pruning (PGC_USERSET, default off) enables it, for a first
  * sort key that is a plain column of type int2, int4, int8 or date in the
@@ -184,12 +186,40 @@ lakehouse_top_filter_publish(LakehouseJoinFilter *filter)
 }
 
 void
+lakehouse_top_filter_before_batch(LakehouseJoinFilter *filter)
+{
+	if (filter->top == NULL)
+		return;
+	lakehouse_top_filter_publish(filter);
+	lakehouse_top_filter_count_rows(filter);
+}
+
+void
+lakehouse_top_filter_count_rows(LakehouseJoinFilter *filter)
+{
+	LakehouseJoinFilterShared *shared;
+	uint64		rows;
+
+	if (filter->top == NULL)
+		return;
+	rows = pg_datalake_top_take_rows_skipped(filter->face->session_of(filter->node));
+	if (rows == 0)
+		return;
+	shared = filter->face->shared_of(filter->node);
+	if (shared != NULL)
+		pg_atomic_fetch_add_u64(&shared->top_rows_skipped, rows);
+	else
+		filter->top_rows_skipped += rows;
+}
+
+void
 lakehouse_top_filter_rescan(LakehouseJoinFilter *filter)
 {
 	LakehouseTopFilter *top = filter->top;
 
 	if (top == NULL)
 		return;
+	lakehouse_top_filter_count_rows(filter);
 	if (filter->join_bound_active)
 		pg_datalake_join_clear(filter->face->session_of(filter->node));
 	filter->join_bound_active = false;
@@ -359,7 +389,7 @@ void
 lakehouse_top_filter_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.top_n_pruning",
-							 "Skip files and row groups that cannot reach the result of ORDER BY key LIMIT n over one table.",
+							 "Skip files, row groups and rows that cannot reach the result of ORDER BY key LIMIT n over one table.",
 							 "The key is an integer or date column in its own order, up or down.",
 							 &lakehouse_top_n_pruning, false,
 							 PGC_USERSET, 0, NULL, NULL, NULL);

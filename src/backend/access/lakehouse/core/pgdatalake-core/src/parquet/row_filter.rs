@@ -5,10 +5,12 @@
 //! column is or is not NULL against a condition that asks. A comparison with
 //! NULL, a type without a rule here and a column outside the projection keep
 //! the row, and the host checks its own condition again.
+use crate::late_coverage::KeyCutoff;
 use crate::scan::ScanPredicate;
 use anvai_io_contracts::predicate::{
     date_literal, decimal_literal, timestamp_literal, ComparisonOperator as Op, DecimalLiteral,
 };
+use anvai_io_plan::top_n::Cutoff;
 use arrow::array::{
     Array, ArrayAccessor, ArrowPrimitiveType, BooleanArray, Date32Array, Datum, Decimal128Array,
     Int32Array, Int64Array, LargeStringArray, PrimitiveArray, Scalar, StringArray, StringViewArray,
@@ -116,6 +118,47 @@ impl RowFilter {
             super::FilePredicates::new(Some(predicate), None),
             projection,
         )
+    }
+
+    /// The rows a top N can still take, by the values of `column`. `None`
+    /// for a day that no date holds, and where the column is `stored` as
+    /// another type than the key: the host has to see those values, as it may
+    /// refuse them.
+    pub(super) fn up_to(column: usize, stored: &DataType, top: &KeyCutoff) -> Option<Self> {
+        let is_key = match stored {
+            DataType::Date32 => top.is_date,
+            DataType::Int32 | DataType::Int64 => !top.is_date,
+            _ => false,
+        };
+        if !is_key {
+            return None;
+        }
+        let null = |wanted| Rule::Null { column, wanted };
+        let rules = match top.cutoff {
+            Cutoff::Null => vec![null(true)],
+            Cutoff::Key(key) => {
+                let literal = if top.is_date {
+                    Literal::Date(i32::try_from(key).ok()?)
+                } else {
+                    Literal::Integer(key)
+                };
+                let op = if top.order.descending { Op::Ge } else { Op::Le };
+                let mut rules = vec![Rule::Compare(Condition {
+                    column,
+                    op,
+                    literal,
+                })];
+                // A comparison keeps NULL. Behind n keys it has no place.
+                if !top.order.nulls_first {
+                    rules.push(null(false));
+                }
+                rules
+            }
+        };
+        Some(Self {
+            rules,
+            decimal_coverage: None,
+        })
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -516,6 +559,7 @@ impl Condition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anvai_io_plan::top_n::KeyOrder;
     use arrow::array::{ArrayRef, Date32Array, Float64Array};
     use serde_json::{json, Value};
     use std::sync::Arc;
@@ -950,6 +994,95 @@ mod tests {
         booleans_agree();
         decimals_agree();
         texts_agree();
+    }
+
+    #[test]
+    fn a_cutoff_keeps_the_rows_that_a_sort_could_still_take() {
+        let keys = [
+            None,
+            Some(i32::MIN),
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(i32::MAX),
+        ];
+        let wide = || Int64Array::from_iter(keys.iter().map(|key| key.map(i64::from)));
+        let columns: [(ArrayRef, bool); 3] = [
+            (Arc::new(Int32Array::from(keys.to_vec())), false),
+            (Arc::new(wide()), false),
+            (Arc::new(Date32Array::from(keys.to_vec())), true),
+        ];
+        let cutoffs = [i64::MIN, -1, 0, 1, i64::from(i32::MAX), i64::MAX].map(Cutoff::Key);
+        for (column, is_date) in columns {
+            let batch = RecordBatch::try_from_iter([("k", column)]).unwrap();
+            for (descending, nulls_first) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                // NULL is a cutoff only where it comes first.
+                let null = nulls_first.then_some(Cutoff::Null);
+                for cutoff in cutoffs.into_iter().chain(null) {
+                    let top = KeyCutoff {
+                        field: "k".into(),
+                        is_date,
+                        order: KeyOrder {
+                            descending,
+                            nulls_first,
+                        },
+                        cutoff,
+                    };
+                    let kept =
+                        RowFilter::up_to(0, batch.column(0).data_type(), &top).map(|filter| {
+                            let kept = filter.keeps(&batch, &[0]).expect("a rule for the type");
+                            kept.iter().collect::<Vec<_>>()
+                        });
+                    let Cutoff::Key(worst) = cutoff else {
+                        assert_eq!(kept.unwrap(), keys.map(|key| key.is_none()));
+                        continue;
+                    };
+                    if is_date && i32::try_from(worst).is_err() {
+                        assert!(kept.is_none(), "{top:?}");
+                        continue;
+                    }
+                    let wanted = keys.map(|key| match key.map(i64::from) {
+                        None => nulls_first,
+                        Some(key) if descending => key >= worst,
+                        Some(key) => key <= worst,
+                    });
+                    assert_eq!(kept.unwrap(), wanted, "{top:?}");
+                }
+            }
+        }
+    }
+
+    /// Not even by its NULLs: with NULL as the cutoff, every value would go,
+    /// and with it the error that the host raises for one.
+    #[test]
+    fn a_file_that_stores_another_type_follows_no_cutoff() {
+        let columns: [(ArrayRef, bool); 4] = [
+            (Arc::new(StringArray::from(vec![Some("x"), None])), false),
+            (
+                Arc::new(TimestampSecondArray::from(vec![Some(i64::MAX), None])),
+                true,
+            ),
+            (Arc::new(Int32Array::from(vec![Some(7), None])), true),
+            (Arc::new(Date32Array::from(vec![Some(7), None])), false),
+        ];
+        for (column, is_date) in columns {
+            for nulls_first in [false, true] {
+                for cutoff in [Cutoff::Null, Cutoff::Key(1)] {
+                    let top = KeyCutoff {
+                        field: "k".into(),
+                        is_date,
+                        order: KeyOrder {
+                            descending: false,
+                            nulls_first,
+                        },
+                        cutoff,
+                    };
+                    assert!(RowFilter::up_to(0, column.data_type(), &top).is_none());
+                }
+            }
+        }
     }
 
     #[test]

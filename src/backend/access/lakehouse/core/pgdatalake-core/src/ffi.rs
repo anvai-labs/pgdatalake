@@ -461,6 +461,7 @@ impl ScanSession {
             continued_file: self.completed_visible_file.load(Ordering::Relaxed),
             rows_given: self.rows_given.load(Ordering::Relaxed),
             join_predicate,
+            cutoff: None,
             paired_out: false,
         }
     }
@@ -1443,7 +1444,7 @@ pub unsafe extern "C" fn pg_datalake_top_offer(
 }
 
 /// Make the cutoff of the rows counted so far the one that later opens and
-/// task checks use.
+/// task checks use, and every file that this pass has open for its next batch.
 ///
 /// # Safety
 /// The session is exclusive or NULL.
@@ -1460,6 +1461,16 @@ pub unsafe extern "C" fn pg_datalake_top_install(session: *mut ScanSession) -> P
             CutoffChange::Declined => TopCutoffDeclined,
         }
     })
+}
+
+/// Rows of decoded batches that only the cutoff left out, here and in helpers,
+/// since the last call. Zero for NULL.
+///
+/// # Safety
+/// The session is live or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_top_take_rows_skipped(session: *const ScanSession) -> u64 {
+    unsafe { session.as_ref() }.map_or(0, |s| s.late.take_rows_skipped())
 }
 
 /// Add one complete serial integer build, preserving other installed hints.
@@ -2777,6 +2788,7 @@ unsafe fn rows_open_impl(
                 .collect();
             let options = ReadTaskOptions {
                 paired_out: s.paired_out.is_some_and(|out| out as u64 == task_idx),
+                cutoff: Some(s.late.rows()),
                 ..s.read_options(read_interrupt, s.late.hint())
             };
             let position = usize::try_from(task_idx).map_or(usize::MAX, |task| s.position_of(task));

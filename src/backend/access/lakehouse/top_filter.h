@@ -16,6 +16,15 @@ extern void lakehouse_top_filter_attach(PlanState *root);
 /* Give the scan's session the current cutoff.  True if it changed. */
 extern bool lakehouse_top_filter_publish(LakehouseJoinFilter *filter);
 
+/*
+ * The scan asks for its next batch.  Rows seen since the last one can tighten
+ * the cutoff, which the open files then apply to the rows of their batches.
+ */
+extern void lakehouse_top_filter_before_batch(LakehouseJoinFilter *filter);
+
+/* Add up the rows that the cutoff left out since the last call. */
+extern void lakehouse_top_filter_count_rows(LakehouseJoinFilter *filter);
+
 /* A new pass knows nothing of the last one's rows. */
 extern void lakehouse_top_filter_rescan(LakehouseJoinFilter *filter);
 
