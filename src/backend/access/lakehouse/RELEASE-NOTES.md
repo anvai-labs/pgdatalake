@@ -46,6 +46,15 @@ The [stock README](stock/README.md) describes the packages.
     copied right before. Values of a fixed length of 16 bytes were stored as
     the text of a UUID, which the search above does not find.
   [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
+- **Fixed: with `lakehouse.reuse_scope = off`, a statement that reads a table
+  twice could see two snapshots of it.** It happened when another session or
+  engine committed between the two scans, so a self-join or two counts could
+  disagree. It concerned foreign tables without a pinned snapshot and
+  copy-on-write managed tables. Now the statement asks the catalog once for each
+  table, and every scan reads that snapshot. The default, `statement`, had the
+  fault only in a statement that reads more than 256 tables, and that is fixed
+  too. `off` still makes every scan read the metadata itself.
+  [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
 - **Managed tables now take the grouped membership rewrite, by default.**
   `lakehouse.grouped_membership` is `auto`, and it covered foreign tables
   alone. It concerns a `WITH` query that joins a table to itself on one integer

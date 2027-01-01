@@ -255,7 +255,9 @@ impl TableReader {
         plan: impl Fn(&TableObservation) -> Result<P, StorageError>,
     ) -> Result<(Arc<TableObservation>, P), StorageError> {
         let key = self.observation_key(namespace, table);
-        let shared = key.as_ref().and_then(scope::observation).is_some();
+        let shared = key
+            .as_ref()
+            .is_some_and(|key| scope::observation(key).is_some() || scope::answer(key).is_some());
         let observation = self.observe(namespace, table)?;
         let first = plan(&observation);
         let outdated = match &first {
@@ -495,13 +497,15 @@ impl TableReader {
         let observation =
             Arc::new(TableObservation::new(md, s3.clone(), authority).with_source(source));
         if let Some(key) = key {
-            scope::remember_observation(key, Arc::clone(&observation));
+            scope::remember_observation(key, metadata_location, Arc::clone(&observation));
         }
         Ok(observation)
     }
 
     /// The table as this statement observed it: from the scope when an
-    /// earlier scan left it there, else from a walk that leaves it there.
+    /// earlier scan left it there, else from a walk that leaves it there. A
+    /// statement that does not share reads the metadata again, at the pointer
+    /// its earlier scan used.
     pub(crate) fn observe(
         &self,
         namespace: &[&str],
@@ -510,6 +514,9 @@ impl TableReader {
         let key = self.observation_key(namespace, table);
         if let Some(observation) = key.as_ref().and_then(scope::observation) {
             return Ok(observation);
+        }
+        if let Some(answer) = key.as_ref().and_then(scope::answer) {
+            return Self::observe_loaded(&answer.pointer, &answer.s3, None, answer.source);
         }
         // The statement's first scan of the table: the load-table answer
         // its own planning cycle received, when the host handed it over

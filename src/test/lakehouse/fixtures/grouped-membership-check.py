@@ -296,16 +296,19 @@ def check(sql, endpoint, ddl, calls, objects, *, fork):
 
     # The grouped producer opens one scan even without reuse. A separate
     # outer read makes two opens, versus three with the original self-join.
+    # Each open reads the metadata; the statement asks the catalog once.
     load = ("GET", "/v1/local/namespaces/membership/tables/signals")
+    metadata = "/" + json.loads(objects[load[1]])["metadata-location"].split("://", 1)[1]
     independent = "SET lakehouse.reuse_scope=off; "
     for prefix, opens in ((off, 3), (settings, 2)):
         start = len(calls)
         assert sql(prefix + independent + dense) == "3996"
-        assert calls[start:].count(load) == opens, calls[start:]
+        assert calls[start:].count(load) == 1, calls[start:]
+        assert calls[start:].count(("GET", metadata)) == opens, calls[start:]
 
     # The generic plan must resolve current inputs on each execution. The
-    # first execution shares one observation and the second opens both
-    # scans against the new head, even with the same prepared plan.
+    # first execution shares one observation and the second asks again and
+    # opens both scans at the new head, even with the same prepared plan.
     objects.overwrite_after_load(load[1])
     start = len(calls)
     plan, result = sql(settings + "SET plan_cache_mode=force_generic_plan; "
@@ -315,7 +318,7 @@ def check(sql, endpoint, ddl, calls, objects, *, fork):
                        "EXECUTE current_membership;").split("---NEXT---")
     assert "Filter: (count(DISTINCT" in plan and plan.count("Foreign Scan") == 2, plan
     assert result.split() == ["3996", "2"], result
-    assert calls[start:].count(load) == 3, calls[start:]
+    assert calls[start:].count(load) == 2, calls[start:]
 
     # The five-table example is tiny. Use force to isolate legality from
     # cost for a current producer with pinned consumers, then vice versa,

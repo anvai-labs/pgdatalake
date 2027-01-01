@@ -44,7 +44,7 @@ larger transfers.
 
 | Settings | What changes together |
 |---|---|
-| `reuse_scope` | `statement` lets eligible scans share a walk. `off` stops statement sharing and prevents age-based reuse that needs this scope. Backend REST configuration can still be reused. |
+| `reuse_scope` | `statement` lets eligible scans share a walk. `off` shares only the catalog's answer, so that a statement still reads one snapshot of each table, and prevents age-based reuse that needs this scope. Backend REST configuration can still be reused. |
 | `catalog_config_ttl_sec` | Seconds for REST routes and storage defaults. Zero disables retention across statements and also prevents kept table answers. A change drops both stores. Responses vending storage credentials are excluded. |
 | `catalog_table_ttl_sec` | A plain eligible SELECT can reuse a catalog table pointer only while both the table answer and its configuration are fresh. Zero asks again per statement. A new external snapshot may otherwise remain unseen. |
 | `reuse_metadata`, `reuse_max_bytes` | Choose a validation method and a per-backend byte limit for retained metadata. `off` bypasses it. `auto` checks one byte and identity. `auto_prefix` uses a conditional prefix up to 2 KiB. `validate` needs a qualified provider with conditional 304 support. The automatic modes also need positive `cache_max_bytes_kb`. |

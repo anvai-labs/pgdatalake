@@ -1421,13 +1421,13 @@ def exercise(db, directory):
         planned = planning_loads(PARALLEL, scope_join, (route,))
         assert len(one_load) == planned, ("two scans of one table take the plan's loadTable "
                                           "under the defaults", planned, one_load)
-        # no table answers kept (spec 23 §4): each scan asks for its table
+        # no table answers kept (spec 23 §4): the statement asks for itself, once
         scope_off = "SET lakehouse.reuse_scope = off; SET lakehouse.catalog_table_ttl_sec = 0; "
         n_before = len(calls)
         assert sql(db, PARALLEL + scope_off + scope_join) == str(total)
         loads = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
         planned = planning_loads(PARALLEL + scope_off, scope_join, (route,))
-        assert len(loads) == planned + 2, ("one leader loadTable per scan with the scope off",
+        assert len(loads) == planned + 1, ("one leader loadTable per table with the scope off",
                                            planned, loads)
         receipt["reuse_scope_composes_on_and_off"] = True
 

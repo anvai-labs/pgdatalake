@@ -135,8 +135,9 @@ TABLE_SHAPE = {"small": (1, 1), "beta_small": (1, 1), "wide": (12, 2)}
 TABLE_SUMS = {"small": (20100, 45150), "beta_small": (45050,), "wide": (720600,)}
 # name: (fixture table, statement, expected value, scans, walks with reuse on,
 #        the second table the statement reads, if any).
-# A walk is one observation of a table: with reuse off every scan walks, with
-# reuse on the scans of one statement share a walk. Every scan here opens the
+# A walk is one observation of a table: with reuse off every scan walks, from
+# the one catalog answer its statement keeps, and with reuse on the scans of one
+# statement share a walk. Every scan here opens the
 # table's files (a bare count(*) would be answered from the manifests).
 WORKLOADS = {
     "w1_short_read": ("small", "SELECT sum(id) FROM {t}", 20100, 1, 1, None),
@@ -605,16 +606,18 @@ def check_ledgers(sample):
             == probes), stats
 
 
-def check(sample, scans, walks, manifests, files, skip_head):
+def check(sample, scans, walks, manifests, files, skip_head, answers=None):
     """The request shape of one statement: `scans` of tables with `manifests`
     manifests that open `files` data files per scan, making `walks`
-    independent observations. Each scan sends a HEAD per file it opens,
+    independent observations from `answers` catalog answers, by default one
+    each. Each scan sends a HEAD per file it opens,
     unless it trusts the manifest's lengths (spec 23 §5): then none. Each
     metadata object is read once per walk: whole, or with validated reuse on
     (spec 23 §6) by a one-byte probe; the two together are its reads."""
     requests = sample["requests"]
     expected = {
-        "catalog_config": walks, "catalog_load_table": walks, "metadata_whole": walks,
+        "catalog_config": answers or walks, "catalog_load_table": answers or walks,
+        "metadata_whole": walks,
         "manifest_list": walks, "manifest": walks * manifests,
         "data_head": 0 if skip_head else scans * files,
         "footer_range": 2 * walks * files, "data_range": walks * files, "data_whole": 0,
@@ -726,7 +729,7 @@ def run_workload(backend, origin, objects, store, name, relation, function, arm,
     for sample in runs:
         assert sample["output"] == str(value), (name, sample["output"], value)
         check(sample, scans=scans, walks=walks, manifests=manifests, files=files,
-              skip_head=reuses(arm))
+              skip_head=reuses(arm), answers=shared_walks)
     if arm == VALIDATES:
         # the validated shape: every metadata read a probe, none a whole fetch
         for sample in runs:
@@ -760,7 +763,7 @@ def run_paired(backend, origin, objects, store, name, relation, function, pairs)
             sample = measure_in(backend, origin, objects, store, statement, arm)
             assert sample["output"] == str(value), (name, arm, sample["output"], value)
             check(sample, scans=scans, walks=shared_walks if reuses(arm) else scans,
-                  manifests=manifests, files=files, skip_head=reuses(arm))
+                  manifests=manifests, files=files, skip_head=reuses(arm), answers=shared_walks)
             if arm != VALIDATES:
                 assert sum(sample["requests"][kind] for kind in VALIDATE.values()) == 0, (
                     arm, sample["requests"])
@@ -1583,9 +1586,10 @@ def probe_way_back(backend, origin, objects, relation, arm, store):
         inside = measure_in(backend, origin, objects, store, f"BEGIN; {local}{statement}",
                             arm)
         assert inside["output"] == str(value), (name, inside["output"], value)
-        # three scans, three walks and a HEAD per file: both settings are off
+        # three scans, three walks from one answer and a HEAD per file: both
+        # settings are off
         check(inside, scans=scans, walks=scans, manifests=manifests, files=files,
-              skip_head=False)
+              skip_head=False, answers=1)
         backend.must(end)
         defaults_again(name, found, inside=inside["requests"])
     return found

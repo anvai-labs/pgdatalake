@@ -874,7 +874,7 @@ void
 lakehouse_reader_scope_init(void)
 {
 	DefineCustomEnumVariable("lakehouse.reuse_scope",
-							 "What a statement's scans may share when reading: \"off\" reuses nothing; \"statement\" lets scans inside one statement share the catalog's answer, the metadata and one storage handle.",
+							 "What a statement's scans may share when reading: \"off\" shares only where the catalog says each table is, so that every scan of a table reads one snapshot; \"statement\" also shares the metadata and one storage handle.",
 							 NULL,
 							 &lakehouse_reuse_scope,
 							 PG_DATALAKE_REUSE_SCOPE_STATEMENT,
