@@ -309,6 +309,55 @@ pub struct PartitionSpec {
     pub fields: Vec<PartitionField>,
 }
 
+/// One key of a sort order. The words stay as the metadata spells them: a
+/// reader never fails on an order it does not know, and whoever uses an order
+/// decides which it supports.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SortKey {
+    pub transform: String,
+    pub source_id: i64,
+    pub direction: String,
+    pub null_order: String,
+}
+
+/// A sort order of the table (spec § sorting). The order says what the owner
+/// wants. It says nothing about the rows of any file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SortOrder {
+    pub order_id: i64,
+    pub fields: Vec<SortKey>,
+}
+
+/// Orders with keys, by ID, since a catalog may list them in any order.
+/// An order this model cannot hold is left out, and so is every order whose ID
+/// is the `order-id` of another entry: no read depends on one, and a sort by it
+/// then fails. A list of any other shape holds no orders.
+fn sort_orders<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<SortOrder>, D::Error> {
+    let serde_json::Value::Array(orders) = serde_json::Value::deserialize(from)? else {
+        return Ok(Vec::new());
+    };
+    let mut seen = std::collections::BTreeMap::<Option<i64>, usize>::new();
+    for order in &orders {
+        *seen.entry(order["order-id"].as_i64()).or_default() += 1;
+    }
+    let mut orders = orders
+        .into_iter()
+        .filter_map(|order| serde_json::from_value::<SortOrder>(order).ok())
+        .filter(|order| !order.fields.is_empty() && seen.get(&Some(order.order_id)) == Some(&1))
+        .collect::<Vec<_>>();
+    orders.sort_by_key(|order| order.order_id);
+    Ok(orders)
+}
+
+/// Order 0 is the unsorted order, which a table may also leave out. An ID that
+/// is no integer counts as left out, so no read fails on it.
+fn sort_order_id<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<i64>, D::Error> {
+    let id = serde_json::Value::deserialize(from)?;
+    Ok(id.as_i64().filter(|&id| id != 0))
+}
+
 /// A table snapshot. Serializes for the commitTable `add-snapshot` update
 /// (M2 slice 25): fields are kebab-case per the table spec, and
 /// `schema-id` is tolerated-absent on read (v2 tables often omit it).
@@ -396,6 +445,19 @@ pub struct TableMetadata {
         alias = "default-partition-spec-id"
     )]
     pub default_partition_spec_id: Option<i32>,
+    #[serde(
+        default,
+        deserialize_with = "sort_orders",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub sort_orders: Vec<SortOrder>,
+    /// `None` for a table without a default order.
+    #[serde(
+        default,
+        deserialize_with = "sort_order_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_sort_order_id: Option<i64>,
     #[serde(default)]
     pub refs: BTreeMap<String, SnapshotRef>,
 }

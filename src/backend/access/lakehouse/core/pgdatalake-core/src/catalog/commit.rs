@@ -870,6 +870,8 @@ mod tests {
                 properties: BTreeMap::new(),
                 partition_specs: vec![],
                 default_partition_spec_id: Some(0),
+                sort_orders: vec![],
+                default_sort_order_id: None,
                 refs: BTreeMap::from([(
                     "main".to_string(),
                     SnapshotRef {

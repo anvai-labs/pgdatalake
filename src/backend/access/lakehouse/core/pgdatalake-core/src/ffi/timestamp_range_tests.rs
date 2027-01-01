@@ -272,6 +272,8 @@ fn rewrite(dir: &Path, unit: TimeUnit, second: i64) -> (i32, String, Vec<String>
             2,
             0,
             1 << 30,
+            0,
+            0,
             false,
             false,
             receipt.as_mut_ptr(),

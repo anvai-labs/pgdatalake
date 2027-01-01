@@ -10,7 +10,9 @@ pub use anvai_io_plan::direct::{DirectFilePin, DirectInventory, DirectLimits, Di
 pub use bloom::FILTERING_WRITER;
 pub use direct::{emit_parquet_set, emit_parquet_spools};
 mod metrics;
+mod order;
 mod policy;
+mod sort;
 mod stream;
 use anvai_io_plan::parquet::BLOOM_FILTER_MIN_PAYLOAD;
 use arrow::{
@@ -18,16 +20,20 @@ use arrow::{
     record_batch::RecordBatch,
 };
 pub use metrics::ColumnStats;
+pub use order::SortField;
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowRowGroupWriterFactory};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 pub use policy::{inventory_target, WritePolicy};
+pub use sort::{Probe, SortLimits, Sorted, Sorter, SORT_LIMIT};
 use std::collections::BTreeMap;
 use std::fs::File;
 pub use stream::{emit_batches, emit_parquet};
 #[cfg(test)]
 mod bloom_tests;
+#[cfg(test)]
+mod sort_tests;
 #[cfg(test)]
 mod tests;
 
@@ -130,6 +136,8 @@ pub struct Encoded {
     /// Columns that ask for a Bloom filter and have none in this file, although
     /// they hold enough for a reader to ask for it.
     pub unfiltered: Vec<String>,
+    /// Every row was checked against the order that the footer declares.
+    pub sorted: bool,
 }
 
 fn field_id(field: &arrow::datatypes::Field) -> Option<i64> {
@@ -149,7 +157,48 @@ pub struct GroupWriter {
     policy: WritePolicy,
     previous: Option<(usize, usize)>,
     open: Option<OpenFile>,
+    order: Option<order::Observer>,
     failed: bool,
+}
+
+/// Refuse a schema that the writer cannot write.
+fn flat_schema(schema: &SchemaRef, target: Target) -> Result<(), String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    let fields = schema.fields();
+    if fields.is_empty() || fields.len() > 32768 {
+        return Err("invalid Parquet column count".into());
+    }
+    let require_ids = target == Target::Iceberg
+        || fields
+            .iter()
+            .any(|f| f.metadata().contains_key("PARQUET:field_id"));
+    for field in fields {
+        if field.name().is_empty() || !names.insert(field.name()) {
+            return Err("expected nonempty unique column names".into());
+        }
+        if require_ids && !field_id(field).is_some_and(|id| ids.insert(id)) {
+            return Err("expected unique positive field IDs on every column".into());
+        }
+        match field.data_type() {
+            DataType::Boolean
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date32
+            | DataType::Time64(TimeUnit::Microsecond)
+            | DataType::Timestamp(TimeUnit::Microsecond, None)
+            | DataType::Utf8
+            | DataType::Binary
+            | DataType::FixedSizeBinary(16) => (),
+            DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) if tz.as_ref() == "UTC" => (),
+            DataType::Decimal128(p, s)
+                if (1..=38).contains(p) && u8::try_from(*s).is_ok_and(|s| s <= *p) => {}
+            _ => return Err("unsupported Arrow type in Parquet writer".into()),
+        }
+    }
+    Ok(())
 }
 
 impl GroupWriter {
@@ -166,49 +215,36 @@ impl GroupWriter {
         Self::for_target(schema, policy, Target::Iceberg)
     }
 
+    /// As [`GroupWriter::new`], for rows that arrive in `order`. Each row group
+    /// declares the order in its footer entry. Rows that break it, within a
+    /// group or across groups and files, fail the write, so that no file ever
+    /// closes with a false declaration.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`GroupWriter::new`] does, and when `order` is empty or names
+    /// anything but distinct integer columns of the schema.
+    pub fn sorted(
+        schema: SchemaRef,
+        policy: WritePolicy,
+        order: &[SortField],
+    ) -> Result<Self, String> {
+        let keys = order::bind(&schema, order)?;
+        let mut writer = Self::new(schema, policy)?;
+        writer.order = Some(order::Observer::new(keys));
+        Ok(writer)
+    }
+
     fn for_target(schema: SchemaRef, policy: WritePolicy, target: Target) -> Result<Self, String> {
-        let mut ids = std::collections::BTreeSet::new();
-        let mut names = std::collections::BTreeSet::new();
-        let fields = schema.fields();
-        if fields.is_empty() || fields.len() > 32768 {
-            return Err("invalid Parquet column count".into());
-        }
-        let require_ids = target == Target::Iceberg
-            || fields
-                .iter()
-                .any(|f| f.metadata().contains_key("PARQUET:field_id"));
+        flat_schema(&schema, target)?;
         policy.notices(&schema)?;
-        for field in fields {
-            if field.name().is_empty() || !names.insert(field.name()) {
-                return Err("expected nonempty unique column names".into());
-            }
-            if require_ids && !field_id(field).is_some_and(|id| ids.insert(id)) {
-                return Err("expected unique positive field IDs on every column".into());
-            }
-            match field.data_type() {
-                DataType::Boolean
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Date32
-                | DataType::Time64(TimeUnit::Microsecond)
-                | DataType::Timestamp(TimeUnit::Microsecond, None)
-                | DataType::Utf8
-                | DataType::Binary
-                | DataType::FixedSizeBinary(16) => (),
-                DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) if tz.as_ref() == "UTC" => (),
-                DataType::Decimal128(p, s)
-                    if (1..=38).contains(p) && u8::try_from(*s).is_ok_and(|s| s <= *p) => {}
-                _ => return Err("unsupported Arrow type in Parquet writer".into()),
-            }
-        }
         Ok(Self {
             target,
             schema,
             policy,
             previous: None,
             open: None,
+            order: None,
             failed: false,
         })
     }
@@ -264,10 +300,18 @@ impl GroupWriter {
 
     /// Encode one complete group.
     fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
+        let mut declared = None;
+        if let Some(order) = &mut self.order {
+            if !order.follows(batch)? {
+                return Err("rows do not follow the declared sort order".into());
+            }
+            declared = Some(order::sorting_columns(&order.keys)?);
+        }
         if self.open.is_none() {
             let props = WriterProperties::builder()
                 .set_compression(self.policy.codec)
-                .set_max_row_group_row_count(Some(self.policy.group_rows));
+                .set_max_row_group_row_count(Some(self.policy.group_rows))
+                .set_sorting_columns(declared);
             let props = self.policy.blooms.configure(&self.schema, props)?.build();
             let file = tempfile::tempfile().map_err(|e| format!("Parquet spool: {e}"))?;
             let writer = ArrowWriter::try_new(
@@ -355,6 +399,7 @@ impl GroupWriter {
             rows: f.rows,
             stats: f.stats,
             unfiltered,
+            sorted: self.order.is_some(),
         })
     }
 

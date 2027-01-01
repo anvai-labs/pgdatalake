@@ -8,13 +8,13 @@ use arrow::record_batch::RecordBatch;
 
 /// Logical input bytes, using the 05d row adapter's conservative slot
 /// charges. The caller owns admission for retained arrays and encoder scratch.
-struct Widths<'a> {
+pub(super) struct Widths<'a> {
     fixed: usize,
     variable: Vec<(&'a [i32], &'a dyn Array)>,
 }
 
 impl<'a> Widths<'a> {
-    fn new(batch: &'a RecordBatch) -> Result<Self, String> {
+    pub(super) fn new(batch: &'a RecordBatch) -> Result<Self, String> {
         let mut fixed = batch.num_columns(); // validity allowance
         let mut variable = Vec::new();
         for array in batch.columns() {
@@ -43,7 +43,7 @@ impl<'a> Widths<'a> {
         Ok(Self { fixed, variable })
     }
 
-    fn row(&self, index: usize) -> usize {
+    pub(super) fn row(&self, index: usize) -> usize {
         self.variable
             .iter()
             .fold(self.fixed, |sum, (offsets, col)| {
@@ -146,7 +146,7 @@ pub fn emit_parquet(
     })
 }
 
-fn emit(
+pub(super) fn emit(
     mut writer: GroupWriter,
     input: impl IntoIterator<Item = Result<RecordBatch, String>>,
     mut receive: impl FnMut(Encoded) -> Result<(), String>,

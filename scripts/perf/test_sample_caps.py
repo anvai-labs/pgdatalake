@@ -365,6 +365,12 @@ class SampleCapTest(unittest.TestCase):
         for repeat in repeats:
             at_most_three(repeat, "instance_cache_probe benchmark repeats")
 
+    def test_sort_rewrite_receipt_takes_three(self):
+        tree = ast.parse((ROOT / "scripts/perf/compaction/sort_rewrite_receipt.py").read_text())
+        count, = [n.value.value for n in tree.body if isinstance(n, ast.Assign)
+                  and getattr(n.targets[0], "id", "") == "REPEATS"]
+        self.assertLessEqual(count, 3)
+
     def test_named_exceptions_keep_their_counts(self):
         # RULES §10 names these balanced designs; their counts are exact.
         def loops(path):

@@ -152,7 +152,8 @@ no row in it can satisfy the SQL expression.
 | NOT | Use a supported equivalent from the planner or a negated Boolean column. Never invert “may match”. |
 | Unknown statistics | Keep the group unless another proof suffices under the rules above. |
 
-The protected reader retains the full file inventory, validates the
+[Sort-aware rewrite](08-sort-aware-rewrite.md) can improve physical bounds
+after governed maintenance is qualified. The protected reader retains the full file inventory, validates the
 overlay before narrowing columns and remaps each staged batch by
 attribute number. It never uses a metadata count or a row filter as
 an authorization decision. A plain `count(*)` consumes only attributes

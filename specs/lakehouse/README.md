@@ -106,6 +106,7 @@ and [shared contracts](modules/00-integration-contracts.md).
 | [17-anvai-lake-product.md](17-anvai-lake-product.md) | Product packaging, adoption, and publication latency |
 | [18-anvai-lake-dml.md](18-anvai-lake-dml.md) | DML UX, delete formats, MVCC, and cross-engine visibility gates (authoritative MVCC semantics; 07 defers here) |
 | [19-query-shape-taxonomy-and-cost-model.md](19-query-shape-taxonomy-and-cost-model.md) | Query-shape evidence, deterministic rewrite registry, and prerequisites for a telemetry-backed selector |
+| [Sort-aware rewrite](ADR-sort-aware-rewrite.md) | [Maintenance contract](modules/08-sort-aware-rewrite.md) and [technical debt](TD-sort-aware-rewrite.md) |
 | [21b · Parquet metadata reuse](modules/21b-parquet-metadata.md) | [Cache design](ADR-parquet-metadata.md) and [delivery tracker](modules/06o-portable-advice.md#parquet-metadata) |
 | [21-cache-performance-plan.md](21-cache-performance-plan.md) | Reader attribution, per-handle authorization, and performance measurement controls |
 | [22-managed-vs-fdw-shapes.md](22-managed-vs-fdw-shapes.md) | Managed Cut (TableAM) vs FDW shapes, ecosystem best-practices alignment, and parity roadmap |

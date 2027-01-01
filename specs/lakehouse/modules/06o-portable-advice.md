@@ -94,6 +94,11 @@ the original gate. Live adapter shadow, cost and serving remain open.
 keeps just enough distinct values per key in each visible producer batch.
 The proposed gates were kernel tests, adapter shadow checks and serving approval.
 
+2026-12-31 · [Sorted rewrite](08-sort-aware-rewrite.md#implemented-operator-slice)
+writes files whose bounds let the existing file and group pruning leave more
+out. The declared order is not a scan fact here: no reader uses it, and the
+06l input, the preferences wire and the 08d gates are unchanged.
+
 2026-12-31 · [Catalog-current membership](06o-grouped-controls.md#catalog-current-foreign-membership)
 supersedes the [earlier pin requirement](../19-query-shape-taxonomy-and-cost-model.md#superseded)
 for ordinary foreign tables in the PostgreSQL membership proof. One scan

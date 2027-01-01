@@ -590,6 +590,7 @@ impl ScopedPublisher {
                 null_value_counts: file.stats.null_value_counts,
                 lower_bounds: file.stats.lower_bounds,
                 upper_bounds: file.stats.upper_bounds,
+                sort_order_id: None,
             });
         }
         Ok(files)

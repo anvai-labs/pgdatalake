@@ -252,6 +252,17 @@ The [stock README](stock/README.md) describes the packages.
   - A `LIMIT` that its first batch of rows satisfies reads about what it read
     before. One that needs more rows may read the filter columns of a row group
     to its end, and in a later file up to one row group.
+- **New: `rewrite_data_files` takes `strategy => 'sort'`.** It rewrites the
+  selected files in the table's default Iceberg sort order, so that filters on
+  the first key can skip files and row groups. The order must consist of plain
+  `int` or `long` columns. The sort uses `maintenance_work_mem` and spills up to
+  `temp_file_limit`; if that is not enough it stops with `53400` and changes
+  nothing. It takes files of all sizes by default, so a run after a small
+  append can rewrite the whole table. Tables with row security, partitions or
+  deletes are refused as before.
+- **A binpack now also fails with `40001`** if the table's sort orders or its
+  default order change while the call runs, up to its last look at the catalog. A change
+  between a dry run and the later call does not matter.
 
 ## Extension 0.16 (December 2026)
 

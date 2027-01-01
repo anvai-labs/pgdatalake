@@ -93,6 +93,9 @@ pub struct NewDataFile {
     pub null_value_counts: BTreeMap<i64, i64>,
     pub lower_bounds: BTreeMap<i64, Vec<u8>>,
     pub upper_bounds: BTreeMap<i64, Vec<u8>>,
+    /// The sort order of the table that every row of the file was seen to
+    /// follow. A claim nobody checked is left out.
+    pub sort_order_id: Option<i32>,
 }
 
 use apache_avro::types::Value as V;
@@ -265,7 +268,13 @@ fn added_data_file(f: &NewDataFile, col_sizes: &AvroSchema, lower: &AvroSchema) 
         ("key_metadata".into(), V::Union(0, Box::new(V::Null))),
         ("split_offsets".into(), V::Union(0, Box::new(V::Null))),
         ("equality_ids".into(), V::Union(0, Box::new(V::Null))),
-        ("sort_order_id".into(), V::Union(0, Box::new(V::Null))),
+        (
+            "sort_order_id".into(),
+            f.sort_order_id.map_or_else(
+                || V::Union(0, Box::new(V::Null)),
+                |id| V::Union(1, Box::new(V::Int(id))),
+            ),
+        ),
     ])
 }
 

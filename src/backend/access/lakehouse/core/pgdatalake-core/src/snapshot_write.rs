@@ -924,6 +924,8 @@ mod tests {
             properties: BTreeMap::new(),
             partition_specs: vec![],
             default_partition_spec_id: Some(0),
+            sort_orders: vec![],
+            default_sort_order_id: None,
             refs: BTreeMap::new(),
         }
     }
@@ -1052,6 +1054,7 @@ mod tests {
             null_value_counts: BTreeMap::from([(1, 2)]),
             lower_bounds: BTreeMap::from([(1, 1i64.to_le_bytes().to_vec())]),
             upper_bounds: BTreeMap::from([(1, 9i64.to_le_bytes().to_vec())]),
+            sort_order_id: Some(4),
         }];
         let bytes = build_manifest_bytes(&files, &[], 42, 5).unwrap();
 
@@ -1065,6 +1068,7 @@ mod tests {
         assert_eq!(e.data_file.content, DataContent::Data);
         assert_eq!(e.data_file.file_path, files[0].file_path);
         assert_eq!(e.data_file.record_count, 7);
+        assert_eq!(e.data_file.sort_order_id, Some(4));
         assert_eq!(e.data_file.column_sizes.get(&1), Some(&64));
         assert_eq!(e.data_file.value_counts.get(&1), Some(&7));
         assert_eq!(e.data_file.null_value_counts.get(&1), Some(&2));
@@ -1158,6 +1162,8 @@ mod carry_tests {
             properties: BTreeMap::new(),
             partition_specs: vec![],
             default_partition_spec_id: Some(0),
+            sort_orders: vec![],
+            default_sort_order_id: None,
             refs: BTreeMap::new(),
         }
     }

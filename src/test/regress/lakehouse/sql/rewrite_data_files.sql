@@ -14,7 +14,10 @@ GRANT USAGE ON FOREIGN SERVER repair_srv TO repair_owner;
 \set VERBOSITY sqlstate
 SELECT * FROM lakehouse.rewrite_data_files('repair_ft', NULL);
 SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 0);
-SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 7, strategy => 'sort');
+SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 7, strategy => 'zorder');
+SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 7, min_input_files => 1);
+SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 7, strategy => 'sort', min_input_files => 0);
+SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 7, strategy => 'sort', min_input_files => 1);
 SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 7, target_size => '0');
 SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 7, max_input_file_bytes => -1);
 SELECT * FROM lakehouse.rewrite_data_files('repair_ft', 7, min_input_files => 0);

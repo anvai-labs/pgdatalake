@@ -59,7 +59,7 @@ not a promise that it is built.
 | Null counts | yes | yes, a missing count is unknown | none |
 | Column index, offset index | yes | whole numbers, booleans, dates, timestamps and decimals stored as integers; of every other type the null counts | bounds of text pages |
 | Bloom filters | by local option or table property | whole numbers and text, up to 8 MiB for a file | done, **W2** |
-| Sorting columns | no | no | **W3** |
+| Sorting columns | by a sorted rewrite only | no | **W3** |
 | Statistics in page headers | no | no | none, the page indexes replace them |
 | Page checksums | no | no | the library cannot write them, and checking those of others needs a feature we do not build; integrity is a decision of its own |
 | Encoding statistics, size statistics and their histograms | yes | no | estimates and buffer sizes only |
@@ -129,7 +129,7 @@ policy: 1,048,576 rows, five columns, one file of 27.8 MB, four row groups.
 | Null counts in both | yes | files and row groups, by `IS NULL` and `IS NOT NULL` |
 | Column index and offset index (minimum and maximum of each page) | yes, 12 KB for the file | pages, by whole numbers, booleans, dates, timestamps and decimals stored as integers, and by null counts |
 | Bloom filters | no | row groups of files of the writers named in [02g](02g-predicate-evidence.md), by whole numbers and text |
-| Declared sort order | no | no |
+| Declared sort order | by a sorted rewrite only | no |
 
 So [page skipping](02g-predicate-evidence.md#implemented-page-skipping) needed
 no change of the writer. The library writes both page indexes unless told not
@@ -360,8 +360,12 @@ nothing. Three facts are kept apart:
 3. `sort_order_id` in the manifest, only when the whole file held to an order
    of the table.
 
+A [sorted rewrite](08-sort-aware-rewrite.md#implemented-operator-slice) knows
+its order when it opens the file. It sets the property then, and the encoder
+fails if a row breaks the order. W3 remains for rows that merely arrive in order.
+
 Sorting the rows is work for
-[compaction](../08-maintenance.md), not for the encoder. PostgreSQL's collation
+[sort-aware compaction](08-sort-aware-rewrite.md), not for the encoder. PostgreSQL's collation
 and Parquet's byte order agree only for some collations, so a text column
 counts as in order by its bytes alone.
 
