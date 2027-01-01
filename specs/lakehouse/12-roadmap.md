@@ -222,6 +222,14 @@ release of `v0.1.0-rc.2` is not promoted. The
 [notes for operators](../../src/backend/access/lakehouse/RELEASE-NOTES.md)
 name the candidates that lack the fix.
 
+**2027-01-01 · Recorded on the owner's instruction of this date.**
+`v0.1.0-rc.3` holds #884 but not #915, which makes a timestamp beyond
+the range of microseconds fail instead of reading as a wrong one. The
+next candidate, `v0.1.0-rc.4`, is cut from a commit that holds both and
+this entry. The SF10 repeat and the run of the `image` job, both still
+owed, are to be done on that candidate. The draft release of
+`v0.1.0-rc.2` was deleted on this date; its tag stays.
+
 [identity884]: modules/06r-scan-predicates.md#column-identity-in-manifests
 
 ### Where each milestone item goes
@@ -255,7 +263,7 @@ name the candidates that lack the fix.
 | M3 · Gate | Isolation tests for commit races: R2 for append, R4 for mutations. The nightly run on real S3: R1, through the CI job of the R1 gate. *(Superseded 2026-12-24: that job waits with the deferred AWS receipt of the R1 gate, and so does this run; it belongs to no train until the owner names one.)* *(Superseded 2026-12-27 for "until the owner names one": the owner named R1.1 that day for the AWS receipt this run waits with. No train is named for this run; whether it is part of R1.1 is not decided.)* The four-store CI matrix and the nightly runs on ADLS and GCS: R5, one store at a time. |
 | M4 · Binpack, snapshot expiry, orphan-file removal | R2, as explicit owner actions. *(Superseded 2026-12-27: binpack stays in R2. Snapshot expiry and orphan-file removal are R2b; R2 keeps the read-only orphan candidate report.)* |
 | M4 · `ANALYZE` and planner statistics | R1, landed |
-| M4 · Sort compaction, autovacuum integration | After R2 |
+| M4 · Sort compaction, autovacuum integration | Sort compaction: R2, as an explicit owner action. Autovacuum integration: after R2. *(Until 2027-01-01 this row said "After R2" for both. 2027-01-01, recorded on the owner's decision of that day: #910 landed the sorted rewrite, `rewrite_data_files` with `strategy => 'sort'`, without a change to this row and with its [decision](ADR-sort-aware-rewrite.md) still marked proposed. The owner accepted that decision and named R2 for it, beside binpack: an explicit owner action that runs only when it is called. It gates no train. No release candidate up to `v0.1.0-rc.3` holds it; a package cut from a commit after #910 does. This record covers that one strategy.)* |
 | M4 · `lakehouse.optimize` orchestrator | Frozen |
 | M4 · `lakehouse.table_health` and publication status | R2 |
 | M4 · The other `pg_lakehouse` views | After R2 |
@@ -792,7 +800,7 @@ and release artifacts.
 
 | Item | State | Record |
 |---|---|---|
-| Compaction (binpack and sort), snapshot expiry, orphan-file removal, autovacuum integration, two-phase statistics | Partial | Pinned binpack replaces small files at a fenced snapshot (#308), as an explicit owner action, with receipts on the fork and the stock package. Shared emission, marker isolation and the owner file inventory have local qualification (#304). [Record](PROGRESS.md#writer-and-maintenance). Snapshot expiry, orphan-file removal and repair remain separate milestones ([retention status](modules/retention.md)). ANALYZE samples across the whole table (#235), and dynamic planner statistics are the default (#238, #275, #415). Autovacuum integration: no record found. |
+| Compaction (binpack and sort), snapshot expiry, orphan-file removal, autovacuum integration, two-phase statistics | Partial | Pinned binpack replaces small files at a fenced snapshot (#308), as an explicit owner action, with receipts on the fork and the stock package. *(2027-01-01: #910 adds the [sorted rewrite](modules/08-sort-aware-rewrite.md#implemented-operator-slice) to the same function, with [a receipt](modules/fixtures/sort-rewrite-20261231.md). [Its train](#where-each-milestone-item-goes) is R2.)* Shared emission, marker isolation and the owner file inventory have local qualification (#304). [Record](PROGRESS.md#writer-and-maintenance). Snapshot expiry, orphan-file removal and repair remain separate milestones ([retention status](modules/retention.md)). ANALYZE samples across the whole table (#235), and dynamic planner statistics are the default (#238, #275, #415). Autovacuum integration: no record found. |
 | `lakehouse.optimize` orchestrator with its analyze, plan and exec modes | Open | `lakehouse.rewrite_data_files` is defined by the extension script. `lakehouse.optimize` is designed in [08](08-maintenance.md) and is not. |
 | Metadata views and table health | Partial | [SQL evidence][m24] |
 | Glue catalog, native Nessie, REST profiles (Polaris, Unity, S3 Tables) | Open | Glue appears in local and emulated reader receipts (#343, #353), not as a qualified SQL catalog. The other profiles are proposals in the [provider matrix](modules/09b-catalog-integration-profiles.md). |

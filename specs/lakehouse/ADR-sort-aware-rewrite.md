@@ -1,6 +1,6 @@
 # Preserve declared layout with an explicit sorted rewrite
 
-**Proposed · 2026-12-31.** [Implementation contract](modules/08-sort-aware-rewrite.md) · [Technical debt and exit gates](TD-sort-aware-rewrite.md) · [Implementation handoff](handoffs/sort-aware-rewrite.md)
+**Accepted · 2027-01-01**, by the owner, for R2 ([train map](12-roadmap.md#where-each-milestone-item-goes)). Proposed on 2026-12-31. [Implementation contract](modules/08-sort-aware-rewrite.md) · [Technical debt and exit gates](TD-sort-aware-rewrite.md) · [Implementation handoff](handoffs/sort-aware-rewrite.md)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # Sort-aware rewrite technical debt
 
-**Open · 2026-12-31.** [Proposed decision](ADR-sort-aware-rewrite.md) · [Contract](modules/08-sort-aware-rewrite.md)
+**Open · 2026-12-31.** [Decision, accepted on 2027-01-01](ADR-sort-aware-rewrite.md) · [Contract](modules/08-sort-aware-rewrite.md)
 
 | Order | Gap and proposed owner | Exit and dependency |
 | --- | --- | --- |

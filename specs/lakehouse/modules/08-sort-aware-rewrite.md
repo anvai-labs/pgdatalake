@@ -1,6 +1,6 @@
 # Explicit sort-aware rewrite
 
-**Proposed · 2026-12-31.** [ADR](../ADR-sort-aware-rewrite.md) · [Outstanding work](../TD-sort-aware-rewrite.md)
+**Decision accepted · 2027-01-01** ([ADR](../ADR-sort-aware-rewrite.md)). Contract proposed on 2026-12-31; its open gates are in the table under [Implemented operator slice](#implemented-operator-slice) · [Outstanding work](../TD-sort-aware-rewrite.md)
 
 **Status.** The operator slice is implemented for unpartitioned, delete-free
 v2 tables without row security, on the fork and as a foreign table. The
