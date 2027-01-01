@@ -35,7 +35,10 @@ use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSche
 use crate::late_coverage::LateCoverage;
 pub use crate::late_coverage::{KeyOrder, NO_CUTOFF, TOP_KEYS_MAX};
 use crate::parquet::ParquetRows;
-pub use crate::parquet::{DecodeBatchRows, ReadWindowGrowth};
+pub use crate::parquet::{
+    DecodeBatchRows, PgDatalakeReduction as MembershipReduction,
+    PgDatalakeReductionDecline as MembershipDecline, ReadWindowGrowth,
+};
 pub use crate::range_admission::{RangeAdmission, RangeStats};
 use crate::read_binding::{checked_endpoint, PgDatalakeReadStatus};
 use crate::read_binding::{
@@ -946,9 +949,21 @@ struct Scan {
     /// How the positions in `tasks` map to tasks, once a top N asks for its
     /// best files first.
     order: Option<VisitOrder>,
+    /// The key and the value, once the host asked for a reduction.
+    membership: Option<(String, String)>,
+    /// What the reduction did with the files before the open one.
+    reduced: MembershipReduction,
 }
 
 impl Scan {
+    fn reduction(&self) -> MembershipReduction {
+        let mut total = self.reduced;
+        if let Some(file) = &self.file {
+            total.add(file.reduction());
+        }
+        total
+    }
+
     /// The name of a field that a late condition may use, and whether it is a
     /// date.
     fn late_field(&self, id: i64) -> Option<(&IcebergSchema, &str, bool)> {
@@ -1014,6 +1029,8 @@ pub struct VisibleBatchStream {
     file_open: FileOpenQueue,
     group_counts: RowGroupStats,
     files_skipped: u64,
+    /// The scan's counters, once it has ended.
+    reduced: MembershipReduction,
     /// Shared with the scan, which ends before the stream does.
     rows_skipped: Arc<AtomicU64>,
 }
@@ -1031,6 +1048,8 @@ impl VisibleBatchStream {
                 file: None,
                 late,
                 order: None,
+                membership: None,
+                reduced: MembershipReduction::default(),
                 preferences: read.preferences,
                 opened_task: false,
                 delivered_batch: false,
@@ -1041,6 +1060,7 @@ impl VisibleBatchStream {
             file_open: FileOpenQueue::new(read.file_open_concurrency),
             group_counts: RowGroupStats::default(),
             files_skipped: 0,
+            reduced: MembershipReduction::default(),
         }
     }
 
@@ -1145,6 +1165,47 @@ impl VisibleBatchStream {
         (self.scan.as_mut()).map_or(word, |scan| scan.late.share_cutoff(word))
     }
 
+    /// The host only asks which keys have more than one distinct value, as in
+    /// `GROUP BY key HAVING count(DISTINCT value) > 1`. The stream may then leave
+    /// out rows that repeat a key's value: each batch keeps the first row of a
+    /// key and the first with another value. So the keys with two values are the
+    /// same over all rows and over those returned, in every set of batches and
+    /// tiles. A count of rows, a sum or any other use of them is not.
+    ///
+    /// The host answers for that, and for three more things: it joins and
+    /// filters on nothing beyond the key, leaves NULL values out of its count,
+    /// and adds or hides no rows between batches of the stream. A row left out
+    /// raises no error either. A batch that cannot be reduced safely or cheaply
+    /// comes whole.
+    ///
+    /// Call this before the first pull. The stream must read exactly these two
+    /// fields, each an `int` or a `long`. Otherwise this returns false and
+    /// changes nothing. It is off unless a host asks.
+    pub fn reduce_membership(&mut self, key_field: i64, value_field: i64) -> bool {
+        let Some(scan) = self.scan.as_mut().filter(|scan| !scan.opened_task) else {
+            return false;
+        };
+        let name = |id| {
+            let (_, name, _) = scan.late_field(id)?;
+            let (_, field) = self.schema.column_with_name(name)?;
+            matches!(field.data_type(), DataType::Int32 | DataType::Int64).then(|| name.to_owned())
+        };
+        let (Some(key), Some(value)) = (name(key_field), name(value_field)) else {
+            return false;
+        };
+        if key == value || self.schema.fields().len() != 2 {
+            return false;
+        }
+        scan.membership = Some((key, value));
+        true
+    }
+
+    /// What [`Self::reduce_membership`] did so far. All zero without it.
+    #[must_use]
+    pub fn membership_reduction(&self) -> MembershipReduction {
+        (self.scan.as_ref()).map_or(self.reduced, Scan::reduction)
+    }
+
     /// Files left out by the conditions above. None of their rows was read. The
     /// footer of one may have been read ahead, before the condition was known.
     #[must_use]
@@ -1241,6 +1302,7 @@ impl VisibleBatchStream {
         );
         if !matches!(result, Ok(Some(_))) {
             self.file_open.reset();
+            self.reduced = scan.reduction();
             self.scan = None;
             self.terminal_error = result.as_ref().err().cloned();
         }
@@ -1274,7 +1336,10 @@ impl VisibleBatchStream {
                         return Ok(Some(retained));
                     }
                     Some(_) => continue,
-                    None => scan.file = None,
+                    None => {
+                        scan.reduced = scan.reduction();
+                        scan.file = None;
+                    }
                 }
             }
             let Some(position) = scan.tasks.next() else {
@@ -1287,7 +1352,7 @@ impl VisibleBatchStream {
                 continue;
             }
             let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-            let file = scan
+            let mut file = scan
                 .plan
                 .open_task_with_lookahead(
                     task as u64,
@@ -1312,6 +1377,10 @@ impl VisibleBatchStream {
                 })?;
             group_counts.considered += file.row_groups_total as u64;
             group_counts.pruned += file.row_groups_pruned as u64;
+            if let Some((key, value)) = &scan.membership {
+                // A file that declines is read in full.
+                let _ = file.reduce_membership(key, value);
+            }
             scan.opened_task = true;
             scan.file = Some(file);
         }

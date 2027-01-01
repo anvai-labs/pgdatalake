@@ -56,6 +56,20 @@ pub(super) struct Reduction {
     counts: PgDatalakeReduction,
 }
 
+impl PgDatalakeReduction {
+    /// Add what reduction did with one more file.
+    pub(crate) fn add(&mut self, file: Self) {
+        self.live += file.live;
+        self.emitted += file.emitted;
+        self.batches_reduced += file.batches_reduced;
+        self.batches_declined += file.batches_declined;
+        self.peak_scratch_bytes = self.peak_scratch_bytes.max(file.peak_scratch_bytes);
+        if self.first_decline == PgDatalakeReductionDecline::None {
+            self.first_decline = file.first_decline;
+        }
+    }
+}
+
 impl ParquetRows {
     /// Reduce the batches of this file. `key` and `value` name the columns of
     /// the projection, which must hold just these two. False leaves an ordinary

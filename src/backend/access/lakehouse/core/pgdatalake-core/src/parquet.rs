@@ -5498,8 +5498,8 @@ impl ParquetRows {
     }
 
     /// Pull one physical batch and compact the projected rows that neither
-    /// the cutoff of a top N nor a delete excludes into independent Arrow
-    /// buffers. A zero-row batch gives the host an opportunity to poll before
+    /// the cutoff of a top N nor a delete excludes, nor a reduction leaves out,
+    /// into independent Arrow buffers. A zero-row batch gives the host an opportunity to poll before
     /// requesting the next physical batch.
     pub(crate) fn next_visible_batch(
         &mut self,
@@ -5519,8 +5519,10 @@ impl ParquetRows {
             .without_late(None)
             .map_err(|error| self.stop_after_error(error))?;
         let keep = self.without_deleted(keep, None);
-        let live = self
+        let mut live = self
             .live_indices(keep.as_ref())
+            .map_err(|error| self.stop_after_error(error))?;
+        self.reduce_live(&mut live)
             .map_err(|error| self.stop_after_error(error))?;
         let batch = self.current.take().expect("just set");
         if schema.fields().len() != self.projection_len

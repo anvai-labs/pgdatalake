@@ -1,7 +1,8 @@
 //! Late conditions of a planned read, driven as a host without PostgreSQL
 //! would. The files that a stream must leave out are deleted before the read.
 use super::{
-    KeyOrder, ReadCancellation, ReadPreferences, VisibleBatchStream, NO_CUTOFF, TOP_KEYS_MAX,
+    KeyOrder, MembershipDecline, MembershipReduction, ReadCancellation, ReadPreferences,
+    VisibleBatchStream, NO_CUTOFF, TOP_KEYS_MAX,
 };
 use crate::catalog::digest::{hex_digest, sha256};
 use crate::manifest::encode::{build_manifest_bytes_entries, build_manifest_list_bytes};
@@ -63,7 +64,19 @@ impl Table {
     }
 
     fn reading(fields: &[i64], files: &[Rows; 4], shape: Shape) -> Self {
-        let (dir, digest) = publish(files, shape, &[]);
+        Self::holding(fields, files, &numbered(files), &[], shape)
+    }
+
+    /// As [`Self::reading`], with these values as `row`. `places` are rows that
+    /// position deletes name: the file, and the position in it.
+    fn holding(
+        fields: &[i64],
+        files: &[Rows; 4],
+        values: &[Rows; 4],
+        places: &[(usize, i64)],
+        shape: Shape,
+    ) -> Self {
+        let (dir, digest) = publish_holding(files, values, shape, &[], places);
         let root =
             ScopedReadRoot::local(ROOT.into(), std::fs::File::open(dir.path()).unwrap()).unwrap();
         let token = ReadCancellation::default();
@@ -124,6 +137,27 @@ impl Table {
 /// Writes the table: four files of the given keys, without the rows of the
 /// numbers in `deleted`. Returns its directory and the digest of its metadata.
 fn publish(files: &[Rows; 4], shape: Shape, deleted: &[i64]) -> (tempfile::TempDir, String) {
+    publish_holding(files, &numbered(files), shape, deleted, &[])
+}
+
+/// The rows of a table, numbered through its files.
+fn numbered(files: &[Rows; 4]) -> [Rows; 4] {
+    let mut numbers = 0..;
+    files.each_ref().map(|keys| {
+        let numbers = numbers.by_ref().take(keys.len());
+        numbers.map(Some).collect()
+    })
+}
+
+/// As [`publish`], with these values as `row`, and with rows that position
+/// deletes name.
+fn publish_holding(
+    files: &[Rows; 4],
+    values: &[Rows; 4],
+    shape: Shape,
+    deleted: &[i64],
+    places: &[(usize, i64)],
+) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, bytes: &[u8]| {
         std::fs::write(dir.path().join(name), bytes).unwrap();
@@ -131,9 +165,9 @@ fn publish(files: &[Rows; 4], shape: Shape, deleted: &[i64]) -> (tempfile::TempD
     };
     let mut row = 0;
     let entries: Vec<_> = (0..)
-        .zip(files)
-        .map(|(n, keys)| {
-            let bytes = parquet(keys, row, shape.key_type);
+        .zip(files.iter().zip(values))
+        .map(|(n, (keys, values))| {
+            let bytes = parquet(keys, values, shape.key_type);
             row += count(keys.len());
             let size = write(&format!("{n}.parquet"), &bytes);
             entry(n, keys, size, shape)
@@ -191,6 +225,21 @@ fn publish(files: &[Rows; 4], shape: Shape, deleted: &[i64]) -> (tempfile::TempD
             ..manifests[0].clone()
         });
     }
+    if !places.is_empty() {
+        let size = write("places.parquet", &position_deletes(places));
+        let mut gone = entry(0, &vec![None; places.len()], size, shape);
+        gone.data_file.content = DataContent::PositionDeletes;
+        gone.data_file.file_path = format!("{ROOT}/places.parquet");
+        let bytes = build_manifest_bytes_entries(&[gone]).unwrap();
+        manifests.push(ManifestListEntry {
+            manifest_path: format!("{ROOT}/places.avro"),
+            manifest_length: write("places.avro", &bytes),
+            content: Some(1),
+            added_files_count: Some(1),
+            added_rows_count: Some(count(places.len())),
+            ..manifests[0].clone()
+        });
+    }
     let list = build_manifest_list_bytes(&manifests).unwrap();
     write("list.avro", &list);
 
@@ -222,18 +271,38 @@ fn day(key: i64) -> i32 {
     i32::try_from(key).unwrap()
 }
 
-fn parquet(keys: &Rows, first: i64, key_type: &str) -> Vec<u8> {
+fn parquet(keys: &Rows, values: &Rows, key_type: &str) -> Vec<u8> {
     let key: ArrayRef = if key_type == "date" {
         Arc::new(Date32Array::from_iter(keys.iter().map(|key| key.map(day))))
     } else {
         Arc::new(Int64Array::from(keys.clone()))
     };
-    let rows = Int64Array::from_iter_values(first..first + count(keys.len()));
+    let rows = Int64Array::from(values.clone());
     let notes = StringArray::from(vec!["x"; keys.len()]);
     parquet_of(vec![
         ("k", KEY, key),
         ("row", ROW, Arc::new(rows)),
         ("note", NOTE, Arc::new(notes)),
+    ])
+}
+
+/// The reserved field IDs of a position delete file.
+fn position_deletes(rows: &[(usize, i64)]) -> Vec<u8> {
+    let mut rows = rows.to_vec();
+    rows.sort_unstable();
+    let paths = rows.iter().map(|(n, _)| format!("{ROOT}/{n}.parquet"));
+    let places = rows.iter().map(|&(_, place)| place);
+    parquet_of(vec![
+        (
+            "file_path",
+            2_147_483_546,
+            Arc::new(StringArray::from_iter_values(paths)),
+        ),
+        (
+            "pos",
+            2_147_483_545,
+            Arc::new(Int64Array::from_iter_values(places)),
+        ),
     ])
 }
 
@@ -622,4 +691,124 @@ fn a_key_that_is_not_read_leaves_out_files_and_no_rows() {
         ),
         (2, 0)
     );
+}
+
+type Pairs = Vec<(Option<i64>, Option<i64>)>;
+
+/// The keys with two distinct values. NULL keys share a group, and a NULL value
+/// does not count.
+fn with_two_values(rows: &Pairs) -> Vec<Option<i64>> {
+    let mut groups = BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    for &(key, value) in rows {
+        groups.entry(key).or_default().extend(value);
+    }
+    groups.retain(|_, values| values.len() > 1);
+    groups.into_keys().collect()
+}
+
+impl Table {
+    fn pairs(&mut self) -> Pairs {
+        let mut rows = Vec::new();
+        while let Some(batch) = self.stream.next_batch().unwrap() {
+            let batch = batch.record_batch();
+            let column = |n: usize| batch.column(n).as_primitive::<Int64Type>();
+            let at = |name: &str| batch.schema().index_of(name).unwrap();
+            rows.extend(column(at("k")).iter().zip(column(at("row"))));
+        }
+        rows
+    }
+}
+
+#[test]
+fn a_reduced_stream_finds_the_same_keys_over_files_batches_and_deletes() {
+    // Runs of seven keys straddle the batches. Every fourth run ends with
+    // another value, and the files overlap in their keys.
+    let n = 3_000_i64;
+    let keys = [0, 200, 400, 600].map(|low| (0..n).map(|i| Some(low + i / 7)).collect::<Rows>());
+    let mut values = [0, 0, 1, 0].map(|base| {
+        let other = |i: i64| i / 7 % 4 == 0 && i % 7 == 6;
+        let value = |i: i64| Some(base + i64::from(other(i)) * (1 << 40));
+        (0..n).map(value).collect::<Rows>()
+    });
+    // The third file has a NULL in its first batch.
+    values[2][5] = None;
+    // Deletes take the only second value of some keys, the first row of others
+    // and all of one key.
+    let mut deleted: Vec<_> = (0..n)
+        .filter(|i| i % 7 == 6 && i / 7 % 8 == 0 || i % 7 == 0 && i / 7 % 3 == 0)
+        .map(|i| (0, i))
+        .collect();
+    deleted.extend(
+        (2_100..2_107)
+            .filter(|i| i % 7 != 0 && i % 7 != 6)
+            .map(|i| (0, i)),
+    );
+    for fields in [[KEY, ROW], [ROW, KEY]] {
+        for deleted in [&[][..], &deleted] {
+            let open = || Table::holding(&fields, &keys, &values, deleted, PLAIN);
+            let mut whole = open();
+            let all = whole.pairs();
+            assert_eq!(all.len(), 4 * 3_000 - deleted.len());
+            assert_eq!(
+                whole.stream.membership_reduction(),
+                MembershipReduction::default()
+            );
+
+            let mut table = open();
+            assert!(table.stream.reduce_membership(KEY, ROW));
+            let kept = table.pairs();
+            assert_eq!(with_two_values(&kept), with_two_values(&all));
+            assert!(with_two_values(&all).len() > 100);
+            // The counters outlive the last file, and cover all four.
+            let counts = table.stream.membership_reduction();
+            assert_eq!(counts.live, all.len() as u64);
+            assert_eq!(counts.emitted, kept.len() as u64);
+            assert!(counts.emitted < counts.live / 2, "{counts:?}");
+            // The batch with the NULL comes whole. So do the three of the first
+            // file, once deletes leave gaps in them.
+            let (batches, reason) = if deleted.is_empty() {
+                ((11, 1), MembershipDecline::NullValue)
+            } else {
+                ((8, 4), MembershipDecline::Gaps)
+            };
+            assert_eq!((counts.batches_reduced, counts.batches_declined), batches);
+            assert_eq!(counts.first_decline, reason);
+            assert!(counts.peak_scratch_bytes > 0);
+        }
+    }
+}
+
+#[test]
+fn a_stream_reduces_only_two_integer_fields_and_before_its_first_pull() {
+    let refused = |table: &mut Table, key, value| {
+        assert!(!table.stream.reduce_membership(key, value));
+    };
+    let mut table = Table::new(&stairs(), PLAIN);
+    for (key, value) in [(KEY, KEY), (KEY, NOTE), (KEY, 99), (99, ROW)] {
+        refused(&mut table, key, value);
+    }
+    table.next().unwrap();
+    refused(&mut table, KEY, ROW);
+    assert_eq!(table.rest().len(), 9);
+    refused(&mut table, KEY, ROW);
+    assert_eq!(
+        table.stream.membership_reduction(),
+        MembershipReduction::default()
+    );
+
+    refused(
+        &mut Table::reading(&[KEY, ROW, NOTE], &stairs(), PLAIN),
+        KEY,
+        ROW,
+    );
+    refused(
+        &mut Table::reading(&[KEY, NOTE], &stairs(), PLAIN),
+        KEY,
+        NOTE,
+    );
+    let days = Shape {
+        key_type: "date",
+        ..PLAIN
+    };
+    refused(&mut Table::new(&stairs(), days), KEY, ROW);
 }
