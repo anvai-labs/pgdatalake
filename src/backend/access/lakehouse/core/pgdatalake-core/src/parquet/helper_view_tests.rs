@@ -147,7 +147,7 @@ fn helper_identity_keeps_the_augmented_schema_private() {
     ));
     assert_eq!(
         super::cell_from_arrow(held.data.column(0), 1),
-        super::CellValue::Int64(-7)
+        Ok(super::CellValue::Int64(-7))
     );
 }
 
@@ -458,7 +458,10 @@ fn helper_numeric_default_funds_float_widths_and_checks_layout() {
             assert!(default.column(0).unwrap().is_empty());
             let array = default.column(2).unwrap();
             assert_eq!(credit.free(), 16 - bytes);
-            assert_eq!(super::cell_from_arrow(&array, 1), CellValue::Float64(0.25));
+            assert_eq!(
+                super::cell_from_arrow(&array, 1),
+                Ok(CellValue::Float64(0.25))
+            );
             assert!(array.nulls().is_none());
             drop(array);
             assert_eq!(credit.free(), 16);
@@ -490,7 +493,7 @@ fn helper_numeric_default_outlives_the_worker() {
     assert_eq!(credit.free(), total - 16);
     assert_eq!(
         super::cell_from_arrow(&slice, 0),
-        super::CellValue::Int64(-7)
+        Ok(super::CellValue::Int64(-7))
     );
     drop(slice);
     assert_eq!(credit.free(), total);
@@ -623,7 +626,7 @@ fn helper_literal_duplicates_hold_one_default_through_a_worker_slice() {
         .join()
         .unwrap();
         assert_eq!(credit.free(), total - storage);
-        assert_eq!(super::cell_from_arrow(&slice, 0), value);
+        assert_eq!(super::cell_from_arrow(&slice, 0), Ok(value));
         drop(slice);
         assert_eq!(credit.free(), total);
     }

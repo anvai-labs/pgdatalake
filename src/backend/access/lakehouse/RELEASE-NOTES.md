@@ -17,6 +17,22 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Fixed: a timestamp in milliseconds beyond the range of microseconds read
+  as a wrong timestamp.** Iceberg stores microseconds, so this takes a data
+  file from elsewhere, such as an imported file with `TIMESTAMP_MILLIS`. Two
+  kinds of table convert such a column: a foreign table on a server that
+  names none of the bound options (`storage_root` and the three beside it),
+  and a managed table that is not enrolled for capture. Any other read
+  refuses to read the column when it opens the file, as before. The product
+  wrapped around, and a condition on the column compared the wrapped value.
+  A query that reads such a row now fails with `timestamp out of range` and
+  names the column and the stored value, also when a condition that
+  PostgreSQL alone evaluates would have excluded the row. A NULL and a
+  deleted row do not fail a query. An `UPDATE` or `DELETE` on a managed
+  table that rewrites such a file now fails with the same message, whichever
+  row it changes; inside a transaction block the error comes at `COMMIT`.
+  Before, it could write the wrapped timestamp into the new file.
+  [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
 - **The release candidates `v0.1.0-rc.1` and `v0.1.0-rc.2` lack the fix of
   the next entry** ([#884](https://github.com/anvai-labs/pgdatalake/pull/884)).
   So does every build of a commit that does not hold #884. On either
