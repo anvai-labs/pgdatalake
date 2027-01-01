@@ -15,7 +15,8 @@ covers steps 1 to 3 on tables without row security, except for Iceberg Java.
 Steps 4 and 5 are open. New debt: a
 sort takes every selected file, so a small append can rewrite the whole table
 ([measured](modules/fixtures/sort-rewrite-20261231.md)). Selecting only files
-whose key ranges overlap needs its own design. A repeated sort of very wide
+whose key ranges overlap does not solve this. [Tiers](modules/08-tiered-sort.md)
+are proposed instead. A repeated sort of very wide
 tables or rows may never become a `noop`. Both need an answer before step 5
 schedules this operation.
 
