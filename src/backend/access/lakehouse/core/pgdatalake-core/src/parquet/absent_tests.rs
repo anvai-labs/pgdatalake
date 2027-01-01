@@ -191,6 +191,7 @@ fn a_ruled_out_file_resolves_no_name() {
             binding,
             columns: None,
             guarded: None,
+            text: None,
         };
         ParquetRows::open_with_guarded_row_groups(&io, key, read)
     };
@@ -222,6 +223,7 @@ fn a_ruled_out_file_needs_no_deletes() {
             binding: None,
             columns: None,
             guarded: None,
+            text: None,
         };
         ParquetRows::open_with_guarded_row_groups(&io, key, read)
     };

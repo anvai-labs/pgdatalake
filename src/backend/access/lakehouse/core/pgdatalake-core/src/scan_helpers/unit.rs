@@ -85,6 +85,7 @@ pub(crate) struct HelperPlan {
     read: PreparedReadPlan,
     pub(super) projection: Vec<String>,
     options: ReadTaskOptions<'static>,
+    as_stored: Vec<String>,
     // A hash join can take its first probe row before it has built the side
     // that bounds the rest. Files opened later read under the later bounds.
     join: Mutex<Option<Arc<ScanPredicate>>>,
@@ -126,13 +127,18 @@ impl HelperPlan {
             projection,
             join: Mutex::new(options.join_predicate.cloned()),
             options: ReadTaskOptions {
-                interrupt: None,
-                cancellation: None,
                 join_predicate: None,
                 row_predicate: None,
                 cutoff: None,
-                ..options
+                as_stored: &[],
+                interrupt: None,
+                cancellation: None,
+                preferences: options.preferences,
+                continued_file: options.continued_file,
+                rows_given: options.rows_given,
+                paired_out: options.paired_out,
             },
+            as_stored: options.as_stored.to_vec(),
             cutoff: options.cutoff.cloned(),
             token,
             decode_rows_skipped: AtomicU64::new(0),
@@ -205,6 +211,7 @@ impl HelperPlan {
             rows_given: earlier.rows || self.options.rows_given,
             join_predicate: join,
             cutoff: self.cutoff.as_ref(),
+            as_stored: &self.as_stored,
             ..self.options
         }
     }

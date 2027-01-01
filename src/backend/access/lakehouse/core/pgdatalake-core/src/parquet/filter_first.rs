@@ -12,7 +12,7 @@
 use super::group_ranges::ContinuedGroups;
 use super::row_filter::RowFilter;
 use super::row_positions::SelectedRows;
-use super::{BatchReader, RangedReader, StorageError, WindowBudget};
+use super::{unmarked_text, BatchReader, RangedReader, StorageError, WindowBudget};
 use crate::num::addressable;
 use crate::storage::RowDemand;
 use anvai_io_plan::parquet::filter_first::{looking_on_pays, selection_pays};
@@ -52,6 +52,8 @@ pub(super) struct Source {
     pub(super) roots: Vec<usize>,
     /// Those of them that `filter` asks, by their place in `roots`, ascending.
     pub(super) asked: Vec<usize>,
+    /// The roots of the file whose text is stored as plain bytes.
+    pub(super) unmarked: Box<[usize]>,
     /// Compiled against the columns of `asked`.
     pub(super) filter: RowFilter,
     pub(super) kept: Vec<usize>,
@@ -73,8 +75,8 @@ enum Group {
     /// The first batch with a match is handed over. `others` stands behind it.
     Started {
         part: Part,
-        asked: ParquetRecordBatchReader,
-        others: ParquetRecordBatchReader,
+        asked: Decoder,
+        others: Decoder,
     },
 }
 
@@ -86,6 +88,26 @@ struct Part {
     first: u64,
     done: u64,
     count: u64,
+}
+
+/// Batches of some columns of one group, with its text as text: the filter
+/// takes no other value for it.
+struct Decoder {
+    reader: ParquetRecordBatchReader,
+    unmarked: Vec<usize>,
+}
+
+impl Iterator for Decoder {
+    type Item = Result<RecordBatch, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let batch = self.reader.next()?.map_err(|error| error.to_string());
+        Some(if self.unmarked.is_empty() {
+            batch
+        } else {
+            batch.and_then(|batch| unmarked_text::read(batch, &self.unmarked))
+        })
+    }
 }
 
 struct FilterFirst {
@@ -150,6 +172,10 @@ pub(super) fn read(source: Box<Source>) -> Result<PlacedBatches, Box<Source>> {
     let Ok(schema) = source.metadata.schema().project(&source.roots) else {
         return Err(source);
     };
+    let unmarked: Vec<usize> = (0..source.roots.len())
+        .filter(|&place| source.unmarked.contains(&source.roots[place]))
+        .collect();
+    let schema = unmarked_text::as_text(&schema, &unmarked);
     let descriptor = metadata.file_metadata().schema_descr();
     let mask = |asked: bool| {
         let places = 0..source.roots.len();
@@ -158,7 +184,7 @@ pub(super) fn read(source: Box<Source>) -> Result<PlacedBatches, Box<Source>> {
     };
     let (asked, others) = (mask(true), mask(false));
     let mut read = FilterFirst {
-        schema: Arc::new(schema),
+        schema,
         asked,
         others,
         groups: groups.into_iter(),
@@ -414,7 +440,7 @@ impl FilterFirst {
         index: usize,
         columns: &ProjectionMask,
         selection: Option<RowSelection>,
-    ) -> Result<ParquetRecordBatchReader, StorageError> {
+    ) -> Result<Decoder, StorageError> {
         let mut ranged = self.source.ranged.clone();
         ranged.own_chunks = Some(self.chunks(index, columns));
         if selection.is_some() {
@@ -431,7 +457,25 @@ impl FilterFirst {
             Some(selection) => builder.with_row_selection(selection),
             None => builder,
         };
-        ranged.finish_read(builder.build(), "Parquet group reader")
+        Ok(Decoder {
+            reader: ranged.finish_read(builder.build(), "Parquet group reader")?,
+            unmarked: self.unmarked(columns),
+        })
+    }
+
+    /// The columns of such a projection that hold text as plain bytes.
+    fn unmarked(&self, columns: &ProjectionMask) -> Vec<usize> {
+        if self.source.unmarked.is_empty() {
+            return Vec::new();
+        }
+        let asked = *columns == self.asked;
+        let places = 0..self.source.roots.len();
+        places
+            .filter(|place| self.source.asked.binary_search(place).is_ok() == asked)
+            .enumerate()
+            .filter(|(_, place)| self.source.unmarked.contains(&self.source.roots[*place]))
+            .map(|(column, _)| column)
+            .collect()
     }
 
     /// Where the chunks of these columns start.
@@ -467,7 +511,7 @@ impl FilterFirst {
     fn look(
         &mut self,
         ranged: &RangedReader,
-        asked: &mut ParquetRecordBatchReader,
+        asked: &mut Decoder,
         left: u64,
         started: bool,
     ) -> Result<Looked, StorageError> {
@@ -515,8 +559,8 @@ impl FilterFirst {
     fn look_ahead(
         &mut self,
         part: Part,
-        mut asked: ParquetRecordBatchReader,
-        others: Option<ParquetRecordBatchReader>,
+        mut asked: Decoder,
+        others: Option<Decoder>,
     ) -> Result<Group, StorageError> {
         let ranged = self.source.ranged.clone();
         if part.done != 0 {

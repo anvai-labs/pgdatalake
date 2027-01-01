@@ -10,7 +10,8 @@ pub(super) struct Layout {
 }
 
 // A total order for narrowing candidate ranges. Match PartialEq for
-// signed zero. NaNs sort consistently but never match a probe.
+// signed zero. NaNs sort consistently but never match a probe. Text equals
+// its bytes: a writer can store a string without saying that it is one.
 fn compare(a: &CellValue, b: &CellValue) -> Ordering {
     use CellValue::{Bool, Bytes, Float64, Int64, Null, Str, TimestampMicros};
     let rank = |v: &CellValue| match v {
@@ -19,8 +20,7 @@ fn compare(a: &CellValue, b: &CellValue) -> Ordering {
         Int64(_) => 2,
         TimestampMicros(_) => 3,
         Float64(_) => 4,
-        Str(_) => 5,
-        Bytes(_) => 6,
+        Str(_) | Bytes(_) => 5,
     };
     match (a, b) {
         (Bool(a), Bool(b)) => a.cmp(b),
@@ -28,6 +28,8 @@ fn compare(a: &CellValue, b: &CellValue) -> Ordering {
         (Float64(a), Float64(b)) => a.partial_cmp(b).unwrap_or_else(|| a.total_cmp(b)),
         (Str(a), Str(b)) => a.cmp(b),
         (Bytes(a), Bytes(b)) => a.cmp(b),
+        (Str(a), Bytes(b)) => a.as_bytes().cmp(b),
+        (Bytes(a), Str(b)) => a.as_slice().cmp(b.as_bytes()),
         _ => rank(a).cmp(&rank(b)),
     }
 }
@@ -64,14 +66,14 @@ pub(super) fn matches(
     // a time so variable-width Arrow cells are decoded at most once.
     for (field, &index) in indices.iter().enumerate() {
         let value = cell(index);
+        if matches!(value, CellValue::Float64(f) if f.is_nan()) {
+            return false;
+        }
         if keys.len() == 1 {
-            if keys[0].values[field] != value {
+            if compare(&keys[0].values[field], &value).is_ne() {
                 return false;
             }
             continue;
-        }
-        if matches!(value, CellValue::Float64(f) if f.is_nan()) {
-            return false;
         }
         let start = keys.partition_point(|key| compare(&key.values[field], &value).is_lt());
         keys = &keys[start..];
@@ -127,7 +129,14 @@ mod tests {
         for a in &cells {
             for b in &cells {
                 let probe = [a.clone(), b.clone()];
-                let expected = groups[0].iter().any(|k| k.values == probe);
+                // Text and its bytes are one value.
+                let value = |cell: &CellValue| match cell {
+                    Bytes(bytes) => Str(String::from_utf8(bytes.clone()).unwrap()),
+                    other => other.clone(),
+                };
+                let same =
+                    |key: &EqDeleteMatch| key.values.iter().map(value).eq(probe.iter().map(value));
+                let expected = groups[0].iter().any(same);
                 let mut probes = 0;
                 assert_eq!(
                     matches(groups[0], &[0, 1], |i| {

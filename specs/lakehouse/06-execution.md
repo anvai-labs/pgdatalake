@@ -459,14 +459,16 @@ how it is read, with and without field IDs:
 - A `BYTE_ARRAY` is the path if it is valid UTF-8, whatever its annotation
   says of it: `STRING`, `UTF8`, `JSON`, `ENUM`, `BSON` or none, since a writer
   may leave the mark out. Every row that is loaded is checked. Other bytes are
-  an error. The Parquet library checks only the first two kinds, so the reader
-  takes the others as bytes and checks them itself.
+  an error. The Parquet library does not check `JSON`, and it checks the values
+  of a `DELTA_LENGTH_BYTE_ARRAY` page joined together, so two paths could share
+  a character. The reader takes all but the other `STRING` and `UTF8` columns as
+  bytes and checks each value itself.
 - Any other type is an error, when the file is opened. So is a decimal.
 
-These errors name the file. Those of the reader name the column as well. A
-path is never turned into other text, which would name no data file and drop
-the delete without a word. `pos` of another integer type is read cell by cell,
-where a read without field IDs admits one.
+Each error of such a file names it, and those of the reader about the path
+name the column as well. A path is never turned into other text, which would
+name no data file and drop the delete without a word. `pos` of another integer
+type is read cell by cell, where a read without field IDs admits one.
 
 The shared core does this for every caller: the foreign data wrapper,
 managed tables and the batch stream of the embedded reader.

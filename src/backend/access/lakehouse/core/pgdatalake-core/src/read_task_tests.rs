@@ -255,7 +255,12 @@ fn added_entry(
 /// existed, at the first sequence: the delete applies to it by sequence and
 /// its non-NULL key does not match the missing value.
 fn dropped_key_objects() -> BTreeMap<&'static str, Vec<u8>> {
-    let mut objects = fixture_objects(Some(7));
+    dropped_key_objects_of(fixture_objects(Some(7)))
+}
+
+fn dropped_key_objects_of(
+    mut objects: BTreeMap<&'static str, Vec<u8>>,
+) -> BTreeMap<&'static str, Vec<u8>> {
     let later = parquet(vec![
         (
             "score",
@@ -3648,6 +3653,116 @@ fn a_bound_read_deletes_by_a_column_the_pinned_schema_dropped() {
         1,
         "the delete file was read once"
     );
+}
+
+/// The file as it was, with its text stored as bytes that say nothing of it.
+fn without_marks(file: Vec<u8>) -> Vec<u8> {
+    use arrow::datatypes::{DataType, Schema};
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        bytes::Bytes::from(file),
+    )
+    .unwrap();
+    let batch = reader.build().unwrap().next().unwrap().unwrap();
+    let schema = batch.schema();
+    let fields = schema.fields().iter().map(|field| match field.data_type() {
+        DataType::Utf8 => field.as_ref().clone().with_data_type(DataType::Binary),
+        _ => field.as_ref().clone(),
+    });
+    let schema = std::sync::Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+    let columns = batch.columns().iter().zip(schema.fields());
+    let columns = columns.map(|(column, field)| arrow::compute::cast(column, field.data_type()));
+    let columns = columns.collect::<Result<_, _>>().unwrap();
+    let batch = arrow::record_batch::RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.into_inner().unwrap()
+}
+
+/// A string is text for every table, whether or not its file says so: as a
+/// column of the read, and as a dropped one that an equality delete needs.
+#[test]
+fn a_bound_read_takes_a_string_for_text_by_the_schema() {
+    for (data, delete) in [(true, false), (false, true), (true, true)] {
+        let mut objects = fixture_objects(Some(7));
+        let first = objects[FIRST].clone();
+        if data {
+            objects.insert(FIRST, without_marks(first));
+        }
+        let mut objects = dropped_key_objects_of(objects);
+        if delete {
+            let file = without_marks(objects[DELETE].clone());
+            let entry = added_entry(
+                DELETE,
+                &file,
+                DataContent::EqualityDeletes,
+                2,
+                1,
+                Some(vec![11]),
+            );
+            let manifest = build_manifest_bytes_entries(&[entry]).unwrap();
+            let length = |objects: &BTreeMap<&str, Vec<u8>>, name| {
+                i64::try_from(objects[name].len()).unwrap()
+            };
+            objects.insert(DELETE, file);
+            objects.insert("deletes.avro", manifest);
+            let list = [("data.avro", 0, 2, 6), ("deletes.avro", 1, 1, 1)].map(
+                |(name, content, files, rows)| ManifestListEntry {
+                    manifest_path: format!("{ROOT}/{name}"),
+                    manifest_length: length(&objects, name),
+                    partition_spec_id: 0,
+                    content: Some(content),
+                    added_snapshot_id: PIN,
+                    added_files_count: Some(files),
+                    existing_files_count: Some(0),
+                    deleted_files_count: Some(0),
+                    added_rows_count: Some(rows),
+                    existing_rows_count: Some(0),
+                    deleted_rows_count: Some(0),
+                    sequence_number: Some(2),
+                    min_sequence_number: Some(1),
+                },
+            );
+            objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
+        }
+
+        // The dropped column is no part of the read.
+        let fixture = SignedFixture::new(objects.clone(), ProviderResponse::Available);
+        let read = fixture.plan(None).prepare().unwrap();
+        let mut rows = read
+            .open_task(0, &["score"], ReadTaskOptions::default())
+            .unwrap();
+        let mut scores = Vec::new();
+        while rows.advance().unwrap() {
+            scores.push(rows.value(0));
+        }
+        assert_eq!(scores, [CellValue::Int64(20), CellValue::Int64(20)]);
+
+        // The same files under the schema that still has it.
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&objects["metadata.json"]).unwrap();
+        metadata["current-schema-id"] = json!(1);
+        metadata["snapshots"][1]["schema-id"] = json!(1);
+        objects.insert("metadata.json", serde_json::to_vec(&metadata).unwrap());
+        let fixture = SignedFixture::new(objects, ProviderResponse::Available);
+        let read = fixture.plan(None).prepare().unwrap();
+        let mut rows = read
+            .open_task(0, &["label"], ReadTaskOptions::default())
+            .unwrap();
+        let mut labels = Vec::new();
+        while rows.advance().unwrap() {
+            labels.push(rows.value(0));
+        }
+        assert_eq!(labels, [CellValue::Null, CellValue::Str("keep".into())]);
+
+        // A host that wants the bytes is refused, as a bound read was before.
+        let as_stored = ["label".to_owned()];
+        let options = ReadTaskOptions {
+            as_stored: &as_stored,
+            ..ReadTaskOptions::default()
+        };
+        let opened = read.open_task(0, &["label"], options).map(|_| ());
+        assert_eq!(opened.is_err(), data, "{opened:?}");
+    }
 }
 
 /// Historical fields can be read to evaluate deletes, but supply no

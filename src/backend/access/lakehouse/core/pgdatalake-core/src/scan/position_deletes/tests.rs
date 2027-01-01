@@ -98,7 +98,7 @@ impl RowDeleteLoad<'_> {
                 ("pos".into(), (2_147_483_545, IcebergType::Long)),
             ])
         });
-        let mut rows = reader.open_position_deletes(
+        let mut rows = reader.open_delete_rows(
             io,
             key,
             fields.as_ref().map(|fields| ScopedFields {
@@ -106,7 +106,11 @@ impl RowDeleteLoad<'_> {
                 mode: ScopedFieldMode::Stable,
                 absent: &crate::parquet::NO_ABSENT_FIELDS,
             }),
-            "file_path",
+            crate::parquet::DeleteText {
+                columns: &["file_path"],
+                only: true,
+                any_type: false,
+            },
         )?;
         let names = rows.column_names().to_vec();
         let fp_i = names.iter().position(|n| n == "file_path").ok_or_else(|| {
@@ -145,9 +149,10 @@ impl RowDeleteLoad<'_> {
                 .as_ref()
                 .is_some_and(|path| *path != fp)
             {
-                return Err(StorageError::Decode(
-                    "position delete path differs from the declared data file".into(),
-                ));
+                return Err(StorageError::Decode(format!(
+                    "delete file {}: position delete path differs from the declared data file",
+                    file.file_path
+                )));
             }
             if self.loaded.deletion_vectors.contains_key(&fp) {
                 continue;
@@ -165,9 +170,10 @@ impl RowDeleteLoad<'_> {
                 continue;
             }
             if pos >= rows {
-                return Err(StorageError::Decode(
-                    "position delete exceeds the referenced data file row count".into(),
-                ));
+                return Err(StorageError::Decode(format!(
+                    "delete file {}: position delete exceeds the referenced data file row count",
+                    file.file_path
+                )));
             }
             if !selected {
                 continue;
@@ -637,7 +643,10 @@ fn a_damaged_batch_fails_the_whole_load() {
     let schema = serde_json::json!({
         "type": "struct",
         "schema-id": 1,
-        "fields": [{ "id": 1, "name": "id", "required": false, "type": "long" }],
+        "fields": [
+            { "id": 1, "name": "id", "required": false, "type": "long" },
+            { "id": PATH_ID, "name": "file_path", "required": false, "type": "string" },
+        ],
     });
     let schema = serde_json::from_value(schema).unwrap();
     let files = Files::new();
@@ -659,7 +668,14 @@ fn a_damaged_batch_fails_the_whole_load() {
     let late = |column| {
         let mut paths = vec![known.as_bytes(); 3000];
         paths[2999] = b"s3://bucket/\xff";
-        stored_paths(column, &paths)
+        stored_paths(column, &paths, None)
+    };
+    // Two values that share a character, in the encoding that joins them.
+    let split = || {
+        let mut paths = vec![known.as_bytes(); 3000];
+        (paths[2998], paths[2999]) = (b"s3://bucket/\xc3", b"\xa9.parquet");
+        let joined = parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+        stored_paths("binary file_path (STRING)", &paths, Some(joined))
     };
     let no_text = "field \"file_path\" is an Iceberg String and holds bytes that are not valid";
     let damage = damaged(positions.clone());
@@ -672,26 +688,35 @@ fn a_damaged_batch_fails_the_whole_load() {
                 (late("binary file_path"), no_text),
                 (late("binary file_path (JSON)"), no_text),
                 (late("binary file_path (STRING)"), "non UTF-8 data"),
+                (split(), no_text),
             ],
         ),
         (
             DataContent::EqualityDeletes,
             keys.clone(),
-            vec![(damaged(keys), DAMAGE)],
+            vec![
+                (damaged(keys), DAMAGE),
+                (late("binary file_path"), no_text),
+                (late("binary file_path (JSON)"), no_text),
+                (late("binary file_path (STRING)"), "non UTF-8 data"),
+                (split(), no_text),
+            ],
         ),
     ] {
-        let write = |name, bytes: &[u8]| {
+        let write = |name, bytes: &[u8], fault: &str| {
             let mut delete = files.write(name, bytes, 2);
             delete.entry.data_file.content = content;
-            delete.entry.data_file.equality_ids = Some(vec![1]);
+            let word = fault == no_text || fault == "non UTF-8 data";
+            let key = if word { PATH_ID } else { 1 };
+            delete.entry.data_file.equality_ids = Some(vec![key]);
             delete
         };
-        let intact = write("intact.parquet", &bytes);
+        let intact = write("intact.parquet", &bytes, "");
         for (interrupt, (broken, fault)) in interrupts
             .iter()
             .flat_map(|by| broken.iter().map(move |file| (by, file)))
         {
-            let broken = write("broken.parquet", broken);
+            let broken = write("broken.parquet", broken, fault);
             let load = |deletes: &[&ScanTask]| {
                 let mut plan = plan_of_files(1, 3000);
                 plan.delete_tasks = deletes.iter().map(|&task| task.clone()).collect();
@@ -708,9 +733,7 @@ fn a_damaged_batch_fails_the_whole_load() {
                 panic!("a damaged file was loaded");
             };
             assert!(error.contains(fault), "{error}");
-            if content == DataContent::PositionDeletes {
-                assert_eq!(error.matches("broken.parquet: ").count(), 1, "{error}");
-            }
+            assert_eq!(error.matches("broken.parquet: ").count(), 1, "{error}");
             assert_eq!(load(&[&intact]).unwrap(), before);
         }
     }
@@ -830,21 +853,29 @@ fn the_first_row_that_breaks_a_rule_gives_the_error() {
 /// A delete file with one row: position 1 of the file whose path is stored
 /// as these bytes, in a column that the Parquet schema declares as `column`.
 fn stored_path(column: &str, path: &[u8]) -> Vec<u8> {
-    stored_paths(column, &[path])
+    stored_paths(column, &[path], None)
 }
 
 /// The same with these paths, one row group for each 1,024.
-fn stored_paths(column: &str, paths: &[&[u8]]) -> Vec<u8> {
+fn stored_paths(
+    column: &str,
+    paths: &[&[u8]],
+    encoding: Option<parquet::basic::Encoding>,
+) -> Vec<u8> {
     use parquet::data_type::{ByteArray, ByteArrayType};
     use parquet::data_type::{FixedLenByteArrayType, Int32Type, Int64Type};
     let message = format!(
         "message deletes {{ required {column} = {PATH_ID}; required int64 pos = {POS_ID}; }}"
     );
     let schema = parquet::schema::parser::parse_message_type(&message).unwrap();
+    let mut properties = WriterProperties::builder().set_dictionary_enabled(encoding.is_none());
+    if let Some(encoding) = encoding {
+        properties = properties.set_column_encoding("file_path".into(), encoding);
+    }
     let mut writer = parquet::file::writer::SerializedFileWriter::new(
         Vec::new(),
         Arc::new(schema),
-        Arc::default(),
+        Arc::new(properties.build()),
     )
     .unwrap();
     let mut next = 1;

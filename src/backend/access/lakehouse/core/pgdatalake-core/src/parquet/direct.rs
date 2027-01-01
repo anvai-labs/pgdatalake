@@ -1,9 +1,9 @@
 //! An independently authorized, already resident Parquet data file.
 //! The direct adapter owns no table state or source of credentials.
 use super::{
-    file_batches, file_reader, validate_read_field, BatchReader, Bytes, DecodeBatchRows,
-    DirectFilePin, DirectInventory, DirectPart, PhysicalProjection, RecordBatch, SchemaRef,
-    StorageError,
+    file_batches, file_reader, unmarked_text, validate_read_field, BatchReader, Bytes,
+    DecodeBatchRows, DirectFilePin, DirectInventory, DirectPart, PhysicalProjection, RecordBatch,
+    SchemaRef, StorageError,
 };
 use crate::storage::{ReadCancellation, ReadInterrupt};
 use std::collections::BTreeMap;
@@ -68,10 +68,15 @@ impl DirectParquet {
         let bytes = Bytes::from(bytes);
         let builder = file_reader(bytes.clone())
             .map_err(|e| StorageError::Decode(format!("parquet open: {e}")))?;
+        // No table says what is text here, so the file does.
+        let roots = builder.parquet_schema().root_schema().get_fields();
+        let (stored, text) = unmarked_text::Columns::find(builder.schema(), |root| {
+            unmarked_text::is_marked(&roots[root])
+        })?;
         // Use the generation schema for set batches, including its trusted
         // schema-level metadata. Never restore annotations from file bytes.
         let source = if let Some((physical, count)) = expected {
-            if builder.schema().fields() != physical.fields()
+            if stored.fields() != physical.fields()
                 || u64::try_from(builder.metadata().file_metadata().num_rows()) != Ok(count)
             {
                 return Err(StorageError::Precondition(
@@ -80,7 +85,7 @@ impl DirectParquet {
             }
             physical
         } else {
-            builder.schema()
+            &stored
         };
         let (schema, columns, reorder) = select(source, projection)?;
         let rows = columns.batch_rows(builder.schema(), false, rows);
@@ -90,6 +95,12 @@ impl DirectParquet {
             &columns,
             Some(&ReadInterrupt::Token(cancellation.clone())),
         )?;
+        let batches: BatchReader = match text.map(|text| text.in_batch(&columns)) {
+            None => batches,
+            Some(text) => Box::new(batches.map(move |batch| {
+                unmarked_text::read(batch?, &text.roots).map_err(StorageError::Decode)
+            })),
+        };
         cancellation.check()?;
         Ok(Self {
             schema,

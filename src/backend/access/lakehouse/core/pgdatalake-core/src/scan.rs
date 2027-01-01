@@ -2160,6 +2160,9 @@ impl RowDeleteLoad<'_> {
             .iter()
             .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
             .collect();
+        let strings = keys.iter();
+        let strings = strings.filter(|field| field.r#type == IcebergType::String);
+        let strings: Vec<&str> = strings.map(|field| field.name.as_str()).collect();
         // A file with field IDs has its columns found by them, also where the
         // read is not scoped. Its names may be older than those of the table.
         let mut rows = reader.open_delete_rows(
@@ -2170,8 +2173,12 @@ impl RowDeleteLoad<'_> {
                 mode: field_mode.unwrap_or(ScopedFieldMode::Stable),
                 absent: &crate::parquet::NO_ABSENT_FIELDS,
             }),
-            // An unscoped read takes the data column in any type as well.
-            field_mode.is_none(),
+            crate::parquet::DeleteText {
+                columns: &strings,
+                only: false,
+                // An unscoped read takes the data column in any type as well.
+                any_type: field_mode.is_none(),
+            },
         )?;
         let names = rows.column_names();
         let key_cols = keys
@@ -2190,7 +2197,7 @@ impl RowDeleteLoad<'_> {
         while rows.advance()? {
             let values = key_cols
                 .iter()
-                .map(|(i, _)| rows.checked_value(*i))
+                .map(|(i, _)| rows.delete_key(*i))
                 .collect::<Result<Vec<CellValue>, StorageError>>()?;
             loaded.equality.push(EqDeleteMatch {
                 columns: key_cols.iter().map(|(_, n)| n.clone()).collect(),

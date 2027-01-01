@@ -280,8 +280,8 @@ fn a_rewrite_goes_by_the_name_in_a_file_without_ids() {
     );
 }
 
-/// A string is copied from a column that the file marks as text, and a binary
-/// value from one that it does not.
+/// A string is copied as its text, also from a column that the file does not
+/// mark as text, and a binary value as its bytes.
 #[test]
 fn a_rewrite_copies_text_as_text_and_bytes_as_bytes() {
     for column in ["binary at (STRING)", "binary at (UTF8)", "binary at (JSON)"] {
@@ -292,9 +292,23 @@ fn a_rewrite_copies_text_as_text_and_bytes_as_bytes() {
         );
     }
     for column in ["binary at", "binary at (ENUM)", "binary at (BSON)"] {
+        for text in ["b", "", "\\x62", "Zoë"] {
+            let copy = copied("string", file(column, text.as_bytes()));
+            assert_eq!(copy, Ok(text.into()), "{column}");
+        }
+        let error = copied("string", file(column, b"b\xff")).unwrap_err();
+        assert!(
+            error.starts_with("row: ") && error.contains("\"at\" is an Iceberg String and holds"),
+            "{column}: {error}"
+        );
         let text = copied("binary", file(column, b"b\\\xff"));
         assert_eq!(text, Ok("\\x625cff".into()), "{column}");
     }
+    let error = copied("string", file("binary at (JSON)", b"b\xff")).unwrap_err();
+    assert!(
+        error.starts_with("row: ") && error.contains("not valid UTF-8"),
+        "{error}"
+    );
 }
 
 /// Some engines embed an Arrow schema of long offsets. The reader goes by the
@@ -304,9 +318,11 @@ fn a_rewrite_copies_columns_of_long_offsets() {
     use arrow::array::{LargeBinaryArray, LargeStringArray};
     let text: ArrayRef = Arc::new(LargeStringArray::from(vec!["b"]));
     let bytes: ArrayRef = Arc::new(LargeBinaryArray::from(vec![&b"b"[..]]));
-    for (held, other, at, cell) in [
-        ("string", "binary", text, "b"),
-        ("binary", "string", bytes, "\\x62"),
+    for (held, at, cell) in [
+        ("string", text.clone(), Some("b")),
+        ("string", bytes.clone(), Some("b")),
+        ("binary", bytes, Some("\\x62")),
+        ("binary", text, None),
     ] {
         let id: ArrayRef = Arc::new(Int64Array::from(vec![7]));
         let batch =
@@ -315,29 +331,25 @@ fn a_rewrite_copies_columns_of_long_offsets() {
             parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         let file = writer.into_inner().unwrap();
-        assert_eq!(copied(held, file.clone()), Ok(cell.into()), "{held}");
-        let error = copied(other, file).unwrap_err();
-        assert!(
-            error.contains(" in this file, so a rewrite could"),
-            "{error}"
-        );
+        match (copied(held, file), cell) {
+            (Ok(copy), Some(cell)) => assert_eq!(copy, cell, "{held}"),
+            (Err(error), None) => assert!(error.contains(" in this file, so a rewrite could")),
+            (got, _) => panic!("{held}: {got:?}"),
+        }
     }
 }
 
 /// Any other stored type could leave another value in the new file, for good:
-/// the bytes of `b` as the text `\x62`, or the text `\x62` as the byte of `b`.
+/// a UUID as its digits, or the text `\x62` as the byte of `b`.
 /// The rewrite goes by the type, and refuses it when it opens the file.
 #[test]
 fn a_rewrite_refuses_a_column_it_could_change() {
     let known = b"s3://b/abcdefghi";
     for (held, column, bytes, stored) in [
-        ("string", "binary at", &b"b"[..], "Binary"),
-        ("string", "binary at (ENUM)", b"b", "Binary"),
-        ("string", "binary at (BSON)", b"b", "Binary"),
         (
             "string",
             "binary at (DECIMAL(9,2))",
-            b"\x02",
+            &b"\x02"[..],
             "Decimal128(9, 2)",
         ),
         (
@@ -358,6 +370,7 @@ fn a_rewrite_refuses_a_column_it_could_change() {
         ("string", "boolean at", b"", "Boolean"),
         ("binary", "binary at (STRING)", b"\\x62", "Utf8"),
         ("binary", "binary at (UTF8)", b"\\142", "Utf8"),
+        ("binary", "binary at (JSON)", b"\\142", "Utf8"),
         (
             "binary",
             "fixed_len_byte_array(16) at",
@@ -368,18 +381,12 @@ fn a_rewrite_refuses_a_column_it_could_change() {
         let what = format!("{held} from {column}");
         let error = copied(held, file(column, bytes)).expect_err(&what);
         let held = if held == "string" { "String" } else { "Binary" };
-        let advice = if held == "String" && stored == "Binary" {
-            "that reads these bytes as text and writes the string annotation, or wait for a \
-             release that reads them"
-        } else {
-            "that stores the column as the table declares it"
-        };
         assert_eq!(
             error,
             format!(
                 "storage decode error: column \"at\" is {held} in the table and {stored} in this \
                  file, so a rewrite could store other values than the file holds. Rewrite the \
-                 table's files with an engine {advice}"
+                 table's files with an engine that stores the column as the table declares it"
             ),
             "{what}"
         );
