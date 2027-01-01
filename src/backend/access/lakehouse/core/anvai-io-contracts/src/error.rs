@@ -20,6 +20,8 @@ pub enum StorageError {
     /// The writer does not support what the table is: its format version or its
     /// partitioning. The table is sound and other engines may write it; a
     /// permanent refusal, never a transport failure or a wrong definition.
+    /// So is a data file that a copy would change. The host maps a failed open
+    /// to SQLSTATE 0A000 by the prefix `unsupported table: `, which must stay.
     UnsupportedTable(String),
     /// The provider refused a conditional read (HTTP 412): the object is not
     /// the one `If-Match` named. Distinct for the same reason as `Conflict`.

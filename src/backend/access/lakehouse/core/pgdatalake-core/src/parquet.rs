@@ -3838,7 +3838,10 @@ fn validate_iceberg_type(
 /// The cells of another stored type may be other values: bytes are copied as
 /// the text `\x62`, and the text `\x62` as one byte. So a string has to come
 /// from text, or from plain bytes that are read as text ([`unmarked_text`]),
-/// and a binary value from bytes. The stored type decides, not the values.
+/// and a binary value from bytes. A type that holds more than the table's
+/// loses the rest: digits of a decimal or a float, the time of a date. The
+/// stored type decides, not the values. Timestamps and times are the
+/// exception: they are stored in microseconds, whatever the file has.
 #[cfg(feature = "host-integration")]
 fn check_copied_type(
     column: &crate::writer::WriteColumn,
@@ -3849,12 +3852,21 @@ fn check_copied_type(
     let same = match column.ty {
         IcebergType::String => *stored == DataType::Utf8 || unmarked_text::holds(stored),
         IcebergType::Binary => *stored == DataType::Binary,
+        IcebergType::Decimal { scale, .. } => match *stored {
+            DataType::Decimal128(_, held) | DataType::Decimal256(_, held) => {
+                i64::from(held) <= i64::from(scale)
+            }
+            DataType::Float32 | DataType::Float64 => false,
+            _ => true,
+        },
+        IcebergType::Float => *stored != DataType::Float64,
+        IcebergType::Date => !matches!(stored, DataType::Timestamp(..)),
         _ => true,
     };
     if same {
         return Ok(());
     }
-    Err(StorageError::Decode(format!(
+    Err(StorageError::UnsupportedTable(format!(
         "column {:?} is {:?} in the table and {stored} in this file, so a rewrite could store \
          other values than the file holds. Rewrite the table's files with an engine that stores \
          the column as the table declares it",

@@ -319,6 +319,7 @@ int
 lakehouse_rows_error_sqlstate(const char *message, int otherwise)
 {
 	static const char budget[] = "lakehouse memory budget exhausted";
+	static const char unsupported[] = "unsupported table: ";
 
 	if (strncmp(message, budget, sizeof(budget) - 1) == 0)
 	{
@@ -328,6 +329,9 @@ lakehouse_rows_error_sqlstate(const char *message, int otherwise)
 		 */
 		return ERRCODE_CONFIGURATION_LIMIT_EXCEEDED;
 	}
+	/* A refusal that no retry can cure. The file itself is sound. */
+	if (strncmp(message, unsupported, sizeof(unsupported) - 1) == 0)
+		return ERRCODE_FEATURE_NOT_SUPPORTED;
 	return otherwise;
 }
 

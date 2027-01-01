@@ -149,15 +149,20 @@ known upstream quirk, not a reader bug.
 - The copy-on-write rewrite takes the rows it keeps as text, so it copies a
   string or binary column only if that text is the value. An Iceberg string
   has to be stored as text (`STRING`, `UTF8` or `JSON` in the Parquet schema)
-  or as the bytes of a text, as above, and a binary value as plain bytes. The
-  rewrite refuses any other stored type of such a column when it opens the
-  file, before it reads a row of it. The type decides, not the values: a
-  column of NULLs alone is refused too. Bytes that are not valid UTF-8 fail it
-  when it reads them. The `UPDATE`, `DELETE` or `MERGE` fails, at `COMMIT`
-  inside a transaction block, and no snapshot is committed. Rows kept from
-  another file of the same transaction may have been uploaded by then; they
-  stay behind as orphans, as after any failed commit. The rewrite of data
-  files binds to the schema and refuses such a file too.
+  or as the bytes of a text, as above, and a binary value as plain bytes.
+  Three types lose what the table's type cannot hold: a decimal of a larger
+  scale or a floating-point number in a decimal column, a double in a float
+  column, and a timestamp in a date column. The rewrite refuses any other stored
+  type of a string or binary column, and these three, with SQLSTATE `0A000` when
+  it opens the file, before it reads a row of it. The type decides, not the
+  values: a column of NULLs alone is refused too. Bytes that are not valid UTF-8
+  fail it when it reads them. The `UPDATE`, `DELETE` or `MERGE` fails, at
+  `COMMIT` inside a transaction block, and no snapshot is committed. Rows kept
+  from another file of the same transaction may have been uploaded by then; they
+  stay behind as orphans, as after any failed commit. The rewrite of data files
+  binds to the schema and refuses such a file too.
+  Times and timestamps are no such case: the rewrite stores microseconds,
+  whatever the unit of the file, and says nothing.
   Two declared types do not keep a value as it is, also in a row that the
   statement did not touch. `char(n)` pads a shorter string from another engine
   with blanks to `n` characters, and `name` cuts a string at 63 bytes.

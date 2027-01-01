@@ -6,7 +6,8 @@ use super::*;
 use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::TimeUnit;
 use parquet::data_type::{
-    BoolType, ByteArray, ByteArrayType, FixedLenByteArrayType, Int32Type, Int64Type,
+    BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type,
+    Int64Type,
 };
 use std::sync::Arc;
 
@@ -37,6 +38,8 @@ fn file(column: &str, bytes: &[u8]) -> Vec<u8> {
             out.write_batch(&[bytes.into()], None, None)
         }
         "boolean" => out.typed::<BoolType>().write_batch(&[true], None, None),
+        "float" => out.typed::<FloatType>().write_batch(&[0.5], None, None),
+        "double" => out.typed::<DoubleType>().write_batch(&[0.5], None, None),
         "int32" => out.typed::<Int32Type>().write_batch(&[2], None, None),
         "int64" => out.typed::<Int64Type>().write_batch(&[2], None, None),
         other => panic!("{other}"),
@@ -384,12 +387,51 @@ fn a_rewrite_refuses_a_column_it_could_change() {
         assert_eq!(
             error,
             format!(
-                "storage decode error: column \"at\" is {held} in the table and {stored} in this \
+                "unsupported table: column \"at\" is {held} in the table and {stored} in this \
                  file, so a rewrite could store other values than the file holds. Rewrite the \
                  table's files with an engine that stores the column as the table declares it"
             ),
             "{what}"
         );
+    }
+}
+
+/// A type that holds more than the table's would lose the rest in the copy.
+/// One that holds as much or less is copied.
+#[test]
+fn a_rewrite_refuses_a_type_that_holds_more() {
+    for (held, column, copy) in [
+        ("decimal(9, 2)", "int32 at (DECIMAL(9,2))", Some("0.02")),
+        ("decimal(9, 2)", "int32 at (DECIMAL(9,1))", Some("0.2")),
+        ("decimal(9, 2)", "int64 at", Some("2")),
+        ("decimal(9, 2)", "int32 at (DECIMAL(9,3))", None),
+        ("decimal(9, 2)", "int64 at (DECIMAL(18,3))", None),
+        ("decimal(9, 2)", "float at", None),
+        ("decimal(9, 2)", "double at", None),
+        ("float", "float at", Some("0.5")),
+        ("float", "double at", None),
+        ("double", "float at", Some("0.5")),
+        ("double", "double at", Some("0.5")),
+        ("date", "int32 at (DATE)", Some("1970-01-03")),
+        ("date", "int64 at (TIMESTAMP(MICROS,true))", None),
+        ("date", "int64 at (TIMESTAMP(NANOS,false))", None),
+        // Stored in microseconds, as the release notes say.
+        (
+            "timestamp",
+            "int64 at (TIMESTAMP(NANOS,false))",
+            Some("1970-01-01 00:00:00.000000+00"),
+        ),
+    ] {
+        let what = format!("{held} from {column}");
+        match (copied(held, file(column, b"")), copy) {
+            (Ok(text), Some(copy)) => assert_eq!(text, copy, "{what}"),
+            (Err(error), None) => assert!(
+                error.starts_with("unsupported table: column \"at\" is ")
+                    && error.contains(" in this file, so a rewrite could"),
+                "{what}: {error}"
+            ),
+            (got, _) => panic!("{what}: {got:?}"),
+        }
     }
 }
 

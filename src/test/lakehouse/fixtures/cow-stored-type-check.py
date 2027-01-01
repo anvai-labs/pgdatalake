@@ -48,7 +48,8 @@ def unmark(s3, key, kind):
     """Store the same rows at the same length, `val` without its annotation, or
     marked as JSON.
 
-    A `broken` kind makes the last value one that is no text."""
+    A `broken` kind makes the last value one that is no text, and `number`
+    stores numbers in place of the strings."""
     size = s3.get_file_info(key).size
     with s3.open_input_file(key) as source:
         rows = pq.ParquetFile(source).read()
@@ -62,6 +63,8 @@ def unmark(s3, key, kind):
     if "json" in kind:
         text = pa.Array.from_buffers(pa.string(), len(values), values.buffers())
         values = pa.ExtensionArray.from_storage(pa.json_(pa.string()), text)
+    if kind == "number":
+        values = pa.array([3, None, 5], pa.int64())
     rows = rows.set_column(1, rows.schema.field("val").with_type(values.type), values)
 
     def write(padding):
@@ -80,7 +83,8 @@ def unmark(s3, key, kind):
     with s3.open_input_file(key) as source:
         column = pq.ParquetFile(source).schema.column(1)
         mark = "JSON" if "json" in kind else "None"
-        assert (column.name, column.physical_type, str(column.logical_type)) == ("val", "BYTE_ARRAY", mark)
+        held = "INT64" if kind == "number" else "BYTE_ARRAY"
+        assert (column.name, column.physical_type, str(column.logical_type)) == ("val", held, mark)
 
 
 def files(db, name):
@@ -154,6 +158,17 @@ def refuses(db, name, path, s3):
     assert len(errors) == 2 and printed == ["1", "2", "3", "4", "5", "6"], (name, printed, errors)
 
 
+def refuses_numbers(db, name, path, s3):
+    """A file that stores the string as numbers can be read, and not copied."""
+    assert rows(db, name) == ["1|a", "2|b", "3|3", "4|", "5|5"], rows(db, name)
+    before = catalog("GET", path)["metadata"]["current-snapshot-id"], files(db, name)
+    for what, change in CHANGES.items():
+        _, errors = script(db, "\\set VERBOSITY verbose\n" + change.format(t=name) + ";")
+        assert len(errors) == 1 and "0A000" in errors[0], (name, what, errors)
+        assert 'column "val" is String in the table and Int64 in this file' in errors[0], (name, what, errors)
+        assert (catalog("GET", path)["metadata"]["current-snapshot-id"], files(db, name)) == before, (name, what)
+
+
 def copies(db, name, path, s3):
     """The rows that stay keep their text, in the files too, which then mark it."""
     assert rows(db, name) == ROWS, (name, rows(db, name))
@@ -205,7 +220,8 @@ def main():
         for mode in lake.MODES:
             for check, kind in ((copies, "marked"), (copies, "unmarked"), (copies, "json"),
                                 (compacts, "unmarked"), (compacts, "json"),
-                                (refuses, "broken"), (refuses, "broken_json")):
+                                (refuses, "broken"), (refuses, "broken_json"),
+                                (refuses_numbers, "number")):
                 name = f"{mode}_{check.__name__}_{kind}"
                 with lake.remote(tables, name) as path:
                     create(db, name, mode, s3, kind=kind, stock=stock)
