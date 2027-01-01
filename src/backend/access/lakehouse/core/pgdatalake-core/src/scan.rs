@@ -2127,83 +2127,66 @@ impl RowDeleteLoad<'_> {
         use crate::parquet::{CellValue, EqDeleteMatch};
         let (schema, field_mode) = (self.schema, self.field_mode);
         let loaded = &mut self.loaded;
-        let ids = t
-            .entry
-            .data_file
-            .equality_ids
-            .as_ref()
-            .filter(|ids| !ids.is_empty());
-        if ids.is_none() && field_mode.is_some() {
+        let ids = t.entry.data_file.equality_ids.iter().flatten();
+        // The manifest's key order is kept. The names are those that the
+        // table has now, and that the read finds in the data file.
+        let keys = ids
+            .map(|id| {
+                let field = schema.fields.iter().find(|f| f.id == i64::from(*id));
+                let field = field.ok_or_else(|| {
+                    StorageError::Decode(format!(
+                        "equality delete file {}: equality_id {id} is not in the table schema",
+                        t.entry.data_file.file_path
+                    ))
+                })?;
+                if field_mode.is_some()
+                    && matches!(field.r#type, IcebergType::Float | IcebergType::Double)
+                {
+                    return Err(StorageError::Decode(format!(
+                        "equality delete file {}: equality_id {id} uses a floating-point field",
+                        t.entry.data_file.file_path
+                    )));
+                }
+                Ok(field)
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        if keys.is_empty() {
             return Err(StorageError::Decode(format!(
                 "equality delete file {} has no equality_ids",
                 t.entry.data_file.file_path
             )));
         }
-        // Preserve manifest key order. SQL-facing names come from
-        // the table schema. Use the same binding mode for both the
-        // delete file and the matching data file.
-        let keys = ids
-            .map(|ids| {
-                ids.iter()
-                    .map(|id| {
-                        let field = schema
-                            .fields
-                            .iter()
-                            .find(|f| f.id == i64::from(*id))
-                            .ok_or_else(|| {
-                                StorageError::Decode(format!(
-                                    "equality delete file {}: equality_id {} is not in the table schema",
-                                    t.entry.data_file.file_path, id
-                                ))
-                            })?;
-                        if field_mode.is_some()
-                            && matches!(field.r#type, IcebergType::Float | IcebergType::Double)
-                        {
-                            return Err(StorageError::Decode(format!(
-                                "equality delete file {}: equality_id {id} uses a floating-point field",
-                                t.entry.data_file.file_path
-                            )));
-                        }
-                        Ok(field)
-                    })
-                    .collect::<Result<Vec<_>, StorageError>>()
-            })
-            .transpose()?;
-        let fields = keys.as_ref().filter(|_| field_mode.is_some()).map(|keys| {
-            keys.iter()
-                .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
-                .collect()
-        });
+        let fields = keys
+            .iter()
+            .map(|field| (field.name.clone(), (field.id, field.r#type.clone())))
+            .collect();
+        // A file with field IDs has its columns found by them, also where the
+        // read is not scoped. Its names may be older than those of the table.
         let mut rows = reader.open_delete_rows(
             io,
             key,
-            fields
-                .as_ref()
-                .zip(field_mode)
-                .map(|(fields, mode)| ScopedFields {
-                    fields,
-                    mode,
-                    absent: &crate::parquet::NO_ABSENT_FIELDS,
-                }),
+            Some(ScopedFields {
+                fields: &fields,
+                mode: field_mode.unwrap_or(ScopedFieldMode::Stable),
+                absent: &crate::parquet::NO_ABSENT_FIELDS,
+            }),
+            // An unscoped read takes the data column in any type as well.
+            field_mode.is_none(),
         )?;
         let names = rows.column_names();
-        let key_cols = match keys {
-            Some(keys) => keys
-                .into_iter()
-                .map(|field| {
-                    let name = &field.name;
-                    let index = names.iter().position(|n| n == name).ok_or_else(|| {
-                        StorageError::Decode(format!(
-                            "equality delete file {}: projected column {} ({}) missing",
-                            t.entry.data_file.file_path, field.id, name
-                        ))
-                    })?;
-                    Ok((index, name.clone()))
-                })
-                .collect::<Result<Vec<_>, StorageError>>()?,
-            // Legacy unscoped manifests can still use their all-column key.
-            None => names.iter().cloned().enumerate().collect(),
-        };
+        let key_cols = keys
+            .into_iter()
+            .map(|field| {
+                let name = &field.name;
+                let index = names.iter().position(|n| n == name).ok_or_else(|| {
+                    StorageError::Decode(format!(
+                        "equality delete file {}: projected column {} ({}) missing",
+                        t.entry.data_file.file_path, field.id, name
+                    ))
+                })?;
+                Ok((index, name.clone()))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
         while rows.advance()? {
             let values = key_cols
                 .iter()
@@ -7114,6 +7097,9 @@ mod prune_i64_tests {
 }
 
 #[cfg(all(test, feature = "host-integration"))]
+mod equality_binding_tests;
+
+#[cfg(all(test, feature = "host-integration"))]
 mod eq_delete_binding_tests {
     use super::*;
     use crate::catalog::metadata::{Field, IcebergType, IcebergTypeMarker, Schema};
@@ -7369,11 +7355,7 @@ mod eq_delete_binding_tests {
         load_row_deletes_from_files(plan, schema, Some(mode), |path| open_for(path, None), false)
     }
 
-    fn assert_only_the_kept_row_is_read(
-        plan: &ScanPlan,
-        schema: &Schema,
-        legacy: &crate::parquet::LoadedDeletes,
-    ) {
+    fn assert_only_the_kept_row_is_read(plan: &ScanPlan, schema: &Schema) {
         // Exercise the internal key projection with the key absent from SQL output.
         let (dio, dkey) = open_for(&plan.tasks[0].entry.data_file.file_path, None).unwrap();
         let fields = schema
@@ -7408,20 +7390,6 @@ mod eq_delete_binding_tests {
             assert_eq!(rows.value(0), CellValue::Str("kept".into()));
             assert!(!rows.advance().unwrap());
         }
-        let legacy_rows = legacy
-            .for_task(&plan.tasks[0].entry.data_file.file_path, 2, false)
-            .unwrap();
-        let mut rows = crate::parquet::ParquetRows::open_with_deletes(
-            &dio,
-            &dkey,
-            &["region"],
-            legacy_rows,
-            None,
-        )
-        .unwrap();
-        assert!(rows.advance().unwrap());
-        assert_eq!(rows.value(0), CellValue::Str("kept".into()));
-        assert!(!rows.advance().unwrap());
     }
 
     fn assert_unsupported_key_types_are_refused(
@@ -7631,11 +7599,11 @@ mod eq_delete_binding_tests {
         let legacy = load_row_deletes(&plan, None, &schema).unwrap();
         assert_eq!(
             legacy.equality[0].values,
-            vec![CellValue::Int64(2)],
-            "unscoped delete keys must match the legacy data reader's name binding"
+            vec![CellValue::Int64(1)],
+            "an unscoped read finds the key by its field ID as well"
         );
 
-        assert_only_the_kept_row_is_read(&plan, &schema, &legacy);
+        assert_only_the_kept_row_is_read(&plan, &schema);
 
         // an unresolvable equality_id is a loud error
         let md_bad_schema = {

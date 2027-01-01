@@ -36,9 +36,10 @@ impl RowFileReader {
         io: &StorageIo,
         key: &str,
         fields: Option<ScopedFields<'_>>,
+        any_type: bool,
     ) -> Result<ParquetRows, StorageError> {
         match self {
-            Self::Parquet => ParquetRows::open_eager_with_field_ids(io, key, fields),
+            Self::Parquet => ParquetRows::open_eager_with_field_ids(io, key, fields, any_type),
         }
     }
 }

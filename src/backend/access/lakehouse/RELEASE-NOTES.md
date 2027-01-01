@@ -49,6 +49,35 @@ The [stock README](stock/README.md) describes the packages.
   - Such a statement also works now on a file from before a column was added.
     It failed before, with an error that the column is not in the file.
   [Rules](../../../../specs/lakehouse/05-types.md#4-schema-evolution-iceberg-rules-adopted-verbatim).
+- **Fixed: an equality delete of another engine could remove the wrong rows.**
+  This takes a table whose columns were renamed, and a delete file that still
+  has the old names, but is newer than data files with the new ones. If two
+  columns had swapped their names, or a column had taken the name of a dropped
+  one, the key could be read from the wrong column of the delete file: rows that
+  were not deleted went missing, and deleted rows came back. After a plain
+  rename the query failed, with `projected column` and `missing`. The key is now
+  found by the field IDs in the delete file, as the format asks. A data file
+  from before the rename still fails there, with or without deletes. This
+  concerns foreign tables on a server that names none of the bound options
+  (`storage_root` and the three beside it), and managed tables that are not
+  enrolled for capture. The others did this before.
+  - Were you hit? It takes a table with equality deletes, such as Flink
+    writes, and a name that two field IDs have had. The `jq` line in the entry
+    about `UPDATE` and dropped columns finds such names. The files of the table
+    are right, so the same query now gives the right rows. Values that an
+    `INSERT ... SELECT` or a materialized view took from such a table are as
+    wrong as the query was. All release candidates up to `v0.1.0-rc.5` lack
+    this fix.
+  - Delete files without field IDs are still read by name. A file with field IDs
+    on only some columns now needs one on each key column, or the query fails.
+    Such a file was read by name on these tables.
+  - An equality delete file whose entry in the table's metadata does not say
+    which columns are its key (`equality_ids`) is now an error for every table.
+    The format requires the entry, and the writers of Flink, Iceberg Java and
+    Iceberg Rust always set it. Foreign tables without the bound options, and
+    managed tables not enrolled for capture, used all columns of the delete file
+    as the key.
+  [Rules](../../../../specs/lakehouse/06-execution.md).
 - **Fixed: an `UPDATE`, `DELETE` or `MERGE` on a managed table could change
   text in rows it did not touch, for good.** This takes a data file from
   another engine that stores a string column without marking it as text. Older

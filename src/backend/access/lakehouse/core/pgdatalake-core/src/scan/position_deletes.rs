@@ -224,6 +224,7 @@ impl RowDeleteLoad<'_> {
                 mode: ScopedFieldMode::Stable,
                 absent: &NO_ABSENT_FIELDS,
             }),
+            false,
         )?;
         let column = |name: &str| {
             let index = rows.column_names().iter().position(|n| n == name);
