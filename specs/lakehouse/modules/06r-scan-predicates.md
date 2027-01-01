@@ -674,7 +674,7 @@ sort column may prefer its row.
 | Bound | The Sort's own, `OFFSET` included, read again in each pass. More than 10,000 rows, or `WITH TIES`, take no cutoff |
 | Scan | The rules of a join's probe: no expression or filter that can fail, no row security, no other role |
 | Identity | Bind the key to the same field the reader converts. Decline a name or ID that the schema uses twice, even when the physical type matches |
-| Workers | Each has its own Sort and uses its own cutoff. It may use one only where the leader admitted it |
+| Workers | Each has its own Sort. They [share the tightest cutoff](#one-cutoff-for-all-workers), and use one only where the leader admitted it |
 | Rescan | Starts without keys and without a cutoff |
 | A `LIMIT` that can change between passes | On an unmodified PostgreSQL a parallel scan below it takes no cutoff and keeps the order of the plan. [Why](#a-new-limit-on-an-unmodified-postgresql) |
 | Order of the files | The one whose best key is better comes first, so that the cutoff is tight early. See below |
@@ -774,7 +774,8 @@ mask](#one-keep-mask-per-batch), so the host never converts or sorts them.
 
 - **When.** Before each batch, the file asks for the newest cutoff of its pass.
   The host offers the rows of a batch before it asks for the next one. The first
-  batch of a pass has no cutoff. Helpers decode ahead, so theirs can be older.
+  batch of a pass has none, unless a worker takes [that of another
+  one](#one-cutoff-for-all-workers). Helpers decode ahead, so theirs can be older.
   Within a pass, an older one only leaves out less.
 - **Which rows.** Those strictly beyond the cutoff. A tie stays. With `NULLS
   LAST` a NULL goes once n keys are known. With `NULLS FIRST` it stays.
@@ -794,6 +795,38 @@ among them. Deleted rows beyond the cutoff are. The ranges and keys of a join
 still leave out only files, row groups and pages. They are on by default, so a
 mask for them needs a measurement first.
 [Checks](../../../src/test/lakehouse/fixtures/top-n-pruning-check.py).
+
+### One cutoff for all workers
+
+Each worker sorts the rows it read and passes its n best up. If one worker's
+Sort holds n rows at least as good as a key, the sort above the workers gets
+them, or the query fails. So no row beyond that key is in the result, whichever
+worker reads it. A worker that starts late, or holds a file of poor keys, uses
+the cutoff that another one found.
+
+- **One word.** They share a single 64-bit word for each pass. A smaller word is
+  a tighter cutoff, so a worker replaces it only by a smaller one, with no lock.
+  The largest word means that there is no cutoff yet, and zero that NULLs hold
+  all n places. The reader turns a cutoff into a word and back. At the ends of
+  the 64-bit range a word can be one key looser, and never tighter.
+- **The same n.** What a worker knows of 3 rows says nothing about 90. The fork
+  gives every worker the n of the pass. An unmodified PostgreSQL does not, so a
+  scan whose `LIMIT` can change [takes no cutoff
+  there](#a-new-limit-on-an-unmodified-postgresql), and no word.
+- **When.** A worker reads the word and lowers it before each batch and before it
+  decides on a file. It can do so before it has a row of its own. A batch it
+  waits for keeps the cutoff of the moment it asked.
+- **Never the rows.** A worker counts only its own rows. Counting those of another
+  one would count a row twice and leave out rows of the result.
+- **Passes.** The leader resets the word before the workers of a pass start, when
+  those of the pass before have ended.
+
+Which rows a worker leaves out now depends on how fast the others are. The
+result does not, except for rows that tie on every sort column, and for an
+error that only a row left out would raise. A scan without workers has no word.
+
+Another host does the same with
+[`share_cutoff`](02d-embedded-published-reader.md#late-conditions-of-a-stream).
 
 ### Best files first
 
@@ -828,7 +861,7 @@ order. The scan can then read files that it skipped before. If one of those
 cannot be read, a query fails that had succeeded.
 
 `EXPLAIN ANALYZE` says `Iceberg top N best files first`. It is false where no file
-had to move. Open: a cutoff shared by workers.
+had to move.
 [Checks](../../../src/test/lakehouse/fixtures/top-n-pruning-check.py).
 
 ## Rows a distinct-value test needs

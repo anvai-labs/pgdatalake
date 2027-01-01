@@ -17,7 +17,7 @@ Pins:
      key and an expression or filter that can fail read every file.
   4. A rescan begins again: with another bound, another OFFSET or another filter,
      and, in a build with assertions, with no key left over from a parallel pass.
-  5. A worker takes a cutoff of its own, and none where the leader has none.
+  5. Workers share the tightest cutoff, and take none where the leader has none.
   6. Managed tables of the fork: a scan that projects or filters takes the
      cutoff, one with a row this transaction staged does not.
   7. A cursor and a cached plan keep their answers; the setting is off by default.
@@ -36,6 +36,7 @@ import random
 from pathlib import Path
 import struct
 import sys
+import time
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -231,6 +232,31 @@ def text(rows, key):
     return [f"{show(row[NAMES.index(key)])}|{row[3]}" for row in rows]
 
 
+class Delays(dict):
+    """Seconds to wait by path. With a pair of paths set, the first one waits until the second was asked for, and the
+    second one until the first had half a second without a request: two processes read them, and in that order. All
+    holds end five seconds after the first request, if one process reads both."""
+    pair = ()
+    asked = {}
+
+    def turns(self, *pair):
+        self.asked = {}
+        self.pair = pair
+
+    def get(self, path, default=None):
+        if path not in self.pair:
+            return super().get(path, default)
+        fast, slow = self.pair
+        asked = self.asked
+        limit = asked.setdefault("limit", time.monotonic() + 5)
+        asked[path] = time.monotonic()
+        while time.monotonic() < limit and (
+                slow not in asked if path == fast else time.monotonic() - asked.get(fast, limit) < 0.5):
+            time.sleep(0.01)
+        asked[path] = time.monotonic()
+        return 0
+
+
 def main(db, root):
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
     for name, files in TABLES.items():
@@ -266,6 +292,10 @@ def main(db, root):
         (f"part-{part}.parquet", [pa.array([key if n != 2 else 0 for key in keys], field.type) for n, field in enumerate(FIELDS)],
          bounds_of([(key, key, 0, key) for key in keys]))
         for part, keys in enumerate((range(145, 44, -1), range(74, 29, -1), [*range(10**8, 10**8 + 600_000), 1]))])
+    # The second file falls: each of its batches moves a cutoff of its own rows, which cuts none of them.
+    write(root, db, objects, "falls", FIELDS, ICE, [
+        (f"part-{part}.parquet", [pa.array([row[n] for row in rows], field.type) for n, field in enumerate(FIELDS)], bounds_of(rows))
+        for part, rows in enumerate((deep, [(n, -1, 0, n) for n in reversed(range(DEEP, 5 * DEEP))]))])
     location = f"s3://warehouse/{db}/deleted"
     # The helper takes the first data file it finds.
     found = Path.glob
@@ -277,7 +307,7 @@ def main(db, root):
         "metadata-location": f"{location}/metadata.json",
         "metadata": json.loads((root / "deleted" / "metadata.json").read_bytes())}).encode()
 
-    delays = {}
+    delays = Delays()
     with pruning.delayed_origins(objects, delays) as (endpoint, calls):
         declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in NAMES)
         sql(db, f"""
@@ -286,7 +316,7 @@ def main(db, root):
                 (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", "deep", "regrown", *BARE.values()))}""")
+            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", "deep", "falls", "regrown", *BARE.values()))}""")
         for name in ROOTED:
             metadata = json.loads((root / name / "metadata.json").read_bytes())
             sql(db, f"""
@@ -480,6 +510,26 @@ def main(db, root):
             launched = [node["Workers Launched"] for node in pruning.iter_plans(plan) if "Workers Launched" in node]
             assert launched and launched[0] > 0 and scan["Parallel Aware"], plan
             assert cut > 0 and came + cut == scan["Iceberg rows (parquet metadata)"] * (3 - scan[SAYS]) // 3, (came, cut, plan)
+            # Two workers, a file each. The one with the slow file leaves out rows by the keys of the other one. This
+            # needs four CPUs, as every parallel plan here, and two free worker slots.
+            alone = PARALLEL + "SET parallel_leader_participation = off; SET lakehouse.stats_source = recorded; SET lakehouse.plan_rows_mode = metadata; "
+            pair = [f"/warehouse/{db}/falls/part-{part}.parquet" for part in range(2)]
+            assert all(path in objects for path in pair)
+            # The filter drops every row of the slow file, in PostgreSQL: that worker never has a key of its own.
+            for where, way, limit in (("", "ASC NULLS LAST", 5), ("", "ASC NULLS FIRST", 5), ("", "ASC", 1000), ("WHERE l >= i", "ASC", 5)):
+                query = f"SELECT i, u FROM falls {where} ORDER BY i {way}, u LIMIT {limit}"
+                # On a busy machine a single worker can read both files. It skips the second one.
+                for _ in range(5):
+                    delays.turns(*pair)
+                    came, cut, plan = rows_of(alone + ON, query)
+                    if cut > DEEP:
+                        break
+                scan, = (node for node in pruning.iter_plans(plan) if CUT in node)
+                launched = [node["Workers Launched"] for node in pruning.iter_plans(plan) if "Workers Launched" in node]
+                assert launched == [2], ("two workers have to start", launched, plan)
+                assert scan["Parallel Aware"] and scan[SAYS] == 0 and cut > DEEP, (query, came, cut, plan)
+                delays.turns()
+                assert sql(db, COLD + alone + ON + query).splitlines() == [f"{n}|{n}" for n in range(limit)], query
         # A parallel scan whose LIMIT can change between passes. Workers of an unmodified PostgreSQL keep the first one, so
         # there the scan takes no cutoff at all. A LIMIT that is the same in each pass has one, and so has a serial scan.
         mixed = (PARALLEL + "SET max_parallel_workers_per_gather = 1; SET lakehouse.stats_source = recorded; "

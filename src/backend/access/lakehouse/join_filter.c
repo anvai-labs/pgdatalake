@@ -780,6 +780,7 @@ lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 	pg_atomic_init_u64(&shared->join_disagreed, 0);
 	pg_atomic_init_u64(&shared->join_files_skipped, 0);
 	pg_atomic_init_u64(&shared->top_rows_skipped, 0);
+	pg_atomic_init_u64(&shared->top_cutoff, PG_DATALAKE_TOP_NO_CUTOFF);
 	pg_atomic_init_u64(&shared->join_bound_mask, 0);
 	memset(shared->slot_meta, 0, sizeof(shared->slot_meta));
 	for (int i = 0; i < LAKEHOUSE_JOIN_FILTERS_MAX; i++)

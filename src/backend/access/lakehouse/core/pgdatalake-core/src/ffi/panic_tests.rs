@@ -73,7 +73,7 @@ fn pruning_keeps_every_task_after_a_panic() {
         refuses(
             "top install",
             &PgDatalakeTopCutoff::TopCutoffDeclined,
-            || pg_datalake_top_install(null_mut()),
+            || pg_datalake_top_install(null_mut(), null_mut()),
         );
         refuses("join keeps task", &true, || {
             pg_datalake_join_keeps_task(null(), 0)

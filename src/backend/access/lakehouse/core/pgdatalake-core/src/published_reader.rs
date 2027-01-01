@@ -33,7 +33,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::metadata::{FormatVersion, IcebergType, Schema as IcebergSchema};
 use crate::late_coverage::LateCoverage;
-pub use crate::late_coverage::{KeyOrder, TOP_KEYS_MAX};
+pub use crate::late_coverage::{KeyOrder, NO_CUTOFF, TOP_KEYS_MAX};
 use crate::parquet::ParquetRows;
 pub use crate::parquet::{DecodeBatchRows, ReadWindowGrowth};
 pub use crate::range_admission::{RangeAdmission, RangeStats};
@@ -1127,9 +1127,22 @@ impl VisibleBatchStream {
     /// have NULL as key. Offer a row once, and only if it passed every condition
     /// of the query. Otherwise rows of the result are left out. So a host that
     /// also joins must know the whole build before its first offer. Tiles of one
-    /// plan do not share a cutoff. Returns false without a started top.
+    /// plan share a cutoff only through [`Self::share_cutoff`]. Returns false
+    /// without a started top.
     pub fn offer_top(&mut self, keys: &[i64], nulls: usize) -> bool {
         (self.scan.as_mut()).is_some_and(|scan| scan.late.offer_top(keys, nulls))
+    }
+
+    /// Use the tightest cutoff of all streams that feed one sort, from the next
+    /// pull on, and return it with this stream's own included. Each has started
+    /// the same top, and the sort gets every row that any of them offered, or
+    /// the whole read fails. They can run on other threads or in other
+    /// processes: the host keeps one atomic word, [`NO_CUTOFF`] at first, gives
+    /// its value here before a pull and lowers it to the result with a fetch
+    /// minimum. A word is for one read. Without a started top it comes back
+    /// unchanged.
+    pub fn share_cutoff(&mut self, word: u64) -> u64 {
+        (self.scan.as_mut()).map_or(word, |scan| scan.late.share_cutoff(word))
     }
 
     /// Files left out by the conditions above. None of their rows was read. The

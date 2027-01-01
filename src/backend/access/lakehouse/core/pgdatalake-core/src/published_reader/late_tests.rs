@@ -1,6 +1,8 @@
 //! Late conditions of a planned read, driven as a host without PostgreSQL
 //! would. The files that a stream must leave out are deleted before the read.
-use super::{KeyOrder, ReadCancellation, ReadPreferences, VisibleBatchStream, TOP_KEYS_MAX};
+use super::{
+    KeyOrder, ReadCancellation, ReadPreferences, VisibleBatchStream, NO_CUTOFF, TOP_KEYS_MAX,
+};
 use crate::catalog::digest::{hex_digest, sha256};
 use crate::manifest::encode::{build_manifest_bytes_entries, build_manifest_list_bytes};
 use crate::manifest::{
@@ -464,6 +466,33 @@ fn a_cutoff_and_the_ranges_before_it_leave_out_files_together() {
     assert!(!table.stream.narrow_to_keys(KEY, &[31]));
     assert_eq!(table.rest(), [] as [i64; 0]);
     assert_eq!(table.stream.files_skipped_late(), 3);
+}
+
+#[test]
+fn streams_of_one_sort_share_the_tightest_cutoff() {
+    let [mut one, mut other, mut alone] = [(); 3].map(|()| Table::new(&stairs(), PLAIN));
+    for table in [&mut one, &mut other] {
+        assert!(table.stream.start_top(KEY, 2, RISING));
+        assert_eq!(table.stream.share_cutoff(NO_CUTOFF), NO_CUTOFF);
+    }
+    assert_eq!(one.next().unwrap().len(), 3);
+    assert!(one.stream.offer_top(&[11, 12], 0));
+    let word = one.stream.share_cutoff(NO_CUTOFF);
+    // The other one has no row yet, and already leaves out the files beyond 12.
+    assert_eq!(other.stream.share_cutoff(word), word);
+    assert_eq!(other.next().unwrap().len(), 3);
+    assert!(other.stream.offer_top(&[2, 3], 0));
+    let tighter = other.stream.share_cutoff(word);
+    assert!(tighter < word);
+    assert_eq!(one.stream.share_cutoff(tighter), tighter);
+    for table in [&mut one, &mut other] {
+        assert_eq!(table.rest(), [] as [i64; 0]);
+        assert_eq!(table.stream.files_skipped_late(), 3);
+    }
+    // No top, or an ended stream: the word of the others is not its to change.
+    assert_eq!(alone.stream.share_cutoff(word), word);
+    assert_eq!(alone.rest().len(), 12);
+    assert_eq!(one.stream.share_cutoff(word), word);
 }
 
 #[test]

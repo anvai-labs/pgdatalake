@@ -788,6 +788,7 @@ batch on:
 | `narrow_to_range` | Only rows with an integer or date field in this range matter |
 | `narrow_to_keys` | Only rows with an integer field equal to one of these keys matter: a complete join build |
 | `start_top`, `offer_top` | The host wants the n best rows by an integer or date field, and has kept these |
+| `share_cutoff` | Other streams that feed the same sort have found this cutoff. Returns the tightest one of all |
 | `files_skipped_late` | How many files these conditions left out. None of their rows was read |
 | `rows_skipped_late` | How many rows of the files read the cutoff left out |
 
@@ -807,7 +808,13 @@ the host has to read again. `start_top` also makes the stream read the files of
 its tile with the best keys first.
 
 A row that is left out raises no error either, so do not use a late condition
-where the query has to see one. Each tile has its own conditions. A file left
+where the query has to see one. Each tile has its own conditions, except for a
+cutoff that the host passes on. Threads or processes that read tiles of one plan
+for one sort start the same top in each stream and keep one atomic 64-bit word,
+at first `NO_CUTOFF`. Before a pull, each gives its value to `share_cutoff` and
+lowers it to the result with a fetch minimum. Every row that one of them offered
+has to reach that sort, or the whole read has to fail. Use a new word for each
+read. [The rules](06r-scan-predicates.md#one-cutoff-for-all-workers). A file left
 out can have had its footer read ahead, before the condition was known.
 
 Python and ProximaDB do not call these methods yet.

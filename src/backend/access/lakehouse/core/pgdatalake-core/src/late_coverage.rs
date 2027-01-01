@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anvai_io_contracts::predicate::IntegerBuildDomain;
 pub use anvai_io_plan::top_n::KeyOrder;
-pub use anvai_io_plan::top_n::TOP_KEYS_MAX;
 use anvai_io_plan::top_n::{Cutoff, TopKeys};
+pub use anvai_io_plan::top_n::{NO_CUTOFF, TOP_KEYS_MAX};
 
 use crate::catalog::metadata::Schema;
 use crate::scan::ScanPredicate;
@@ -23,8 +23,11 @@ struct TopN {
     field: String,
     is_date: bool,
     keys: TopKeys,
+    /// The tightest word seen of all participants: see [`Cutoff::to_word`].
+    shared: u64,
     installed: Option<Cutoff>,
-    /// A row was counted: the conditions of the query are settled.
+    /// A row was counted, here or by another participant: the conditions of
+    /// the query are settled.
     offered: bool,
 }
 
@@ -216,6 +219,7 @@ impl LateCoverage {
             field: field.to_owned(),
             is_date,
             keys,
+            shared: NO_CUTOFF,
             installed: None,
             offered: false,
         });
@@ -234,13 +238,33 @@ impl LateCoverage {
         true
     }
 
+    /// For a read that several threads or processes do together: take the
+    /// tightest cutoff of the others, and return the tightest one of all, this
+    /// one's own included. [`Self::install_cutoff`] then uses it. The caller
+    /// keeps one word for a pass, [`NO_CUTOFF`] at first, and replaces it only
+    /// by a smaller one.
+    ///
+    /// All of them started the pass with the same field, bound and order, and
+    /// every row that one of them counted reaches the same final sort, or the
+    /// whole read fails. Without a pass here the word comes back unchanged.
+    pub fn share_cutoff(&mut self, word: u64) -> u64 {
+        let Some(top) = &mut self.top else {
+            return word;
+        };
+        let order = top.keys.order();
+        let own = (top.keys.cutoff()).map_or(NO_CUTOFF, |own| own.to_word(order));
+        top.shared = top.shared.min(word).min(own);
+        top.offered |= top.shared != NO_CUTOFF;
+        top.shared
+    }
+
     /// Put the newest cutoff in place of the last one, beside the ranges and
     /// join keys.
     pub fn install_cutoff(&mut self, schema: &Schema) -> CutoffChange {
         let Some(top) = &mut self.top else {
             return CutoffChange::Declined;
         };
-        let cutoff = top.keys.cutoff();
+        let cutoff = top.tightest();
         if cutoff == top.installed {
             return CutoffChange::Unchanged;
         }
@@ -274,6 +298,16 @@ impl LateCoverage {
 }
 
 impl TopN {
+    /// Its own where no shared one is tighter: a word can be one key looser.
+    fn tightest(&self) -> Option<Cutoff> {
+        let order = self.keys.order();
+        let own = self.keys.cutoff();
+        match own {
+            Some(own) if own.to_word(order) <= self.shared => Some(own),
+            _ => Cutoff::from_word(self.shared, order).or(own),
+        }
+    }
+
     fn hint(&self, schema: &Schema, cutoff: Cutoff) -> Option<ScanPredicate> {
         let KeyOrder {
             descending,
