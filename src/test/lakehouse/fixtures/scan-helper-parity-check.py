@@ -142,6 +142,18 @@ def session(db):
         yield run
 
 
+def settled_threads(pid):
+    """The count once two readings agree: Linux can list a joined thread a moment longer."""
+    before, deadline = threads(pid), time.monotonic() + 20
+    while True:
+        time.sleep(0.2)
+        now = threads(pid)
+        if now == before:
+            return now
+        assert time.monotonic() < deadline, "the thread count does not settle"
+        before = now
+
+
 def wait(condition, what):
     deadline = time.monotonic() + 20
     while not condition():
@@ -345,7 +357,7 @@ def check_passes(db):
         assert "loops=4" in plan and helpers(plan)[1:] == (GRANTED, None), plan
         run("SET lakehouse.scan_helpers = 0")
         assert run(lateral) == helped and len(helped) == 4, helped
-        idle = threads(pid)
+        idle = settled_threads(pid)
         everything = set(run(ALL))
         assert threads(pid) == idle, "a serial scan started a thread"
         run(f"SET lakehouse.scan_helpers = {HELPERS}")
@@ -353,7 +365,7 @@ def check_passes(db):
         # Any ten rows will do, as under a Gather.
         limited = run(ALL + " LIMIT 10")
         assert len(set(limited)) == 10 and set(limited) <= everything, limited
-        assert threads(pid) == idle, "LIMIT left a helper"
+        wait(lambda: threads(pid) == idle, "LIMIT left a helper")
 
         run("BEGIN")
         run("DECLARE c NO SCROLL CURSOR FOR " + ALL)
@@ -368,12 +380,12 @@ def check_passes(db):
         run("DECLARE c NO SCROLL CURSOR FOR " + ALL)
         run("FETCH 1 FROM c")
         run("CLOSE c")
-        assert threads(pid) == idle, "CLOSE left a helper"
+        wait(lambda: threads(pid) == idle, "CLOSE left a helper")
         run("DECLARE c NO SCROLL CURSOR FOR " + ALL)
         run("FETCH 1 FROM c")
         run("SELECT 1 / 0", "22012")
         run("ROLLBACK")
-        assert threads(pid) == idle, "an aborted transaction left a helper"
+        wait(lambda: threads(pid) == idle, "an aborted transaction left a helper")
 
         # COPY forks while helpers run.
         copied, = run("SELECT current_setting('data_directory') || '/helper-copy'")
