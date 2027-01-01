@@ -66,11 +66,14 @@ impl KeyRange {
         }
     }
 
-    /// Whether the ranges share more than an end. Files of one sort may share
-    /// an end, and taking such a file would pull in the next one each time.
-    /// Two files of one and the same key do overlap.
-    fn overlaps(self, other: Self) -> bool {
-        (self.low < other.high && other.low < self.high) || self == other
+    /// Whether a file belongs to what is taken: it shares more than an end
+    /// with this range or lies within it. A file that only begins where the
+    /// range ends stays, or each call would pull in the next one. A file that
+    /// holds just the key at an end goes along. Left behind, such files would
+    /// pile up with every append.
+    fn covers(self, file: Self) -> bool {
+        (self.low < file.high && file.low < self.high)
+            || (self.low <= file.low && file.high <= self.high)
     }
 
     fn join(self, other: Self) -> Self {
@@ -143,8 +146,8 @@ impl Index {
         self.by_low.partition_point(|&f| files[f].range.low < place)
     }
 
-    /// Visit the files that overlap `range`, in any order.
-    fn overlapping(&self, files: &[TierFile<'_>], range: KeyRange, mut visit: impl FnMut(usize)) {
+    /// Visit the files that share at least an end with `range`, in any order.
+    fn touching(&self, files: &[TierFile<'_>], range: KeyRange, mut visit: impl FnMut(usize)) {
         let end = self
             .by_low
             .partition_point(|&f| files[f].range.low <= range.high);
@@ -159,7 +162,7 @@ impl Index {
                 let half = leaves / 2;
                 open.push((2 * node, first, half));
                 open.push((2 * node + 1, first + half, half));
-            } else if files[self.by_low[first]].range.overlaps(range) {
+            } else {
                 visit(self.by_low[first]);
             }
         }
@@ -219,13 +222,17 @@ impl Taken {
         self.bytes.saturating_mul(TIER_RATIO) >= bytes
     }
 
-    /// Whether the smallest run from `least` on that overlaps may join. It
-    /// looks only at files that overlap, so a start that joins nothing is cheap.
+    /// Whether the smallest run from `least` on that is covered may join. It
+    /// looks only at files nearby, so a start that joins nothing is cheap.
     fn meets(&self, files: &[TierFile<'_>], index: &Index, least: usize) -> bool {
         let (mut first, mut bytes) = (usize::MAX, 0_u64);
-        index.overlapping(files, self.range, |f| {
+        index.touching(files, self.range, |f| {
             let run = index.run[f];
-            if run >= least && run <= first && !self.chosen.contains(&f) {
+            if run >= least
+                && run <= first
+                && !self.chosen.contains(&f)
+                && self.range.covers(files[f].range)
+            {
                 let before = if run == first { bytes } else { 0 };
                 (first, bytes) = (run, before.saturating_add(files[f].bytes));
             }
@@ -234,70 +241,135 @@ impl Taken {
     }
 
     /// Join runs from `least` on, smallest first, then neighbours from them.
-    /// Says whether anything joined.
     fn grow(
         &mut self,
         files: &[TierFile<'_>],
-        (runs, index): (&[Run], &Index),
+        index: &Index,
         least: usize,
         target: u64,
         probe: &Probe<'_>,
-    ) -> Result<bool, String> {
-        let mut grew = self.meets(files, index, least);
-        for run in if grew { &runs[least..] } else { &[] } {
-            let part = run
-                .files
-                .iter()
-                .copied()
-                .filter(|&f| !self.chosen.contains(&f) && files[f].range.overlaps(self.range))
-                .collect::<Vec<_>>();
-            let bytes = part
-                .iter()
-                .fold(0_u64, |n, &f| n.saturating_add(files[f].bytes));
-            if !self.outweighs(bytes) {
-                break;
-            }
-            for file in part {
-                self.add(files, file);
-            }
+    ) -> Result<(), String> {
+        if self.meets(files, index, least) {
+            self.join_runs(files, index, least, probe)?;
         }
-        while let Some(file) = self.neighbour(files, index, least, target) {
+        let mut next = Neighbours {
+            below: files.len(),
+            above: 0,
+        };
+        while let Some(file) = next.find(self, files, index, least, target) {
             if self.chosen.len().is_multiple_of(1024) {
                 probe()?;
             }
             self.add(files, file);
-            grew = true;
         }
-        Ok(grew)
+        Ok(())
     }
 
+    fn join_runs(
+        &mut self,
+        files: &[TierFile<'_>],
+        index: &Index,
+        mut least: usize,
+        probe: &Probe<'_>,
+    ) -> Result<(), String> {
+        // The covered files by run. Only the parts by which the range grows
+        // are looked up again.
+        let mut covered = BTreeSet::new();
+        let mut parts = vec![self.range];
+        loop {
+            probe()?;
+            for part in parts.drain(..) {
+                index.touching(files, part, |f| {
+                    let run = index.run[f];
+                    if run >= least
+                        && run < usize::MAX
+                        && !self.chosen.contains(&f)
+                        && self.range.covers(files[f].range)
+                    {
+                        covered.insert((run, f));
+                    }
+                });
+            }
+            let Some(&(run, _)) = covered.first() else {
+                return Ok(());
+            };
+            let later = covered.split_off(&(run + 1, 0));
+            let part = std::mem::replace(&mut covered, later);
+            let bytes = part
+                .iter()
+                .fold(0_u64, |n, &(_, f)| n.saturating_add(files[f].bytes));
+            if !self.outweighs(bytes) {
+                return Ok(());
+            }
+            let before = self.range;
+            for (_, file) in part {
+                self.add(files, file);
+            }
+            least = run + 1;
+            let KeyRange { low, high } = self.range;
+            if low < before.low {
+                let high = before.low;
+                parts.push(KeyRange { low, high });
+            }
+            if high > before.high {
+                let low = before.high;
+                parts.push(KeyRange { low, high });
+            }
+        }
+    }
+
+    /// Whether at least two runs are taken whole. The output is one run, so
+    /// there are then fewer than before.
+    fn saves_a_run(&self, runs: &[Run], index: &Index) -> bool {
+        let mut taken = BTreeMap::<usize, usize>::new();
+        for &file in &self.chosen {
+            *taken.entry(index.run[file]).or_default() += 1;
+        }
+        let whole = |&(&run, &count): &(&usize, &usize)| runs[run].files.len() == count;
+        taken.iter().filter(whole).count() >= 2
+    }
+}
+
+/// How far the files on both sides are known to be taken, as places in
+/// `by_high` and `by_low`. What is taken only grows, so these only move on.
+struct Neighbours {
+    below: usize,
+    above: usize,
+}
+
+impl Neighbours {
     /// The next file on one side, if its run may join, one output file can
     /// hold the result and no other file reaches into the gap.
-    fn neighbour(
-        &self,
+    fn find(
+        &mut self,
+        taken: &Taken,
         files: &[TierFile<'_>],
         index: &Index,
         least: usize,
         target: u64,
     ) -> Option<usize> {
-        let free = |f: &usize| !self.chosen.contains(f);
-        let KeyRange { low, high } = self.range;
+        let KeyRange { low, high } = taken.range;
         let ended = index
             .by_high
             .partition_point(|&f| files[f].range.high <= low);
-        let below = index.by_high[..ended].iter().rev().copied().find(free);
-        let above = index.by_low[index.begin_below(files, high)..]
-            .iter()
-            .copied()
-            .find(free);
+        self.below = self.below.min(ended);
+        while self.below > 0 && taken.chosen.contains(&index.by_high[self.below - 1]) {
+            self.below -= 1;
+        }
+        self.above = self.above.max(index.begin_below(files, high));
+        while self.above < files.len() && taken.chosen.contains(&index.by_low[self.above]) {
+            self.above += 1;
+        }
         let fits = |f: usize| {
             index.run[f] >= least
-                && self.bytes.saturating_add(files[f].bytes) <= target
-                && self.outweighs(files[f].bytes)
+                && taken.bytes.saturating_add(files[f].bytes) <= target
+                && taken.outweighs(files[f].bytes)
         };
+        let below = self.below.checked_sub(1).map(|at| index.by_high[at]);
         below
             .filter(|&f| fits(f) && !index.blocked(files, files[f].range.high, low))
             .or_else(|| {
+                let above = index.by_low.get(self.above).copied();
                 above.filter(|&f| fits(f) && !index.blocked(files, high, files[f].range.low))
             })
     }
@@ -343,8 +415,9 @@ fn runs(files: &[TierFile<'_>]) -> Vec<Run> {
 /// and `probe` ends the search when it fails.
 ///
 /// Files without a claim are always taken. Without any, the smallest run that
-/// some larger run can join is taken with what joins it. It never starts from
-/// the larger side, which would rewrite much for little.
+/// can use up a larger one is taken with what joins it. It never starts from
+/// the larger side, which would rewrite much for little. Each such call leaves
+/// fewer runs, so calls without new data come to an end.
 ///
 /// # Errors
 /// Returns the error of `probe`, and no other.
@@ -366,7 +439,7 @@ pub fn select_tier(
         .filter(|&f| !files[f].claimed)
         .collect::<Vec<_>>();
     if let Some(mut taken) = Taken::start(files, &loose) {
-        taken.grow(files, (&runs, &index), 0, target, probe)?;
+        taken.grow(files, &index, 0, target, probe)?;
         return Ok(flags(taken.chosen));
     }
     for (at, run) in runs.iter().enumerate() {
@@ -374,7 +447,8 @@ pub fn select_tier(
             probe()?;
         }
         if let Some(mut taken) = Taken::start(files, &run.files) {
-            if taken.grow(files, (&runs, &index), at + 1, target, probe)? {
+            taken.grow(files, &index, at + 1, target, probe)?;
+            if taken.saves_a_run(&runs, &index) {
                 return Ok(flags(taken.chosen));
             }
         }

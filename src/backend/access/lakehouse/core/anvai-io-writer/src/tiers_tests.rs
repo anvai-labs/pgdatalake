@@ -103,12 +103,13 @@ fn files_of_one_sort_may_share_an_end_and_stay_as_they_are() {
         file("d", 100, 1, range(5, 9)),
     ];
     assert_eq!(chosen(&sorted, 100), "");
-    // The same files from four commits. Those of one key meet, the others touch.
+    // The same files from four commits. The first takes those of its last key
+    // and leaves the one that only begins there.
     let mut apart = sorted;
     for (sequence, f) in (1..).zip(&mut apart) {
         f.sequence = sequence;
     }
-    assert_eq!(chosen(&apart, 100), "bc");
+    assert_eq!(chosen(&apart, 100), "abc");
     // Files that one commit added and that overlap were not one sort.
     assert_eq!(
         chosen(
@@ -369,17 +370,108 @@ fn the_index_agrees_with_a_plain_scan() {
             let low = place(32);
             let asked = range(low, low + place(8));
             let mut found = Vec::new();
-            index.overlapping(&files, asked, |f| found.push(f));
+            index.touching(&files, asked, |f| found.push(f));
             found.sort_unstable();
-            let plain = (0..files.len()).filter(|&f| files[f].range.overlaps(asked));
-            assert_eq!(found, plain.collect::<Vec<_>>());
             let KeyRange { low, high } = asked;
+            let plain = (0..files.len())
+                .filter(|&f| files[f].range.low <= high && low <= files[f].range.high);
+            assert_eq!(found, plain.collect::<Vec<_>>());
             let plain = files
                 .iter()
                 .any(|f| f.range.low < high && low < f.range.high);
             assert_eq!(index.blocked(&files, low, high), plain, "{low} {high}");
         }
     }
+}
+
+/// The written rules without an index: every step looks at every file.
+fn plain(files: &[TierFile<'_>], target: u64) -> Vec<bool> {
+    let runs = runs(files);
+    let loose = (0..files.len()).filter(|&f| !files[f].claimed);
+    let loose = loose.collect::<Vec<_>>();
+    let starts = if loose.is_empty() {
+        (1..).zip(runs.iter().map(|r| r.files.clone())).collect()
+    } else {
+        vec![(0, loose.clone())]
+    };
+    for (least, mut taken) in starts {
+        let size = |of: &[usize]| of.iter().map(|&f| files[f].bytes).sum::<u64>();
+        let hull = |of: &[usize]| {
+            let ranges = of.iter().map(|&f| files[f].range);
+            ranges.reduce(KeyRange::join).unwrap()
+        };
+        for run in &runs[least..] {
+            let all = hull(&taken);
+            let part = run.files.iter().copied();
+            let part = part
+                .filter(|&f| all.covers(files[f].range))
+                .collect::<Vec<_>>();
+            if size(&part) > 4 * size(&taken) {
+                break;
+            }
+            taken.extend(part);
+        }
+        loop {
+            let KeyRange { low, high } = hull(&taken);
+            let rest = (0..files.len()).filter(|f| !taken.contains(f));
+            let rest = rest.collect::<Vec<_>>();
+            let name = |f: usize| (files[f].sequence, files[f].path);
+            let at = |f: usize| (files[f].range.low, files[f].range.high);
+            let below = rest.iter().copied().filter(|&f| at(f).1 <= low);
+            let below = below.max_by_key(|&f| (at(f).1, at(f).0, name(f)));
+            let above = rest.iter().copied().filter(|&f| at(f).0 >= high);
+            let above = above.min_by_key(|&f| (at(f), name(f)));
+            let free = |from, to| !rest.iter().any(|&f| at(f).0 < to && from < at(f).1);
+            let joins = |f: usize| {
+                let (from, to) = if at(f).1 <= low {
+                    (at(f).1, low)
+                } else {
+                    (high, at(f).0)
+                };
+                runs[least..].iter().any(|r| r.files.contains(&f))
+                    && size(&taken) + files[f].bytes <= target
+                    && files[f].bytes <= 4 * size(&taken)
+                    && free(from, to)
+            };
+            let sides = [below, above].into_iter().flatten();
+            let Some(next) = sides.into_iter().find(|&f| joins(f)) else {
+                break;
+            };
+            taken.push(next);
+        }
+        let whole = |r: &&Run| r.files.iter().all(|f| taken.contains(f));
+        if !loose.is_empty() || runs.iter().filter(whole).count() >= 2 {
+            return (0..files.len()).map(|f| taken.contains(&f)).collect();
+        }
+    }
+    vec![false; files.len()]
+}
+
+#[test]
+fn the_selection_is_what_the_rules_say() {
+    let (mut seed, mut counts) = (3, [0; 3]);
+    let names = (0..14).map(|i| format!("{i:02}")).collect::<Vec<_>>();
+    for _ in 0..30_000 {
+        let keys = 1 + random(&mut seed, 30);
+        let loose = random(&mut seed, 3);
+        let mut files = Vec::new();
+        for name in &names[..usize::try_from(random(&mut seed, 15)).unwrap()] {
+            let low = random(&mut seed, keys).cast_signed();
+            let wide = random(&mut seed, 1 + keys / 2);
+            let high = low + random(&mut seed, 1 + wide).cast_signed();
+            let scale = random(&mut seed, 9);
+            let bytes = 1 + random(&mut seed, 1 << scale);
+            let sequence = 1 + random(&mut seed, 6).cast_signed();
+            let mut next = file(name, bytes, sequence, range(low, high));
+            next.claimed = sequence.cast_unsigned() > loose;
+            files.push(next);
+        }
+        let found = select_tier(&files, 40, &|| Ok(())).unwrap();
+        assert_eq!(found, plain(&files, 40), "{files:?}");
+        let taken = found.iter().filter(|&&f| f).count();
+        counts[usize::from(taken > 0) + usize::from(taken > 0 && loose == 0)] += 1;
+    }
+    assert!(counts.iter().all(|&n| n > 1000), "{counts:?}");
 }
 
 /// Repeated calls without new data must end.
@@ -420,6 +512,110 @@ fn calls_on_any_state_of_sorted_files_come_to_an_end() {
             .count();
         assert!(calls <= 20, "{round}: {calls}");
     }
+}
+
+/// Two commits that hold the same few keys in files of one key each. Taking
+/// only what lies between the ends would give the same files again, forever.
+#[test]
+fn files_of_an_end_key_go_along_and_every_call_leaves_fewer_runs() {
+    let point = |path, sequence, key| file(path, 30, sequence, range(key, key));
+    let few = [
+        point("a", 1, 0),
+        point("b", 1, 2),
+        point("c", 2, 0),
+        point("d", 2, 1),
+        point("e", 2, 2),
+    ];
+    assert_eq!(chosen(&few, 30), "abcde");
+    // A part of a larger run alone is no gain without new data, but joins it.
+    let inner = [
+        file("s", 30, 1, range(3, 5)),
+        file("x", 40, 2, range(0, 4)),
+        file("y", 40, 2, range(6, 9)),
+    ];
+    assert_eq!(chosen(&inner, 30), "");
+    let mut new = inner;
+    new[0] = file("s", 30, 0, range(3, 5));
+    assert_eq!(chosen(&new, 30), "sx");
+}
+
+/// A table of few keys, as rows per file and key, with a tiered sort after
+/// each append. One output file holds 32 rows, so one key can fill several.
+#[test]
+fn tables_of_few_keys_stay_bounded_and_calls_come_to_an_end() {
+    type Rows = Vec<(i64, u64)>;
+    const FULL: u64 = 32;
+    fn sorted(mut rows: Rows) -> Vec<Rows> {
+        rows.sort_unstable();
+        let (mut files, mut room) = (vec![Rows::new()], FULL);
+        for (key, mut count) in rows {
+            while count > 0 {
+                if room == 0 {
+                    files.push(Rows::new());
+                    room = FULL;
+                }
+                let part = count.min(room);
+                files.last_mut().unwrap().push((key, part));
+                (count, room) = (count - part, room - part);
+            }
+        }
+        files
+    }
+    fn call(held: &mut Vec<(String, i64, Rows)>, sequence: i64) -> bool {
+        let view = held
+            .iter()
+            .map(|(path, at, rows)| {
+                let keys = range(rows[0].0, rows[rows.len() - 1].0);
+                file(path, rows.iter().map(|r| r.1).sum(), *at, keys)
+            })
+            .collect::<Vec<_>>();
+        let flags = select_tier(&view, FULL, &|| Ok(())).unwrap();
+        let (loose, before) = (view.iter().any(|f| !f.claimed), runs(&view).len());
+        let mut flags = flags.into_iter();
+        let (taken, kept): (Vec<_>, Vec<_>) = held.drain(..).partition(|_| flags.next().unwrap());
+        *held = kept;
+        if taken.is_empty() {
+            return false;
+        }
+        let rows = taken.into_iter().flat_map(|f| f.2).collect();
+        for (i, rows) in sorted(rows).into_iter().enumerate() {
+            held.push((format!("{sequence}-{i:03}"), sequence, rows));
+        }
+        let commits = held.iter().map(|f| f.1).collect::<BTreeSet<_>>();
+        assert!(loose || commits.len() < before);
+        true
+    }
+    let (mut seed, mut deepest) = (5, 0);
+    for keys in [1_i64, 2, 3, 5, 10] {
+        for table in 0..60 {
+            let mut held = Vec::new();
+            for step in 0..60 {
+                let mut rows = Rows::new();
+                for key in 0..keys {
+                    let count = random(&mut seed, 1 << (table % 7));
+                    if count > 0 {
+                        rows.push((key, count));
+                    }
+                }
+                if rows.is_empty() {
+                    continue;
+                }
+                held.push((format!("new-{step}"), 0, rows));
+                call(&mut held, 2 * step + 2);
+                for key in 0..keys {
+                    let over = held
+                        .iter()
+                        .filter(|f| f.2.iter().any(|r| r.0 == key))
+                        .map(|f| f.1)
+                        .collect::<BTreeSet<_>>();
+                    deepest = deepest.max(over.len());
+                }
+            }
+            let calls = (1000..1100).take_while(|&s| call(&mut held, s)).count();
+            assert!(calls <= 5, "{keys} keys, table {table}: {calls} calls");
+        }
+    }
+    assert!(deepest <= 6, "one key in {deepest} sorted groups");
 }
 
 /// Every start looks only at files near it. With a look at all files for each
@@ -467,6 +663,14 @@ fn many_files_with_nothing_to_do_are_passed_quickly() {
     );
     assert!(select_tier(&stacked, 1, &probe).unwrap().contains(&true));
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    // New files of one key beside as many tiny neighbours.
+    let mut beside = (0..50_000)
+        .map(|i| file(&paths[i], 1, 0, range(-9, -9)))
+        .collect::<Vec<_>>();
+    beside.extend(view(1, 10, |i| i + 1).into_iter().skip(50_000).take(50_000));
+    assert!(!select_tier(&beside, u64::MAX, &probe)
+        .unwrap()
+        .contains(&false));
     let stop = select_tier(&full, 100, &|| Err("cancelled".into()));
     assert_eq!(stop.unwrap_err(), "cancelled");
 }

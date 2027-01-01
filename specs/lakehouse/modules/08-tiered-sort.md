@@ -58,19 +58,22 @@ All inputs come from the manifests at the pin: size, data sequence number,
 1. **Range.** The closed range of the first key. NULLs extend it to the end
    where the order puts them. Without bounds or a NULL count that end is open.
 2. **Run.** Files that carry the order ID, share a data sequence number and do
-   not overlap form one sorted run. Any other file is a run of its own. Ranges
-   that share only an end point do not overlap, since a sort can split a key over
-   two files. Two files that both hold just one and the same key do.
+   not overlap form one sorted run. They may share an end point, since a sort can
+   split a key over several files. Any other file is a run of its own.
 3. **Start.** All files without the order ID. If there is none, the smallest run.
 4. **Merge.** Go through the larger runs, smallest first. Take the files of a run
-   that overlap the range taken so far, if the bytes taken are at least a quarter
-   of those files. Stop at the first run that is too large.
+   that the range taken so far covers, if the bytes taken are at least a quarter
+   of those files. Stop at the first run that is too large. A file is covered if
+   it shares more than an end point with the range or lies within it. A file that
+   only begins where the range ends stays, or each call would pull in the next.
 5. **Neighbours.** Take the next file below or above under the same ratio if one
    output file can hold the result and no other file reaches into the gap between
-   them. This keeps rising keys from leaving a trail of small files.
-6. **Nothing to do.** If nothing joins a sorted run, start from the next larger
-   one. A start never takes a smaller run: that would rewrite much for little. If
-   none joins anything, the status is `noop`.
+   them, or across the point where they meet. This keeps rising keys from leaving a trail of small files.
+6. **Progress.** A start from a sorted run counts only if it takes at least two
+   runs whole. Otherwise start from the next larger one, and if none counts the
+   status is `noop`. The output is one run, so each call without new data leaves
+   fewer runs, and such calls come to an end. A start never takes a smaller run:
+   that would rewrite much for little.
 
 Equal sizes are ordered by sequence number and then by path, so the same pin
 always gives the same selection. The code is `select_tier` in
@@ -103,8 +106,10 @@ The new value needs no change of the SQL function and no extension version.
 - A read of one key touches several files where a full sort leaves one: up to five
   in the cases above, and more when each append is a smaller part of the table. A
   full `sort` remains the way back to one.
-- Only the first key steers the selection. If it has few values, most files
-  overlap. The tiers still bound the writing, but reads gain little.
+- Only the first key steers the selection. If it has few values, one value can
+  fill many files and reads gain little.
+- Sorted groups that cannot be used up whole stay as they are until new data
+  comes, even if parts of them overlap.
 - The cost depends on sorting often. One call on a table with many unsorted
   files takes all of them, as `sort` does.
 - Old files stay until snapshots expire. Less is written, so less is retained.
@@ -113,7 +118,7 @@ The new value needs no change of the SQL function and no extension version.
 
 | Gate | Witness |
 |---|---|
-| Selection | Rust tests without PostgreSQL: order independence, ties, NULLs at both ends, missing and wrong statistics, shared end points, one key over many files, limits of `bigint` |
+| Selection | Rust tests without PostgreSQL: order independence, ties, NULLs at both ends, missing and wrong statistics, shared end points, one key over many files, limits of `bigint`. Random tables agree with a plain reading of the rules. Tables of 1 to 10 keys keep each key in at most 6 groups, and calls without new data end |
 | Agreement with the model | `tiers_tests.rs` repeats the model with the real selection for three of its four patterns, without the random one. Cost and files per key agree within 6% |
 | Correctness | `tiered-sort-check.py`: rows, order, claims, untouched files, lost reply, replay, stale call, managed tables, row security. `rewrite-crash-check.py` crashes a tiered sort at every request |
 | Cost | 30 appends of 1% to a real table: at most 10 times the new data written and at most 5 files per key. [Result](#measured) |
