@@ -17,6 +17,35 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Fixed: an `UPDATE`, `DELETE` or `MERGE` on a managed table could change
+  text in rows it did not touch, for good.** This takes a data file from
+  another engine that stores a string column without marking it as text. Older
+  versions of some engines write such files. Files written by this extension
+  are marked. Reads show such a value as `\x` and hexadecimal digits: `b`
+  reads as `\x62`. A change of any row of such a file writes a new file for
+  the rows that stay, and stored that text there as the value. It now fails
+  with an error that names the column and the file, and the table stays as it
+  was. This also holds if the statement deletes every row of the file, and
+  inside a transaction block the error comes at `COMMIT`.
+  - What to do: rewrite the table's files with an engine that reads these
+    bytes as text and writes the string annotation, or wait for the release
+    that reads such a column as text. Tables enrolled for capture and
+    `lakehouse.rewrite_data_files` refused such files before.
+  - Were you hit? All release candidates up to `v0.1.0-rc.5` lack this fix.
+    Look for the changed values in each column `c` of type `text`, `varchar`
+    or `char`, with
+    `SELECT count(*) FROM t WHERE c::text ~ '^\\x([0-9a-f]{2})*$'`.
+    A hit can also be an unchanged file that still only reads that way, or a
+    text that really looks like this. The snapshot from before the change
+    still holds the right bytes, until it is expired.
+  - Not fixed yet: reads still return the hexadecimal text, so `INSERT ...
+    SELECT` from such a table copies it into the other table.
+  - The check goes by the stored type, so it also refuses a column that holds
+    NULLs alone, a string stored as a number, a date or a fixed-length type,
+    and a `bytea` column stored as text or as another type. Some of those were
+    copied right before. Values of a fixed length of 16 bytes were stored as
+    the text of a UUID, which the search above does not find.
+  [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
 - **Managed tables now take the grouped membership rewrite, by default.**
   `lakehouse.grouped_membership` is `auto`, and it covered foreign tables
   alone. It concerns a `WITH` query that joins a table to itself on one integer

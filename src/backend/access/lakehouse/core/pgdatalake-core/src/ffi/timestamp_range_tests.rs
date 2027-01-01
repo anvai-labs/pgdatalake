@@ -64,7 +64,7 @@ fn handle(dir: &Path) -> *mut RowsHandle {
     }))
 }
 
-fn said(err: &[c_char]) -> String {
+pub(super) fn said(err: &[c_char]) -> String {
     unsafe { CStr::from_ptr(err.as_ptr()) }
         .to_string_lossy()
         .into_owned()
@@ -126,8 +126,8 @@ fn the_cell_of_a_rewrite_refuses_a_moment_beyond_microseconds() {
 }
 
 /// A catalog on loopback that ends with the test that started it.
-struct Catalog {
-    address: String,
+pub(super) struct Catalog {
+    pub(super) address: String,
     server: Arc<tiny_http::Server>,
     serving: Option<std::thread::JoinHandle<()>>,
 }
@@ -143,7 +143,7 @@ impl Drop for Catalog {
 
 /// A table of two data files of `(id, at)`, the second with `at` in `unit`,
 /// and a catalog that names it.
-fn table(dir: &Path, unit: TimeUnit, second: i64) -> Catalog {
+pub(super) fn table(dir: &Path, unit: TimeUnit, second: i64) -> Catalog {
     crate::storage::test_allow_local_stores();
     let location = format!("file://{}", dir.join("table").display());
     std::fs::create_dir_all(dir.join("table").join("data")).unwrap();
@@ -320,7 +320,7 @@ fn a_rewrite_refuses_a_file_of_milliseconds_and_writes_nothing() {
 }
 
 /// A host probe that never asks to stop.
-extern "C" fn keep_reading() -> bool {
+pub(super) extern "C" fn keep_reading() -> bool {
     false
 }
 

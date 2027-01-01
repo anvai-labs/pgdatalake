@@ -28,6 +28,8 @@ mod rewrite_tests;
 pub use rewrite::*;
 mod orphans;
 pub use orphans::*;
+#[cfg(all(test, feature = "host-integration"))]
+mod copy_tests;
 #[cfg(all(test, target_os = "linux", feature = "host-integration"))]
 mod instance_tests;
 #[cfg(test)]
@@ -6059,7 +6061,8 @@ pub unsafe extern "C" fn pg_datalake_write_commit_overwrite(
 /// the catalog's current snapshot — a concurrent writer may have moved it)
 /// using the write session's storage credentials. The path is scope-gated to
 /// the session's table root. Projection is a counted JSON array of column
-/// names, as in `pg_datalake_rows_open_interruptible`.
+/// names, as in `pg_datalake_rows_open_interruptible`. A file whose text
+/// cells would not be the values it stores is refused here, before any row.
 ///
 /// # Safety
 /// `ws` must be a live handle; the returned handle is freed exactly once
@@ -6100,8 +6103,9 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
             let (io, key) =
                 crate::scan::open_for(&file_path, Some(&w.state.s3)).map_err(|e| e.to_string())?;
             let io = io.with_read_interrupt(read_interrupt);
-            let rows = crate::parquet::ParquetRows::open(&io, &key, &projection)
-                .map_err(|e| e.to_string())?;
+            let rows =
+                crate::parquet::ParquetRows::open_to_copy(&io, &key, &projection, &w.columns)
+                    .map_err(|e| e.to_string())?;
             Ok(RowsHandle {
                 rows,
                 completed_visible_file: None,

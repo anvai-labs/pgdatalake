@@ -107,6 +107,22 @@ known upstream quirk, not a reader bug.
     returns the row. A delete that a writer keyed by the wrapped product
     therefore no longer removes it.
 
+- The copy-on-write rewrite takes the rows it keeps as text, so it copies a
+  string or binary column only if that text is the value. An Iceberg string has to be stored as
+  text (`STRING`, `UTF8` or `JSON` in the Parquet schema) and a binary value as
+  plain bytes. The rewrite refuses any other stored type of such a column when
+  it opens the file, before it reads a row of it. The type decides, not the
+  values: a column of NULLs alone is refused too. That covers a `BYTE_ARRAY`
+  that the file does not mark as text, which a read bound to no schema still
+  returns as `\x` and hexadecimal digits. The `UPDATE`, `DELETE` or `MERGE`
+  fails, at `COMMIT` inside a transaction block, and no snapshot is committed.
+  Rows kept from another file of the same transaction may have been uploaded
+  by then; they stay behind as orphans, as after any failed commit. The
+  rewrite of data files binds to the schema and refuses such a file too.
+  One value is not copied as it is: a column declared `char(n)` gives its text
+  padded with blanks to `n` characters, so a shorter string from another
+  engine is stored padded, also in a row that the statement did not touch.
+
 - `timestamptz`: PG stores µs since epoch UTC. Iceberg `timestamptz` (v2) is µs;
   v3 adds `nanotimestamptz`. Read: if ns field ≠ 0 and `lakehouse.nanosecond_mode =
   truncate` (default), truncate with a DEBUG log; `= error` raises
