@@ -1421,7 +1421,8 @@ pub unsafe extern "C" fn pg_datalake_top_start(
 /// Count rows of the pass: the keys of `count` rows, and `nulls` rows whose key
 /// is NULL. Offer a row only once it has passed every condition of the query:
 /// one that is dropped later makes the cutoff leave out rows of the result. So
-/// does a row offered twice. Returns false when the scan has no pass started.
+/// does a row offered twice. Returns false when the scan has no pass started, or
+/// for a date key outside 32 bits, which ends the pass.
 ///
 /// # Safety
 /// The session is exclusive or NULL, and `keys` holds `count` values.

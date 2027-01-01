@@ -877,8 +877,10 @@ offer a row once, and only after the row passed every condition of the query.
 Otherwise the cutoff leaves out rows of the result. So the host has to know all
 of a join build before the first offer. The stream refuses a range or keys
 after it, but it cannot take the offer back: if the query has that condition,
-the host has to read again. `start_top` also makes the stream read the files of
-its tile with the best keys first.
+the host has to read again. An offered date key outside 32 bits is refused too,
+and ends the cutoff. The offers before it still count against a later range or
+keys, because their cutoff has left out rows. `start_top` also makes the stream
+read the files of its tile with the best keys first.
 
 A row that is left out raises no error either, so do not use a late condition
 where the query has to see one. Each tile has its own conditions, except for a
@@ -890,7 +892,8 @@ has to reach that sort, or the whole read has to fail. Use a new word for each
 read. [The rules](06r-scan-predicates.md#one-cutoff-for-all-workers). A file left
 out can have had its footer read ahead, before the condition was known.
 
-Python and ProximaDB do not call these methods yet.
+[Python calls them](#python-late-filters--2027-01-01) through a recorded run.
+ProximaDB does not yet.
 [The rules behind them](06r-scan-predicates.md#files-beyond-a-top-n-cutoff)
 
 ### Bounded Parquet file opens
@@ -1492,6 +1495,67 @@ raises instead. No mutable last-scan state, extra catalog call or second
 planning pass is needed. These attempt-local options leave the assignment,
 validator policy, Arrow leases and cache scope unchanged. A caller that
 requires retry equivalence must bind the exact predicate to its job.
+
+### Python late filters · 2027-01-01
+
+`RunStream` passes `narrow_to_range`, `narrow_to_keys`, `start_top` and
+`offer_top` on to its [stream](#late-conditions-of-a-stream), for directory,
+S3 and REST runs. They read nothing and ask for no grant. Each pull checks grant
+and cancellation as before, also when every file left is skipped. `share_cutoff`
+is not passed on: a recorded run is one stream over the whole table, so it has no
+tiles to share with.
+
+Both Python scans take `late_filters=LateFilters()`. The object has the same four
+methods. Calls before the scan hold from its start. Calls inside `on_batch` wait
+in the object, and the adapter passes them on in order before the next pull. The
+signature of `on_batch` is unchanged, and no call without the keyword changes.
+The adapter checks types and the moment of a call. Only the shared reader
+decides what a condition leaves out. A PyArrow array of keys crosses in one
+piece. Any other iterable, a NumPy array included, is read one integer at a time,
+and raw bytes are refused.
+
+The Python form differs from the Rust one where a mistake would lose rows:
+
+| Rule | Reason |
+| --- | --- |
+| `offer_top(keys)` takes the kept column, NULLs included, and has no separate count of NULLs | The count cannot be forgotten, or added to an array that has the NULLs already |
+| `descending` and `nulls_first` have no defaults | A guess that differs from the caller's sort loses rows |
+| A NULL among join keys is refused | A caller whose join matches NULL would lose those rows |
+| A field has to be in the projection of the run | The caller decides each row by it. This also finds a wrong ID before the grant and any I/O |
+| One object serves one scan, on its thread, and only inside `on_batch` once it runs | An offer of another scan or attempt counts a row twice |
+| A condition or an offer that the reader refuses ends the scan with an error, also after the last batch | It returns false in Rust, which is easy to miss |
+
+The [README](../../../src/backend/access/lakehouse/core/pgdatalake-python/README.md#leaving-out-rows-during-a-scan)
+states the contract for callers.
+
+**Recorded runs.** A run record pins the input: table, snapshot, schema, fields
+and metadata digest. It holds no count of rows, batches or files and no digest of
+rows, so a late filter falsifies nothing in it. It does not enter the record, the
+cache domain, the inventory or the validator map either. The inventory is stored
+before a late filter applies, and the cached ranges are named by object and
+bytes, so runs with and without late filters reuse each other's data.
+
+The completed observation does change its meaning. `filter.files_selected` counts
+files before any late filter, so it is no longer the number of files read, and
+`scan.groups.pruned` includes the groups that a late filter left out. The
+observation therefore has `late`: null if the run took no late filter, and
+otherwise `files_skipped` and `rows_skipped`. Rows can be missing even where both
+are zero, because a row group or page was left out. A host that wants a row
+count or a digest of the batches as a receipt for the pin has to read without
+late filters. The validator map still has to cover every live file, and is checked
+in full at the open. A skipped object itself is never requested, as with
+`integer_pruning`.
+
+There is no resume in the middle of a run. An attempt opens the same record from
+its beginning with a new object. It gets the whole result again, and has to say
+its filters again. Offers of the failed attempt must not be repeated, which one
+object per scan ensures.
+
+Tests without Python compare [local runs](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/late_tests/recorded.rs)
+and [S3 runs](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/late_runs.rs)
+with the same run read in full. The [package fixture](../../../src/test/lakehouse/fixtures/late_filters_check.py)
+does so for the installed wheel on a directory and on loopback stand-ins for Glue
+and S3, and checks each kind of misuse. No timing is claimed.
 
 ## Superseded
 

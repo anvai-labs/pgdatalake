@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+mod late;
 mod release;
 
 use std::{cell::RefCell, fs::File, path::PathBuf};
@@ -456,6 +457,7 @@ type Controls<'py> = (
     Option<PyRef<'py, ReaderAdmission>>,
     Option<PyRef<'py, Cancellation>>,
     Option<PyRef<'py, InventoryCache>>,
+    Option<Py<late::LateFilters>>,
 );
 
 #[pyclass(frozen)]
@@ -464,6 +466,7 @@ struct Worker {
     cancellation: ReadCancellation,
     reader_cache: Option<pgdatalake_core::ReaderCache>,
     inventory_cache: Option<pgdatalake_core::InventoryCache>,
+    late_filters: Option<Py<late::LateFilters>>,
     host: Host,
     request: RunRequest,
     record: RunRecord,
@@ -525,14 +528,32 @@ impl Worker {
         }
     }
 
+    /// The late filters of this scan, checked before any grant or I/O.
+    fn claim_late(&self) -> PyResult<Option<late::LateScan<'_>>> {
+        let Some(filters) = &self.late_filters else {
+            return Ok(None);
+        };
+        let input = (self.record.inputs())
+            .get(&self.host.alias)
+            .ok_or_else(|| PyValueError::new_err("unassigned input alias"))?;
+        filters.get().claim(&input.field_ids).map(Some)
+    }
+
     fn deliver(
         &self,
         opened: Result<RunStream<'_>, VisibleReadError>,
+        late: Option<&late::LateScan<'_>>,
         callback_error: &RefCell<Option<PyErr>>,
     ) -> PyResult<Option<String>> {
         let map_error = |e| callback_error.take().unwrap_or_else(|| scan_error(&e));
         let mut stream = opened.map_err(&map_error)?;
-        while let Some(batch) = stream.next_batch().map_err(&map_error)? {
+        loop {
+            if let Some(late) = late {
+                late.tell(&mut stream)?;
+            }
+            let Some(batch) = stream.next_batch().map_err(&map_error)? else {
+                break;
+            };
             Python::attach(|py| {
                 let output = batch.record_batch().to_pyarrow(py)?;
                 if batch.record_batch().num_columns() == 0 {
@@ -540,7 +561,11 @@ impl Worker {
                     py.import("weakref")?
                         .call_method1("finalize", (&output, lease))?;
                 }
-                self.on_batch.call1(py, (output,))
+                let consume = || self.on_batch.call1(py, (output,));
+                match late {
+                    Some(late) => late.during_batch(consume),
+                    None => consume(),
+                }
             })?;
         }
         if !self.host.observe {
@@ -568,11 +593,12 @@ impl Worker {
         reader_cache: Option<&ReaderCache>,
         controls: Option<Controls<'_>>,
     ) -> PyResult<Self> {
-        let (admission, cancellation, inventory_cache) = controls.unwrap_or_default();
+        let (admission, cancellation, inventory_cache, late_filters) = controls.unwrap_or_default();
         Ok(Self {
             admission: admission.map(|owner| owner.0.clone()),
             cancellation: cancellation.map_or_default(|token| token.0.clone()),
             inventory_cache: inventory_cache.map(|owner| owner.0.clone()),
+            late_filters,
             reader_cache: reader_cache.map(|cache| cache.0.clone()),
             host: serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?,
             request: RunRequest::decode(request)
@@ -590,6 +616,7 @@ impl Worker {
         metadata_uri: &str,
         metadata_sha256: &str,
     ) -> PyResult<Option<String>> {
+        let late = self.claim_late()?;
         py.detach(|| {
             let errors = RefCell::new(None);
             let opened = LocalRunBinding::open_with_table(
@@ -607,7 +634,7 @@ impl Worker {
                     LocalPublishedTable::new(directory, self.host.published_root.clone())
                 },
             );
-            self.deliver(opened, &errors)
+            self.deliver(opened, late.as_ref(), &errors)
         })
     }
 
@@ -620,6 +647,7 @@ impl Worker {
         resolve: Py<PyAny>,
         evidence: Option<(&[u8], &[u8])>,
     ) -> PyResult<Option<String>> {
+        let late = self.claim_late()?;
         py.detach(|| {
             let table = self.host.s3_table(endpoint, region)?;
             let errors = RefCell::new(None);
@@ -652,7 +680,7 @@ impl Worker {
                         })
                 },
             );
-            self.deliver(opened, &errors)
+            self.deliver(opened, late.as_ref(), &errors)
         })
     }
 }
@@ -708,6 +736,7 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<release::ReleasePin>()?;
     module.add_class::<ReaderAdmission>()?;
     module.add_class::<Cancellation>()?;
+    module.add_class::<late::LateFilters>()?;
     module.add_class::<ReaderCache>()?;
     module.add_class::<ValidationGrant>()?;
     module.add_class::<InventoryPolicy>()?;

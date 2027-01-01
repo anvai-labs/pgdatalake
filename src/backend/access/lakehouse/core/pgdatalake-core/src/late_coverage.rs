@@ -26,9 +26,6 @@ struct TopN {
     /// The tightest word seen of all participants: see [`Cutoff::to_word`].
     shared: u64,
     installed: Option<Cutoff>,
-    /// A row was counted, here or by another participant: the conditions of
-    /// the query are settled.
-    offered: bool,
 }
 
 /// A cutoff with the column it is about.
@@ -104,6 +101,10 @@ pub struct LateCoverage {
     /// The ranges and keys alone.
     joined: Option<Arc<ScanPredicate>>,
     top: Option<TopN>,
+    /// A row was offered in this pass, here or by another participant: the
+    /// conditions of the query are settled. This stays when the cutoff is given
+    /// up, because that has left out rows already.
+    offered: bool,
     rows: Arc<RowCutoff>,
 }
 
@@ -179,7 +180,7 @@ impl LateCoverage {
         domain: &IntegerBuildDomain,
         is_date: bool,
     ) -> bool {
-        if self.top.as_ref().is_some_and(|top| top.offered) {
+        if self.offered {
             return false;
         }
         // No cutoff is installed yet. Let go of the second reference, so that
@@ -215,25 +216,31 @@ impl LateCoverage {
         if self.top.is_some() {
             self.rows = self.rows.next_pass();
         }
+        self.offered = false;
         self.top = Some(TopN {
             field: field.to_owned(),
             is_date,
             keys,
             shared: NO_CUTOFF,
             installed: None,
-            offered: false,
         });
         true
     }
 
-    /// Count rows that passed every condition of the query. Returns false when
-    /// no pass was started. See [`anvai_io_plan::top_n`] for what may be
-    /// offered.
+    /// Count rows that passed every condition of the query. See
+    /// [`anvai_io_plan::top_n`] for what may be offered. Returns false when no
+    /// pass was started, and for a date key outside 32 bits. Such a key shows
+    /// that the caller has mixed something up, so the pass has no cutoff from
+    /// then on.
     pub fn offer_top(&mut self, keys: &[i64], nulls: usize) -> bool {
         let Some(top) = &mut self.top else {
             return false;
         };
-        top.offered |= !keys.is_empty() || nulls > 0;
+        self.offered |= !keys.is_empty() || nulls > 0;
+        if top.is_date && keys.iter().any(|&key| i32::try_from(key).is_err()) {
+            self.drop_top();
+            return false;
+        }
         top.keys.offer(keys, nulls);
         true
     }
@@ -254,7 +261,7 @@ impl LateCoverage {
         let order = top.keys.order();
         let own = (top.keys.cutoff()).map_or(NO_CUTOFF, |own| own.to_word(order));
         top.shared = top.shared.min(word).min(own);
-        top.offered |= top.shared != NO_CUTOFF;
+        self.offered |= top.shared != NO_CUTOFF;
         top.shared
     }
 

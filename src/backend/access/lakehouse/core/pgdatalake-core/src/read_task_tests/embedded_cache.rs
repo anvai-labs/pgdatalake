@@ -12,6 +12,7 @@ use crate::ReaderCache;
 
 mod finite_tiles;
 mod inventory;
+mod late_runs;
 pub(super) mod portable;
 mod scan_inventory;
 

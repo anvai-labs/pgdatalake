@@ -147,6 +147,92 @@ These counters describe coverage before your filter. Measure actual
 storage requests and bytes separately. Failed attempts raise even if
 your callback already received a batch.
 
+## Leaving out rows during a scan
+
+`integer_pruning` is fixed when the scan opens. A caller often learns later
+which rows still matter: the keys of a finished join build, a tighter range, or
+the worst of the ten best rows so far. Tell the scan through one `LateFilters`
+object, on `scan_local` or `scan_glue`. This example returns the ten newest
+orders of some customers. Field 7 is the customer and field 9 the order number.
+
+```python
+import pyarrow as pa
+import pyarrow.compute as pc
+from pgdatalake_embedded import LateFilters, scan_local
+
+schema = pa.schema([("customer", pa.int64()), ("order", pa.int64())])
+customers = pa.array(finished_build_keys, pa.int64())
+late = LateFilters()                     # one object for one scan
+late.narrow_to_keys(7, customers)        # holds from the start
+late.start_top(9, 10, descending=True, nulls_first=False)
+kept = []
+
+def consume(batch):
+    # The scan still returns rows that do not match. Apply every condition.
+    mine = batch.filter(pc.is_in(batch.column("customer"), value_set=customers))
+    kept.append(mine)
+    late.offer_top(mine.column("order"))  # the rows kept, each once
+
+report = scan_local(host, run, **route, authorize=current_grant_generation,
+                    on_batch=consume, late_filters=late, observe=True)
+# No batch arrives if no file can match, so name the schema.
+newest = pa.Table.from_batches(kept, schema).sort_by([("order", "descending")]).slice(0, 10)
+print(report["late"])   # {'files_skipped': ..., 'rows_skipped': ...}
+```
+
+| Call | Says | When |
+| --- | --- | --- |
+| `narrow_to_keys(field_id, keys)` | Only rows with an int or long field equal to one of these keys matter | Before the scan or in `on_batch` |
+| `narrow_to_range(field_id, lo, hi)` | Only rows with an int, long or date field from `lo` to `hi` matter. A date counts in days since 1970-01-01 | Before the scan or in `on_batch` |
+| `start_top(field_id, count, descending=, nulls_first=)` | You want the `count` best rows by an int, long or date field, 1 to 10,000 | Before the scan |
+| `offer_top(keys)` | The sort keys of the rows you keep from this batch, one value for each row, NULL included | In `on_batch`, after `start_top` |
+
+All conditions add up. What you say in `on_batch` holds from the next batch on.
+Keys are a PyArrow integer array, which comes over in one piece, or any iterable
+of `int`, which is read one by one. Raw bytes are refused. `offer_top` takes date
+arrays too. Name only fields that the run returns, because you have to check
+them yourself.
+
+**A wrong offer loses rows of the result without an error.** So:
+
+- Offer a row only if it passed *every* condition of your query, joins and ranges
+  included. Finish each join build before the first offer.
+- Offer a row once. Never offer the rows of an earlier attempt or of another scan.
+- State `descending` and `nulls_first` as your own sort has them.
+- Do not narrow after an offer. The scan raises `RuntimeError`, because the
+  offered rows were counted without that condition. Discard its output.
+
+Leaving out an offer is safe. The scan then only reads more.
+
+**What you get.** Rows outside a range, a key set or the top N can still come.
+Keep your own filter, join and sort. A scan can also end without a single batch,
+so `on_batch` may never run. With `start_top` the files with the best keys come
+first, so batches arrive in another order. A row that is left out raises no
+error either. Do not use late filters where you have to see one.
+
+**Misuse raises.** `TypeError` names a wrong type, `ValueError` a value or field
+that cannot be used, and `RuntimeError` a call at the wrong moment: on another
+thread, outside `on_batch` during a scan, after the scan, or with an object that
+served another scan. Types, values and field IDs outside the run are refused
+before authorization. Whether a field has a fitting type is known once the
+table metadata is read, and is refused before any row. For a date field, an
+offered key outside 32 bits raises once that `on_batch` call returns. If a scan
+raises, discard what `on_batch` has received.
+
+**Retries and recorded runs.** Late filters are no part of the run record, and no
+cache key depends on them. Each attempt reads the same pin from its beginning
+with a new `LateFilters` object, without the offers of the last one. The rows that
+arrive depend on what you said and when. So never take a row count or a digest of
+the batches of such a scan as a receipt for the pin. `report["late"]` is `None`
+only if the scan took no late filter.
+
+`files_skipped` counts files of which no row was read, and `rows_skipped` rows
+that the top N left out of the batches of other files. A file can also be opened
+and have its row groups left out. Those count as `pruned` under
+`report["scan"]["groups"]`. `report["filter"]["files_selected"]` still counts the
+files before any late filter. Skipped files are not requested, so an enrolled S3
+validator of such a file is not checked against the object.
+
 ## Sharing a process budget
 
 Create one owner per scheduling pool. Pass the same object to `scan_local`

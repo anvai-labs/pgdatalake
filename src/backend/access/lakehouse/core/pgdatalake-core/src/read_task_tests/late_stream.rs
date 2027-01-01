@@ -3,14 +3,24 @@
 use super::*;
 use crate::published_reader::KeyOrder;
 
-const KEY: i64 = 17;
-const ROW: i64 = 7;
-const FILES: [&str; 4] = [FIRST, LATER, LOOKAHEAD, LAST];
+pub(super) const KEY: i64 = 17;
+pub(super) const ROW: i64 = 7;
+pub(super) const FILES: [&str; 4] = [FIRST, LATER, LOOKAHEAD, LAST];
 
-type Rows = Vec<Option<i64>>;
+pub(super) type Rows = Vec<Option<i64>>;
 
-/// Four files of the given keys. Rows are numbered through the table.
 fn table_of(files: &[Rows; 4], bounds: bool) -> SignedFixture {
+    let objects = objects_of(files, bounds, |_| "keep");
+    SignedFixture::new(objects, ProviderResponse::Available)
+}
+
+/// Four files of the given keys. Rows are numbered through the table. In the
+/// first file, a row that gets the label `erase` is deleted.
+pub(super) fn objects_of(
+    files: &[Rows; 4],
+    bounds: bool,
+    label: impl Fn(i64) -> &'static str,
+) -> BTreeMap<&'static str, Vec<u8>> {
     let mut objects = lookahead_objects();
     let mut entries = crate::manifest::parse_manifest(&objects["data.avro"]).unwrap();
     let mut row = 0;
@@ -27,7 +37,9 @@ fn table_of(files: &[Rows; 4], bounds: bool) -> SignedFixture {
             (
                 "old_label",
                 Some(11),
-                Arc::new(StringArray::from(vec!["keep"; keys.len()])),
+                Arc::new(StringArray::from_iter_values(
+                    numbers.iter().copied().map(&label),
+                )),
             ),
             ("old_score", Some(7), Arc::new(Int64Array::from(numbers))),
         ]);
@@ -54,7 +66,7 @@ fn table_of(files: &[Rows; 4], bounds: bool) -> SignedFixture {
     list[0].added_rows_count = Some(row);
     objects.insert("data.avro", bytes);
     objects.insert("list.avro", build_manifest_list_bytes(&list).unwrap());
-    SignedFixture::new(objects, ProviderResponse::Available)
+    objects
 }
 
 fn stream(fixture: &SignedFixture, width: usize) -> VisibleBatchStream {
@@ -85,7 +97,7 @@ fn opened(fixture: &SignedFixture) -> Vec<usize> {
         .collect()
 }
 
-fn stairs() -> [Rows; 4] {
+pub(super) fn stairs() -> [Rows; 4] {
     std::array::from_fn(|n| {
         let low = i64::try_from(n).unwrap() * 10;
         (low..low + 3).map(Some).collect()

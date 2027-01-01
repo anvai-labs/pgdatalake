@@ -64,7 +64,7 @@ INPUTS = {
         *(f"{FIXTURES}/{name}" for name in (
             "embedded_reader_fixture.py", "embedded-reader-physical-check.py", "scan_unit_table.py",
             "EmbeddedReaderApacheCheck.java", "local-run-arrow-check.py",
-            "embedded-package-check.py", "glue-emulator-read-check.py",
+            "embedded-package-check.py", "late_filters_check.py", "glue-emulator-read-check.py",
             "recorded_stream_check.py", "validation_origin.py", "validator_restart.py", "release_selection.py",
         )),
     ),
