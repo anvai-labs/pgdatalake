@@ -3,8 +3,8 @@
 //! files, one with the annotation and one without it.
 
 use super::super::{
-    DeleteText, DirectFilePin, DirectParquet, EqDeleteMatch, FilePredicates, FileRead, ParquetRows,
-    RowDeletes, ScopedFieldMode, ScopedFields, NO_ABSENT_FIELDS,
+    file_reader, DeleteText, DirectFilePin, DirectParquet, EqDeleteMatch, FilePredicates, FileRead,
+    ParquetRows, RowDeletes, ScopedFieldMode, ScopedFields, NO_ABSENT_FIELDS,
 };
 use super::*;
 use crate::cache::BlockCache;
@@ -659,6 +659,60 @@ fn no_annotation_lets_bytes_through_that_are_no_text() {
             }
         }
     }
+}
+
+/// A writer may leave the dictionary for another encoding later in a file, so
+/// every row group is asked for its encodings.
+#[test]
+fn a_later_row_group_may_have_the_values_that_are_checked_joined() {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    let schema = "message t { required binary word (STRING) = 2; }";
+    let schema = parquet::schema::parser::parse_message_type(schema).unwrap();
+    let joined = Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    let properties = WriterProperties::builder()
+        .set_encoding(joined)
+        .set_dictionary_page_size_limit(64)
+        .set_write_batch_size(8);
+    let mut writer = parquet::file::writer::SerializedFileWriter::new(
+        Vec::new(),
+        Arc::new(schema),
+        Arc::new(properties.build()),
+    )
+    .unwrap();
+    let mut many: Vec<Vec<u8>> = (0..64).map(|n| format!("value {n}").into()).collect();
+    many.extend([b"Zo\xc3".to_vec(), b"\xab".to_vec()]);
+    for values in [vec![b"one".to_vec(); 64], many] {
+        let values: Vec<_> = values.into_iter().map(ByteArray::from).collect();
+        let mut group = writer.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        let out = column.typed::<ByteArrayType>();
+        out.write_batch(&values, None, None).unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+    }
+    let file = writer.into_inner().unwrap();
+    let read = file_reader(bytes::Bytes::from(file.clone())).unwrap();
+    let used = |group| {
+        let chunk = read.metadata().row_group(group).column(0);
+        chunk.encodings_mask().is_set(joined)
+    };
+    assert_eq!([used(0), used(1)], [false, true]);
+
+    let ask = Ask {
+        projection: &["word"],
+        predicate: None,
+        deletes: RowDeletes::default(),
+        mode: None,
+        text: true,
+    };
+    let mut rows = open(&memory(file), ask).unwrap();
+    let error = loop {
+        match rows.advance() {
+            Ok(more) => assert!(more, "two values share a character"),
+            Err(error) => break error.to_string(),
+        }
+    };
+    assert!(error.contains("not valid UTF-8"), "{error}");
 }
 
 /// The file says that these columns are text, so a host that asks for the

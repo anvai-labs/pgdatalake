@@ -13,8 +13,6 @@ installed. --stock uses the extension pair of an unmodified PostgreSQL 19.
 import argparse
 import importlib
 import os
-from pathlib import Path
-import re
 import subprocess
 
 import pyarrow as pa
@@ -174,17 +172,18 @@ def compacts(db, name, path, s3):
 
 
 def finds(db, tables, *, stock):
-    """The search in the release notes finds what the rewrite used to store."""
-    notes = Path(__file__).resolve().parents[4] / "src/backend/access/lakehouse/RELEASE-NOTES.md"
-    search, = re.findall(r"`(SELECT count\(\*\) FROM t WHERE c\b[^`]*)`", notes.read_text())
-    for column in ("text", "varchar(10)", "char(10)", "name"):
+    """Each search that the release notes give finds what the rewrite used to store."""
+    for column in ("text", "varchar(100)", "char(100)", "name"):
         name = "damaged_" + column.split("(")[0]
         with lake.remote(tables, name):
             attach(db, name, "cow", stock=stock, column=column)
             sql(db, f"""INSERT INTO {name} VALUES (1, '\\x62'), (2, '\\x'), (3, '\\x6263'),
-                (4, 'b'), (5, '\\x6'), (6, 'x62'), (7, '\\x6g'), (8, NULL), (9, ''), (10, 'a\\x62')""")
-            found = sql(db, re.sub(r"\bc\b", "val", search.replace("FROM t ", f"FROM {name} ")))
-            assert found == "3", (column, found, search)
+                (4, 'b'), (5, 'Zo\ufffd'), (6, 'x62'), (7, '\\x6g'), (8, NULL), (9, ''), (10, 'a\\x62'),
+                (11, '\\x{"6a" * 31}')""")
+            digits = "[0-9a-f]*" if column == "name" else "([0-9a-f]{2})*"
+            for search, want in ((rf"val::text ~ '^\\x{digits}$'", "4"), ("strpos(val::text, U&'\\FFFD') > 0", "1")):
+                found = sql(db, f"SELECT count(*) FROM {name} WHERE {search}")
+                assert found == want, (column, found, search)
 
 
 def main():
