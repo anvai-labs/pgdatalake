@@ -8,6 +8,9 @@ and then [verified mixed cuts](modules/06r-scan-predicates.md#mixed-v2-masks).
 Keep wider conversions, protected masks and aggregate execution behind
 independent error, authority and execution checks.
 
+See the [cache delivery forecast](#cache-delivery-forecast) for RAM
+dependencies, estimates and the distinction between tests and rollout.
+
 The [release trains](#release-trains) set the order of work. The milestones keep each item's scope, gate and status.
 
 The [capture-bound row security contract](modules/03c-managed-rls.md)
@@ -658,6 +661,66 @@ proposes. Keep this independent of query identity. The
 [module brief](modules/06q-postgres-batch-aggregates.md) sets out the
 design and the profiles required before code. Set the target ratio
 from the first pinned measurement after batch aggregation lands.
+
+## Cache delivery forecast
+
+**2027-01-01 planning baseline at [#948](https://github.com/anvai-labs/pgdatalake/pull/948).**
+Use the [delivery tracker](modules/06o-portable-advice.md#cache-delivery-tracker)
+for current gates and the [evidence log](PROGRESS.md#isolated-range-lifetimes)
+for subsequent results. The estimates below assume one coordinated team,
+parallel work on separate components and one review of the combined change.
+They measure working time along the longest dependency chain. Parallel
+rows overlap. Approval waits, machine reservations, CI queues and redesign
+after a failed gate are excluded. Re-estimate at each gate.
+
+```text
+ C0 scope -> C1 model -> C2 Reader, offline
+                          |
+                 C2ac fixed budgets
+                   +-- C2ad prefix, retry and spill --+
+                   +-- C2ad exact grants and GETs ----+--> review gaps
+                                                            |
+                          owner approves design and quiet window
+                                                            |
+                         C2ae privacy study -> C2 exit audit
+                                                | pass + shadow approval
+                                                v
+ C3 PostgreSQL shadow       trusted scope and protocol
+                             +-- adapters and visibility ---+
+                             +-- owner loss and recovery ---+--> stock + fork
+                             +-- settings and rollback -----+         |
+                                                                     v
+ C4 RAM decision     privacy + provider costs + operations --> go / no-go
+```
+
+| Work and dependency | Estimated working time | Evidence needed to advance |
+|---|---:|---|
+| C2 from the baseline | 1–2 days | [Reader checks](modules/21d-payload-tests.md#remaining-cache-checks) and a decision on A9 |
+| C2ac after C2ab | 1–2 h | Fund both tables, bound slots, separate eviction rights |
+| C2ad after C2ac | 1–3 h | Compare both paths during pressure and after release. Check remaining recovery risks before timing |
+| C2ae after owner approval | 2–5 h | Predeclare tolerances and controls, reserve quiet time, report uncertainty. Stop on inconclusive results |
+| C2 exit after C2ae | 1–2 h | Reconcile A1–A9 and R1–R6 with the evidence. Identify every host-only check |
+| C3 after C2 and owner approval | 4–8 days | Shadow only. Preserve behavior with observation disabled |
+| Host boundary first | 1–2 days | Authenticate registration, bind scope and revision, reject stale or unsupported peers safely |
+| FDW and managed paths | 1–2 days | Compare each opener, excluded paths and private fallback |
+| Visibility alongside adapters | 1–2 days | Snapshot, role, mapping, portal, cursor and RLS controls |
+| Owner lifecycle | 1–3 days | Shared memory, takeover, cancellation, lost receipts and draining |
+| Operator controls | 1–2 days | Install, limits, reload, status privileges and rollback |
+| Integration after the parallel checks | 1–2 days | Repeat host gates on stock and fork builds |
+| C4 after C3 | 2–5 days | Review privacy and revocation, measure memory and CPU net of proof costs, compare provider requests, verify observability and rollback. Record the owner's RAM decision |
+
+The baseline spans **7–15 working days through the RAM decision**.
+There is no serving date. A positive decision still needs explicit
+authorization for a trial. Keep these independent estimates outside
+that total.
+
+| Deferred work | Planning range | Separate entry condition |
+|---|---:|---|
+| Embedded Rust | 1–2 days | Pin the shared API and test adoption in the consumer |
+| Python | 1–3 days | Separate restart, consumer pin and parity checks |
+| ProximaDB | 2–4 days | Separate restart, consumer pin and parity checks |
+| Disk | 3–7 days | C4 and separate R7–R8 spill and recovery qualification |
+| First-transfer reduction | 3–7 days | Separate design, authenticated H5 witness and provider review. RAM equality alone preserves independent cold GETs |
 
 ## Milestone status
 

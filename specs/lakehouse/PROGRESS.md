@@ -104,6 +104,20 @@ Parquet in CI. No new file profile or serving adapter is enabled.
 
 ## Isolated range lifetimes
 
+**2027-01-01 · C2ac and C2ad, test only.** Following
+[#946](https://github.com/anvai-labs/pgdatalake/pull/946) and
+[#948](https://github.com/anvai-labs/pgdatalake/pull/948), the Linux
+fixture [budgets two socket owners](modules/21e-cache-sizing.md#fixed-domain-budgets).
+At fixed private credit, group pressure and release preserve private
+offers, whole-batch overflow and conditional GETs in the
+[replays](modules/21d-payload-tests.md#remaining-cache-checks).
+No new timing, serving, settings or adapter change. A9 remains open.
+See the [delivery tracker](modules/06o-portable-advice.md#cache-delivery-tracker)
+and [forecast](12-roadmap.md#cache-delivery-forecast) for the C2ae hold
+and subsequent decisions.
+
+### Earlier isolated controls
+
 2026-12-30 · [C1b through C2c](modules/06o-portable-advice.md#order-of-work-and-stop-conditions)
 exercise a flat byte oracle, separate admission receipts and
 [exact RAM links](modules/21c-range-payloads.md#isolated-ram-ownership)

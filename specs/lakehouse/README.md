@@ -107,6 +107,7 @@ and [shared contracts](modules/00-integration-contracts.md).
 | [18-anvai-lake-dml.md](18-anvai-lake-dml.md) | DML UX, delete formats, MVCC, and cross-engine visibility gates (authoritative MVCC semantics; 07 defers here) |
 | [19-query-shape-taxonomy-and-cost-model.md](19-query-shape-taxonomy-and-cost-model.md) | Query-shape evidence, deterministic rewrite registry, and prerequisites for a telemetry-backed selector |
 | [Sort-aware rewrite](ADR-sort-aware-rewrite.md) | [Maintenance contract](modules/08-sort-aware-rewrite.md), the proposed [governed rewrite](modules/08-governed-rewrite.md) of protected tables, and [technical debt](TD-sort-aware-rewrite.md) |
+| [21c · Range payloads](modules/21c-range-payloads.md) | [Delivery tracker](modules/06o-portable-advice.md#cache-delivery-tracker), [acceptance](modules/21d-payload-tests.md#remaining-cache-checks), [sizing](modules/21e-cache-sizing.md#fixed-domain-budgets) and [forecast](12-roadmap.md#cache-delivery-forecast) |
 | [21b · Parquet metadata reuse](modules/21b-parquet-metadata.md) | [Cache design](ADR-parquet-metadata.md) and [delivery tracker](modules/06o-portable-advice.md#parquet-metadata) |
 | [21-cache-performance-plan.md](21-cache-performance-plan.md) | Reader attribution, per-handle authorization, and performance measurement controls |
 | [22-managed-vs-fdw-shapes.md](22-managed-vs-fdw-shapes.md) | Managed Cut (TableAM) vs FDW shapes, ecosystem best-practices alignment, and parity roadmap |

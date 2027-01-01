@@ -4,6 +4,8 @@
 mod child;
 #[path = "instance_tests/disconnect.rs"]
 mod disconnect;
+#[path = "instance_tests/domains.rs"]
+pub(in crate::reuse::ranges) mod domains;
 #[path = "instance_tests/key_limit.rs"]
 mod key_limit;
 #[path = "instance_tests/owner_loss.rs"]

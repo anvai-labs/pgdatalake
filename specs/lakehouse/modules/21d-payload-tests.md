@@ -1501,6 +1501,61 @@ cargo test --locked -p pgdatalake-core --lib -- \
 These traces show pressure dependence in the fixtures. They do not
 establish latency isolation or authorize sharing across domains.
 
+### Remaining cache checks
+
+**2027-01-01 · C2ac and C2ad, untimed Linux tests.** Keep the
+[one-ledger comparison](#partitioned-pressure-controls) as the
+negative control. Run two partitioned socket owners in one process
+with the same peer credentials. Label one private and one group.
+The private control has an idle group and the same private limits as
+the pressure cases. Do not lend unused credit. See the
+[proposed boundary](21c-range-payloads.md#domain-allowances) and
+[budget calculation](21e-cache-sizing.md#fixed-domain-budgets).
+
+| Check | Input | Required observation |
+|---|---|---|
+| C2ac [preflight](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/domains.rs) | 8,192 and 4,096 grant bytes including 2,048 and 1,024 execution reserves, plus two 16-slot tables | Fit 14,592 bytes and 32 slots. One byte or slot short starts neither owner. Reject disabled or overflowing budgets |
+| C2ac slots and eviction | Fill the group with 14 retention, one execution and one drain record. Separately publish the same four bytes on both sockets | Private still retains 6,144 bytes and refuses 6,145 even after release. Return equal numeric IDs only to their own socket. Each full execution request evicts only its own 2,052-byte resident |
+| C2ad [prefix](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/owner_loss.rs) | Hold the group's full 6,144 retention bytes between idle and released controls | Repeat the 5,120 grant, 3,068 retry and 3,067 rejected offer above. Verify exact requests and credit through release |
+| C2ad [staged batches](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/staged_prefix.rs) | Hold one group byte, then 6,144, releasing each in turn | Preserve the 3, 2, 1, 0, 3 retained sequence, row order through overflow and final refunds |
+| C2ad [exact demand](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/pressure.rs) | Allow each owner 2,052 retention and four execution bytes. Vary group pressure between held and reclaimable, matching and unrelated bytes | Preserve the conditional four-byte GET, local repeat and one-byte validation on reopen. Holding one additional private byte prevents retention and forces three four-byte GETs even with idle group credit |
+
+Run from the [core workspace](../../../src/backend/access/lakehouse/core/Cargo.toml)
+with default features. Include the preceding controls in the same run.
+
+```sh
+cargo test --locked -p pgdatalake-core --lib -- \
+  instance_tests::domains:: domain_pressure_preserves private_gets_match_idle \
+  socket_prefix_under_partition_pressure staged_prefix_under_retention_pressure \
+  peer_reclamation_changes
+```
+
+All nine controls passed locally with the default Linux profile.
+With one ledger a held peer grant raised private payload traffic
+from five to twelve bytes. With two ledgers the same pressure kept
+the five-byte trace at exact fit and the twelve-byte trace when the
+private allowance was one byte short. The prefix and staged results
+matched the table, including after group release.
+
+The tests exercise deterministic admission and conditional HTTP in a
+fixture. They do not route real readers, authorize a group, link
+private and group bytes, bound process memory or prove timing privacy.
+The following gates remain in the [tracker](06o-portable-advice.md#cache-delivery-tracker).
+
+1. **C2 before timing.** Reconcile [authority](#authority-and-equality)
+   and [RAM accounting](#retention-pressure-and-recovery) across domains.
+   Check outstanding grants during loss, cancellation, expiry and roster
+   changes. Separate private scheduler effects from admission. An
+   unexplained difference blocks the affected path.
+2. **C2ae held.** Obtain a new owner-approved study design and bounds,
+   then reserve quiet time. The [C2x diagnostic](#c2x-diagnostic-result)
+   cannot qualify A9. Do not rerun it. Record the paired observations
+   and uncertainty or leave the gate open.
+3. **C2 exit and beyond.** Review A1–A9 and R1–R6 by ID, recording
+   Reader evidence and each host dependency. C3 needs separate
+   approval for shadow checks including [H1–H4](#adapter-and-release-gates).
+   C4 needs its own RAM decision. Disk R7–R8 and transfer H5 stay separate.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

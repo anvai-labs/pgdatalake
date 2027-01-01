@@ -1444,6 +1444,53 @@ Keep pressure domains separate for readers requiring that isolation.
 No serving policy, confidential status field, latency tolerance or
 new domain is authorized by this experiment.
 
+### Domain allowances
+
+**Proposed RAM contract.** A pressure domain limits whose demand
+can change a reader's admission or eviction. [C2aa](#independent-demand-under-group-pressure)
+kept the private trace stable with fixed reservations. In
+[C2ab](#pressure-across-separate-retention-pools) separate keys still
+left offers and GETs sensitive to common credit and reclaim rights.
+
+```text
+  host checks context, policy, cut and exact file grant
+       | denied or stale -> stop before lookup
+       v
+  bind one route and revision at open       fixed outer allowance
+       |                                       /            \
+       +-- independent reader ----------> private owner      |
+       |                                  own grants        |
+       +-- enrolled group member ---------------------> group owner
+                                                        scoped grants
+  each owner has its own bytes, slots, queue and eligible victims
+```
+
+The host sets [fixed budgets](21e-cache-sizing.md#fixed-domain-budgets)
+and owns enrollment, visibility and execution. Only an explicit
+[roster](#one-trusted-occupancy-group) permits mutual occupancy
+observations. Capacity conveys no read rights. Anvai Lake I/O
+validates and fetches each grant's first fill independently. Only
+the group may compare eligible completed fills. Keep staged Arrow
+prefixes and exact private range charges in the requesting domain.
+Never consult another domain's candidates, free space or victims.
+
+On optional refusal skip retention or spill staged overflow in order.
+Preserve mandatory errors and cancellation. Never reroute on failure.
+On roster replacement fence the old revision, reject pending
+publications and undelivered copies, then drain outstanding grants
+and pins. Reopen only with fresh authority and a new revision.
+Fence uncertain recovery. A statistics reset preserves outstanding
+grants, debt and fences.
+
+**Linux test scope.** [C2ac and C2ad](21d-payload-tests.md#remaining-cache-checks)
+check fixed allowances and replay pressure offline with two local
+socket owners. One represents the group, the other a private reader.
+Both use the partitioned protocol. Group enrollment, linked bodies,
+live resizing and host authorization remain outside this replay.
+The [delivery tracker](06o-portable-advice.md#cache-delivery-tracker)
+keeps C2ae timing **HELD** and the C2 exit audit open. No timing run, C3 shadow or
+serving change is approved.
+
 ### Approval before linking
 
 **No serving domain is approved.** Require explicit owner decisions on the

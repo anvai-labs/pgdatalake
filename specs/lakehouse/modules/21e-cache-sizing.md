@@ -296,9 +296,74 @@ untracked allocation on owner loss.
                                            active holders and pins
 ```
 
+### Fixed domain budgets
+
+**Proposed contract.** For [isolated domains](21c-range-payloads.md#domain-allowances)
+reserve each share before opening any owner. Check all products, sums
+and conversions. On overflow or insufficient bytes or slots, roll back
+the entire reservation. Leave unused shares idle. Elastic targets,
+if separately approved, would operate only inside one domain.
+For each domain d reserve T bytes with N grant slots per view.
+
+```text
+  common control + sum(domain control + T[d]) <= outer bytes
+  sum(N[d]) <= available grant slots per view
+  T[d] > 0       0 <= S[d] <= T[d]       N[d] >= 1
+```
+
+Count each fixed allocation once, including outer bookkeeping, owner
+state, preallocated indexes and [both tables](21c-range-payloads.md#host-records-and-fixed-costs)
+where allocated. Deduct any outer records from available slots first.
+T covers variable grants, including retained metadata, staged
+capacity, copies and comparison work. S reserves execution
+bytes within T. Check logical and physical demand separately against
+the same byte allowance T and record count N. Keep savings unspent.
+The model sets no operator defaults or process memory bound.
+
+For a proportional policy subtract fixed control costs in bytes first.
+Allocate the remaining grant budget by approved domain fractions
+whose sum is at most one. Round down, keep any residue unassigned
+and recompute only at a coordinated resize. Derive each execution
+reserve from its domain limit using the configured reserve fraction.
+Keep absolute safety caps, slot counts and minimum mandatory work
+sizes explicit. If they cannot fit, refuse the configuration or work.
+Never vary another domain's allowance with current occupancy.
+
+Apply the [byte limits](#where-headroom-stops-today) with each domain's
+T, S, retention and execution. Count all occupied records against its
+[slot ceilings](#host-retry-and-drain-capacity), including pending
+refunds. Preserve ordinary execution headroom and the last drain slot.
+Drain still needs execution bytes. A prefix offer books nothing. An
+exact request eligible for reclaim may [sweep](#evicting-against-both-deficits)
+only its own domain's reclaimable owner files. Retry once after
+settled releases cover both deficits. Another local pool's held
+grant stays charged.
+
+Resize T and S together within the reserved share. Keep N and control
+costs fixed. Block new grants while in debt, permit valid replay and
+release, and keep pins and unknown holders charged. Drain before
+reassigning a share or changing its slot layout.
+
+For qualification require peak and final bytes and records by class,
+debt, victims and refunds per domain. Compare offers, whole-batch
+spill boundaries and conditional requests with the private control.
+
+**Linux fixture only.** [C2ac and C2ad](21d-payload-tests.md#remaining-cache-checks)
+use one 16-slot [host table](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/memory/host.rs)
+per socket owner. The preflight counts `2 * table_bytes(16)` or
+2,304 bytes plus both fixed grant limits. Fresh retention requires
+fewer than 14 occupied records, ordinary execution fewer than 15
+and drain fewer than 16, subject to byte limits. The check excludes runtime
+indexes, allocator costs and other process memory. It exercises no
+live resize or production protocol change. See the
+[delivery tracker](06o-portable-advice.md#cache-delivery-tracker)
+for the timing hold and open exit audit.
+
 ### Compute targets without stranding memory
 
-Use P as defined above. F counts outstanding retention that cannot
+Apply the following target and borrowing rules within one pressure
+domain. Idle credit stays in that domain. Use P as defined above.
+F counts outstanding retention that cannot
 participate in redistribution. Include pinned and retired allocations,
 pending spill, nonparticipating stores, committed staging and unknown
 holders once. Never subtract a configured maximum or count a pinned
