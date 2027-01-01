@@ -160,8 +160,22 @@ fn integer(bound: Option<&Vec<u8>>) -> Option<i64> {
     Some(i32::from_le_bytes(bytes.try_into().ok()?).into())
 }
 
+/// The host's check for a cancel, for work that reads nothing.
+fn probe(ws: &WriteSession) -> impl Fn() -> std::result::Result<(), String> {
+    let interrupt = ws.io.read_interrupt().cloned();
+    move || match &interrupt {
+        Some(interrupt) => interrupt.check().map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
 /// The paths that a tiered sort of these files takes.
-fn tier(files: &[Output], order: &Order, target: usize) -> Result<BTreeSet<String>> {
+fn tier(
+    files: &[Output],
+    order: &Order,
+    target: usize,
+    probe: &dyn Fn() -> std::result::Result<(), String>,
+) -> Result<BTreeSet<String>> {
     let key = order.fields.first().ok_or_else(conflict)?;
     let view = files
         .iter()
@@ -181,7 +195,7 @@ fn tier(files: &[Output], order: &Order, target: usize) -> Result<BTreeSet<Strin
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let taken = select_tier(&view, target as u64);
+    let taken = select_tier(&view, target as u64, probe).map_err(StorageError::Config)?;
     Ok(files
         .iter()
         .zip(taken)
@@ -447,11 +461,7 @@ impl Report {
         dry: bool,
     ) -> Result<bool> {
         let _credit = crate::memory::front::ExecutionPermit::take(limits.memory_bytes as u64)?;
-        let interrupt = ws.io.read_interrupt().cloned();
-        let probe = || match &interrupt {
-            Some(interrupt) => interrupt.check().map_err(|e| e.to_string()),
-            None => Ok(()),
-        };
+        let probe = probe(ws);
         let schema = ws.writer.staged().map_err(StorageError::Config)?.schema();
         let mut sorter =
             Sorter::new(schema, &order.fields, limits, &probe).map_err(StorageError::Config)?;
@@ -736,7 +746,7 @@ fn prepare(
         .partition(|f| limits.select(f.counts.1));
     retained.extend(large.into_iter().map(|f| (f.path, f.counts)));
     if let (true, Some(order)) = (tiered, &order) {
-        let taken = tier(&files, order, ws.writer.policy.target_bytes())?;
+        let taken = tier(&files, order, ws.writer.policy.target_bytes(), &probe(ws))?;
         let (chosen, rest): (Vec<_>, Vec<_>) =
             files.into_iter().partition(|f| taken.contains(&f.path));
         retained.extend(rest.into_iter().map(|f| (f.path, f.counts)));
@@ -1069,7 +1079,7 @@ mod digest_tests {
             file("c", 25, 2, None, (12, 13)),
         ];
         let taken = |files: &[Output]| {
-            let taken = tier(files, &order, 100).unwrap();
+            let taken = tier(files, &order, 100, &|| Ok(())).unwrap();
             taken.into_iter().collect::<String>()
         };
         assert_eq!(taken(&files), "bc");

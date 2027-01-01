@@ -3,9 +3,12 @@
 A file is an amount of data per key bin, and 1.0 is the target file size. A
 sorted table of 100 files gets 150 appends, each followed by one sort. This
 counts data and overlap. It measures no time and reads no table.
+"Worst" is the most files over any one key after any step.
 Needs numpy. Prints the table in specs/lakehouse/modules/08-tiered-sort.md.
+With the argument `long` it prints 1,000 and 3,000 appends of 0.01% instead.
 """
 from multiprocessing import Pool
+import sys
 
 import numpy as np
 
@@ -76,7 +79,7 @@ def tiered(files, new, ratio):
             if f is None or size(taken) + f.size > 1 or size(taken) < ratio * f.size:
                 continue
             gap = (f.high, low) if f is below else (high, f.low)
-            if not any(g is not f and g.low <= gap[1] and gap[0] <= g.high for g in rest):
+            if not any(g is not f and g.low < gap[1] and gap[0] < g.high for g in rest):
                 taken.append(f)
                 break
         else:
@@ -99,12 +102,12 @@ def append(pattern, step, amount, rng):
 
 
 def simulate(job):
-    pattern, amount, (name, select, ratio) = job
+    pattern, amount, (name, select, ratio), steps = job
     rng, data = np.random.default_rng(1), np.ones(BINS)
     if pattern == "rising keys":
         data[1000:] = 0
-    files, written, depth = cut(data * BASE / data.sum(), 0), 0, []
-    for step in range(STEPS):
+    files, written, depth, worst = cut(data * BASE / data.sum(), 0), 0, [], 0
+    for step in range(steps):
         new = File(append(pattern, step, amount, rng), -step - 1)
         if select:
             taken = select(files, new, ratio)
@@ -116,16 +119,19 @@ def simulate(job):
         for f in files:
             cover[f.low:f.high + 1] += 1
         depth.append(cover[cover > 0].mean())
-    return (pattern, f"{amount / BASE:.2%}", name, f"{written / (amount * STEPS):.1f}",
-            f"{np.mean(depth):.2f}", f"{max(depth):.1f}", str(len(files)))
+        worst = max(worst, int(cover.max()))
+    return (pattern, f"{amount / BASE:.2%}", name, f"{written / (amount * steps):.1f}",
+            f"{np.mean(depth):.2f}", str(worst), str(len(files)))
 
 
 if __name__ == "__main__":
     policies = [("none", None, 0), ("whole table", whole, 0), ("overlapping files", overlapping, 0),
                 ("tiers, 1/2", tiered, 0.5), ("tiers, 1/4", tiered, 0.25), ("tiers, 1/10", tiered, 0.1)]
-    jobs = [(pattern, amount, policy)
+    jobs = [(pattern, amount, policy, STEPS)
             for pattern in ("all keys", "random 1% of keys", "same 5% of keys", "rising keys")
             for amount in (1.0, 0.1) for policy in policies]
+    if sys.argv[1:] == ["long"]:
+        jobs = [("all keys", 0.01, policies[4], steps) for steps in (1000, 3000)]
     print("| New rows | Append | Sort | Written / appended | Files per key, mean | Worst | Files at end |")
     print("|---|---:|---|---:|---:|---:|---:|")
     with Pool(6) as pool:

@@ -27,24 +27,28 @@ only when the new data weighs at least a quarter of what would be rewritten.
 Until then a key may be in a few files instead of one. `sort` and `binpack`
 stay as they are.
 
-| New rows, 0.1% of the table each time | Sort | Written / appended | Files per key, mean (worst) |
+| New rows, 0.1% of the table each time | Sort | Written / appended | Files per key, mean (worst key) |
 |---|---|---:|---:|
-| over all keys | whole table | 1075.5 | 1.00 (1.0) |
-| | overlapping files | 1075.5 | 1.00 (1.0) |
-| | tiers, 1/4 | 7.5 | 3.26 (5.0) |
-| in the same 5% of the keys | whole table | 1075.5 | 1.00 (1.0) |
-| | overlapping files | 125.5 | 1.00 (1.0) |
-| | tiers, 1/4 | 8.2 | 1.08 (1.1) |
-| rising keys | whole table | 1075.5 | 1.00 (1.0) |
-| | overlapping files | 1.0 | 1.00 (1.0) |
-| | tiers, 1/4 | 3.6 | 1.00 (1.0) |
+| over all keys | whole table | 1075.5 | 1.00 (1) |
+| | overlapping files | 1075.5 | 1.00 (1) |
+| | tiers, 1/4 | 7.5 | 3.26 (5) |
+| in the same 5% of the keys | whole table | 1075.5 | 1.00 (1) |
+| | overlapping files | 125.5 | 1.00 (1) |
+| | tiers, 1/4 | 8.2 | 1.08 (4) |
+| rising keys | whole table | 1075.5 | 1.00 (1) |
+| | overlapping files | 1.0 | 1.00 (1) |
+| | tiers, 1/4 | 3.6 | 1.00 (1) |
 
 These figures come from a [model](../../../scripts/perf/compaction/sort_selection_model.py),
 not from a table: 100 sorted files, then 150 appends with a sort after each.
-Over all its patterns and both append sizes, a quarter writes at most 8.4 times
-the new data and leaves a key in at most 5 files. A half writes less (6.5) and
-leaves 6. A tenth writes up to 17.3 and leaves 3. The ratio is fixed at first.
-A setting can follow when a real workload asks for one.
+Over its four patterns with appends of 0.1% and 1%, a quarter writes at most 8.4
+times the new data and leaves a key in at most 5 files. A half writes less (6.5)
+and leaves up to 7. A tenth writes up to 17.3 and leaves 3. The ratio is fixed at
+first. A setting can follow when a real workload asks for one.
+
+Both costs grow slowly as appends get smaller against the table. With appends of
+0.01% over all keys, a quarter wrote 9.9 times the new data and left up to 6
+files per key after 1,000 appends, and 11.3 times and 7 files after 3,000.
 
 ## Selection
 
@@ -62,14 +66,16 @@ All inputs come from the manifests at the pin: size, data sequence number,
    that overlap the range taken so far, if the bytes taken are at least a quarter
    of those files. Stop at the first run that is too large.
 5. **Neighbours.** Take the next file below or above under the same ratio if one
-   output file can hold the result and no other file lies in the gap. This keeps
-   rising keys from leaving a trail of small files.
+   output file can hold the result and no other file reaches into the gap between
+   them. This keeps rising keys from leaving a trail of small files.
 6. **Nothing to do.** If nothing joins a sorted run, start from the next larger
-   one. A start never takes a smaller run: that would rewrite much for little. If none joins anything, the status is `noop`.
+   one. A start never takes a smaller run: that would rewrite much for little. If
+   none joins anything, the status is `noop`.
 
 Equal sizes are ordered by sequence number and then by path, so the same pin
 always gives the same selection. The code is `select_tier` in
-`anvai-io-writer`, without PostgreSQL. `max_input_file_bytes` removes files before
+`anvai-io-writer`, without PostgreSQL. Each start looks up the files near it in an
+index instead of reading all files, and a cancel can end the search. `max_input_file_bytes` removes files before
 step 2. `min_input_files` and `min_input_bytes` apply to the result.
 The default of three files leaves a single new file alone.
 
@@ -94,8 +100,9 @@ The new value needs no change of the SQL function and no extension version.
 
 ## Limits of the design
 
-- A read of one key touches up to about five files where a full sort leaves one.
-  A full `sort` remains the way back to one.
+- A read of one key touches several files where a full sort leaves one: up to five
+  in the cases above, and more when each append is a smaller part of the table. A
+  full `sort` remains the way back to one.
 - Only the first key steers the selection. If it has few values, most files
   overlap. The tiers still bound the writing, but reads gain little.
 - The cost depends on sorting often. One call on a table with many unsorted

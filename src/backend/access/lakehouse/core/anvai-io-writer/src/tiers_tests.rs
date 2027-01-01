@@ -1,4 +1,4 @@
-use crate::{select_tier, KeyRange, KeyStats, TierFile};
+use super::*;
 
 fn stats(nulls: Option<i64>, lower: Option<i64>, upper: Option<i64>) -> KeyStats {
     KeyStats {
@@ -26,7 +26,7 @@ fn file(path: &str, bytes: u64, sequence: i64, range: KeyRange) -> TierFile<'_> 
 /// The chosen paths, which must not depend on the order of the input.
 fn chosen(files: &[TierFile<'_>], target: u64) -> String {
     let pick = |files: &[TierFile<'_>]| {
-        let flags = select_tier(files, target);
+        let flags = select_tier(files, target, &|| Ok(())).unwrap();
         let mut names = files
             .iter()
             .zip(flags)
@@ -129,6 +129,16 @@ fn small_neighbours_join_only_into_one_file_and_over_a_free_gap() {
     assert_eq!(chosen(&pair, 69), "");
     let between = [&pair[..], &[file("w", 900, 3, range(6, 20))]].concat();
     assert_eq!(chosen(&between, 70), "");
+    // A large file over one of the two leaves the gap free. One in the gap
+    // blocks it, even if it holds a single key.
+    let beside = [
+        file("n", 30, 0, range(0, 5)),
+        file("b", 40, 2, range(7, 9)),
+        file("w", 900, 3, range(0, 4)),
+    ];
+    assert_eq!(chosen(&beside, 70), "bn");
+    let single = [&beside[..], &[file("x", 900, 4, range(6, 6))]].concat();
+    assert_eq!(chosen(&single, 70), "n");
     let heavy = [file("a", 9, 1, range(0, 5)), file("b", 40, 2, range(7, 9))];
     assert_eq!(
         chosen(&heavy, 100),
@@ -249,7 +259,7 @@ fn take(files: &mut Vec<Held>, sequence: i64) -> u64 {
             file(&f.path, f.bytes(), f.sequence, bins)
         })
         .collect::<Vec<_>>();
-    let flags = select_tier(&view, TARGET);
+    let flags = select_tier(&view, TARGET, &|| Ok(())).unwrap();
     let mut flags = flags.into_iter();
     let mut bins = vec![0; BINS];
     files.retain(|f| {
@@ -266,15 +276,16 @@ fn take(files: &mut Vec<Held>, sequence: i64) -> u64 {
     written
 }
 
-/// Files over each key: their mean now, over the keys that hold data.
-fn depth(files: &[Held]) -> f64 {
+/// Files over each key that holds data: their mean, and the most for one key.
+fn depth(files: &[Held]) -> (f64, u32) {
     let mut cover = vec![0_u32; BINS];
     for f in files {
         let (low, high) = f.ends();
         cover[low..=high].iter_mut().for_each(|c| *c += 1);
     }
     let held = cover.iter().filter(|&&c| c > 0).count();
-    f64::from(cover.iter().sum::<u32>()) / f64::from(u32::try_from(held).unwrap())
+    let mean = f64::from(cover.iter().sum::<u32>()) / f64::from(u32::try_from(held).unwrap());
+    (mean, *cover.iter().max().unwrap())
 }
 
 /// The figures of `scripts/perf/compaction/sort_selection_model.py`, which the
@@ -290,8 +301,8 @@ fn repeated_appends_cost_what_the_model_says() {
     let cases: [(Keys, u64, usize, [f64; 3]); 6] = [
         (all, TARGET, BINS, [8.4, 2.72, 4.0]),
         (all, TARGET / 10, BINS, [7.5, 3.26, 5.0]),
-        (same, TARGET, BINS, [7.0, 1.07, 1.1]),
-        (same, TARGET / 10, BINS, [8.2, 1.08, 1.1]),
+        (same, TARGET, BINS, [7.0, 1.07, 4.0]),
+        (same, TARGET / 10, BINS, [8.2, 1.08, 4.0]),
         (rising, TARGET, 1000, [1.0, 1.0, 1.0]),
         (rising, TARGET / 10, 1000, [3.6, 1.0, 1.0]),
     ];
@@ -299,7 +310,7 @@ fn repeated_appends_cost_what_the_model_says() {
         let mut base = vec![0; BINS];
         base[..width].fill(100 * TARGET / width as u64);
         let mut files = cut(&base, 1);
-        let (mut written, mut sum, mut worst) = (0, 0.0, 0.0_f64);
+        let (mut written, mut sum, mut worst) = (0, 0.0, 0);
         for step in 0..150 {
             let keys = keys(step);
             let mut bins = vec![0; BINS];
@@ -311,12 +322,16 @@ fn repeated_appends_cost_what_the_model_says() {
                 sequence: 0,
             });
             written += take(&mut files, 2 + i64::try_from(step).unwrap());
-            let now = depth(&files);
-            sum += now;
-            worst = worst.max(now);
+            let (mean, most) = depth(&files);
+            sum += mean;
+            worst = worst.max(most);
         }
         #[allow(clippy::cast_precision_loss)]
-        let found = [written as f64 / (amount * 150) as f64, sum / 150.0, worst];
+        let found = [
+            written as f64 / (amount * 150) as f64,
+            sum / 150.0,
+            f64::from(worst),
+        ];
         for (found, expected) in found.iter().zip(expected) {
             assert!(
                 (found - expected).abs() <= 0.06 * expected + 0.05,
@@ -329,4 +344,129 @@ fn repeated_appends_cost_what_the_model_says() {
             .count();
         assert!(calls < 10, "{calls}");
     }
+}
+
+/// Sizes and places without a pattern, the same on every run.
+fn random(seed: &mut u64, below: u64) -> u64 {
+    *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    (*seed >> 33) % below
+}
+
+/// The index finds what a look at every file finds.
+#[test]
+fn the_index_agrees_with_a_plain_scan() {
+    let mut seed = 11;
+    for _ in 0..2000 {
+        let mut place = |below| random(&mut seed, below).cast_signed();
+        let files = (0..place(20))
+            .map(|_| {
+                let low = place(30);
+                file("f", 1, 1, range(low, low + place(8)))
+            })
+            .collect::<Vec<_>>();
+        let index = Index::new(&files, &[]);
+        for _ in 0..10 {
+            let low = place(32);
+            let asked = range(low, low + place(8));
+            let mut found = Vec::new();
+            index.overlapping(&files, asked, |f| found.push(f));
+            found.sort_unstable();
+            let plain = (0..files.len()).filter(|&f| files[f].range.overlaps(asked));
+            assert_eq!(found, plain.collect::<Vec<_>>());
+            let KeyRange { low, high } = asked;
+            let plain = files
+                .iter()
+                .any(|f| f.range.low < high && low < f.range.high);
+            assert_eq!(index.blocked(&files, low, high), plain, "{low} {high}");
+        }
+    }
+}
+
+/// Repeated calls without new data must end.
+#[test]
+fn calls_on_any_state_of_sorted_files_come_to_an_end() {
+    let mut seed = 7;
+    for round in 0..3000 {
+        let mut held = (0..=random(&mut seed, 12))
+            .map(|i| {
+                let low = random(&mut seed, 40).cast_signed();
+                let high = low + random(&mut seed, 12).cast_signed();
+                let scale = random(&mut seed, 12);
+                let bytes = 1 + random(&mut seed, 1 << scale);
+                let sequence = 1 + random(&mut seed, 6).cast_signed();
+                (format!("{round}-{i}"), bytes, sequence, low, high)
+            })
+            .collect::<Vec<_>>();
+        let calls = (10..100)
+            .take_while(|&sequence| {
+                let view = held
+                    .iter()
+                    .map(|(path, bytes, at, low, high)| file(path, *bytes, *at, range(*low, *high)))
+                    .collect::<Vec<_>>();
+                let flags = select_tier(&view, 64, &|| Ok(())).unwrap();
+                let mut flags = flags.into_iter();
+                let (taken, kept): (Vec<_>, Vec<_>) =
+                    held.drain(..).partition(|_| flags.next().unwrap());
+                held = kept;
+                if taken.is_empty() {
+                    return false;
+                }
+                let low = taken.iter().map(|f| f.3).min().unwrap();
+                let high = taken.iter().map(|f| f.4).max().unwrap();
+                let bytes = taken.iter().map(|f| f.1).sum();
+                held.push((format!("{round}-{sequence}"), bytes, sequence, low, high));
+                true
+            })
+            .count();
+        assert!(calls <= 20, "{round}: {calls}");
+    }
+}
+
+/// Every start looks only at files near it. With a look at all files for each
+/// start this would take minutes, and the probe can end it.
+#[test]
+fn many_files_with_nothing_to_do_are_passed_quickly() {
+    const FILES: i64 = 200_000;
+    let paths = (0..FILES).map(|i| format!("{i:06}")).collect::<Vec<_>>();
+    let view = |bytes: u64, gap: i64, sequence: fn(i64) -> i64| {
+        paths
+            .iter()
+            .zip(0..)
+            .map(|(path, i)| file(path, bytes, sequence(i), range(i * gap, i * gap + 5)))
+            .collect::<Vec<_>>()
+    };
+    let checks = std::cell::Cell::new(0);
+    let probe = || {
+        checks.set(checks.get() + 1);
+        Ok(())
+    };
+    let start = std::time::Instant::now();
+    let full = view(100, 10, |i| i + 1);
+    assert!(!select_tier(&full, 100, &probe).unwrap().contains(&true));
+    assert!(checks.get() > 100);
+    // One wide new file over all of them, and tiny neighbours that all fit.
+    let mut wide = full.clone();
+    wide.push(file("wide", 1, 0, range(0, FILES * 10)));
+    let taken = select_tier(&wide, 100, &probe).unwrap();
+    assert_eq!(taken.iter().filter(|&&t| t).count(), 1);
+    wide.last_mut().unwrap().bytes = 100 * FILES.unsigned_abs();
+    assert!(!select_tier(&wide, 100, &probe).unwrap().contains(&false));
+    let tiny = view(1, 10, |i| i + 1);
+    assert!(!select_tier(&tiny, u64::MAX, &probe)
+        .unwrap()
+        .contains(&false));
+    // The worst case for the index: small files that each overlap the same
+    // many larger files, so that every start has to look at all of those.
+    let mut stacked = view(1, 10, |i| i + 1);
+    stacked.truncate(5000);
+    stacked.extend(
+        paths[5000..10_000]
+            .iter()
+            .zip(5001..)
+            .map(|(path, at)| file(path, 5, at, range(0, 50_000))),
+    );
+    assert!(select_tier(&stacked, 1, &probe).unwrap().contains(&true));
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    let stop = select_tier(&full, 100, &|| Err("cancelled".into()));
+    assert_eq!(stop.unwrap_err(), "cancelled");
 }

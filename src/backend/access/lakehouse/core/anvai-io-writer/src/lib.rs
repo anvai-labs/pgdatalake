@@ -38,8 +38,6 @@ mod bloom_tests;
 mod sort_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tiers_tests;
 
 #[cfg(test)]
 #[path = "sections_tests.rs"]
