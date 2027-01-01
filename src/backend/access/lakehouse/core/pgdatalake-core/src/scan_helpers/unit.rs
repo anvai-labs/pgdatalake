@@ -129,6 +129,7 @@ impl HelperPlan {
                 interrupt: None,
                 cancellation: None,
                 join_predicate: None,
+                row_predicate: None,
                 cutoff: None,
                 ..options
             },

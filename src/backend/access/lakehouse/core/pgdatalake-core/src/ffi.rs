@@ -463,6 +463,7 @@ impl ScanSession {
             continued_file: self.completed_visible_file.load(Ordering::Relaxed),
             rows_given: self.rows_given.load(Ordering::Relaxed),
             join_predicate,
+            row_predicate: None,
             cutoff: None,
             paired_out: false,
         }

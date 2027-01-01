@@ -100,7 +100,8 @@ fn integer_filter_skips_files_or_groups_and_preserves_host_residual() {
         assert!(kept_first.response_bytes < first.response_bytes);
         assert_eq!(kept_first.total == 0, metrics);
         assert_eq!((considered, pruned), if metrics { (1, 0) } else { (2, 1) });
-        assert!(rows.contains(&20)); // Mixed group is intentionally a superset.
+        // The group also holds 20, which the hint leaves out row by row.
+        assert_eq!(rows, [21, 22]);
         let residual =
             |values: Vec<i64>| values.into_iter().filter(|&n| n > 20).collect::<Vec<_>>();
         assert_eq!(residual(rows), residual(all));
@@ -114,7 +115,7 @@ fn integer_filter_preserves_order_deletes_and_exact_boundaries() {
     for (op, value, expected) in [
         (Op::Lt, 20, vec![11, 12]),
         (Op::Le, 12, vec![11, 12]),
-        (Op::Eq, 11, vec![11, 12]),
+        (Op::Eq, 11, vec![11]),
         (Op::Ge, 20, vec![20, 21, 22]),
         (Op::Gt, i64::MAX, vec![]),
         (Op::Lt, i64::MIN, vec![]),
@@ -272,7 +273,7 @@ fn recorded_filter_keeps_grant_checks_and_does_not_fetch_impossible_data() {
     assert_eq!(stream.completed_observation(), None);
     assert_eq!(
         long_column(batch.record_batch(), 0).values().as_ref(),
-        &[20_i64, 21, 22]
+        &[21_i64, 22]
     );
     assert_eq!(object_requests(&fixture, 0, FIRST).len(), 2);
     drop(batch);
@@ -311,7 +312,7 @@ fn coverage_cases(metrics: bool) -> [CoverageCase; 5] {
             Some(true),
             if metrics { 1 } else { 2 },
             u64::from(!metrics),
-            3,
+            2,
         ),
         (
             vec![impossible.clone()],
@@ -450,10 +451,10 @@ fn sparse_integer_membership_is_not_a_min_max_envelope() {
         assert_eq!(empty, Vec::<i64>::new());
         assert_eq!((first.total == 0, later.total == 0), (metrics, metrics));
         let (matches, ..) = scan(&[list(vec![11, 9, 23, 11])], metrics);
-        assert_eq!(matches, vec![11, 12]);
+        assert_eq!(matches, vec![11]);
         assert_eq!(
             scan(&[term(IntegerCondition::Between(12, 20))], metrics).0,
-            vec![11, 12, 20, 21, 22]
+            vec![12, 20]
         );
         assert_eq!(
             scan(&[term(IntegerCondition::Between(13, 19))], metrics).0,

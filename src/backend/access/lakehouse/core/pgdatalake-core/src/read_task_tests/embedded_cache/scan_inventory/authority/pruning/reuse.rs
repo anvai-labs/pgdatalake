@@ -130,7 +130,7 @@ fn read_after_reuse(bound: BoundSnapshotPlan, claims: &ScanUnitClaims, terms: &[
     while let Some(batch) = stream.next_batch().unwrap() {
         keys.extend(long_column(batch.record_batch(), 0));
     }
-    // Physical IDs select the later file's prefix, not its score. The host
-    // still applies the residual to these candidates.
-    assert_eq!(keys, [Some(20), Some(21), Some(22)]);
+    // Physical IDs select the later file's prefix, not its score, for the
+    // values and for the rows that the hint leaves out.
+    assert_eq!(keys, [Some(21)]);
 }

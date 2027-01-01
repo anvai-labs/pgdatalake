@@ -309,10 +309,10 @@ fn read_late_filter(
         keys.extend(long_column(batch.record_batch(), 0));
     }
     // The sequence-2 equality delete removes 10 but leaves the same
-    // label on 20 intact. The host still has to apply its residual.
+    // label on 20 intact. The hint leaves the one row it asks for.
     match name {
-        FIRST => assert_eq!(keys, [Some(11), Some(12)]),
-        LATER => assert_eq!(keys, [Some(20), Some(21), Some(22)]),
+        FIRST => assert_eq!(keys, [Some(12)]),
+        LATER => assert_eq!(keys, [Some(21)]),
         _ => unreachable!(),
     }
     let calls = fixture.requests();

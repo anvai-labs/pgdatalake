@@ -734,7 +734,8 @@ impl<'a> RunStream<'a> {
     }
 
     /// The next nonempty batch, or `None` at the end. The current grant is
-    /// checked before and after each pull.
+    /// checked before and after each pull. A pull that passes files or batches
+    /// without a row to give also checks it after each of them.
     ///
     /// # Errors
     ///
@@ -749,7 +750,7 @@ impl<'a> RunStream<'a> {
         let result = (|| {
             super::require_blocking_thread()?;
             (self.check)()?;
-            let batch = stream.next_batch()?;
+            let batch = stream.next_batch_while(&mut *self.check)?;
             (self.check)()?;
             Ok(batch)
         })();

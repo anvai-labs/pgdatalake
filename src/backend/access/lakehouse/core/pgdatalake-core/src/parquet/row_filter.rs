@@ -86,14 +86,14 @@ impl RowFilter {
         projection: &[&str],
     ) -> Option<usize> {
         predicates
-            .iter()
+            .row_conditions()
             .try_fold(0, |size, part| Rule::add_text_bytes(size, part, projection))
     }
 
     /// Compile each root into the same flat conjunction as a nested AND.
     pub(super) fn compile_all(predicates: super::FilePredicates<'_>, projection: &[&str]) -> Self {
         Self {
-            rules: Rule::all(predicates.iter(), projection),
+            rules: Rule::all(predicates.row_conditions(), projection),
             decimal_coverage: None,
         }
     }

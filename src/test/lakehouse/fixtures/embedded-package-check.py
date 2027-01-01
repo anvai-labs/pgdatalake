@@ -115,7 +115,7 @@ def check_membership_files(root):
                             snapshot_id=pin["snapshot_id"], schema_id=pin["schema_id"], field_ids=[7],
                             witness_kind="sha256", witness=digest)
     for keys, bound, files, candidates in (
-        ([-1, 30], True, 1, [12, 20, 30]),
+        ([-1, 30], True, 1, [30]),
         ([-1, 31], True, 0, []),
         ([2**31, 30], False, 2, [10, 20, None, 12, 20, 30]),
     ):
@@ -305,7 +305,7 @@ def read(root, published_root, pointer):
             scan(unexpected, batches.append, integer_pruning=invalid)
     selected = []
     assert scan(lambda: 7, selected.append, integer_pruning=(term,)) is None
-    assert [n for b in selected for n in b.column(0).to_pylist()] == [12, 20, 30]
+    assert [n for b in selected for n in b.column(0).to_pylist()] == [30]
     selected.clear()
     with raises(PermissionError, ""):
         scan(lambda: None if selected else 7, selected.append, integer_pruning=[term], observe=True)

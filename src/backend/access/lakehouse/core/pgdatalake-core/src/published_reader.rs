@@ -425,9 +425,13 @@ impl PublishedTable {
         self.prepare_pruned(namespace, table, credentials, request, &[])
     }
 
-    /// Prepare one admitted scan with optional conjunctive coverage hints.
-    /// Keep every referenced field in the transport projection. The host
-    /// must recheck the full original predicate on every returned batch.
+    /// Prepare one admitted scan with optional conjunctive hints. They leave
+    /// out files, row groups, pages and single rows. Keep every referenced field
+    /// in the transport projection: a hint on another field, or one that does
+    /// not bind, turns off all of them. The host must recheck the full original
+    /// predicate on every returned batch: a row with NULL can still come, and so
+    /// can one that the reader cannot judge. An invalid value of a row that is
+    /// left out raises no error.
     ///
     /// # Errors
     ///
@@ -519,6 +523,8 @@ pub struct PublishedReadPlan {
     preferences: ReadPreferences,
     file_open_concurrency: usize,
     coverage: CoverageStats,
+    /// The fields of all hints, also of those that did not bind.
+    filtered: Vec<i64>,
 }
 
 impl PublishedReadPlan {
@@ -556,7 +562,7 @@ impl PublishedReadPlan {
         schema: SchemaRef,
         budget: RetainedBatchBudget,
         preferences: ReadPreferences,
-        coverage: CoverageStats,
+        (coverage, filtered): (CoverageStats, Vec<i64>),
     ) -> Self {
         Self {
             plan: Arc::new(plan),
@@ -567,6 +573,7 @@ impl PublishedReadPlan {
             preferences,
             file_open_concurrency: 1,
             coverage,
+            filtered,
         }
     }
 
@@ -941,14 +948,20 @@ struct Scan {
     tasks: Range<usize>,
     preferences: ReadPreferences,
     opened_task: bool,
-    // Consulted only at the next open, which requires EOF of the current
-    // file. An empty file can enable lookahead but never proves consumption.
+    // Both are consulted only at the next open, which requires EOF of the
+    // current file. A file that held no row proves neither.
     delivered_batch: bool,
+    /// Some file gave rows, even if none of them was left.
+    read_file: bool,
     file: Option<ParquetRows>,
+    /// The hints of the plan for single rows. The host rechecks every row.
+    row_predicate: Option<crate::scan::ScanPredicate>,
     late: LateCoverage,
     /// How the positions in `tasks` map to tasks, once a top N asks for its
     /// best files first.
     order: Option<VisitOrder>,
+    /// The fields that the host filters or orders by, as far as it told.
+    filtered: Vec<i64>,
     /// The key and the value, once the host asked for a reduction.
     membership: Option<(String, String)>,
     /// What the reduction did with the files before the open one.
@@ -977,7 +990,10 @@ impl Scan {
     }
 }
 
+/// A file counts as read even if none of its rows was left. The host has asked
+/// for more rows only after it got some.
 fn file_options(
+    file_read: bool,
     delivered: bool,
     preferences: ReadPreferences,
     token: &ReadCancellation,
@@ -985,7 +1001,7 @@ fn file_options(
     ReadTaskOptions {
         cancellation: Some(token),
         preferences,
-        continued_file: delivered,
+        continued_file: file_read,
         rows_given: delivered,
         ..Default::default()
     }
@@ -994,9 +1010,9 @@ fn file_options(
 #[test]
 fn a_file_is_told_whether_a_batch_was_delivered() {
     let token = ReadCancellation::default();
-    for delivered in [false, true] {
-        let options = file_options(delivered, ReadPreferences::default(), &token);
-        assert_eq!(options.continued_file, delivered);
+    for (file_read, delivered) in [(false, false), (true, false), (true, true)] {
+        let options = file_options(file_read, delivered, ReadPreferences::default(), &token);
+        assert_eq!(options.continued_file, file_read);
         assert_eq!(options.rows_given, delivered);
     }
 }
@@ -1043,6 +1059,8 @@ impl VisibleBatchStream {
             format_version: read.format_version,
             schema: read.schema,
             scan: Some(Scan {
+                row_predicate: read.plan.row_condition(),
+                filtered: read.filtered,
                 plan: read.plan,
                 tasks,
                 file: None,
@@ -1053,6 +1071,7 @@ impl VisibleBatchStream {
                 preferences: read.preferences,
                 opened_task: false,
                 delivered_batch: false,
+                read_file: false,
             }),
             terminal_error: None,
             budget: read.budget,
@@ -1098,6 +1117,11 @@ impl VisibleBatchStream {
     /// Also returns false once a row was offered with [`Self::offer_top`]. If
     /// the query has this condition, that offer was wrong and rows of the result
     /// may already be missing: the host has to read again.
+    ///
+    /// One exception: on a stream with a [reduction](Self::reduce_membership), a
+    /// call for another field than its key ends the reduction, even if the call
+    /// is refused. After the first pull it ends the stream, and the next pull returns
+    /// an error.
     pub fn narrow_to_range(&mut self, field_id: i64, lo: i64, hi: i64) -> bool {
         self.with_late(field_id, |late, schema, name, is_date| {
             late.add_range(schema, name, (lo, hi), is_date)
@@ -1107,6 +1131,7 @@ impl VisibleBatchStream {
     /// As [`Self::narrow_to_range`], for an integer field that has to equal one
     /// of `keys`: every key of a complete join build. A date takes no keys, and
     /// an empty set is refused.
+    /// It acts on a reduction in the same way.
     pub fn narrow_to_keys(&mut self, field_id: i64, keys: &[i64]) -> bool {
         self.with_late(field_id, |late, schema, name, _| {
             late.add_keys(schema, name, keys)
@@ -1126,6 +1151,10 @@ impl VisibleBatchStream {
     /// Call this before the first pull. Another call before it replaces this
     /// one. Returns false when the stream can have no cutoff: also for a bound
     /// of zero or above [`TOP_KEYS_MAX`]. A refused call changes nothing.
+    ///
+    /// One exception: on a stream with a [reduction](Self::reduce_membership), a
+    /// call for another field than its key ends the reduction, even if the call
+    /// is refused.
     pub fn start_top(&mut self, field_id: i64, bound: usize, order: KeyOrder) -> bool {
         // An open file would keep the cutoff of another order.
         if self.scan.as_ref().is_none_or(|scan| scan.opened_task) {
@@ -1179,7 +1208,8 @@ impl VisibleBatchStream {
     /// comes whole.
     ///
     /// Call this before the first pull. The stream must read exactly these two
-    /// fields, each an `int` or a `long`. Otherwise this returns false and
+    /// fields, each an `int` or a `long`, and have no hint, late condition or top N
+    /// on another field than the key, whether it applied or not. Otherwise this returns false and
     /// changes nothing, so an earlier call that was accepted holds. It is off unless a host asks.
     pub fn reduce_membership(&mut self, key_field: i64, value_field: i64) -> bool {
         let Some(scan) = self.scan.as_mut().filter(|scan| !scan.opened_task) else {
@@ -1194,6 +1224,11 @@ impl VisibleBatchStream {
             return false;
         };
         if key == value || self.schema.fields().len() != 2 {
+            return false;
+        }
+        // All rows of a key pass a filter on the key, or none does. Any other
+        // filter of the host could drop just the rows that a reduction keeps.
+        if scan.filtered.iter().any(|&field| field != key_field) {
             return false;
         }
         scan.membership = Some((key, value));
@@ -1228,6 +1263,24 @@ impl VisibleBatchStream {
         let Some(scan) = &mut self.scan else {
             return false;
         };
+        // Also if the stream cannot use it: the host applies it anyway.
+        scan.filtered.push(field_id);
+        let on_key = |(key, _): &(String, String)| {
+            (scan.plan.schema().fields.iter()).any(|f| f.id == field_id && f.name == *key)
+        };
+        if scan.membership.as_ref().is_some_and(|pair| !on_key(pair)) {
+            if scan.opened_task {
+                // Rows that this filter needs are gone already.
+                self.file_open.reset();
+                self.reduced = scan.reduction();
+                self.scan = None;
+                self.terminal_error = Some(VisibleReadError::Unsupported(
+                    "a reduced stream cannot take a filter on another field than the key".into(),
+                ));
+                return false;
+            }
+            scan.membership = None;
+        }
         let mut late = std::mem::take(&mut scan.late);
         let changed = scan
             .late_field(field_id)
@@ -1276,6 +1329,8 @@ impl VisibleBatchStream {
     }
 
     /// Return the next nonempty visible batch. A retention failure ends this stream.
+    /// One call can read many files if their rows are deleted or left out. Only
+    /// a [`ReadCancellation`] stops it during that time.
     ///
     /// # Errors
     ///
@@ -1286,6 +1341,15 @@ impl VisibleBatchStream {
     /// batch slot is free or the batch cannot be retained. The stream then
     /// ends, and every later call returns the same error.
     pub fn next_batch(&mut self) -> Result<Option<RetainedBatch>, VisibleReadError> {
+        self.next_batch_while(&mut || Ok(()))
+    }
+
+    /// As [`Self::next_batch`], and ask `allowed` after each file or batch
+    /// that had no row to give. Its error ends the stream.
+    fn next_batch_while(
+        &mut self,
+        allowed: &mut dyn FnMut() -> Result<(), VisibleReadError>,
+    ) -> Result<Option<RetainedBatch>, VisibleReadError> {
         let Some(scan) = &mut self.scan else {
             return match &self.terminal_error {
                 Some(error) => Err(error.clone()),
@@ -1299,6 +1363,7 @@ impl VisibleBatchStream {
             &self.cancellation,
             &mut self.file_open,
             (&mut self.group_counts, &mut self.files_skipped),
+            allowed,
         );
         if !matches!(result, Ok(Some(_))) {
             self.file_open.reset();
@@ -1316,6 +1381,7 @@ impl VisibleBatchStream {
         token: &ReadCancellation,
         file_open: &mut FileOpenQueue,
         (group_counts, files_skipped): (&mut RowGroupStats, &mut u64),
+        allowed: &mut dyn FnMut() -> Result<(), VisibleReadError>,
     ) -> Result<Option<RetainedBatch>, VisibleReadError> {
         require_blocking_thread()?;
         token.check()?;
@@ -1325,6 +1391,8 @@ impl VisibleBatchStream {
         budget.check_batch_slot()?;
         // The host has offered what it took from the last batch.
         scan.late.install_cutoff(scan.plan.schema());
+        // This call has opened a file and not asked since.
+        let mut ask = false;
         loop {
             token.check()?;
             if let Some(file) = &mut scan.file {
@@ -1335,8 +1403,13 @@ impl VisibleBatchStream {
                         scan.delivered_batch = true;
                         return Ok(Some(retained));
                     }
-                    Some(_) => continue,
+                    Some(_) => {
+                        ask = false;
+                        allowed()?;
+                        continue;
+                    }
                     None => {
+                        scan.read_file |= file.read_rows;
                         scan.reduced = scan.reduction();
                         scan.file = None;
                     }
@@ -1351,6 +1424,9 @@ impl VisibleBatchStream {
                 *files_skipped += 1;
                 continue;
             }
+            if std::mem::replace(&mut ask, true) {
+                allowed()?;
+            }
             let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
             let mut file = scan
                 .plan
@@ -1359,8 +1435,14 @@ impl VisibleBatchStream {
                     &names,
                     ReadTaskOptions {
                         join_predicate: late,
+                        row_predicate: scan.row_predicate.as_ref(),
                         cutoff: Some(scan.late.rows()),
-                        ..file_options(scan.delivered_batch, scan.preferences, token)
+                        ..file_options(
+                            scan.read_file,
+                            scan.delivered_batch,
+                            scan.preferences,
+                            token,
+                        )
                     },
                     scan.opened_task.then_some(Lookahead {
                         queue: &mut *file_open,

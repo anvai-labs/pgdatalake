@@ -119,6 +119,18 @@ The [stock README](stock/README.md) describes the packages.
     its row is read. If the row is left out, this query raises no error any more.
   - To read every row again, set `lakehouse.membership_reduction = off`.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
+- **Rust and Python hosts get fewer rows.** A scan with integer conditions
+  (`integer_pruning`, `prepare_pruned`) or join keys (`prepare_integer_join`,
+  `prepare_partitioned_integer_join`) no longer hands over the rows that fail
+  them, if all of them fit the table and the fields read. Keep your own filter,
+  since rows with NULL can still come. A count of the rows received gets smaller,
+  and an invalid value in a row that is left out raises no error. The rows your
+  filter keeps are the same, but the number of storage requests and of grant
+  callbacks changes. One call for the next batch can now read many files without
+  a match. A recorded run asks for its grant in between, up to once for each batch
+  or opened file without a matching row, so keep that callback cheap. To stop any
+  other scan during a call, use its cancellation token.
+  [Rules](../../../../specs/lakehouse/modules/02d-embedded-published-reader.md#python-recorded-coverage--2026-12-14).
 - **Join key pruning works beside an `IN` list.** A condition such as
   `store IN (3, 5)` on the large table no longer turns it off. Nor does it turn
   off `lakehouse.top_n_pruning`, if you use that.

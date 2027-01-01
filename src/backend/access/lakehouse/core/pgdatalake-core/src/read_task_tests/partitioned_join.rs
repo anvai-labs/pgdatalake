@@ -157,7 +157,7 @@ fn cancelled_attempt_does_not_contaminate_a_new_build_at_the_same_pin() {
         );
         let rows = values(plan);
         if key.is_some() {
-            assert_eq!(rows, [20, 21, 22]);
+            assert_eq!(rows, [21]);
         } else {
             assert_eq!(rows, [11, 12, 20, 21, 22]);
         }

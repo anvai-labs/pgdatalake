@@ -9,7 +9,7 @@ pub(super) const FILES: [&str; 4] = [FIRST, LATER, LOOKAHEAD, LAST];
 
 pub(super) type Rows = Vec<Option<i64>>;
 
-fn table_of(files: &[Rows; 4], bounds: bool) -> SignedFixture {
+pub(super) fn table_of(files: &[Rows; 4], bounds: bool) -> SignedFixture {
     let objects = objects_of(files, bounds, |_| "keep");
     SignedFixture::new(objects, ProviderResponse::Available)
 }
@@ -91,7 +91,7 @@ fn next(stream: &mut VisibleBatchStream) -> Option<Vec<(Option<i64>, i64)>> {
     Some(keys.iter().zip(rows.iter().map(Option::unwrap)).collect())
 }
 
-fn opened(fixture: &SignedFixture) -> Vec<usize> {
+pub(super) fn opened(fixture: &SignedFixture) -> Vec<usize> {
     (0..FILES.len())
         .filter(|&n| !object_requests(fixture, 0, FILES[n]).is_empty())
         .collect()

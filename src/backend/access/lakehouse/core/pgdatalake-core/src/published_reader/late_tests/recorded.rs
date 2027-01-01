@@ -6,7 +6,9 @@ use crate::published_reader::local_run::{LocalPublishedTable, LocalRunBinding};
 use crate::published_reader::run::{
     LateConditionStats, RecordedRun, RunAccess, RunEnrollment, RunReadLimits, RunStream,
 };
-use crate::published_reader::VisibleReadError;
+use crate::published_reader::{
+    IntegerComparison, IntegerCondition, IntegerPredicate, VisibleReadError,
+};
 
 type Pairs = Vec<(Option<i64>, i64)>;
 
@@ -17,7 +19,7 @@ struct Recorded {
     record: RunRecord,
 }
 
-fn publish_run(files: &[Rows; 4], shape: Shape, deleted: &[i64]) -> Recorded {
+fn publish_run(files: &[Rows], shape: Shape, deleted: &[i64]) -> Recorded {
     let (dir, digest) = publish(files, shape, deleted);
     let selection = json!({"kind": "exact"});
     let mut input = json!({"resolved_by": "static_metadata", "authority": "trial",
@@ -48,6 +50,15 @@ impl Recorded {
         cancellation: &ReadCancellation,
         authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
     ) -> RunStream<'a> {
+        self.open_with(cancellation, Vec::new(), authorize)
+    }
+
+    fn open_with<'a>(
+        &self,
+        cancellation: &ReadCancellation,
+        hints: Vec<IntegerPredicate>,
+        authorize: impl FnMut() -> Result<RunAccess, VisibleReadError> + 'a,
+    ) -> RunStream<'a> {
         LocalRunBinding::open_with_table(
             &RunEnrollment {
                 installation: "trial",
@@ -70,7 +81,8 @@ impl Recorded {
                 max_outstanding_batches: 1,
                 max_retained_bytes: 1 << 20,
                 cancellation: cancellation.clone(),
-            },
+            }
+            .with_integer_pruning(hints),
             authorize,
             || LocalPublishedTable::new(std::fs::File::open(self.dir.path()).unwrap(), ROOT.into()),
         )
@@ -336,4 +348,98 @@ fn each_pull_checks_grant_and_cancellation_as_before() {
         allowed.set(true);
         assert!(stream.next_batch().is_err());
     }
+}
+
+/// A long stretch without a row to give stays under the grant.
+#[test]
+fn a_pull_asks_for_the_grant_after_each_file_without_a_row() {
+    let absent = Shape {
+        bounds: false,
+        ..PLAIN
+    };
+    // Each file holds keys on both sides of the wanted one, so its rows are
+    // left out one by one. In the second table its one row group is.
+    let mixed = [0, 1, 2, 200].map(|n| vec![Some(n), Some(300)]);
+    for (files, key) in [(mixed, 200), (stairs(), 31)] {
+        let run = publish_run(&files, absent, &[]);
+        let wanted = || {
+            vec![IntegerPredicate {
+                field_id: KEY,
+                test: IntegerCondition::Compare(IntegerComparison::Eq, key),
+            }]
+        };
+        let asked = std::cell::Cell::new(0);
+        let limit = std::cell::Cell::new(usize::MAX);
+        let grant = || {
+            asked.set(asked.get() + 1);
+            if asked.get() <= limit.get() {
+                Ok(GRANTED)
+            } else {
+                Err(VisibleReadError::PermissionDenied("revoked".into()))
+            }
+        };
+        let token = ReadCancellation::default();
+        let mut stream = run.open_with(&token, wanted(), grant);
+        asked.set(0);
+        assert_eq!(next(&mut stream).unwrap().len(), 1);
+        // Before and after the pull, and once for each of three files.
+        assert_eq!(asked.get(), 5);
+
+        // The grant ends during the pull. The next file is not there to open.
+        let mut stream = run.open_with(&token, wanted(), grant);
+        asked.set(0);
+        limit.set(2);
+        std::fs::remove_file(run.dir.path().join("2.parquet")).unwrap();
+        for _ in 0..2 {
+            let refused = stream.next_batch().unwrap_err();
+            assert!(
+                matches!(refused, VisibleReadError::PermissionDenied(_)),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(asked.get(), 3);
+        assert!(stream.completed_observation().is_none());
+    }
+}
+
+/// The price of that in a table of many small files: at most one more callback
+/// for each file that is opened. The requests of such files are counted in
+/// `read_task_tests/row_hints.rs`.
+#[test]
+fn many_small_files_ask_at_most_once_each() {
+    const FILES: usize = 300;
+    let table = |keys: [i64; 2], bounds| {
+        let mut files = vec![keys.map(Some).to_vec(); FILES];
+        files[FILES - 1] = vec![Some(200), Some(300)];
+        publish_run(&files, Shape { bounds, ..PLAIN }, &[])
+    };
+    let asked = |run: &Recorded, hints: Vec<IntegerPredicate>| {
+        let asked = std::cell::Cell::new(0);
+        let grant = || {
+            asked.set(asked.get() + 1);
+            Ok(GRANTED)
+        };
+        let mut stream = run.open_with(&ReadCancellation::default(), hints, grant);
+        asked.set(0);
+        let rows = std::iter::from_fn(|| next(&mut stream)).flatten().count();
+        (rows, asked.get())
+    };
+    let wanted = || {
+        vec![IntegerPredicate {
+            field_id: KEY,
+            test: IntegerCondition::Compare(IntegerComparison::Eq, 200),
+        }]
+    };
+    // Around each pull: one that gives the row, and one that finds the end.
+    let pulls = 2 * 2;
+    // The rows are left out one by one.
+    let around = table([1, 300], false);
+    assert_eq!(asked(&around, wanted()), (1, FILES - 1 + pulls));
+    // Without a condition each file gives a batch.
+    assert_eq!(asked(&around, Vec::new()), (2 * FILES, 2 * (FILES + 1)));
+    // Each file rules out its row group.
+    let beside = table([1, 2], false);
+    assert_eq!(asked(&beside, wanted()), (1, FILES - 1 + pulls));
+    // The manifest rules out the files, and none is opened.
+    assert_eq!(asked(&table([1, 2], true), wanted()), (1, pulls));
 }

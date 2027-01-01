@@ -3110,6 +3110,9 @@ pub(crate) struct FilePredicates<'a> {
     ruled_out: Option<&'a [crate::catalog::metadata::Field]>,
     // Deliberately absent from storage visitors. Only compile after file binding.
     decimal_batch_mask: Option<&'a ScanPredicate>,
+    /// For single rows alone. The hints it comes from are in `base` and decide
+    /// files, row groups and pages there.
+    rows: Option<&'a ScanPredicate>,
 }
 
 impl<'a> FilePredicates<'a> {
@@ -3120,7 +3123,12 @@ impl<'a> FilePredicates<'a> {
             guarded: None,
             decimal_batch_mask: None,
             ruled_out: None,
+            rows: None,
         }
+    }
+
+    pub(crate) fn with_rows(self, rows: Option<&'a ScanPredicate>) -> Self {
+        Self { rows, ..self }
     }
 
     pub(crate) fn with_ruled_out(
@@ -3179,6 +3187,11 @@ impl<'a> FilePredicates<'a> {
 
     fn iter(self) -> impl Iterator<Item = &'a ScanPredicate> {
         [self.base, self.join, self.guarded].into_iter().flatten()
+    }
+
+    /// What the row filter compiles.
+    fn row_conditions(self) -> impl Iterator<Item = &'a ScanPredicate> {
+        self.iter().chain(self.rows)
     }
 }
 
@@ -4750,7 +4763,7 @@ impl ParquetRows {
             roots,
             decimal_mask,
         };
-        let layout = plan.read(ranged, resolved)?;
+        let layout = plan.read(ranged, &resolved)?;
 
         // Both the augmented schema and the final delete-key ranks are
         // complete. The transferred vector still uses the read-set debit.
@@ -4885,7 +4898,7 @@ impl ParquetRows {
 
     /// Places the projection and the absent columns in the masked batch.
     fn place_outputs(
-        resolved: Resolved<'_>,
+        resolved: &Resolved<'_>,
         #[cfg(feature = "host-integration")] credits: (ExecutionPermit, ExecutionPermit),
     ) -> PlacedOutputs {
         let Resolved {
@@ -4895,7 +4908,7 @@ impl ParquetRows {
             physical,
             missing,
             ..
-        } = resolved;
+        } = *resolved;
         let projection_len = projection.len();
         let null_columns = missing.len();
         // Declare credit first so an unwind frees all local vectors first.
@@ -4923,7 +4936,7 @@ impl ParquetRows {
     /// Compiles the row filter and places the equality-delete keys in the
     /// masked batch.
     fn lay_out(
-        resolved: Resolved<'_>,
+        resolved: &Resolved<'_>,
         outputs: PlacedOutputs,
         opened: Opened,
         #[cfg(feature = "host-integration")] filter_text_credit: ExecutionPermit,
@@ -4935,7 +4948,7 @@ impl ParquetRows {
             missing,
             projected_missing,
             ..
-        } = resolved;
+        } = *resolved;
         let PlacedOutputs {
             null_schema,
             absent_as,
@@ -5497,30 +5510,25 @@ impl ParquetRows {
         (indices, first)
     }
 
-    /// Pull one physical batch and compact the projected rows that neither
-    /// the cutoff of a top N nor a delete excludes, nor a reduction leaves out,
-    /// into independent Arrow buffers. A zero-row batch gives the host an opportunity to poll before
-    /// requesting the next physical batch.
+    /// Pull one physical batch and compact its projected rows into independent
+    /// Arrow buffers. Rows excluded by a condition, the cutoff of a top N or a
+    /// delete are left out first, then those that a reduction does not need. A
+    /// zero-row batch gives the host an opportunity to poll before requesting
+    /// the next physical batch.
     pub(crate) fn next_visible_batch(
         &mut self,
         schema: &SchemaRef,
     ) -> Result<Option<RecordBatch>, StorageError> {
-        if self.row_filter.is_some() {
-            return Err(self.stop_after_error(StorageError::Config(
-                "owned Parquet batches require an unfiltered scan".into(),
-            )));
-        }
         if !self.advance_batch()? {
             return Ok(None);
         }
         row_index(self.num_rows_in_current).map_err(|error| self.stop_after_error(error))?;
-        // This path has no condition of the scan: a cutoff and deletes alone.
         let keep = self
-            .without_late(None)
+            .keep_mask()
             .map_err(|error| self.stop_after_error(error))?;
-        let keep = self.without_deleted(keep, None);
+        // The reduction comes last: it may only choose among rows that stay.
         let mut live = self
-            .live_indices(keep.as_ref())
+            .live_indices(keep.rows.as_ref())
             .map_err(|error| self.stop_after_error(error))?;
         self.reduce_live(&mut live)
             .map_err(|error| self.stop_after_error(error))?;
@@ -6823,7 +6831,7 @@ impl ReadPlan {
         &mut self,
         ranged: &RangedReader,
         uncoalesced: bool,
-        resolved: Resolved<'_>,
+        resolved: &Resolved<'_>,
         continued: &mut Option<group_ranges::ContinuedGroups>,
         decode_rows_skipped: &Arc<std::sync::atomic::AtomicU64>,
     ) -> Option<filter_first::PlacedBatches> {
@@ -6833,7 +6841,7 @@ impl ReadPlan {
             read_names,
             projected_fields,
             ..
-        } = resolved;
+        } = *resolved;
         if !self.alternate
             || self.page_choice.is_some()
             || !uncoalesced
@@ -6892,7 +6900,7 @@ impl ReadPlan {
     fn read(
         mut self,
         ranged: RangedReader,
-        resolved: Resolved<'_>,
+        resolved: &Resolved<'_>,
     ) -> Result<RowsLayout, StorageError> {
         let physical = resolved.physical;
         let mut continued = self.continued_groups(&ranged);
@@ -8085,28 +8093,6 @@ mod tests {
         let rendered = convert(&[0, 1]);
         assert_eq!(rendered.kind(), BatchKind::Rendered);
         assert_eq!(rendered.rendered()[1], "92233720368547758.08");
-    }
-
-    #[test]
-    fn visible_batches_refuse_a_pushed_predicate_before_decoding() {
-        let mut rows =
-            ParquetRows::from_test_batches(std::iter::from_fn(|| panic!("unexpected pull")));
-        rows.row_filter = Some(RowFilter::compile(
-            &ScanPredicate::Eq {
-                field: "s".into(),
-                value: "a".into(),
-            },
-            &["s"],
-        ));
-        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
-            "s",
-            DataType::Utf8,
-            true,
-        )]));
-        assert!(matches!(
-            rows.next_visible_batch(&schema),
-            Err(StorageError::Config(_))
-        ));
     }
 
     #[test]
@@ -10819,6 +10805,24 @@ mod tests {
         .unwrap();
         let view = rows.next_batch().unwrap().unwrap();
         assert_eq!(view.live_idx, vec![0, 1, 2]);
+
+        // So do the rows of a batch that the host will own.
+        let mut owned = ParquetRows::open_with_field_ids(
+            &io,
+            "old.parquet",
+            &["id", "extra"],
+            RowDeletes::default(),
+            Some(&predicate),
+            None,
+            Some(&optional),
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("extra", DataType::Utf8, true),
+        ]));
+        let batch = owned.next_visible_batch(&schema).unwrap().unwrap();
+        assert_eq!((batch.num_rows(), batch.column(1).null_count()), (3, 3));
     }
 
     /// TDD anchor (M1 slice 10): projected rows over object storage with
