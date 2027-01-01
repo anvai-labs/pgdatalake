@@ -1,24 +1,33 @@
 //! One scoped request per fresh owner. Only the request crosses the
 //! observation boundary. Grants, peer state and checks stay outside.
-use super::super::{fill, Binding, Error, Owner, OVERHEAD};
+use super::super::{fill, Binding, Error, Operation, Owner, OVERHEAD};
 use super::{Demand, Peer};
 use std::sync::Arc;
 
 mod cold;
 mod warm;
+mod work;
 
 const READER: u8 = 1;
 const PEER: u8 = 2;
 const DATA: &[u8; 4] = b"abcd";
 
 fn request(owner: &mut Owner) -> Result<(bool, Vec<u8>), Error> {
+    request_with(owner, |_| {})
+}
+
+fn request_with(
+    owner: &mut Owner,
+    mut observe: impl FnMut(Operation),
+) -> Result<(bool, Vec<u8>), Error> {
     let binding = Binding::approved();
     let lookup = |o: &mut Owner| o.access_bound(READER, &binding, 0, 4);
     let (cold, pin) = if let Some(pin) = lookup(owner)? {
         (false, pin)
     } else {
         // The four bytes stand for this reader's own verified response.
-        fill(owner, READER, 0, DATA)?;
+        let pending = owner.stage_observed(READER, &binding, 0, DATA, &mut observe)?;
+        owner.commit(pending.compare_observed(&mut observe))?;
         (true, lookup(owner)?.ok_or(Error::Full)?)
     };
     Ok((cold, owner.deliver(pin).ok_or(Error::Stale)?))

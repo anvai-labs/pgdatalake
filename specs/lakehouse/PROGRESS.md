@@ -240,6 +240,12 @@ occupancy is equalized. These untimed checks leave
 [A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) open.
 No serving, protocol or settings changes.
 
+**C2w · 2027-01-01.** [Operation traces](modules/21d-payload-tests.md#operation-traces-by-request)
+separate candidate probes, body comparisons and backing swaps. Denied
+and warm requests emit none of those events. These untimed descriptions
+leave [A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) open.
+No serving, protocol, settings or timing-run changes.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
