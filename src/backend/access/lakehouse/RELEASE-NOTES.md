@@ -120,10 +120,16 @@ The [stock README](stock/README.md) describes the packages.
   the best keys, the query can read more files than before. A file that
   cannot be read can therefore fail a query that had succeeded, as well as
   the reverse.
+- **With `lakehouse.top_n_pruning = on`, the workers of a parallel scan share
+  what they know.** Until now each of them skipped files and rows only by the
+  rows it had read itself. Now all use the tightest cutoff that any of them has
+  found. Results stay correct. Which files and rows a parallel scan skips can
+  differ from run to run. The setting is still off by default.
+  [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#one-cutoff-for-all-workers).
 - **With `lakehouse.top_n_pruning = on`, rows that cannot reach the result are
   dropped before PostgreSQL converts them.** Until now the setting only
   skipped whole files and row groups. It now also drops rows of the files it
-  reads, from the second batch of a scan on. Results stay correct. A value
+  reads, mostly from the second batch of a scan on. Results stay correct. A value
   that raises an error when it is converted or filtered no longer does so in
   such a row. `EXPLAIN ANALYZE` counts them as `Iceberg rows skipped by top
   N`. The setting is still off by default.

@@ -1310,6 +1310,10 @@ pub unsafe extern "C" fn pg_datalake_join_add_range(
 pub const PG_DATALAKE_TOP_KEYS_MAX: usize = 10_000;
 const _: () = assert!(PG_DATALAKE_TOP_KEYS_MAX == anvai_io_plan::top_n::TOP_KEYS_MAX);
 
+/// The word of a shared cutoff that says there is none yet.
+pub const PG_DATALAKE_TOP_NO_CUTOFF: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+const _: () = assert!(PG_DATALAKE_TOP_NO_CUTOFF == anvai_io_plan::top_n::NO_CUTOFF);
+
 /// What `pg_datalake_top_install` did with the newest cutoff.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1446,15 +1450,28 @@ pub unsafe extern "C" fn pg_datalake_top_offer(
 /// Make the cutoff of the rows counted so far the one that later opens and
 /// task checks use, and every file that this pass has open for its next batch.
 ///
+/// The participants of a parallel read give `word`, a copy of the one they
+/// share for the pass. It comes back as the tightest cutoff of all, and the
+/// caller then lowers the shared one to it. A smaller word is a tighter cutoff
+/// and `PG_DATALAKE_TOP_NO_CUTOFF` is none. Each of them has started the pass
+/// with the same field, bound and order, and the rows that each has counted
+/// reach one final sort. NULL for a read that shares nothing.
+///
 /// # Safety
-/// The session is exclusive or NULL.
+/// The session is exclusive or NULL, and `word` is NULL or points to one value.
 #[no_mangle]
-pub unsafe extern "C" fn pg_datalake_top_install(session: *mut ScanSession) -> PgDatalakeTopCutoff {
+pub unsafe extern "C" fn pg_datalake_top_install(
+    session: *mut ScanSession,
+    word: *mut u64,
+) -> PgDatalakeTopCutoff {
     use PgDatalakeTopCutoff::{TopCutoffDeclined, TopCutoffInstalled, TopCutoffUnchanged};
     contained("top install", TopCutoffDeclined, || {
         let Some(s) = (unsafe { session.as_mut() }) else {
             return TopCutoffDeclined;
         };
+        if let Some(word) = unsafe { word.as_mut() } {
+            *word = s.late.share_cutoff(*word);
+        }
         match s.late.install_cutoff(s.read.schema()) {
             CutoffChange::Unchanged => TopCutoffUnchanged,
             CutoffChange::Installed => TopCutoffInstalled,

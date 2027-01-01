@@ -33,10 +33,12 @@
  * entries, so that the cutoff is tight early.  Rows that tie can then come up
  * in another order, and the Sort may keep others of them.
  *
- * Each participant of a parallel plan sorts its own rows with the same bound,
- * so each uses the cutoff of its own rows and shares none.  A worker takes one
- * only where the leader did: the statement it gets no longer says that it
- * depends on the role.
+ * Each participant of a parallel plan sorts its own rows, and the Gather above
+ * sees the n best of each.  All have the same n (see below), so the cutoff of
+ * one holds for all, and they share the tightest.
+ *
+ * A worker takes a cutoff only where the leader did: the statement it gets no
+ * longer says that it depends on the role.
  *
  * Workers of an unmodified PostgreSQL keep the bound of the first pass when a
  * Gather runs again with another one.  If that is too small, rows of the
@@ -158,19 +160,41 @@ observe_top(PlanState *node)
 	return slot;
 }
 
+/* Lower the word that all participants share.  It may be lower by now. */
+static void
+share_cutoff(LakehouseJoinFilterShared *shared, uint64 cutoff)
+{
+	uint64		seen = pg_atomic_read_u64(&shared->top_cutoff);
+
+	while (cutoff < seen &&
+		   !pg_atomic_compare_exchange_u64(&shared->top_cutoff, &seen, cutoff))
+		;
+}
+
 bool
 lakehouse_top_filter_publish(LakehouseJoinFilter *filter)
 {
 	LakehouseTopFilter *top = filter->top;
+	LakehouseJoinFilterShared *shared;
+	uint64		cutoff = PG_DATALAKE_TOP_NO_CUTOFF;
+	PgDatalakeTopCutoff change;
 
 	if (top == NULL || !top->watching)
 		return false;
-	if (top->count > 0 || top->nulls > 0)
+	shared = filter->face->shared_of(filter->node);
+	if (shared != NULL)
+		cutoff = pg_atomic_read_u64(&shared->top_cutoff);
+	/* Another participant's cutoff serves before this one has a row. */
+	if (top->count > 0 || top->nulls > 0 ||
+		(!top->offered && cutoff != PG_DATALAKE_TOP_NO_CUTOFF))
 		offer_rows(filter);
 	if (!top->offered)
 		return false;
 
-	switch (pg_datalake_top_install(filter->face->session_of(filter->node)))
+	change = pg_datalake_top_install(filter->face->session_of(filter->node), &cutoff);
+	if (shared != NULL)
+		share_cutoff(shared, cutoff);
+	switch (change)
 	{
 		case TopCutoffUnchanged:
 			return false;
@@ -184,8 +208,6 @@ lakehouse_top_filter_publish(LakehouseJoinFilter *filter)
 	}
 	if (!filter->top_cutoff_installed)
 	{
-		LakehouseJoinFilterShared *shared = filter->face->shared_of(filter->node);
-
 		/* Report installation even when only row groups can be skipped. */
 		filter->top_cutoff_installed = true;
 		if (shared != NULL)

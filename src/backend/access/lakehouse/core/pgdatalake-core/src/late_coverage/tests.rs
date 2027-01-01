@@ -273,3 +273,78 @@ fn a_file_follows_the_cutoff_of_its_own_pass() {
     #[cfg(feature = "host-integration")]
     assert_eq!((late.take_rows_skipped(), late.take_rows_skipped()), (6, 0));
 }
+
+#[test]
+fn a_shared_cutoff_serves_a_participant_that_has_no_rows_yet() {
+    let schema = schema();
+    let order = order(false, false);
+    let start = || {
+        let mut late = LateCoverage::default();
+        assert!(late.start_top(&schema, "l", false, 2, order));
+        late
+    };
+    let (mut one, mut other) = (start(), start());
+    assert_eq!(other.share_cutoff(NO_CUTOFF), NO_CUTOFF);
+    assert_eq!(other.install_cutoff(&schema), CutoffChange::Unchanged);
+    assert!(other.add_range(&schema, "i", (1, 2), false));
+    other.clear();
+    other = start();
+
+    one.offer_top(&[5, 9], 0);
+    let word = one.share_cutoff(NO_CUTOFF);
+    assert_eq!(word, Cutoff::Key(9).to_word(order));
+    // An open file follows it too.
+    let file = other.rows().clone();
+    assert_eq!(other.share_cutoff(word), word);
+    assert_eq!(other.install_cutoff(&schema), CutoffChange::Installed);
+    let up_to = |key: i64| (Some((json!(i64::MIN), json!(key))), false);
+    assert_eq!(read(&other), up_to(9));
+    assert_eq!(file.newest().unwrap().cutoff, Cutoff::Key(9));
+    // Rows were counted, if not here.
+    assert!(!other.add_range(&schema, "i", (1, 2), false));
+
+    // Its own looser one changes nothing, and a tighter one goes back.
+    other.offer_top(&[20, 30], 0);
+    assert_eq!(other.share_cutoff(word), word);
+    assert_eq!(other.install_cutoff(&schema), CutoffChange::Unchanged);
+    other.offer_top(&[3, 4], 0);
+    let tighter = other.share_cutoff(word);
+    assert!(tighter < word);
+    assert_eq!(other.install_cutoff(&schema), CutoffChange::Installed);
+    assert_eq!(read(&other), up_to(4));
+    // One that read the word before keeps what it has.
+    assert_eq!(one.share_cutoff(tighter), tighter);
+    assert_eq!(one.share_cutoff(word), tighter);
+    assert_eq!(one.install_cutoff(&schema), CutoffChange::Installed);
+    assert_eq!(read(&one), up_to(4));
+
+    // A new pass has a word of its own.
+    assert!(one.start_top(&schema, "l", false, 2, order));
+    assert_eq!(one.share_cutoff(NO_CUTOFF), NO_CUTOFF);
+    assert_eq!(one.install_cutoff(&schema), CutoffChange::Unchanged);
+    one.clear();
+    assert_eq!(
+        one.share_cutoff(word),
+        word,
+        "without a pass it is not used"
+    );
+    assert_eq!(one.install_cutoff(&schema), CutoffChange::Declined);
+}
+
+/// A word says "next to the best key" for the best key itself.
+#[test]
+fn a_participant_keeps_its_own_cutoff_where_the_word_is_looser() {
+    let schema = schema();
+    let mut late = LateCoverage::default();
+    assert!(late.start_top(&schema, "l", false, 1, order(false, true)));
+    late.offer_top(&[i64::MIN], 0);
+    assert_eq!(late.share_cutoff(NO_CUTOFF), 1);
+    assert_eq!(late.install_cutoff(&schema), CutoffChange::Installed);
+    assert_eq!(
+        read(&late),
+        (Some((json!(i64::MIN), json!(i64::MIN))), true)
+    );
+    assert_eq!(late.share_cutoff(0), 0);
+    assert_eq!(late.install_cutoff(&schema), CutoffChange::Installed);
+    assert_eq!(read(&late), (None, true), "NULL alone");
+}

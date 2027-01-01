@@ -33,6 +33,54 @@ pub enum Cutoff {
     Null,
 }
 
+/// The word of [`Cutoff::to_word`] that says there is none yet.
+pub const NO_CUTOFF: u64 = u64::MAX;
+
+/// Reverses the order of `i64` for a descending read, and is its own inverse.
+/// Negation would overflow.
+fn rank(key: i64, order: KeyOrder) -> i64 {
+    if order.descending {
+        !key
+    } else {
+        key
+    }
+}
+
+const SIGN: u64 = 1 << 63;
+
+impl Cutoff {
+    /// The cutoff as one word, for the participants of a read that share its
+    /// order and its n: of two words the smaller one is the tighter cutoff, so
+    /// they keep the least in an atomic word that starts as [`NO_CUTOFF`].
+    ///
+    /// Each can use the cutoff of any other one, if the rows that one counted
+    /// reach the same final sort. The keys alone are not enough to share a
+    /// cutoff: never offer the row of another participant.
+    #[must_use]
+    pub fn to_word(self, order: KeyOrder) -> u64 {
+        match self {
+            Self::Null => 0,
+            // The best key of all would be the word of NULL. The next one only
+            // keeps more rows.
+            Self::Key(key) => (u64::from_ne_bytes(rank(key, order).to_ne_bytes()) ^ SIGN).max(1),
+        }
+    }
+
+    /// `None` for [`NO_CUTOFF`], and so for a cutoff at the worst key of all.
+    /// That one rules out no key.
+    #[must_use]
+    pub fn from_word(word: u64, order: KeyOrder) -> Option<Self> {
+        match word {
+            NO_CUTOFF => None,
+            0 => Some(Self::Null),
+            word => Some(Self::Key(rank(
+                i64::from_ne_bytes((word ^ SIGN).to_ne_bytes()),
+                order,
+            ))),
+        }
+    }
+}
+
 /// The n best of the keys offered so far. The order of the offers does not
 /// matter.
 #[derive(Debug)]
@@ -70,15 +118,6 @@ impl TopKeys {
         self.order
     }
 
-    /// Complement reverses the order of all of `i64`. Negation would overflow.
-    fn rank(&self, key: i64) -> i64 {
-        if self.order.descending {
-            !key
-        } else {
-            key
-        }
-    }
-
     /// Count rows by their keys, and `nulls` rows whose key is NULL.
     pub fn offer(&mut self, keys: &[i64], nulls: usize) {
         if self.order.nulls_first {
@@ -89,7 +128,7 @@ impl TopKeys {
         }
         let places = self.bound - self.nulls;
         for &key in keys {
-            let rank = self.rank(key);
+            let rank = rank(key, self.order);
             if self.ranks.len() < places {
                 self.ranks.push(rank);
             } else if let Some(mut worst) = self.ranks.peek_mut() {
@@ -108,7 +147,7 @@ impl TopKeys {
         }
         Some(match self.ranks.peek() {
             // The rank is its own inverse.
-            Some(&worst) => Cutoff::Key(self.rank(worst)),
+            Some(&worst) => Cutoff::Key(rank(worst, self.order)),
             None => Cutoff::Null,
         })
     }
@@ -221,5 +260,97 @@ mod tests {
             let top = TopKeys::new(bound, ORDERS[0]).unwrap();
             assert_eq!(top.is_some(), kept, "{bound}");
         }
+    }
+
+    #[test]
+    fn a_tighter_cutoff_is_a_smaller_word_and_comes_back_as_itself() {
+        for order in ORDERS {
+            let (best, worst) = if order.descending {
+                (i64::MAX, i64::MIN)
+            } else {
+                (i64::MIN, i64::MAX)
+            };
+            let next = if order.descending { best - 1 } else { best + 1 };
+            let mut keys = [i64::MIN + 1, -7, -1, 0, 1, 7, i64::MAX - 1];
+            keys.sort_by_key(|&key| rank(key, order));
+            let words: Vec<u64> = keys
+                .iter()
+                .map(|&key| Cutoff::Key(key).to_word(order))
+                .collect();
+            assert!(words.is_sorted_by(|a, b| a < b), "{order:?} {words:?}");
+            for (&key, &word) in keys.iter().zip(&words) {
+                assert_eq!(Cutoff::from_word(word, order), Some(Cutoff::Key(key)));
+                assert!(Cutoff::Null.to_word(order) < word && word < NO_CUTOFF);
+            }
+            assert_eq!(Cutoff::from_word(0, order), Some(Cutoff::Null));
+            assert_eq!(Cutoff::from_word(NO_CUTOFF, order), None);
+            // The ends lose one key of tightness and never a row.
+            let word = Cutoff::Key(best).to_word(order);
+            assert_eq!(Cutoff::from_word(word, order), Some(Cutoff::Key(next)));
+            assert_eq!(Cutoff::Key(worst).to_word(order), NO_CUTOFF);
+        }
+    }
+
+    /// Each participant leaves out what the word of all rules out. Their rows
+    /// together still hold the n best, whatever the order of the steps.
+    #[test]
+    fn participants_that_share_a_word_keep_the_rows_of_the_result() {
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let (mut dropped, mut dropped_alone) = (0, 0);
+        for order in ORDERS {
+            for n in [1, 3, 10] {
+                for _ in 0..200 {
+                    // Smaller is better. NULLS LAST drops a NULL once n keys are known.
+                    let place = |row: Option<i64>| match row {
+                        None if order.nulls_first => (0, 0),
+                        None => (2, 0),
+                        Some(key) => (1, rank(key, order)),
+                    };
+                    let mut all = Vec::new();
+                    let mut kept = Vec::new();
+                    let mut word = NO_CUTOFF;
+                    let mut parts: Vec<TopKeys> = (0..3)
+                        .map(|_| TopKeys::new(n, order).unwrap().unwrap())
+                        .collect();
+                    for _ in 0..60 {
+                        let row = match next(14) {
+                            0 => None,
+                            1 => Some(i64::MIN),
+                            2 => Some(i64::MAX),
+                            _ => Some(i64::try_from(next(50)).unwrap() - 25),
+                        };
+                        all.push(row);
+                        let part = &mut parts[usize::try_from(next(3)).unwrap()];
+                        let beyond = |cutoff: Option<Cutoff>| match cutoff {
+                            None => false,
+                            Some(Cutoff::Null) => row.is_some(),
+                            Some(Cutoff::Key(key)) => place(row) > place(Some(key)),
+                        };
+                        if beyond(Cutoff::from_word(word, order)) {
+                            dropped += 1;
+                            dropped_alone += usize::from(beyond(part.cutoff()));
+                            continue;
+                        }
+                        kept.push(row);
+                        part.offer(row.as_slice(), usize::from(row.is_none()));
+                        // Not every row is followed by an exchange.
+                        if next(3) > 0 {
+                            let own = part.cutoff().map_or(NO_CUTOFF, |own| own.to_word(order));
+                            word = word.min(own);
+                        }
+                    }
+                    all.sort_by_key(|&row| place(row));
+                    kept.sort_by_key(|&row| place(row));
+                    assert_eq!(kept[..n], all[..n], "{order:?} {n}");
+                }
+            }
+        }
+        assert!(dropped > dropped_alone, "sharing leaves out more");
     }
 }
