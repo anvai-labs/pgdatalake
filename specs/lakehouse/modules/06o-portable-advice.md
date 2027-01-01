@@ -164,7 +164,7 @@ and host ownership of policy, joins, visibility, costing and scheduling.
 | C0 Scope | 21a, 21b, 23, 06e | Separate access from immutable retention and quantify the limits of the churn example | Design only. No approved domain |
 | C1 Model | C0 | Offline synthetic state transitions, byte equality, independent transfers, logical and physical charges, final release. A2–A6 and R1–R4 | [Offline fixture](fixtures/range-payloads/README.md) covers synthetic single-interval cases. Eighteen tests include three-grant removal orders, pressure and a changing reference limit, and retirement with live copies. Five more [sizing cases](fixtures/range-payloads/sizing.rs) check arithmetic only. [Drain replay](21e-cache-sizing.md#where-headroom-stops-today) remains a host concern. See C1b below for multi-extent checks. Real provider and host controls remain open |
 | C2a Scoped publication | C1 cases and 21a | [One charge calculation](21c-range-payloads.md#c2a--pricing-a-scoped-fill) for estimate and commit. Preserve independent file ownership and provider behavior | [Rust owner cases](21d-payload-tests.md#c2a-partitioned-owner-cases) cover maximum offset, competing fills, every interval in a small byte map and malformed input |
-| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e, C2f, C2g, C2h, C2i, C2j, C2k, C2l, C2m, C2n, C2o, C2p, C2q, C2r, C2s, C2t, C2u, C2v, C2w, C2x, C2y, C2z, C2aa | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
+| C2 Owner | C2a, C1b, C2b, C2c, C2d, C2e, C2f, C2g, C2h, C2i, C2j, C2k, C2l, C2m, C2n, C2o, C2p, C2q, C2r, C2s, C2t, C2u, C2v, C2w, C2x, C2y, C2z, C2aa, C2ab | Test the shared Reader without PostgreSQL. Require full A and R controls applicable to RAM, concurrency, failpoints, replay and bounded pressure. No serving change | [Isolated RAM controls](21d-payload-tests.md#linked-ram-controls) exercise a subset. Live owner qualification remains open |
 | C3 PostgreSQL shadow | C2, 03b, 03c, 06b, 06c, 06e | Establish trusted scope and private protocol, qualify owner service limits and compare fork and stock adapters with observation off. A1–A9, R1–R6 and H1–H4 | Open, requires approved observation scope |
 | C4 RAM decision | C3, 06a | Require explicit domain, privacy and revocation decisions, provider proof, measured net benefit, rollback and independent authorization for any serving trial | Blocked |
 | Disk | C4, R7–R8 | Qualify scoped spill first, then any new durable format and crash recovery separately | Deferred |
@@ -209,6 +209,7 @@ ProximaDB behind separate restarts and pins.
                         -> C2y bounded fanout check, synchronous settlement
                         -> C2z one trusted group, explicit enrollment
                         -> C2aa fixed private demand under group pressure
+                        -> C2ab partitioned socket pressure and requests
                         -> C2 exit checks below
                         -> C3 PostgreSQL shadow -> C4 RAM decision
                                                    |
@@ -253,6 +254,7 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 | C2y · Isolated | After C2x [bound the fanout walk](21d-payload-tests.md#bounded-fanout-check) once the donor is authorized | Count attached edges, including fenced ones. Preserve byte comparison and synchronous settlement |
 | C2z · Isolated | After C2y model [one trusted group](21c-range-payloads.md#one-trusted-occupancy-group) and [exclude outsiders](21d-payload-tests.md#occupancy-enrollment-controls) before group registration | Only explicit members accept mutual occupancy visibility in this model. No serving domain or new timing study approved |
 | C2aa · Isolated | After C2z [hold private policy fixed](21c-range-payloads.md#independent-demand-under-group-pressure) and [replay admissions and HTTP](21d-payload-tests.md#private-pressure-controls) | Separate host fixtures, fixed outer receipts and a loopback Reader check. No evidence of scheduler or timing isolation |
+| C2ab · Isolated | After C2aa compare [prefix and exact grants](21c-range-payloads.md#pressure-across-separate-retention-pools) with [controlled pressure](21d-payload-tests.md#partitioned-pressure-controls) | Common credit changes offers, staged overflow and private GETs. Equal charge and reclaimability produced the same request trace for matching and unrelated data |
 | C3 · Open | Shadow only after approval. Compare with observation disabled and verify [each adapter](21c-range-payloads.md#one-implementation-in-anvai-lake-io) separately, including negative controls. Exercise ledger loss, peer authentication, revocation and cancellation | Preserve the current owner protocol for unsupported peers. No serving from shadow results |
 
 **2026-12-31 · Next C2 checks.** Keep the experiment test-only.
@@ -300,7 +302,7 @@ repeat applicable owner, privacy and adapter gates even if C4 passes.
 
 ### C2 exit checks
 
-**2027-01-01 · Open after C2aa.** The untimed audit now covers the
+**2027-01-01 · Open after C2ab.** The untimed audit now covers the
 five questions raised after C2s. Scope each result to the controls
 below and the [acceptance matrix](21d-payload-tests.md#authority-and-equality).
 The isolated linked experiment and partitioned Reader are distinct.
@@ -326,6 +328,8 @@ The isolated linked experiment and partitioned Reader are distinct.
                                   C2z one synthetic occupancy group
                                                         |
                                   C2aa fixed private pressure control
+                                                        |
+                                  C2ab pressure on one socket ledger
                                                         |
                                   review remaining isolation requirements
                                                         |
@@ -367,11 +371,21 @@ the synthetic replay. Lending even four saved bytes changes the trace.
 The separate embedded replay checks actual conditional requests and
 evictions. Neither replay proves scheduler or physical isolation.
 
-Next examine the partitioned socket prefix offers above. Hold a
-requester's demand and credit fixed. Compare the offered lengths and
-provider requests with equal unrelated pressure before proposing any
-shared scheduling policy. Keep this check untimed. A changed offer
-can reveal pressure even if eventual bytes agree.
+C2ab demonstrates a limit of the existing partitioned path. With
+requester credit fixed, one 2,052-byte entry changes a prefix grant
+from 5,120 to 3,068 bytes. One fewer byte of available credit can
+move a complete staged batch to overflow. Exact private retention
+can reclaim an owner entry but cannot reclaim a competing local
+grant. That distinction changes conditional GETs even with equal
+charged bytes. Substituting unrelated data at equal charge within
+each class preserves the observed traffic.
+
+Next test an explicit per-domain allowance over a common fixed total
+in the offline model. Hold independent credit, slot headroom and
+reclaim rights fixed. Check both prefix and exact paths through
+pressure and release. Require the same observed offers, spill boundary
+and provider requests as the private-only control. A key boundary
+alone cannot meet that condition. No live protocol change is approved.
 
 Keep the [5% screen](21d-payload-tests.md#diagnostic-bounds) diagnostic
 only. Do not repeat the pilot or replace samples. A separate timing

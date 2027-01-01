@@ -1408,6 +1408,42 @@ It sets no operator default. Keep elastic borrowing within a separately
 approved domain as described in [21e](21e-cache-sizing.md#grow-borrow-and-shrink).
 Shared scheduling, allocator pressure and end-to-end timing remain open.
 
+### Pressure across separate retention pools
+
+**2027-01-01 · C2ab, untimed Linux tests.** C2aa reserved independent
+budgets. The existing partitioned path can give separate local pools
+credit from one owner ledger. Compare what the requester observes
+at fixed demand before attributing any difference to matching bytes.
+
+```text
+                       owner retention headroom
+                         /                   \
+   staged Arrow batches                       verified private range
+   minimum and desired bytes                  exact entry charge
+            |                                           |
+   smaller offer books nothing                request exact funding
+   retry once if sufficient                   reclaim eligible owner data
+            |                                           |
+   keep complete batches only                 grant -> retain locally
+   overflow in original order                 refuse -> skip retention
+```
+
+The [prefix request](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance.rs)
+funds an ordered [staged scan](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/staged.rs).
+It cannot authorize a partial Parquet cache entry. The
+[private range path](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/owner.rs)
+requests the full price. A local entry held by another pool can
+consume the same credit as a resident range that the owner can evict.
+Only the latter is available to the owner's reclaim pass.
+
+[These controls](21d-payload-tests.md#partitioned-pressure-controls)
+distinguish dependence on aggregate pressure and reclaimability from
+dependence on payload equality. A separate key or private eviction
+order alone cannot insulate a reader from the common ledger.
+Keep pressure domains separate for readers requiring that isolation.
+No serving policy, confidential status field, latency tolerance or
+new domain is authorized by this experiment.
+
 ### Approval before linking
 
 **No serving domain is approved.** Require explicit owner decisions on the
