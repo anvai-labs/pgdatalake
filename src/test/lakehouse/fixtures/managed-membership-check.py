@@ -15,18 +15,23 @@ Pins:
   5. A query that is left alone because of its cost keeps its plan for every
      role, and its scans keep the filter of a join, on both kinds of table.
   6. Parallel plans, and the reader's own reduction below the grouped producer.
+  7. A rewritten plan, and one that only lacks a function grant, depend on the
+     role and keep the filter of a join all the same. A statement that reads a
+     protected table is never rewritten. It has no filter if it does so through
+     an inlined function. If it names that table, its other scans keep theirs.
 """
 from importlib import import_module
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 
 sys.path.insert(0, os.path.dirname(__file__))
-from publication_fixture import sql_recorded as sql  # noqa: E402
+from publication_fixture import PSQL, sql_recorded as sql  # noqa: E402
 
 reduction = import_module("membership-reduction-check")
 write, FIELDS, ICE = reduction.write, reduction.FIELDS, reduction.ICE
@@ -40,7 +45,9 @@ ROWS = {
 }
 NEXT = "SELECT '---NEXT---'; "
 SERIAL = "SET max_parallel_workers_per_gather = 0; "
-GROUPED = "count(DISTINCT"
+# A join takes its filter from a plain scan alone. So "few" is joined first, and the keys of the pairs after it.
+JOINED = SERIAL + "SET enable_nestloop = off; SET enable_mergejoin = off; SET join_collapse_limit = 1; "
+GROUPED, PRUNED = "count(DISTINCT", "Iceberg row groups pruned: 1"
 
 
 def ask(t):
@@ -111,19 +118,28 @@ def main(db, root):
                              (f"{add}SAVEPOINT s; {cut}ROLLBACK TO s; ", dense + more)]:
             same("dense", rows, begin + change)
 
+        def marked(settings, query):
+            """Did PostgreSQL mark the plan as dependent on the role?"""
+            done = subprocess.run(PSQL + ["-d", db], capture_output=True, text=True, timeout=60,
+                                  input=settings + "SET client_min_messages = log; SET debug_print_plan = on; EXPLAIN " + query)
+            assert done.returncode == 0, done.stderr
+            return ":dependsOnRole true" in done.stderr
+
         # The keys of this join lie in the first file, and the other one is left out.
         sql(db, f"CREATE FOREIGN TABLE uniq_f (k integer, v bigint, f double precision) SERVER catalog "
                 f"OPTIONS (table '{db}.uniq'); ANALYZE uniq_f")
+        joins = {}
         for t in ("uniq", "uniq_f"):
             head, tests = ask(t).split(f"FROM {t} WHERE ")
             joined = f"{head}FROM {t} o, few WHERE o.k = few.k AND {tests.replace('k IN', 'o.k IN')}"
+            joins[t] = joined
             for mode, grouped in (("off", False), ("auto", False), ("force", True)):
-                text = sql(db, SERIAL + "SET enable_nestloop = off; SET enable_mergejoin = off; "
-                               f"SET lakehouse.grouped_membership = {mode}; "
+                text = sql(db, JOINED + f"SET lakehouse.grouped_membership = {mode}; "
                                f"EXPLAIN (ANALYZE, COSTS OFF, VERBOSE, TIMING OFF, SUMMARY OFF) {joined}; {NEXT}{joined}")
                 plan, got = text.split("---NEXT---")
                 assert (GROUPED in plan) == grouped and got.strip() == "2", (t, mode, got, plan)
-                assert grouped or "Iceberg row groups pruned: 1" in plan, (t, mode, plan)
+                assert PRUNED in plan, (t, mode, plan)
+                assert marked(JOINED + f"SET lakehouse.grouped_membership = {mode}; ", joined) == grouped, (t, mode)
                 checked += 1
 
         role = f"member_{os.getpid()}"
@@ -157,6 +173,29 @@ def main(db, root):
                     (f"GRANT {acl} TO PUBLIC; SET ROLE {role}; ", uniq, False)], "uniq", "auto")
             cached([(revoked, uniq, False), ("RESET ROLE; ", uniq, False),
                     (f"GRANT {acl} TO PUBLIC; SET ROLE {role}; ", uniq, False)], "uniq", "auto")
+            # Pin 7. The role sees two of the three rows of the protected table.
+            sql(db, f"""CREATE TABLE secret AS SELECT n FROM generate_series(1, 3) n; ALTER TABLE secret ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY p ON secret USING (n > 1);
+                CREATE FUNCTION secured() RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT n FROM secret';
+                GRANT SELECT ON secret, uniq_f, few TO {role}""")
+            for t, joined in joins.items():
+                for user, seen in (("", 3), (f"SET ROLE {role}; ", 2)):
+                    for source, answer, mark, kept in (
+                            ("", "2", True, True), ("secured()", f"2|{seen}", True, False), ("secret", f"2|{seen}", False, True)):
+                        also = f", (SELECT count(*) FROM {source})" if source else ""
+                        query = joined.replace(f" FROM {t} o, ", f"{also} FROM {t} o, ")
+                        for mode in ("off", "auto", "force"):
+                            # Without a protected table, the role lacks a function grant. A superuser never does.
+                            if not source and (not user or mode == "off"):
+                                continue
+                            before = f"SET lakehouse.grouped_membership = {mode}; {'' if source else f'REVOKE {acl} FROM PUBLIC; '}{user}"
+                            plan, got = sql(db, JOINED + before + "EXPLAIN (ANALYZE, COSTS OFF, VERBOSE, TIMING OFF, SUMMARY OFF) "
+                                                f"{query}; {NEXT}{query}").split("---NEXT---")
+                            case = (t, user, source, mode, got, plan)
+                            assert GROUPED not in plan and "Function Scan" not in plan and got.strip() == answer, case
+                            assert marked(JOINED + before, query) == mark and (PRUNED in plan) == kept, case
+                            checked += 1
+                        sql(db, f"GRANT {acl} TO PUBLIC")
             # Key 1 keeps the value 0 alone for this role, and the owner sees all.
             policy = f"ALTER TABLE dense ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON dense USING (k <> 1 OR v = 0); "
             held = f"{begin}{policy}SET ROLE {role}; "

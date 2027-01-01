@@ -894,17 +894,13 @@ plan's cost does not change, so the setting never selects a plan.
 
 As with a top N, a row that is left out is not converted. A stored `bigint`
 that an `integer` column cannot take raises an error only if its row is kept.
-With `lakehouse.group_estimates` on, a pinned foreign table's plan depends on
-the role, and its scan is then read in full.
-
-*(2027-01-01: so does every plan that
+A plan that only a grant ties to the role keeps this filter, as after the
 [`grouped_membership`](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
-has rewritten, or has left as it was because the role lacks a function grant.
-One that it leaves alone because of its cost no longer does. The executor does not tell this from row
-security. It attaches no filter to such a statement: not
-this one, not the keys of a [join build](#where-to-apply-a-predicate) and no
-top N cutoff. Answers stay right and only speed is lost. This holds for foreign
-and managed tables, where the rewrite is `auto`. Telling the two apart is open.)*
+rewrite or with `lakehouse.group_estimates` on. One that reads a table under row
+security through an inlined function is read in full.
+[Rules](02d-embedded-published-reader.md#plans-that-depend-on-the-role).
+*(Until 2027-01-01 both kinds were read in full, and without the keys of a join
+build and a top N cutoff.)*
 [Checks](../../../src/test/lakehouse/fixtures/membership-reduction-check.py).
 
 ## Adapter boundaries

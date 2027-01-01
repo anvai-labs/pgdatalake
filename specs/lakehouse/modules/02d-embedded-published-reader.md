@@ -568,10 +568,11 @@ probe requires a plain base read. Since 2026-12-30, safe serial integer
 probes can also prune gaps after checking the open column map.
 [The managed plug](../22-managed-vs-fdw-shapes.md#follow-up-slices-2026-12-04).
 
-- **Admission.** Require SELECT with no modifying CTE, row marks or role
-  dependency, except for the join count cache guard alone (spec 19
-  §6.5). Require its plan marker and the same superuser for this
-  exception. Both ends are lakehouse scans, enrolled or unscoped,
+- **Admission.** Require SELECT with no modifying CTE and no row marks. A
+  plan that depends on the role may take part if no table in its list has row
+  security enabled ([why](#plans-that-depend-on-the-role)), or if only the
+  join count cache guard marked it and the same superuser runs it (spec 19
+  §6.5). Both ends are lakehouse scans, enrolled or unscoped,
   without row security or `checkAsUser`. The build can use an external or
   InitPlan parameter. Only a Gather's generated rescan dependency is allowed
   on a parallel probe. Require native probe input types, plain column or
@@ -776,6 +777,54 @@ and early close. Charge retained Arrow buffers until the caller releases
 them, even after cursor close. PostgreSQL enforces its file-open limit across FDW
 and managed base reads. An embedded host supplies an equivalent budget
 appropriate to its worker pool. [Existing file-open limits](#setting-scope-and-capacity-across-connections)
+
+### Plans that depend on the role
+
+PostgreSQL marks a cached plan that it has to make again when the role changes.
+There are three kinds of reason, and the plan does not say which:
+
+- The planner used a grant. Our estimates check `SELECT` first and our rewrites
+  `EXECUTE`. A query that `lakehouse.grouped_membership` leaves alone is marked
+  only if the role lacks such a grant, not because of its cost. The CTE pivot does
+  so if it merges the branches of a `UNION ALL`. The rows are the same for every
+  role that may run the plan.
+- Another foreign data wrapper pushed down a join that is valid only for the
+  current user, as `postgres_fdw` can. For another role PostgreSQL makes the plan
+  again. Our scans next to it do not depend on that, and each has its own rule.
+- The planner inlined a function that reads a table under row security. The
+  rows then differ by role.
+
+Until 2027-01-01 the filters of a runtime join, a top N and a distinct-value
+test refused all three. So a query that `lakehouse.grouped_membership` rewrote
+lost them. That cost speed and never rows. With both rewrites
+on, up to 4 of the 103 TPC-DS files have such a plan over foreign tables: files
+4, 11 and 78 (q4, q11 and q74) through the pivot, and file 99 (q95) if the
+estimated costs favour its rewrite.
+
+**The mark is not what protects ordinary statements.** One that names a protected
+table itself does not carry it: there PostgreSQL ties only the cached plan to
+the role. What protects it is the rule of each scan, no row security and no other
+role. So a scan of a table that itself has row security gets no filter, and the
+other scans of that statement may. One of them can be a partition without row
+security of its own, read through a protected parent. There the policy is a
+condition of the scan, and a row counts for a filter only after it. That rule
+has not changed.
+
+Now a marked plan is refused only if a table in its list has row security
+enabled. **Every table that the plan can read is in the list**, also through an
+inlined function or a view. That is why the rule is safe. A table can be missing
+if planning removed every read of it: a `WITH` query or an output column that
+nothing uses, a condition that is never true. Then none of its rows can change
+the result. Often such a table is still listed, and the plan is refused without
+need. Enabled is enough, even for an owner or a superuser whom no policy holds.
+The one exception is the join count guard above, which is decided first.
+If row security or the owner of a table changes, PostgreSQL makes the plan
+again. It refuses the change while a cursor of that session has the table open.
+
+The leader decides. The copy of the plan that a worker gets never carries the
+mark, so a worker retires what the leader did not attach. A function that runs
+its own statement is judged by itself.
+[Checks](../../../src/test/lakehouse/fixtures/role-dependent-filters-check.py).
 
 ### Late conditions of a stream
 
@@ -1433,9 +1482,15 @@ timestamp columns never pass, so a scan reading one skipped no file, where the
 foreign scan of the same table did. A pushed `WHERE` clause never asked for the
 proof either. The managed face now installs the range as the foreign face does.
 
-2026-12-21 · Runtime join pruning rejected all role-dependent plans.
-The join count guard protects cached estimates without changing row
-visibility. Its marker permits a narrow exception at execution.
+2027-01-01 · A plan marked for grants alone keeps its filters. Until then
+every role-dependent plan was refused, except for the join count guard.
+
+2026-12-21 · Runtime join pruning refused every plan with PostgreSQL's mark for
+role dependence. That covers grants and inlined functions over protected
+tables. It never covered a statement that names a protected table itself, which
+the rule of each scan protects. The join count guard protects cached estimates
+without changing row visibility. Its marker permits a narrow exception at
+execution.
 
 2026-12-21 · The 2026-12-16 API took an optional keyword
 `decode_batch_rows` per scan. Before release, move this choice inside

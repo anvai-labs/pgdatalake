@@ -780,8 +780,9 @@ matches_pair(List *clauses, Index f, Index d)
 
 /*
  * Wait for setrefs and other planner dependencies before adding our
- * cache guard. Only a plan otherwise independent of the role may still
- * attach runtime bounds. Keep no pointers into the refresh context.
+ * cache guard. Mark a plan that is otherwise independent of the role, so
+ * that it may attach runtime bounds beside any table. Another one may do so
+ * only without row security. Keep no pointers into the refresh context.
  */
 static void
 finish_counts(PlannerGlobal *glob, Query *parse, const char *query_string,

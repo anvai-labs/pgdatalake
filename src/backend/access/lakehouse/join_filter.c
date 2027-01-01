@@ -45,8 +45,8 @@
  *	slots for a new Gather pass.
  *
  * What is eligible (everything else keeps the ordinary scan):
- *	- the statement is a SELECT without a modifying CTE, row marks or a
- *	  dependency on the role other than the join count cache guard;
+ *	- the statement is a SELECT without a modifying CTE or row marks, and if
+ *	  it depends on the role, without a table under row security;
  *	- the join is INNER or SEMI, so a probe row without a match is dropped;
  *	- for a hash clause, either both keys are plain Vars of int2/int4/int8
  *	  with the pg_catalog equality of the integer btree opfamily for those
@@ -78,8 +78,10 @@
 
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/parallel.h"
 #include "access/stratnum.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type_d.h"
 #include "datatype/timestamp.h"
@@ -95,6 +97,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/syscache.h"
 #include "utils/typcache.h"
 
 #include "join_filter.h"
@@ -693,10 +696,25 @@ find_hash_joins(PlanState *node, void *context)
 	return planstate_tree_walker(node, find_hash_joins, context);
 }
 
-/* The join count cache guard alone does not change row visibility. */
+/*
+ * A plan depends on the role if the planner used a grant or pushed down a
+ * foreign join for the current user, which does not change the rows, or if it
+ * inlined a function that reads a table under row security.  The plan does not
+ * say which.  Row security can only matter if the plan can read a table that
+ * has it, and every table it can read is in the list, so refuse that, also for
+ * a user it does not hold.  A table may be missing only if planning removed
+ * every read of it: then none of its rows can change the result.  A change of
+ * row security makes a cached plan again.
+ *
+ * A worker's copy of the plan never depends on the role.  The leader decides:
+ * a worker retires what the leader did not attach.  Each scan has its own rule
+ * besides, which covers row security that is no part of this flag.
+ */
 static bool
 role_allows_pruning(PlannedStmt *stmt)
 {
+	ListCell   *lc;
+
 	if (!stmt->dependsOnRole)
 		return true;
 #if LAKEHOUSE_PG_HAS_PATH_STRATEGY
@@ -709,7 +727,23 @@ role_allows_pruning(PlannedStmt *stmt)
 			return true;
 	}
 #endif
-	return false;
+	foreach(lc, stmt->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		HeapTuple	tuple;
+		bool		secured;
+
+		if (!OidIsValid(rte->relid))
+			continue;
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(rte->relid));
+		secured = !HeapTupleIsValid(tuple) ||
+			((Form_pg_class) GETSTRUCT(tuple))->relrowsecurity;
+		if (HeapTupleIsValid(tuple))
+			ReleaseSysCache(tuple);
+		if (secured)
+			return false;
+	}
+	return true;
 }
 
 static void
