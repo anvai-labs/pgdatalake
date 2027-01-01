@@ -38,6 +38,13 @@
  * only where the leader did: the statement it gets no longer says that it
  * depends on the role.
  *
+ * Workers of an unmodified PostgreSQL keep the bound of the first pass when a
+ * Gather runs again with another one.  If that is too small, rows of the
+ * result can be missing, which depends on who reads which file.  This filter
+ * changes that, also for later passes, by what each process has read and
+ * cached.  So there it takes no Sort whose Limit can change between passes
+ * and has a Gather below it.
+ *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -48,11 +55,13 @@
 #include "catalog/pg_type_d.h"
 #include "executor/executor.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/typcache.h"
 
+#include "pg_compat.h"
 #include "top_filter.h"
 
 bool		lakehouse_top_n_pruning = false;
@@ -368,21 +377,63 @@ attach_sort(SortState *sort)
 	ExecSetExecProcNode(scan, observe_top);
 }
 
+/* What lies above a Sort. */
+typedef struct SortSearch
+{
+	bool		limit_varies;	/* the Limit can change between passes */
+	bool		gather;			/* below that Limit */
+} SortSearch;
+
+static bool
+has_executor_value(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubPlan) || IsA(node, AlternativeSubPlan) ||
+		(IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXEC))
+		return true;
+	return expression_tree_walker(node, has_executor_value, context);
+}
+
+/* A constant, or a parameter of the statement, is the same in every pass. */
+static bool
+can_vary(Node *expr)
+{
+	return has_executor_value(expr, NULL) || contain_mutable_functions(expr);
+}
+
 static bool
 find_sorts(PlanState *node, void *context)
 {
-	if (IsA(node, SortState))
+	SortSearch	here = *(SortSearch *) context;
+
+	if (IsA(node, LimitState))
+	{
+		Limit	   *limit = (Limit *) node->plan;
+
+		/* No bound passes a Limit, so only the nearest one counts. */
+		here.limit_varies = can_vary(limit->limitCount) || can_vary(limit->limitOffset);
+		here.gather = false;
+	}
+	else if (IsA(node, GatherState) || IsA(node, GatherMergeState))
+		here.gather = true;
+	else if (IsA(node, SortState) &&
+			 (LAKEHOUSE_PG_RESENDS_TUPLE_BOUND || !here.limit_varies || !here.gather))
 		attach_sort((SortState *) node);
-	return planstate_tree_walker(node, find_sorts, context);
+	return planstate_tree_walker(node, find_sorts, &here);
 }
 
-/* The caller has admitted the statement, as for the join filter. */
+/*
+ * The caller has admitted the statement, as for the join filter.  A worker sees
+ * no Gather above its part of the plan: it retires what the leader did not
+ * attach.
+ */
 void
 lakehouse_top_filter_attach(PlanState *root)
 {
-	if (IsA(root, SortState))
-		attach_sort((SortState *) root);
-	(void) planstate_tree_walker(root, find_sorts, NULL);
+	SortSearch	nothing = {0};
+
+	(void) find_sorts(root, &nothing);
 }
 
 void

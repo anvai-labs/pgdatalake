@@ -261,6 +261,11 @@ def main(db, root):
     deep = [(n, n, 0, n) for n in range(DEEP)]
     write(root, db, objects, "deep", FIELDS, ICE, [
         ("part-0.parquet", [pa.array([row[n] for row in deep], field.type) for n, field in enumerate(FIELDS)], bounds_of(deep))])
+    # The second file holds rows that a LIMIT of 90 needs, and the last one the best key.
+    write(root, db, objects, "regrown", FIELDS, ICE, [
+        (f"part-{part}.parquet", [pa.array([key if n != 2 else 0 for key in keys], field.type) for n, field in enumerate(FIELDS)],
+         bounds_of([(key, key, 0, key) for key in keys]))
+        for part, keys in enumerate((range(145, 44, -1), range(74, 29, -1), [*range(10**8, 10**8 + 600_000), 1]))])
     location = f"s3://warehouse/{db}/deleted"
     # The helper takes the first data file it finds.
     found = Path.glob
@@ -272,7 +277,8 @@ def main(db, root):
         "metadata-location": f"{location}/metadata.json",
         "metadata": json.loads((root / "deleted" / "metadata.json").read_bytes())}).encode()
 
-    with pruning.delayed_origins(objects, {}) as (endpoint, calls):
+    delays = {}
+    with pruning.delayed_origins(objects, delays) as (endpoint, calls):
         declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in NAMES)
         sql(db, f"""
             CREATE EXTENSION lakehouse;
@@ -280,7 +286,7 @@ def main(db, root):
                 (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
             CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
-            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", "deep", *BARE.values()))}""")
+            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in (*TABLES, "long", "deep", "regrown", *BARE.values()))}""")
         for name in ROOTED:
             metadata = json.loads((root / name / "metadata.json").read_bytes())
             sql(db, f"""
@@ -474,6 +480,34 @@ def main(db, root):
             launched = [node["Workers Launched"] for node in pruning.iter_plans(plan) if "Workers Launched" in node]
             assert launched and launched[0] > 0 and scan["Parallel Aware"], plan
             assert cut > 0 and came + cut == scan["Iceberg rows (parquet metadata)"] * (3 - scan[SAYS]) // 3, (came, cut, plan)
+        # A parallel scan whose LIMIT can change between passes. Workers of an unmodified PostgreSQL keep the first one, so
+        # there the scan takes no cutoff at all. A LIMIT that is the same in each pass has one, and so has a serial scan.
+        mixed = (PARALLEL + "SET max_parallel_workers_per_gather = 1; SET lakehouse.stats_source = recorded; "
+                 "SET lakehouse.plan_rows_mode = metadata; " + ON)
+        twice = "SELECT n, q.* FROM (VALUES (5), (7)) v (n), LATERAL (SELECT i, u FROM long ORDER BY i, u LIMIT {}) q"
+        for limit, varies in (("n", True), ("5 OFFSET n", True), ("(SELECT n)", True), ("(SELECT 5)", True),
+                              ("5 + (random() * 0)::int", True), ("length(current_setting('port'))", True), ("5", False), ("NULL", False), ("$1", False)):
+            for settings in (mixed, mixed + "SET max_parallel_workers_per_gather = 0; "):
+                query = twice.format(limit)
+                if limit == "$1":
+                    settings += f"SET plan_cache_mode = force_generic_plan; PREPARE same (bigint) AS {query}; "
+                    query = "EXECUTE same (5)"
+                plan = json.loads(sql(db, COLD + settings + "EXPLAIN (ANALYZE, FORMAT JSON) " + query))[0]["Plan"]
+                scan, = (node for node in pruning.iter_plans(plan) if "Iceberg files examined" in node)
+                parallel = settings.startswith(mixed) and "per_gather = 0" not in settings
+                assert scan["Parallel Aware"] == parallel, (limit, parallel, plan)
+                assert (CUT in scan) == (fork or not (varies and parallel)), (limit, parallel, plan)
+        # The workers of the fork get the new LIMIT, so no row is missing. An unmodified PostgreSQL can lose rows here
+        # with any setting, by which process reads which file, so there only the plans above count.
+        if fork:
+            query = ("SELECT n, count(*), sum(i) FROM (SELECT n, q.* FROM unnest(ARRAY[3, 90]) n, "
+                     "LATERAL (SELECT i, u FROM regrown ORDER BY i, u LIMIT n) q) z GROUP BY n ORDER BY n")
+            best = sorted([1, *range(45, 146), *range(30, 75)])
+            assert "Gather Merge" in sql(db, mixed + "EXPLAIN (COSTS OFF) " + query)
+            delays[f"/warehouse/{db}/regrown/part-0.parquet"] = 0.02
+            got = sql(db, COLD + mixed + query).splitlines()
+            assert got == [f"{n}|{n}|{sum(best[:n])}" for n in (3, 90)], got
+            delays.clear()
         # Every pass has its own cutoff, also after one that had none to use.
         once = rows_of(MODES["serial"] + ON, "SELECT i, u FROM deep ORDER BY i, u LIMIT 5")[1]
         for settings in (MODES["serial"], PARALLEL) if fork else (MODES["serial"],):
@@ -631,6 +665,7 @@ def main(db, root):
         sql(db, """CREATE TABLE guarded AS SELECT 1 AS k; ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
             CREATE POLICY p ON guarded USING (true);
             CREATE FUNCTION secured() RETURNS SETOF int LANGUAGE sql STABLE PARALLEL SAFE AS 'SELECT k FROM guarded'""")
+        # A worker follows the leader, which takes no cutoff here. So does the rule for a LIMIT that can change, above.
         query = "SELECT i, u, k FROM (SELECT i, u FROM up ORDER BY i, u LIMIT 5) q, secured() k ORDER BY 1, 2, 3"
         for settings, gather in ((MODES["serial"], False), (PARALLEL, True)):
             plan = sql(db, COLD + settings + "EXPLAIN " + query)

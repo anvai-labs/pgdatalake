@@ -17,6 +17,19 @@ The [stock README](stock/README.md) describes the packages.
 
 ## After 0.16, without a version step (December 2026)
 
+- **Fixed: on an unmodified PostgreSQL, `lakehouse.top_n_pruning = on` could
+  lose rows when a parallel subquery ran again with a larger `LIMIT` or
+  `OFFSET`, or without a `LIMIT`.** The subquery has to hold `ORDER BY key LIMIT
+  n`, use parallel workers and run more than once with different limits or
+  offsets, as in a `LATERAL` join. The setting now has no effect on such a
+  scan. It is off by default. The fork's own server is not affected.
+  The release candidates `v0.1.0-rc.2`, `v0.1.0-rc.3` and `v0.1.0-rc.4` lack
+  this fix, so keep the setting off there for such queries.
+  PostgreSQL itself can lose rows in such a query, over any table and with the
+  setting off, because its workers keep the first `LIMIT` and `OFFSET`. No
+  PostgreSQL release had a fix for that when this was written. To be safe, set
+  `max_parallel_workers_per_gather = 0` for such a query.
+  [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#a-new-limit-on-an-unmodified-postgresql).
 - **Fixed: a timestamp in milliseconds beyond the range of microseconds read
   as a wrong timestamp.** Iceberg stores microseconds, so this takes a data
   file from elsewhere, such as an imported file with `TIMESTAMP_MILLIS`. Two
