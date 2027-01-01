@@ -245,6 +245,7 @@ Do not put Arrow dependencies in the contracts or planning crates.
 | Keep pruning-only expressions out of row masks | A file exclusion proof grants no authority over individual rows. | No final mask from a join domain, protected hint or coverage-only cut |
 | Apply one execution switch to ordinary scans | Operators need a reliable off control even on a reused plan. | Compare the same prepared restriction on FDW and plain managed scans with pruning off and on |
 | Report observed final masks separately | A predicate may reach a reader without matching an Arrow kernel. Filter-first work, deletes and page skips have different denominators. | Count physical input bits and clear bits before deletes, including a partially consumed open file |
+| Apply deletes as [one mask per batch](#one-keep-mask-per-batch) | Every row that the conditions kept was looked up in the deleted positions, one at a time, also where a walk over the deletes of the batch costs less. | Compare the live rows, the counts and the hidden batches with the row by row check on generated batches, sliced ones among them, and count which way each batch took |
 
 ```text
     host permissions and typed expressions
@@ -277,6 +278,63 @@ has no authority to return SQL results. No change to aggregate execution.
 static predicates even when the pruning switch was off. Honor the setting
 at executor start, as on FDW. Keep the cut's demand-time admission.
 The old fixed FDW projection-only label cannot describe actual delivery.
+
+### One keep mask per batch
+
+**2026-12-31.** The reader forms the rows of a decoded batch to hand over
+as one mask, one bit per physical row. There is no mask when no
+condition gave one and no delete cleared a row. A mask that a condition
+gave stays a mask, also with every bit set. It applies these steps in
+this order:
+
+1. The final mask of the scan's conditions. Only this step is counted as
+   a final mask, as above, and a mask with every bit set is still one.
+2. Conditions found while the scan runs: the cutoff of a top N and the
+   ranges of a late join. The reader has the place for them and no such
+   condition reaches it yet, so this step excludes nothing. It will count
+   nothing as a final mask. A mask of another length than the batch ends
+   the scan with an error, and nothing of that batch is counted.
+3. Position deletes and the deletion vector. Positions are 64 bits wide.
+   How they are found depends on the rows that steps 1 and 2 left:
+   nothing is done when they left none; each row is looked up when they
+   left at most one row in eight; otherwise the deleted positions of the
+   batch are walked once, and that is the case without a mask.
+4. Equality deletes, compared only for rows that the earlier steps left.
+
+The row list is the set bits of that mask. It still reserves one slot per
+physical row, and the reservation is made before the mask, so a batch
+that is refused counts nothing. The rows, the counts, the errors and
+their order are those of the row by row check, which the row cursor
+keeps. Steps 3 and 4 build at most one mask between them. That mask is
+outside the reservation: one bit per physical row, 1 KiB for a batch of
+8,192 rows. The final mask count of a batch is complete when the batch is
+handed over. No count is carried to a later batch.
+
+The rule of step 3 bounds the cost either way. A lookup costs a few
+steps of the walk, and the walk takes one step per delete in the batch,
+at most one per row. Below the share, the lookups cost what the row by
+row check paid for the same rows. Above it, the walk costs at most a
+small multiple of those lookups, and far less when deletes are few.
+The rule goes by the rows kept, not by the deletes in the batch. So one
+shape still walks where lookups would be cheaper: a vector that deletes
+about a third of a batch or more, under a filter that keeps more than
+one row in eight and fewer than about two thirds of the rows that the
+vector deletes in the batch. A rule that also counts the deletes of the
+batch is a follow-up for when deletes load into one structure.
+
+An empty batch is skipped unless its source gave it a place of its own.
+A batch that deletes cover in every physical row stays hidden. Any other
+batch is handed over even without a row, so that the host can poll. An
+empty mask does not tell the last two apart: a condition may have
+dropped the rows, and step 4 did not look at those. The reader asks
+only for a batch without a row to hand over, of every physical row,
+with one more walk, and stops at the first row that no delete covers,
+as it did before.
+
+The owned batches of the [embedded reader](02d-embedded-published-reader.md)
+take steps 3 and 4 alone: they have no row conditions, and a late
+condition does not reach them. How deletes are loaded is unchanged: the
+positions and the vector of a file stay two structures, walked as one.
 
 ## Published v2 masks
 
