@@ -452,6 +452,9 @@ jobs:
                 # the sorted rewrite: order and claims read back with PyArrow and
                 # Avro, a lost reply, a moved catalog, restore and the refusals
                 python3 src/test/lakehouse/fixtures/sort-rewrite-check.py
+                # a server crash after each request of a rewrite's publication, on a
+                # cluster of its own: old files stay readable, one child comes out
+                python3 src/test/lakehouse/fixtures/rewrite-crash-check.py
                 # the batch fast path keeps a timestamp inside PostgreSQL's range
                 # and rounds it like timestamp_in does, on the PostgreSQL-epoch
                 # value (#186): lower-precision columns over files written at full

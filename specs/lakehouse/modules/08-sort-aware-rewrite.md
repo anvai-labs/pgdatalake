@@ -112,6 +112,14 @@ SELECT * FROM lakehouse.rewrite_data_files(
 - **Retry.** Keep the table's default order until an uncertain commit is
   reconciled. With another order the same call is another operation and
   refuses with `40001`. Set the order back, then retry.
+- **Crash.** A server that stops at any request after the first upload leaves the
+  old files readable. The identical call then replays the child if the commit
+  reached the catalog, and else replaces the files once. If the commit of the
+  crashed call arrives only after that, the catalog refuses it. If it arrives
+  while the retry runs, the retry can fail with `40001`. The next identical call
+  then replays the child. A managed table may name the old snapshot after the
+  restart. The same call moves it. Files that the crashed call had uploaded stay
+  in the store until an orphan cleanup.
 - **Memory budget.** With `lakehouse.memory_budget` on, a sort reserves all of
   `maintenance_work_mem` from it, whatever the size of the input.
 - **Restore.** After `main` moves back, a foreign table can be rewritten again.
@@ -122,7 +130,7 @@ SELECT * FROM lakehouse.rewrite_data_files(
 | --- | --- |
 | Shared Arrow comparator and merge | Rust tests in `anvai-io-writer`, without PostgreSQL |
 | Native metadata truth | `sort-rewrite-check.py` with PyArrow and Avro. PyIceberg reads and plans the output in the [receipt](fixtures/sort-rewrite-20261231.md). Iceberg Java: open |
-| Durable replacement | The same fixture: a sort order that changes during the commit, a stale source, lost reply, commit that never arrived, replay and restore of `main`. A crash of the server during publication: open |
+| Durable replacement | The same fixture: a sort order that changes during the commit, a stale source, lost reply, commit that never arrived, replay and restore of `main`. `rewrite-crash-check.py` crashes the server after every request from the first upload on, and on both sides of the local commit. Loss of the machine or of its unsynced writes: not tested |
 | Protected consumer | Open. Tables with row security refuse every mode (same fixture). Partitions, deletes and bound history are refused by the checks that binpack uses |
 | Cost and latency | [Receipt](fixtures/sort-rewrite-20261231.md) on one machine with synthetic rows. CPU time and a real workload: open |
 
