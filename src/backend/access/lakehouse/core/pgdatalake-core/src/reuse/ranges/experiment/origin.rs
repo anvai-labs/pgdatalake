@@ -1,4 +1,4 @@
-//! Real, pre-bound Reader HTTP requests. Only the private replay retains
+//! Real, pre-bound Reader HTTP requests. The private and pressure replays retain
 //! in the Reader itself. Other tests feed responses to synthetic grants.
 use super::{unchanged, Arc, Binding, Error, Host, Opened};
 use crate::reuse::ranges::{
@@ -16,6 +16,9 @@ const BODY: &[u8; 16] = b"abcdefghijklmnop";
 mod fanout;
 #[path = "origin/partial.rs"]
 mod partial;
+#[cfg(target_os = "linux")]
+#[path = "origin/pressure.rs"]
+mod pressure;
 #[path = "origin/private.rs"]
 mod private;
 #[path = "origin/restart.rs"]

@@ -1433,6 +1433,74 @@ Run `cargo test --locked -p pgdatalake-core --lib experiment::issued`
 from the core workspace. Repeat with `--no-default-features` before
 the filter for the receipt controls. The HTTP cases need host integration.
 
+### Partitioned pressure controls
+
+**2027-01-01 · C2ab, untimed.** Exercise the existing
+[admission paths](21c-range-payloads.md#pressure-across-separate-retention-pools)
+in a Linux test process with a local owner socket. Use real host
+ledger records. No live role, database, tenant or cross-process
+authorization is modeled. The linked RAM experiment stays separate.
+
+1. [Offer and retry](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/owner_loss.rs).
+   Start with 8,192 bytes and a 2,048-byte execution reserve. Hold
+   1,024 retention bytes and four execution bytes for the requester.
+   Ask for at most 5,120 retention bytes with a 3,068-byte minimum.
+   An offer creates no grant. Verify the requests, memory snapshots,
+   release and return to the requester-only baseline after eviction.
+
+   | Resident charge | Offer | Requests | Funded bytes |
+   |---:|---:|---|---:|
+   | 0 | None | 5,120 | 5,120 |
+   | 2,052 | 3,068 | 5,120 then 3,068 | 3,068 |
+   | 2,053 | 3,067 | 5,120 | 0 |
+
+   At equal charge the requester's own hit, another partition's
+   identical data and unrelated data yield the same funding. Only
+   the requester's own entry satisfies its lookup.
+
+2. [Staged Arrow](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/staged_prefix.rs).
+   Compute the charge K of a one-row batch on this build. Hold the
+   requester's own 1,024 bytes constant. At 3K, 3K minus one, K,
+   K minus one and finally 3K bytes available, retain respectively
+   three, two, one, zero and three whole batches. Invoke the funding
+   callback once per scan, including when the client retries an offer.
+   Charge the unused tail until release. Replay retained batches then
+   overflow in order and verify all three values and all refunds.
+
+3. [Exact range](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/pressure.rs).
+   Fix a four-byte execution window and 2,052 retention bytes. Compare
+   a cold read, repeat and fresh lease against the same conditional
+   loopback origin. Exclude pressure setup from the request trace.
+   Match the file and range, then substitute different bytes at the
+   same cost. Keep the two local pools separate. Seed the reclaimable
+   entry directly through the socket and the held entry through the
+   other Reader. Each test object has 16 bytes.
+
+   | Pressure | First read | Repeat | Reopen |
+   |---|---|---|---|
+   | Idle | Four-byte GET | Local | One-byte probe, then local |
+   | Reclaimable owner entry | Four-byte GET | Local | One-byte probe, then local |
+   | Credit held in another local pool | Four-byte GET | Four-byte GET | Four-byte GET |
+
+   Idle and reclaimable cases transfer five payload bytes in two GETs.
+   The latter records an initial refusal before successful reclamation.
+   The held grant blocks all three private fills, so there is no retained
+   candidate to validate on reopen. The requester fetches 12 bytes in
+   three GETs. Matching and unrelated content have identical request
+   traces within each pressure class. Verify all bytes and require no
+   remaining grants on exit.
+
+From the core workspace on Linux, use the default features.
+
+```sh
+cargo test --locked -p pgdatalake-core --lib -- \
+  socket_prefix_under_partition_pressure staged_prefix_under_retention_pressure \
+  peer_reclamation_changes
+```
+
+These traces show pressure dependence in the fixtures. They do not
+establish latency isolation or authorize sharing across domains.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)

@@ -297,6 +297,14 @@ checks conditional requests, failures and eviction order.
 [A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) remain open.
 No serving, adapter, settings or timing change.
 
+**C2ab · 2027-01-01.** At fixed requester demand, a common owner
+ledger changes [prefix and exact admission](modules/21c-range-payloads.md#pressure-across-separate-retention-pools).
+The [Linux controls](modules/21d-payload-tests.md#partitioned-pressure-controls)
+separate resident reclamation from a held private grant. Matching and
+unrelated content give the same outcome within each pressure class.
+[A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) remain open.
+No serving or timing change.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
