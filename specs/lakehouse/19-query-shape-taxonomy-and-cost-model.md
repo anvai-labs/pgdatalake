@@ -1436,10 +1436,13 @@ PostgreSQL 19 package.
 |---|---|
 | Is the rewrite legal? | The proof above speaks of the rows that a statement sees. It needs no pin, no common snapshot and no file identity |
 | Rows of this transaction | Its scan adds what the transaction inserted and leaves out what it deleted or truncated, as either scan of the pair would |
-| A publication while the statement runs | Each scan of a capture-bound table chooses its own snapshot and takes committed rows that are missing there from this server. The rows are the same in every scan, the snapshots need not be. An unbound table asks the catalog once per statement |
+| A publication while the statement runs | Each scan of a capture-bound table chooses its own snapshot and takes committed rows that are missing there from this server. The rows are the same in every scan, the snapshots need not be. An unbound table asks the catalog once per statement, with `lakehouse.reuse_scope` at its default `statement` |
 | Row security | Declined, for the owner too |
 | A cached plan | Keeps no snapshot, attachment or staged row. Enabling row security or changing a grant on a comparison function plans it again |
 | Costs | Column estimates of the configured statistics source. Paired counts stay with pinned foreign tables |
+| A staged table | Keeps what its last `ANALYZE` recorded, also with `stats_source = dynamic`, as in ordinary planning. Rows staged since then can make the chosen plan the slower one. They cannot change an answer: the estimate only chooses between two plans that are right for any rows |
+| A capture-bound table | `auto` leaves it alone, since it takes no `ANALYZE` and has no other estimate. `force` rewrites |
+| A query left alone because of its cost | Keeps the plan that it has with the setting off, for every role, and the reader filters of its scans. This holds for foreign tables too. A rewritten plan and one that a missing function grant kept out [get none](modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs) |
 
 [One fixture](../../src/test/lakehouse/fixtures/managed-membership-check.py)
 compares `off`, `auto` and `force` with counts that Python forms, over
