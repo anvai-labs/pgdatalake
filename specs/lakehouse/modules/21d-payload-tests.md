@@ -1259,8 +1259,9 @@ The flag prevents accidental invocation and grants no reservation.
 The existing 5% screen is diagnostic only. A non-increasing interval in
 any arm makes every comparison in that cell inconclusive, including a
 pair that does not contain the bad arm. A later functional or trace
-failure, watchdog expiry or early worker exit preserves the collected
-prefix and marks all seven comparisons inconclusive. No incomplete run
+failure, watchdog expiry on either side, a submitter-side channel failure
+or early worker exit preserves the collected prefix and marks all seven
+comparisons inconclusive. No incomplete run
 can produce a conclusive cell. Test success means collection completed.
 Keep all observations, signed differences, orders, medians, ranges, actual
 UTC intervals and host activity in a private receipt. Never replace,

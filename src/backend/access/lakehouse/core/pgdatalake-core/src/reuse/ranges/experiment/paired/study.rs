@@ -229,6 +229,16 @@ fn run_outcome(
     invalid: impl Fn(usize) -> bool + Sync,
     fail: impl Fn(usize) -> bool + Sync,
 ) -> Outcome {
+    run_with_watchdog(now, invalid, fail, WATCHDOG, |_| {})
+}
+
+fn run_with_watchdog(
+    now: impl Fn() -> u64 + Sync,
+    invalid: impl Fn(usize) -> bool + Sync,
+    fail: impl Fn(usize) -> bool + Sync,
+    watchdog: Duration,
+    before_submit: impl Fn(usize) + Sync,
+) -> Outcome {
     let visits = schedule();
     let expected = visits.len();
     let (samples, mut failure) = std::thread::scope(|threads| {
@@ -248,7 +258,7 @@ fn run_outcome(
                     let mut marks = None;
                     visit.arm.run(|call| {
                         events.send(Progress::Ready).unwrap();
-                        let submitted = requests.recv_timeout(WATCHDOG).unwrap();
+                        let submitted = requests.recv_timeout(watchdog).unwrap();
                         let dispatched = now();
                         call();
                         let completed = now();
@@ -288,9 +298,14 @@ fn run_outcome(
             (samples, failure)
         });
         let mut reported = None;
-        for _ in 0..expected {
-            match progress.recv_timeout(WATCHDOG) {
-                Ok(Progress::Ready) => submit.send(now()).unwrap(),
+        for index in 0..expected {
+            match progress.recv_timeout(watchdog) {
+                Ok(Progress::Ready) => {
+                    before_submit(index);
+                    if submit.send(now()).is_err() {
+                        break;
+                    }
+                }
                 Ok(Progress::Failed(message)) => {
                     reported = Some(message);
                     break;
@@ -522,6 +537,33 @@ fn denied_delay_holds_refunds_until_the_shared_barrier() {
     assert_eq!(owner.physical.retry_releases(), 1);
     assert_eq!(owner.physical.pending(), Vec::<u64>::new());
     drain(owner);
+}
+
+#[test]
+fn a_submitter_timeout_keeps_the_collected_prefix() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let clock = AtomicU64::new(0);
+    let outcome = run_with_watchdog(
+        || clock.fetch_add(1, Ordering::SeqCst),
+        |_| false,
+        |_| false,
+        Duration::from_millis(200),
+        |index| {
+            if index == 5 {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        },
+    );
+    assert_eq!(outcome.samples.len(), 5);
+    assert!(
+        outcome.failure.unwrap().to_lowercase().contains("timeout"),
+        "watchdog failure must be reported"
+    );
+    assert_eq!(outcome.pairs.len(), 7);
+    for pair in outcome.pairs {
+        assert_eq!(pair.queue, bounds::Decision::Inconclusive);
+        assert_eq!(pair.completion, bounds::Decision::Inconclusive);
+    }
 }
 
 // Run only in a reserved window on the approved optimized artifact.
