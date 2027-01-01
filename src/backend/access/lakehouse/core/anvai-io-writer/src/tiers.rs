@@ -217,7 +217,8 @@ impl Index {
     }
 
     /// How many keys a range spans. NULLs count as the next key beyond the
-    /// values of the table, which no rewrite changes.
+    /// values of the table. A rewrite changes those only where it replaces a
+    /// file with wrong or missing statistics, and each such file goes once.
     fn width(&self, range: KeyRange) -> i128 {
         let (low, high) = self.values;
         if low > high {

@@ -1,6 +1,7 @@
 # Tiered sorted rewrite
 
-**Implemented · 2027-01-01** for explicit calls by the owner. Extends the
+**Implemented · 2027-01-01** for explicit calls by the owner, opt-in, in
+[train R2](../12-roadmap.md#where-each-milestone-item-goes). Extends the
 [sorted rewrite](08-sort-aware-rewrite.md#implemented-operator-slice) ·
 [Technical debt](../TD-sort-aware-rewrite.md)
 
@@ -116,6 +117,10 @@ The new value needs no change of the SQL function and no extension version.
   full `sort` remains the way back to one.
 - Only the first key steers the selection. If it has few values, one value can
   fill many files and reads gain little.
+- One call after each append is the intended use. To clean up many groups that
+  overlap in part, call `sort` once. Repeated tiered calls also get there, but
+  each is a commit and there can be hundreds. In a simulation, 2,513 files took
+  217 calls until `noop`, which wrote 0.94 times the table in all.
 - Sorted groups that overlap only a little stay as they are until new data comes.
   A few keys far from all others can hide a larger overlap, because spans are
   measured in key values.
