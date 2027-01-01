@@ -64,6 +64,13 @@
 #define LAKEHOUSE_PG_HAS_AM_RELOPTIONS (!LAKEHOUSE_ON_STOCK_SERVER)
 
 /*
+ * A Gather that runs again tells its workers the LIMIT of that pass.  A patch
+ * of the fork (#872), in no PostgreSQL release: without it they keep the one
+ * they were set up with.
+ */
+#define LAKEHOUSE_PG_RESENDS_TUPLE_BOUND (!LAKEHOUSE_ON_STOCK_SERVER)
+
+/*
  * The extension that owns the managed objects: the access method, the ledger,
  * the statistics tables and their functions.  The fork has everything in one;
  * on a stock server the reader is an extension without them.

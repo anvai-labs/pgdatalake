@@ -676,6 +676,7 @@ sort column may prefer its row.
 | Identity | Bind the key to the same field the reader converts. Decline a name or ID that the schema uses twice, even when the physical type matches |
 | Workers | Each has its own Sort and uses its own cutoff. It may use one only where the leader admitted it |
 | Rescan | Starts without keys and without a cutoff |
+| A `LIMIT` that can change between passes | On an unmodified PostgreSQL a parallel scan below it takes no cutoff and keeps the order of the plan. [Why](#a-new-limit-on-an-unmodified-postgresql) |
 | Order of the files | The one whose best key is better comes first, so that the cutoff is tight early. See below |
 
 The cutoff changes as the scan goes on, as a range that replaces the last one. A
@@ -738,6 +739,32 @@ The result has the same keys. Rows that tie on every sort column can come in
 another order, or another of them can fill the last places, as SQL allows. An
 error that only a skipped file would raise, such as a date outside PostgreSQL's
 range, does not appear. Join pruning has the same effect.
+
+### A new LIMIT on an unmodified PostgreSQL
+
+A parallel subquery can run again with another `LIMIT`, for example in a
+`LATERAL` join. An unmodified PostgreSQL does not tell its workers. They keep
+the `LIMIT` they were set up with, and pass up no more rows than that. If it is
+too small, rows of the result can be missing, over any table and with this
+setting off. Which ones depends on the process that reads each file.
+
+The setting changes who reads what, and so could lose rows that the same query
+returns without it. A worker with a small old `LIMIT` skipped the files it had
+claimed almost at once, and then claimed files that the leader needed to read.
+Reading the best files first could give it the ones that matter. Turning both
+off for the later pass is not enough, since each process has other files in its
+cache after a first pass with them.
+
+So the decision is made once, when the statement starts. On an unmodified
+PostgreSQL a parallel scan takes no cutoff, and keeps the order of the plan, if
+its `LIMIT` or `OFFSET` can change between passes: if it holds a value from
+another part of the statement, a subquery, or a function that is not immutable.
+A constant, or a parameter of a prepared statement, stays the same. Every pass
+of such a scan runs as with the setting off, and PostgreSQL's own error remains.
+
+The fork sends the workers the new `LIMIT`
+([#872](https://github.com/anvai-labs/pgdatalake/pull/872), a proposed patch
+that no PostgreSQL release had when this was written), so it needs no such rule.
 
 ### Rows beyond the cutoff
 
