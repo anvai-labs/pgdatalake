@@ -108,6 +108,7 @@ pub(crate) use membership::TRUSTED_WRITER;
 pub use reduction::{PgDatalakeReduction, PgDatalakeReductionDecline};
 mod row_filter;
 mod row_positions;
+mod unmarked_text;
 use anvai_io_contracts::predicate::date_literal;
 #[cfg(feature = "host-integration")]
 pub(crate) use batch_parts::BatchParts;
@@ -5038,6 +5039,28 @@ impl ParquetRows {
         binding: Option<ScopedFields<'_>>,
         any_type: bool,
     ) -> Result<Self, StorageError> {
+        Self::open_eager(io, key, binding, any_type, None)
+    }
+
+    /// Open a whole file whose column `text` is an Iceberg string, which the
+    /// format says and not the file. A byte array without the annotation of
+    /// a string is read as one, and other types are refused.
+    pub(crate) fn open_eager_with_text(
+        io: &StorageIo,
+        key: &str,
+        binding: Option<ScopedFields<'_>>,
+        text: &str,
+    ) -> Result<Self, StorageError> {
+        Self::open_eager(io, key, binding, false, Some(text))
+    }
+
+    fn open_eager(
+        io: &StorageIo,
+        key: &str,
+        binding: Option<ScopedFields<'_>>,
+        any_type: bool,
+        text: Option<&str>,
+    ) -> Result<Self, StorageError> {
         let raw = if crate::memory::front::enabled() {
             if let Some(interrupt) = io.read_interrupt() {
                 interrupt.check()?;
@@ -5061,24 +5084,41 @@ impl ParquetRows {
             logical_parquet_names(builder.parquet_schema(), builder.schema(), binding)?;
         let mut columns = Vec::with_capacity(logical_names.len());
         let mut names = Vec::with_capacity(logical_names.len());
+        let mut unmarked = Vec::new();
         for (i, name) in logical_names.into_iter().enumerate() {
             if binding.is_some_and(|binding| !binding.fields.contains_key(name)) {
                 continue;
             }
             let ty = builder.schema().field(i).data_type();
-            if binding.is_some() && !is_supported_arrow_type(ty) {
+            if text == Some(name) {
+                if unmarked_text::holds(ty) {
+                    unmarked.push(names.len());
+                } else if *ty != arrow::datatypes::DataType::Utf8 {
+                    return Err(StorageError::Decode(format!(
+                        "delete file {key}: field {name:?} has incompatible physical type {ty} \
+                         for Iceberg String"
+                    )));
+                }
+            } else if binding.is_some() && !is_supported_arrow_type(ty) {
                 return Err(StorageError::Decode(format!(
                     "delete key {name:?} has unsupported type {ty}"
                 )));
             }
-            if let Some(binding) = binding.filter(|_| !any_type) {
+            if let Some(binding) = binding.filter(|_| !any_type && text != Some(name)) {
                 validate_iceberg_type(name, ty, binding.fields)?;
             }
             names.push(name.to_owned());
             columns.push(i);
         }
         let indices: Vec<usize> = (0..names.len()).collect();
-        let batches = file_batches(raw, builder, &PhysicalProjection::new(columns), interrupt)?;
+        let mut batches = file_batches(raw, builder, &PhysicalProjection::new(columns), interrupt)?;
+        if !unmarked.is_empty() {
+            let file = key.to_owned();
+            batches = Box::new(batches.map(move |batch| {
+                unmarked_text::read(batch?, &unmarked)
+                    .map_err(|what| StorageError::Decode(format!("delete file {file}: {what}")))
+            }));
+        }
         Ok(Self {
             footer_pin: None,
             num_rows_in_current: 0,

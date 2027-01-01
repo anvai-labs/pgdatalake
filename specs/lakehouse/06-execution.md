@@ -426,8 +426,7 @@ The rules above hold for every row, and the first row that breaks one gives
 the error. Within a row the order is: the path is a string, the position is
 a row number, the path is the declared one, the row applies, the position
 is within the row count. Rows that do not apply still need a valid path and
-position. A column of another type than string and 64-bit integer is read
-cell by cell, where a read without field IDs admits one.
+position.
 
 The file is fetched whole, under the same memory admission as before, and
 each batch is decoded when the loader asks for it. So one decoded batch is
@@ -453,6 +452,20 @@ again load them without one, so a cancel takes effect after the load.
 Equality deletes are read by the same cursor, batch by batch.
 *(Superseded 2027-01-01: a read without a token decoded the whole file
 before its first row, and was not interrupted while it did.)*
+
+The format defines `file_path` as a string, so its stored type decides only
+how it is read, with and without field IDs:
+
+- Text (`STRING`, `UTF8`, `JSON`) is the path.
+- A `BYTE_ARRAY` that the file does not mark as text (no annotation, `ENUM`
+  or `BSON`) is the path if it is valid UTF-8, checked for every row that is
+  loaded, as some writers leave the mark out. Other bytes are an error.
+- Any other type is an error, when the file is opened.
+
+Both errors name the file and the column. A path is never turned into other
+text, which would name no data file and drop the delete without a word. `pos`
+of another integer type is read cell by cell, where a read without field IDs
+admits one.
 
 The shared core does this for every caller: the foreign data wrapper,
 managed tables and the batch stream of the embedded reader.

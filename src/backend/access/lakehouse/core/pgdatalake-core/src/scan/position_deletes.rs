@@ -216,16 +216,12 @@ impl RowDeleteLoad<'_> {
                 ("pos".into(), (2_147_483_545, IcebergType::Long)),
             ])
         });
-        let mut rows = reader.open_delete_rows(
-            io,
-            key,
-            fields.as_ref().map(|fields| ScopedFields {
-                fields,
-                mode: ScopedFieldMode::Stable,
-                absent: &NO_ABSENT_FIELDS,
-            }),
-            false,
-        )?;
+        let fields = fields.as_ref().map(|fields| ScopedFields {
+            fields,
+            mode: ScopedFieldMode::Stable,
+            absent: &NO_ABSENT_FIELDS,
+        });
+        let mut rows = reader.open_position_deletes(io, key, fields, "file_path")?;
         let column = |name: &str| {
             let index = rows.column_names().iter().position(|n| n == name);
             index.ok_or_else(|| {

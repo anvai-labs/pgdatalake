@@ -42,4 +42,18 @@ impl RowFileReader {
             Self::Parquet => ParquetRows::open_eager_with_field_ids(io, key, fields, any_type),
         }
     }
+
+    /// Open a position-delete file, whose column `path` the format defines as
+    /// a string. That holds also where the file does not mark it as one.
+    pub(crate) fn open_position_deletes(
+        self,
+        io: &StorageIo,
+        key: &str,
+        fields: Option<ScopedFields<'_>>,
+        path: &str,
+    ) -> Result<ParquetRows, StorageError> {
+        match self {
+            Self::Parquet => ParquetRows::open_eager_with_text(io, key, fields, path),
+        }
+    }
 }
