@@ -172,3 +172,123 @@ fn status_and_prefix_capacity_reflect_owner_retention() {
         assert_eq!(server.memory()["retention_bytes"], retained);
     }
 }
+
+// The ledger sees one backend. Partitions enter through the range IDs,
+// never through a prefix request. Keep both requester grants throughout.
+fn check_prefix(server: &Server, client: &Client, occupied: u64) {
+    use super::super::ReserveOutcome;
+
+    const CAP: u64 = 5120;
+    const MINIMUM: u64 = 3068;
+    let check = |memory: &serde_json::Value, funded: u64| {
+        assert_eq!(memory["execution_bytes"], 4);
+        assert_eq!(memory["retention_bytes"], 1024 + occupied + funded);
+        let records = 2 + u64::from(occupied != 0) + u64::from(funded != 0);
+        assert_eq!(memory["records"], records);
+    };
+    let (before, start) = server.memory_trace();
+    check(&before, 0);
+    let mut requests = Vec::new();
+    let mut offered = None;
+    let result = Client::fund_prefix(MINIMUM, CAP, |bytes| {
+        requests.push(bytes);
+        let reply = client.try_reserve(GrantClass::Retention, bytes, true)?;
+        if let ReserveOutcome::Offer(size) = reply {
+            assert_eq!(offered.replace(size), None);
+            check(&server.memory(), 0);
+        }
+        Some(reply)
+    });
+    let (after, end) = server.memory_trace();
+    let (offer, expected, funded) = match occupied {
+        0 => (None, [5120].as_slice(), Some(5120)),
+        RETAINED => (Some(3068), [5120, 3068].as_slice(), Some(3068)),
+        2053 => (Some(3067), [5120].as_slice(), None),
+        _ => panic!("unexpected resident charge {occupied}"),
+    };
+    assert_eq!(offered, offer);
+    assert_eq!(requests, expected);
+    // One status after any offer and one at the end. All other
+    // connections must correspond to the exact requests above.
+    assert_eq!(
+        end - start,
+        requests.len() + usize::from(offer.is_some()) + 1
+    );
+    assert_eq!(result.map(|(bytes, _)| bytes), funded);
+    check(&after, funded.unwrap_or(0));
+    if let Some((_, grant)) = result {
+        assert_eq!(client.release(grant.id), Some(ReleaseOutcome::Released));
+        check(&server.memory(), 0);
+    }
+}
+
+#[test]
+fn socket_prefix_under_partition_pressure() {
+    use super::super::super::{range_id, RangeDomain};
+
+    const OTHER: &str = r#""abcdefabcdefabcdefabcdefabcdefab""#;
+    let table = Table::new();
+    let server = Server::start(1, 8192, 2048, table.bytes(), &table);
+    let client = server.client();
+    assert_eq!(client.register(), Some(Budget::On));
+    let entry = client.reserve(GrantClass::Retention, 1024).unwrap();
+    let copy = client.reserve(GrantClass::Execution, 4).unwrap();
+    let file = |reader: &Client, object| {
+        range_id(
+            RangeDomain::Postgres(reader.partition),
+            ID,
+            (uuid::Uuid::nil(), 1, 1),
+            object,
+        )
+    };
+    let requested = file(&client, ID);
+    let demand = || {
+        client
+            .lookup(requested, 16, TAG, 0, 4)
+            .map(|(_, bytes)| bytes)
+    };
+    assert!(demand().is_none());
+    check_prefix(&server, &client, 0);
+    for (partition, object, tag, body) in [
+        (0, ID, TAG, b"data".as_slice()), // local hit control
+        (1, ID, TAG, b"data"),
+        (1, [8; 32], OTHER, b"else"),
+        (2, [8; 32], OTHER, b"else"),
+        (2, [8; 32], OTHER, b"else!"),
+    ] {
+        let peer = Client {
+            partition: [partition; 32],
+            ..client.clone()
+        };
+        let resident = file(&peer, object);
+        assert_eq!(resident == requested, partition == 0);
+        peer.publish(resident, 16, tag, 0, body);
+        assert_eq!(
+            demand().as_deref(),
+            (partition == 0).then_some(b"data".as_slice())
+        );
+        check_prefix(&server, &client, 2048 + body.len() as u64);
+        assert_eq!(
+            peer.lookup(resident, 16, tag, 0, body.len() as u64)
+                .unwrap()
+                .1,
+            body
+        );
+
+        // Reclaim the sole resident via an exact execution request.
+        let evict = client
+            .reserve(GrantClass::Execution, 8192 - 1024 - 4)
+            .unwrap();
+        assert_eq!(client.release(evict.id), Some(ReleaseOutcome::Released));
+        assert!(peer.candidate(resident).is_none());
+        assert!(demand().is_none());
+        check_prefix(&server, &client, 0);
+    }
+    for grant in [entry, copy] {
+        assert_eq!(client.release(grant.id), Some(ReleaseOutcome::Released));
+    }
+    let memory = server.memory();
+    assert_eq!(memory["execution_bytes"], 0);
+    assert_eq!(memory["retention_bytes"], 0);
+    assert_eq!(memory["records"], 0);
+}
