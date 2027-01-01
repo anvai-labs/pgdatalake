@@ -896,6 +896,27 @@ out can have had its footer read ahead, before the condition was known.
 ProximaDB does not yet.
 [The rules behind them](06r-scan-predicates.md#files-beyond-a-top-n-cutoff)
 
+### Keys with two values from a stream
+
+A host that only asks which keys have more than one distinct value, as in
+`GROUP BY k HAVING count(DISTINCT v) > 1`, can call
+`VisibleBatchStream::reduce_membership(k, v)` with two field IDs before the
+first pull. The stream may then leave out rows that repeat a key's value. The
+keys with two values are the same over all rows and over those returned, in
+every set of batches, files and tiles. It is off unless a host asks.
+
+| Who | Answers for |
+| --- | --- |
+| Host | It uses the rows for nothing else: no row count, sum or other column. NULL values do not count. It filters on nothing but the key, and adds or hides no rows between batches. An error in a row that is left out need not be seen |
+| Stream | It reads exactly these two fields, each an `int` or a `long`. A call that it refuses returns false and changes nothing: an ordinary read stays one, and a reduction accepted before stays on. A batch that cannot be reduced [safely or cheaply](06r-scan-predicates.md#rows-a-distinct-value-test-needs) comes whole. Deletes are applied first |
+
+`membership_reduction` gives the rows read and returned, the batches reduced
+and declined, the first reason for declining and the peak scratch memory, also
+after the last batch. PostgreSQL uses the same kernel for each file and proves
+the host's part from its plan. A
+[test without PostgreSQL](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/late_tests.rs)
+compares both readings over four files, several batches and deletes.
+
 ### Bounded Parquet file opens
 
 The shared file-open coordinator can overlap HEAD and footer-range requests

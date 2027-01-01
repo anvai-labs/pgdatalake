@@ -210,8 +210,8 @@ def main(db, root):
                     "SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; ")
         same("dense", dense, prefix=parallel)
         same("dense", dense + more, begin + add, prefix=parallel)
-        # The producer has the shape that the reader can cut down.
-        both = SERIAL + "SET lakehouse.membership_reduction = on; "
+        # The producer has the shape that the reader cuts down by default.
+        both = SERIAL + "SET lakehouse.membership_reduction = off; "
         same("dense", dense, prefix=both)
         assert sql(db, "SELECT count(*) FROM uniq; SHOW lakehouse.grouped_membership").splitlines()[-1] == "auto"
     print(json.dumps({"managed_membership": "ok", "answers": checked}), flush=True)

@@ -9,7 +9,7 @@
  * so a key that has two values keeps two, wherever its rows are.  A batch that
  * it cannot reduce passes whole (core/.../parquet/reduction.rs).
  *
- * lakehouse.membership_reduction (PGC_USERSET, default off) enables it.  The
+ * lakehouse.membership_reduction (PGC_USERSET, default on) allows it.  The
  * proof is read from the finished plan, node by node: a plain sorted Agg that
  * groups by one int4 or int8 column, has that test as its only qualification
  * and returns nothing but the key and constants, over one Sort, over one
@@ -46,7 +46,7 @@
 
 #include "membership_filter.h"
 
-bool		lakehouse_membership_reduction = false;
+bool		lakehouse_membership_reduction = true;
 
 /*
  * Match the HAVING predicate independently of the rewrite. Core has
@@ -273,7 +273,7 @@ lakehouse_membership_filter_init(void)
 {
 	DefineCustomBoolVariable("lakehouse.membership_reduction",
 							 "Leave out rows that GROUP BY key HAVING count(DISTINCT value) > 1 over one table does not need.",
-							 "Both columns are integer or bigint. A batch that cannot be reduced is read in full.",
-							 &lakehouse_membership_reduction, false,
+							 "Both columns are integer or bigint. A batch that cannot be reduced is read in full. An error in a row that is left out is not raised.",
+							 &lakehouse_membership_reduction, true,
 							 PGC_USERSET, 0, NULL, NULL, NULL);
 }

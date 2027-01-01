@@ -357,6 +357,12 @@ naming the column and the problem. Cell-level rules:
   comparison, a list, a NULL test, or an `OR` or `AND` of them) on the row and
   finds it false. It converts every other row it keeps, and such a
   row can raise even if PostgreSQL's own conditions then reject it.
+  *(2027-01-01: two filters keep fewer rows, and a row they leave out raises
+  nothing: [rows a distinct-value test does not
+  need](modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs), on by
+  default, and [rows beyond a top N
+  cutoff](modules/06r-scan-predicates.md#files-beyond-a-top-n-cutoff), off by
+  default.)*
   *(Superseded 2026-12-23: the scan converted whole batches and applied its
   row filter to the converted rows.)*
 - Write-side exported functions (`write_push`, `write_commit`) carry the same catch_unwind boundary as scan-open.

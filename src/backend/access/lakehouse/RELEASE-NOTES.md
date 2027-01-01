@@ -107,12 +107,17 @@ The [stock README](stock/README.md) describes the packages.
 - **A query that the grouped membership rewrite leaves alone because of its cost
   keeps its join key pruning.** Before, it was silently off for such a query on
   foreign tables.
-- **Rows that `GROUP BY k HAVING count(DISTINCT v) > 1` does not need can be
-  left out, if you ask.** Set `lakehouse.membership_reduction = on`. Both
-  columns are `integer` or `bigint`, and the query needs `k IS NOT NULL` or a
-  NOT NULL column. It works on foreign and managed tables, in serial scans,
-  and helps where equal keys stand together in the files. A stored value that
-  its column cannot take no longer raises an error if its row is left out.
+- **Rows that `GROUP BY k HAVING count(DISTINCT v) > 1` does not need are now
+  left out, by default.** Both columns are `integer` or `bigint`, and the query
+  needs `k IS NOT NULL` or a NOT NULL column. It works on foreign and managed
+  tables, in serial scans. Answers do not change.
+  - It helps where equal keys stand together in the files, or are few. Three such
+    test queries took 67 to 93 percent less time. Where nothing can be saved,
+    it cost up to about 2 percent.
+  - **A damaged value can now go unnoticed.** A stored value that its column
+    cannot take, such as a number too large for `integer`, raises an error when
+    its row is read. If the row is left out, this query raises no error any more.
+  - To read every row again, set `lakehouse.membership_reduction = off`.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
 - **Join key pruning works beside an `IN` list.** A condition such as
   `store IN (3, 5)` on the large table no longer turns it off. Nor does it turn
@@ -120,9 +125,9 @@ The [stock README](stock/README.md) describes the packages.
   [Which lists](../../../../specs/lakehouse/modules/02d-embedded-published-reader.md#a-list-in-a-condition-of-the-scan).
 - **Fixed: some queries read more files than needed.** A query that
   `lakehouse.grouped_membership` rewrote, or could not rewrite because a
-  function grant was missing, lost join key pruning, and the two filters that
-  you can turn on, `lakehouse.top_n_pruning` and
-  `lakehouse.membership_reduction`. So did one whose `UNION ALL` branches
+  function grant was missing, lost join key pruning,
+  `lakehouse.membership_reduction`, and `lakehouse.top_n_pruning` if you turned
+  it on. So did one whose `UNION ALL` branches
   `lakehouse.cte_pivot` merged.
   Results were right. Such a plan still goes without if it reads a table under
   row security.

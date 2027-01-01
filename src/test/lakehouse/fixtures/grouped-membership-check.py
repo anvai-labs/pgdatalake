@@ -412,8 +412,11 @@ def check_ordered_membership(sql, db, root, objects):
             explain = "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, FORMAT JSON) "
             plan = json.loads(sql(prefix + explain + statement))[0]["Plan"]
             producer, = [n for n in walk(plan) if n.get("Subplan Name", "").startswith("CTE ")]
-            reads = [n["Actual Rows"] for n in walk(producer) if n["Node Type"] == scan]
-            assert reads == [2059] and producer["Actual Rows"] == 131, producer
+            read, = [n for n in walk(producer) if n["Node Type"] == scan]
+            # The reader leaves out the rows that no key needs.
+            assert read["Iceberg membership rows read"] == 2059, producer
+            assert read["Actual Rows"] == read["Iceberg membership rows kept"] == 267, producer
+            assert producer["Actual Rows"] == 131, producer
             assert sql(prefix + statement) == answer
     print("ordered membership matched both pinned adapters and explicit grouping")
 

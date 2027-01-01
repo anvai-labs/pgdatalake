@@ -94,7 +94,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `managed_rls_read_hints` | off | on, off | sighup | Fork only. Allow [protected v2 projection and pruning](03c-managed-rls.md#typed-scan-hints) after admission. May reveal selectivity through requests. |
 | `managed_v3_tombstone` | off | on, off | superuser | Permit one local tombstone at a certified managed v3 anchor. |
 | `manifest_validation_concurrency` | 1 | 1 to 8 | user | Maximum simultaneous retained manifest checks per interruptible auto_prefix scan. |
-| `membership_reduction` | off | on, off | user | Leave out rows that GROUP BY key HAVING count(DISTINCT value) > 1 over one table does not need. |
+| `membership_reduction` | on | on, off | user | Leave out rows that GROUP BY key HAVING count(DISTINCT value) > 1 over one table does not need. |
 | `memory_budget` | off | on, off | postmaster | Enable the tracked lakehouse memory budget. |
 | `memory_execution_reserve` | 0.25 | 0 to 0.9 | sighup | Share of lakehouse.memory_total_kb that retention may never take. |
 | `memory_total_kb` | 0 kB | 0 to 2147483647 kB | sighup | Cap for tracked memory. With admission enabled zero refuses new positive grants. |

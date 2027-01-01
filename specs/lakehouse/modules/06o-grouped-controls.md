@@ -10,8 +10,10 @@ with DuckDB on 130 orders, 4,114.00 shipping and −2,030.00 profit.
 For the original SQL, automatic foreign grouping reads 2,059 producer
 rows and returns 131 keys. Managed logs the same cost choice but retains
 the 16,392 pairs under its observation gate. Supplying the grouped SQL
-explicitly gives both adapters the same producer counts. None of these
-four checks enables Arrow selection in the server.
+explicitly gives both adapters the same producer counts.
+*(2027-01-01: managed tables now group by the same rule. The server leaves out
+rows by default, so each of the four reads 2,059 producer rows and hands 267 to
+the sort, for the same 131 keys.)*
 
 ## Conditions for host adoption
 
@@ -31,17 +33,16 @@ check fails. A packed comparison count alone cannot predict savings.
 The host must estimate both the rows entering its sort and the distinct
 keys surviving the final filter. A smaller input can still require an
 external sort. Retain the ordinary cost when either estimate lacks
-evidence. No planner feedback, serving switch or public interface
-is enabled by these tests.
+evidence. These tests give the planner no feedback. *(2027-01-01: the serving
+switch is `lakehouse.membership_reduction`, on by default.)*
 
 ### Host contract
 
 2027-01-01 · The owner approved this contract for managed and foreign tables
 alike: both hold the same data and a query reads it the same way. It is built
-behind `lakehouse.membership_reduction`, off by default. [Rules and
-checks](06r-scan-predicates.md#rows-a-distinct-value-test-needs). The rewrite
-that gives a statement this shape still serves foreign tables alone. No
-measurement supports a default of on.
+behind `lakehouse.membership_reduction`, on by default. [Rules, checks and
+timings](06r-scan-predicates.md#rows-a-distinct-value-test-needs). The rewrite
+that gives a statement this shape serves both kinds of table too.
 
 **Two proofs, kept apart.** The [planner rewrite](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
 proves that consumers need only the keys. It edits the query tree before
@@ -101,16 +102,16 @@ can still spill, so a saving in rows is not a promise of memory.
 and declined batches, the first reason for declining, and peak scratch
 bytes. Report the sort from PostgreSQL's own counters.
 
-**Before a default of on.** Both adapters have regression cases for the shape
+**Met before the default of on, 2027-01-01.** Both adapters have regression cases for the shape
 check, other qualifications, a security barrier, a system column, a whole row, a
 third column, workers, helpers, a key that may be NULL and the batches that pass
 whole. Managed tables add row security and the changes of this transaction.
-Refused scratch is tested in the Reader alone. Not tested for this setting: a
-cached plan after a grant, role or relation changed, cancellation, and a read
-error. The switch is off by default. Compare
-full and reduced arms in balanced, repeated runs with equal cache states.
-A restart needs the owner to name it under the
-[planning stop](../12-roadmap.md#frozen-tracks).
+Foreign tables add a cached plan after the column lost its NOT NULL, a
+cancellation and a read error, and managed ones a cached plan after row security
+was turned on or the role changed. Refused scratch is tested in the Reader alone.
+[Full and reduced arms](06r-scan-predicates.md#rows-a-distinct-value-test-needs)
+were compared in balanced, repeated runs with equal cache states. The owner
+approved the default.
 
 ## Producer selection before conversion
 
@@ -168,7 +169,11 @@ inputs still decline even under force.
 
 **Test implementation · 2026-12-31.** The owner restarted the shared
 [Arrow kernel](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership.rs)
-for offline checks. It is compiled only for Rust unit tests. The
+for offline checks. It is compiled only for Rust unit tests. *(2027-01-01: no
+longer so. Served reads use its
+[adaptive kernel](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/adaptive.rs),
+called from [the Reader](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/reduction.rs).
+Only the hash table is still compiled for tests alone.)* The
 [reader cases](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/shadow/membership/cases.rs)
 exercise independent integer widths, slices, every partition split in
 the fixture, sparse visibility, nulls, skew, cap refusal, collisions
@@ -205,6 +210,8 @@ batch boundaries. Live PostgreSQL shadow integration remains open.
 **Production boundary.** Today PostgreSQL chooses the relational
 rewrite and performs the grouping. The direct Parquet regression groups
 in the caller. Neither executes a grouped kernel in Anvai Lake I/O.
+*(2027-01-01: PostgreSQL still groups. The Reader now leaves out rows that the
+group does not need.)*
 Move the repeated work below slot conversion using the
 [shared Arrow boundary](../01-architecture.md#shared-arrow-boundary).
 
