@@ -1128,7 +1128,7 @@ impl VisibleBatchStream {
     /// of the query. Otherwise rows of the result are left out. So a host that
     /// also joins must know the whole build before its first offer. Tiles of one
     /// plan share a cutoff only through [`Self::share_cutoff`]. Returns false
-    /// without a started top.
+    /// without a started top, and for a date key outside 32 bits, which ends it.
     pub fn offer_top(&mut self, keys: &[i64], nulls: usize) -> bool {
         (self.scan.as_mut()).is_some_and(|scan| scan.late.offer_top(keys, nulls))
     }

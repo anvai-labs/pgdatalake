@@ -6,6 +6,7 @@ import json
 from . import _native
 from ._native import ReadCancellation as ReadCancellation
 from ._native import ReaderAdmission as ReaderAdmission
+from ._native import LateFilters as LateFilters
 from ._native import InventoryPolicy as InventoryPolicy
 from ._native import InventoryCache as InventoryCache
 from ._native import ReaderCache as ReaderCache
@@ -140,7 +141,7 @@ class RecordedRun:
 def scan_local(enrollment, run, *, directory, published_root, metadata_uri, metadata_sha256,
                authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
                admission=None, cancellation=None,
-               integer_pruning=(), observe=False, read_preferences=None):
+               integer_pruning=(), observe=False, read_preferences=None, late_filters=None):
     """Deliver owned PyArrow batches. authorize() returns the current generation or None.
 
     Both callbacks run synchronously on the calling thread. Raising from either
@@ -150,20 +151,23 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
     observe=True returns Reader coverage counters only after successful EOF.
     read_preferences supplies optional physical hints. None inherits.
     Use window_growth="bulk" only when you expect to consume the full input.
+    late_filters takes one new LateFilters object: join keys, ranges and a top N
+    that leave out rows during the scan. Its docstring states the contract.
     """
     if enrollment.validator_limits is not None or run.validator_sha256 is not None:
         raise ValueError("S3 validator evidence requires an S3 route")
     worker = _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
                      admission=admission, cancellation=cancellation,
                      integer_pruning=integer_pruning, observe=observe,
-                     read_preferences=read_preferences)
+                     read_preferences=read_preferences, late_filters=late_filters)
     report = worker.scan_local(directory, metadata_uri, metadata_sha256)
     return json.loads(report) if observe else None
 
 
 def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, max_bytes,
             reader_cache=None, native_catalog=None, *,
-            inventory_cache=None, admission=None, cancellation=None, integer_pruning=(), observe=False, read_preferences=None):
+            inventory_cache=None, admission=None, cancellation=None, integer_pruning=(), observe=False, read_preferences=None,
+            late_filters=None):
     if (type(integer_pruning) not in (list, tuple) or len(integer_pruning) > 64
             or any(type(term) not in (IntegerComparison, IntegerIn) for term in integer_pruning)):
         raise ValueError("expected a list or tuple of at most 64 IntegerComparison or IntegerIn terms")
@@ -175,5 +179,7 @@ def _worker(enrollment, run, published_root, authorize, on_batch, max_batches, m
         if type(read_preferences) is not ReadPreferences:
             raise TypeError("expected ReadPreferences")
         config["read_preferences"] = read_preferences._wire()
+    if late_filters is not None and type(late_filters) is not LateFilters:
+        raise TypeError("expected LateFilters")
     return _native.Worker(json.dumps(config), run.request, run.record, authorize, on_batch,
-                          reader_cache, (admission, cancellation, inventory_cache))
+                          reader_cache, (admission, cancellation, inventory_cache, late_filters))

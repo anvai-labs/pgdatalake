@@ -712,7 +712,8 @@ A host without PostgreSQL gives the same conditions to a planned read through
 The step that leaves out a whole file, and the checks that refuse a name or ID
 used twice and keep a file whose column is not proved, are the same code for
 both. The key pairs of a semi join still exist only in builds with the
-PostgreSQL parts. PostgreSQL is the only host that uses any of this so far.
+PostgreSQL parts. PostgreSQL and the [Python
+package](02d-embedded-published-reader.md#python-late-filters--2027-01-01) use this.
 
 At admission, the reader compares current IDs and names against retained
 schemas. A scan with a static predicate takes the result from planning.

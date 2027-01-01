@@ -2,7 +2,7 @@
 mod sidecar;
 
 use super::{
-    ReadCancellation, ReadPolicy, ReadPreferences, ReadWindowGrowth, ReaderAdmission,
+    KeyOrder, ReadCancellation, ReadPolicy, ReadPreferences, ReadWindowGrowth, ReaderAdmission,
     RetainedBatch, VisibleBatchStream, VisibleReadError,
 };
 use crate::catalog::run_input::{RunInput, RunRecord, RunRequest, SnapshotPin};
@@ -626,22 +626,30 @@ pub(super) fn open_recorded<'a>(
     if let Some(attempt) = attempt {
         attempt.commit();
     }
-    Ok(RunStream {
-        stream: Some(scan),
-        filter,
-        completed: None,
-        permit,
-        check: Box::new(check),
-        error: None,
-    })
+    Ok(RunStream::new(scan, filter, permit, check))
+}
+
+/// What the conditions told to a [`RunStream`] during the read left out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct LateConditionStats {
+    /// Selected files of which no row was read.
+    pub files_skipped: u64,
+    /// Rows that a cutoff left out of decoded batches. Not those of skipped
+    /// files, row groups and pages.
+    pub rows_skipped: u64,
 }
 
 /// Physical coverage for one recorded open consumed through authorized EOF.
 /// File selection and row-group exclusions do not measure provider requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CompletedRunObservation {
+    /// What the filter of the open selected, before any late condition.
     pub filter: Option<super::FilterPruningStats>,
     pub scan: super::ReaderScanObservation,
+    /// `None` when the run took no late condition. Otherwise rows of the pin
+    /// can be missing even if both counts are zero: a row group that such a
+    /// condition left out counts as pruned in `scan`, and a page nowhere.
+    pub late: Option<LateConditionStats>,
 }
 
 /// A serial worker stream. Refused pulls discard the scan and never deliver a
@@ -649,13 +657,32 @@ pub struct CompletedRunObservation {
 pub struct RunStream<'a> {
     stream: Option<VisibleBatchStream>,
     filter: Option<super::FilterPruningStats>,
+    /// Present once the stream took a late condition, and counted at its end.
+    late: Option<LateConditionStats>,
     completed: Option<super::ReaderScanObservation>,
     permit: Option<crate::retained_batch::StreamPermit>,
     check: Box<dyn FnMut() -> Result<(), VisibleReadError> + 'a>,
     error: Option<VisibleReadError>,
 }
 
-impl RunStream<'_> {
+impl<'a> RunStream<'a> {
+    fn new(
+        stream: VisibleBatchStream,
+        filter: Option<super::FilterPruningStats>,
+        permit: Option<crate::retained_batch::StreamPermit>,
+        check: impl FnMut() -> Result<(), VisibleReadError> + 'a,
+    ) -> Self {
+        Self {
+            stream: Some(stream),
+            filter,
+            late: None,
+            completed: None,
+            permit,
+            check: Box::new(check),
+            error: None,
+        }
+    }
+
     /// Available only after a successful end-of-stream pull, including the
     /// last grant check. Inspecting the counts never reopens the reader.
     #[must_use]
@@ -663,7 +690,47 @@ impl RunStream<'_> {
         self.completed.map(|scan| CompletedRunObservation {
             filter: self.filter,
             scan,
+            late: self.late,
         })
+    }
+
+    fn narrow(&mut self, tell: impl FnOnce(&mut VisibleBatchStream) -> bool) -> bool {
+        let taken = self.stream.as_mut().is_some_and(tell);
+        if taken {
+            self.late.get_or_insert_default();
+        }
+        taken
+    }
+
+    /// Only rows whose field lies in `lo..=hi` still matter to the host: see
+    /// [`VisibleBatchStream::narrow_to_range`]. This and the next three methods
+    /// read nothing and ask for no grant. The next pull does both, as without
+    /// them. They change nothing of the recorded input either: each attempt
+    /// has to tell its own conditions again.
+    #[must_use = "a refused condition does not apply"]
+    pub fn narrow_to_range(&mut self, field_id: i64, lo: i64, hi: i64) -> bool {
+        self.narrow(|stream| stream.narrow_to_range(field_id, lo, hi))
+    }
+
+    /// Only rows whose integer field equals one of `keys` still matter: see
+    /// [`VisibleBatchStream::narrow_to_keys`].
+    #[must_use = "a refused condition does not apply"]
+    pub fn narrow_to_keys(&mut self, field_id: i64, keys: &[i64]) -> bool {
+        self.narrow(|stream| stream.narrow_to_keys(field_id, keys))
+    }
+
+    /// The host wants the `bound` best rows by this field, and calls this
+    /// before the first pull: see [`VisibleBatchStream::start_top`].
+    #[must_use = "a refused condition does not apply"]
+    pub fn start_top(&mut self, field_id: i64, bound: usize, order: KeyOrder) -> bool {
+        self.narrow(|stream| stream.start_top(field_id, bound, order))
+    }
+
+    /// Count rows that the host keeps, each once and only after it passed
+    /// every condition of the query: see [`VisibleBatchStream::offer_top`].
+    #[must_use = "a refused offer does not count"]
+    pub fn offer_top(&mut self, keys: &[i64], nulls: usize) -> bool {
+        self.narrow(|stream| stream.offer_top(keys, nulls))
     }
 
     /// The next nonempty batch, or `None` at the end. The current grant is
@@ -689,6 +756,10 @@ impl RunStream<'_> {
         if !matches!(&result, Ok(Some(_))) {
             if result.is_ok() {
                 self.completed = Some(stream.observation());
+                if let Some(late) = &mut self.late {
+                    late.files_skipped = stream.files_skipped_late();
+                    late.rows_skipped = stream.rows_skipped_late();
+                }
             }
             self.stream = None;
             self.permit = None;

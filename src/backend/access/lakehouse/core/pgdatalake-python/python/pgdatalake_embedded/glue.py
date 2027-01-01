@@ -45,7 +45,8 @@ class GlueTable:
 def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, region, access_key_id,
               secret_access_key, authorize, on_batch, max_batches=16, max_bytes=64 * 1024 * 1024,
               reader_cache=None, inventory_cache=None, validator_sidecar=None,
-              admission=None, cancellation=None, integer_pruning=(), observe=False, read_preferences=None):
+              admission=None, cancellation=None, integer_pruning=(), observe=False, read_preferences=None,
+              late_filters=None):
     """Resolve the table once under the current grant and stream its recorded pin.
 
     The host supplies a Glue client, scoped static S3 credentials and the approved
@@ -60,6 +61,8 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
     observe=True returns Reader coverage counters only after successful EOF.
     read_preferences supplies optional physical hints. None inherits.
     Use window_growth="bulk" only when you expect to consume the full input.
+    late_filters takes one new LateFilters object: join keys, ranges and a top N
+    that leave out rows during the scan. Its docstring states the contract.
     """
     if table.client.meta.region_name != region:
         raise ValueError("Glue client region differs from the enrolled MVP region")
@@ -79,7 +82,7 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
                      reader_cache, native_catalog=identity, inventory_cache=inventory_cache,
                      admission=admission, cancellation=cancellation,
                      integer_pruning=integer_pruning, observe=observe,
-                     read_preferences=read_preferences)
+                     read_preferences=read_preferences, late_filters=late_filters)
     report = worker.scan_s3(storage_endpoint, region, (access_key_id, secret_access_key),
                             lambda: table.metadata_uri(published_root), evidence)
     return json.loads(report) if observe else None

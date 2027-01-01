@@ -1649,6 +1649,7 @@ dependencies = [
 name = "pgdatalake-python"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "arrow-pyarrow",
  "pgdatalake-core",
  "pyo3",

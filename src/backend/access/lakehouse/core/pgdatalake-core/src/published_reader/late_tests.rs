@@ -17,7 +17,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod recorded;
+
 const ROOT: &str = "file:///warehouse/events";
+const TABLE: uuid::Uuid = uuid::Uuid::from_u128(7);
 const PIN: i64 = 5;
 const KEY: i64 = 1;
 const ROW: i64 = 2;
@@ -60,66 +63,14 @@ impl Table {
     }
 
     fn reading(fields: &[i64], files: &[Rows; 4], shape: Shape) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let write = |name: &str, bytes: &[u8]| {
-            std::fs::write(dir.path().join(name), bytes).unwrap();
-            i64::try_from(bytes.len()).unwrap()
-        };
-        let mut row = 0;
-        let entries: Vec<_> = (0..)
-            .zip(files)
-            .map(|(n, keys)| {
-                let bytes = parquet(keys, row, shape.key_type);
-                row += count(keys.len());
-                let size = write(&format!("{n}.parquet"), &bytes);
-                entry(n, keys, size, shape)
-            })
-            .collect();
-        let manifest = build_manifest_bytes_entries(&entries).unwrap();
-        let list = build_manifest_list_bytes(&[ManifestListEntry {
-            manifest_path: format!("{ROOT}/data.avro"),
-            manifest_length: write("data.avro", &manifest),
-            partition_spec_id: 0,
-            content: Some(0),
-            added_snapshot_id: PIN,
-            added_files_count: Some(4),
-            existing_files_count: Some(0),
-            deleted_files_count: Some(0),
-            added_rows_count: Some(row),
-            existing_rows_count: Some(0),
-            deleted_rows_count: Some(0),
-            sequence_number: Some(1),
-            min_sequence_number: Some(1),
-        }])
-        .unwrap();
-        write("list.avro", &list);
-
-        let described = json!([
-            {"id": KEY, "name": "k", "required": false, "type": shape.key_type},
-            {"id": ROW, "name": "row", "required": false, "type": "long"},
-            {"id": NOTE, "name": "note", "required": false, "type": "string"},
-        ]);
-        let schemas: Vec<Value> = (shape.schemas.iter())
-            .map(|id| json!({"type": "struct", "schema-id": id, "fields": described}))
-            .collect();
-        let current = shape.schemas.last().unwrap();
-        let uuid = uuid::Uuid::from_u128(7);
-        let metadata = serde_json::to_vec(&json!({
-            "format-version": shape.format, "table-uuid": uuid, "location": ROOT, "schemas": schemas,
-            "current-schema-id": current, "current-snapshot-id": PIN,
-            "snapshots": [{"snapshot-id": PIN, "schema-id": current, "timestamp-ms": 1,
-                "manifest-list": format!("{ROOT}/list.avro")}]
-        }))
-        .unwrap();
-        write("metadata.json", &metadata);
+        let (dir, digest) = publish(files, shape, &[]);
         let root =
             ScopedReadRoot::local(ROOT.into(), std::fs::File::open(dir.path()).unwrap()).unwrap();
         let token = ReadCancellation::default();
-        let digest = hex_digest(sha256(&metadata));
         let stream = BoundReadObservation::observe_local(
             root,
             &format!("{ROOT}/metadata.json"),
-            uuid,
+            TABLE,
             &digest,
             &token,
         )
@@ -170,6 +121,99 @@ impl Table {
     }
 }
 
+/// Writes the table: four files of the given keys, without the rows of the
+/// numbers in `deleted`. Returns its directory and the digest of its metadata.
+fn publish(files: &[Rows; 4], shape: Shape, deleted: &[i64]) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+        i64::try_from(bytes.len()).unwrap()
+    };
+    let mut row = 0;
+    let entries: Vec<_> = (0..)
+        .zip(files)
+        .map(|(n, keys)| {
+            let bytes = parquet(keys, row, shape.key_type);
+            row += count(keys.len());
+            let size = write(&format!("{n}.parquet"), &bytes);
+            entry(n, keys, size, shape)
+        })
+        .collect();
+    let manifest = build_manifest_bytes_entries(&entries).unwrap();
+    let data = ManifestListEntry {
+        manifest_path: format!("{ROOT}/data.avro"),
+        manifest_length: write("data.avro", &manifest),
+        partition_spec_id: 0,
+        content: Some(0),
+        added_snapshot_id: PIN,
+        added_files_count: Some(4),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
+        added_rows_count: Some(row),
+        existing_rows_count: Some(0),
+        deleted_rows_count: Some(0),
+        sequence_number: Some(1),
+        min_sequence_number: Some(1),
+    };
+    let mut manifests = vec![data];
+    if !deleted.is_empty() {
+        // An equality delete by row number, newer than the data.
+        let rows = || deleted.iter().copied();
+        let bytes = parquet_of(vec![(
+            "row",
+            ROW,
+            Arc::new(Int64Array::from_iter_values(rows())),
+        )]);
+        let size = write("gone.parquet", &bytes);
+        let mut gone = entry(0, &rows().map(Some).collect(), size, shape);
+        gone.sequence_number = Some(2);
+        gone.file_sequence_number = Some(2);
+        gone.data_file.content = DataContent::EqualityDeletes;
+        gone.data_file.file_path = format!("{ROOT}/gone.parquet");
+        gone.data_file.equality_ids = Some(vec![i32::try_from(ROW).unwrap()]);
+        for bounds in [
+            &mut gone.data_file.lower_bounds,
+            &mut gone.data_file.upper_bounds,
+        ] {
+            bounds.clear();
+        }
+        gone.data_file.value_counts.clear();
+        gone.data_file.null_value_counts.clear();
+        let bytes = build_manifest_bytes_entries(&[gone]).unwrap();
+        manifests.push(ManifestListEntry {
+            manifest_path: format!("{ROOT}/deletes.avro"),
+            manifest_length: write("deletes.avro", &bytes),
+            content: Some(1),
+            added_files_count: Some(1),
+            added_rows_count: Some(count(deleted.len())),
+            sequence_number: Some(2),
+            min_sequence_number: Some(2),
+            ..manifests[0].clone()
+        });
+    }
+    let list = build_manifest_list_bytes(&manifests).unwrap();
+    write("list.avro", &list);
+
+    let described = json!([
+        {"id": KEY, "name": "k", "required": false, "type": shape.key_type},
+        {"id": ROW, "name": "row", "required": false, "type": "long"},
+        {"id": NOTE, "name": "note", "required": false, "type": "string"},
+    ]);
+    let schemas: Vec<Value> = (shape.schemas.iter())
+        .map(|id| json!({"type": "struct", "schema-id": id, "fields": described}))
+        .collect();
+    let current = shape.schemas.last().unwrap();
+    let metadata = serde_json::to_vec(&json!({
+        "format-version": shape.format, "table-uuid": TABLE, "location": ROOT, "schemas": schemas,
+        "current-schema-id": current, "current-snapshot-id": PIN,
+        "snapshots": [{"snapshot-id": PIN, "schema-id": current, "timestamp-ms": 1,
+            "manifest-list": format!("{ROOT}/list.avro")}]
+    }))
+    .unwrap();
+    write("metadata.json", &metadata);
+    (dir, hex_digest(sha256(&metadata)))
+}
+
 fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap()
 }
@@ -186,11 +230,14 @@ fn parquet(keys: &Rows, first: i64, key_type: &str) -> Vec<u8> {
     };
     let rows = Int64Array::from_iter_values(first..first + count(keys.len()));
     let notes = StringArray::from(vec!["x"; keys.len()]);
-    let columns = [
+    parquet_of(vec![
         ("k", KEY, key),
         ("row", ROW, Arc::new(rows)),
         ("note", NOTE, Arc::new(notes)),
-    ];
+    ])
+}
+
+fn parquet_of(columns: Vec<(&str, i64, ArrayRef)>) -> Vec<u8> {
     let fields: Vec<_> = (columns.iter())
         .map(|(name, id, array)| {
             Field::new(*name, array.data_type().clone(), true).with_metadata(HashMap::from([(

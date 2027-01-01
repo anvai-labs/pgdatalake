@@ -198,20 +198,74 @@ fn a_cutoff_stands_beside_the_ranges_that_came_before_the_first_row() {
 }
 
 #[test]
-fn a_cutoff_that_no_date_can_hold_ends_the_pass_and_keeps_the_ranges() {
+fn a_key_that_no_date_can_hold_is_refused_and_ends_the_pass() {
     let schema = schema();
     for descending in [false, true] {
+        for beyond in [
+            i64::from(i32::MAX) + 1,
+            i64::from(i32::MIN) - 1,
+            1 << 40,
+            i64::MIN,
+        ] {
+            // Alone or among others, also where it would not be the cutoff.
+            for keys in [&[beyond][..], &[3, beyond], &[beyond, 3, 4, 5]] {
+                let mut late = LateCoverage::default();
+                assert!(late.add_range(&schema, "l", (1, 90), false));
+                let before = late.hint().cloned().unwrap();
+                let file = late.rows().clone();
+                assert!(late.start_top(&schema, "d", true, 2, order(descending, true)));
+                assert!(late.offer_top(&[i64::from(i32::MIN), i64::from(i32::MAX)], 0));
+                assert_eq!(late.install_cutoff(&schema), CutoffChange::Installed);
+                assert!(file.newest().is_some());
+                assert!(!late.offer_top(keys, 1));
+                // The ranges stay. An open file leaves out no more rows.
+                assert_eq!(late.hint().unwrap(), &before);
+                assert!(file.newest().is_none());
+                assert_eq!(late.install_cutoff(&schema), CutoffChange::Declined);
+                assert!(!late.offer_top(&[1], 0));
+            }
+            // The first offer of a pass settles the conditions too.
+            let mut late = LateCoverage::default();
+            assert!(late.start_top(&schema, "d", true, 2, order(descending, true)));
+            assert!(!late.offer_top(&[beyond], 0));
+            assert!(!late.add_range(&schema, "l", (1, 90), false));
+            late.clear();
+            assert!(late.add_range(&schema, "l", (1, 90), false));
+        }
+    }
+    // Any other field holds it.
+    let mut late = LateCoverage::default();
+    assert!(late.start_top(&schema, "l", false, 1, order(false, false)));
+    assert!(late.offer_top(&[1 << 40], 0));
+}
+
+/// A cutoff that is given up has left out rows already.
+#[test]
+fn a_pass_without_its_cutoff_still_takes_no_condition_after_an_offer() {
+    let schema = schema();
+    // Of a participant that did not check its keys.
+    let word = Cutoff::Key(-(1 << 40)).to_word(order(false, false));
+    for offers in [false, true] {
         let mut late = LateCoverage::default();
         assert!(late.add_range(&schema, "l", (1, 90), false));
         let before = late.hint().cloned().unwrap();
-        assert!(late.start_top(&schema, "d", true, 1, order(descending, false)));
-        assert!(late.offer_top(&[if descending { 1 } else { 90 }], 0));
-        assert_eq!(late.install_cutoff(&schema), CutoffChange::Installed);
-        let beyond = if descending { 1 << 40 } else { -(1 << 40) };
-        assert!(late.offer_top(&[beyond], 0));
+        assert!(late.start_top(&schema, "d", true, 1, order(false, false)));
+        if offers {
+            assert!(late.offer_top(&[90], 0));
+            assert_eq!(late.install_cutoff(&schema), CutoffChange::Installed);
+        }
+        late.share_cutoff(word);
         assert_eq!(late.install_cutoff(&schema), CutoffChange::Declined);
         assert_eq!(late.hint().unwrap(), &before);
         assert!(!late.offer_top(&[1], 0));
+        assert!(!late.add_range(&schema, "l", (2, 3), false));
+        assert!(!late.add_keys(&schema, "l", &[2]));
+        assert_eq!(late.hint().unwrap(), &before);
+        // A refused pass does not open them, and a new one does.
+        assert!(!late.start_top(&schema, "s", false, 1, order(false, false)));
+        assert!(!late.add_range(&schema, "l", (2, 3), false));
+        assert!(late.start_top(&schema, "d", true, 1, order(false, false)));
+        assert!(late.add_range(&schema, "l", (2, 3), false));
     }
 }
 

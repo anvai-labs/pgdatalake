@@ -9,6 +9,7 @@ import tempfile
 
 from embedded_reader_fixture import (VECTOR_PATH, alternate_generation, check_installed_rows,
                                      check_recorded_coverage, exact_score_receipt, materialize)
+from late_filters_check import check_late_filters
 
 
 def reader_artifact():
@@ -260,7 +261,8 @@ def read(root, published_root, pointer):
     with tempfile.TemporaryDirectory() as tmp:
         check_membership_files(Path(tmp) / "int32")
         check_local_batches(Path(tmp) / "decode")
-    cases.append("completed_coverage")
+        cases.append("completed_coverage")
+        cases.extend(check_late_filters(Path(tmp) / "late"))
     revoked = []
     try:
         scan(lambda: None if revoked else 7, revoked.append, observe=True)
