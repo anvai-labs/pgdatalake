@@ -16,7 +16,7 @@ fn request(owner: &mut Owner) -> Result<(bool, Vec<u8>), Error> {
     request_with(owner, |_| {})
 }
 
-fn request_with(
+pub(super) fn request_with(
     owner: &mut Owner,
     mut observe: impl FnMut(Operation),
 ) -> Result<(bool, Vec<u8>), Error> {
@@ -33,7 +33,7 @@ fn request_with(
     Ok((cold, owner.deliver(pin).ok_or(Error::Stale)?))
 }
 
-fn setup(limit: usize, peer: Peer, demand: Demand) -> Owner {
+pub(super) fn setup(limit: usize, peer: Peer, demand: Demand) -> Owner {
     let mut owner = Owner::explicit_hosted(16_384, 32, 25).unwrap();
     owner.set_limit(limit);
     owner.install_grant(PEER, 10);
@@ -63,7 +63,27 @@ pub(super) fn run<T>(
     demand: Demand,
     measure: impl FnOnce(&mut dyn FnMut()) -> T,
 ) -> T {
+    run_with_padding(limit, peer, demand, false, measure)
+}
+
+pub(super) fn run_with_padding<T>(
+    limit: usize,
+    peer: Peer,
+    demand: Demand,
+    pad: bool,
+    measure: impl FnOnce(&mut dyn FnMut()) -> T,
+) -> T {
+    assert!(
+        !pad || (demand == Demand::Warm && peer == Peer::Resident),
+        "padding is only for the linked warm control"
+    );
     let mut owner = setup(limit, peer, demand);
+    let padding = pad.then(|| owner.physical.reserve(4).unwrap());
+    if pad {
+        let retained = 2 * (2 * OVERHEAD + 4);
+        assert_eq!(owner.logical.stats().1.total(), retained);
+        assert_eq!(owner.physical.stats().1.total(), retained);
+    }
     let state = |o: &Owner| (o.order.clone(), o.logical.snapshot(), o.physical.snapshot());
     // Expose even transient credit taken by a denied request.
     let delay = |o: &Owner, enabled| {
@@ -102,13 +122,14 @@ pub(super) fn run<T>(
     assert_eq!(owner.logical.stats().1.total(), logical);
     assert_eq!(
         owner.physical.stats().1.total(),
-        logical - 4 * u64::from(linked)
+        logical - 4 * u64::from(linked) + 4 * u64::from(pad)
     );
+    drop(padding);
     drain(owner);
     sample
 }
 
-fn drain(mut owner: Owner) {
+pub(super) fn drain(mut owner: Owner) {
     owner.discard(READER);
     owner.discard(PEER);
     for book in [&owner.logical, &owner.physical, &owner.pins] {

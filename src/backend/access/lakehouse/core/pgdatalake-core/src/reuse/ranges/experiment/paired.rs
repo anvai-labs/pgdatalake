@@ -2,6 +2,7 @@
 mod bounds;
 mod fixture;
 mod pilot;
+mod study;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Peer {
