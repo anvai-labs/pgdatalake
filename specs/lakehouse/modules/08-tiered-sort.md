@@ -69,16 +69,24 @@ All inputs come from the manifests at the pin: size, data sequence number,
 5. **Neighbours.** Take the next file below or above under the same ratio if one
    output file can hold the result and no other file reaches into the gap between
    them, or across the point where they meet. This keeps rising keys from leaving a trail of small files.
-6. **Progress.** A start from a sorted run counts only if it takes at least two
-   runs whole. Otherwise start from the next larger one, and if none counts the
-   status is `noop`. The output is one run, so each call without new data leaves
-   fewer runs, and such calls come to an end. A start never takes a smaller run:
-   that would rewrite much for little.
+6. **Progress.** A start from a sorted run counts only if it gains something.
+   Otherwise start from the next larger one, and if none counts the status is
+   `noop`. There are two gains:
+   - It takes at least two runs whole.
+   - The taken files together span at least a quarter more keys than the range
+     they cover. NULLs count as the next key beyond the values of the table.
+
+   The start is used up and the output is one run, so no call without new data
+   adds a run. The first gain leaves fewer. The second lowers the sum of all
+   spans, since the output covers its range at most once. So such calls come to
+   an end. A start never takes a smaller run: that would rewrite much for little.
 
 Equal sizes are ordered by sequence number and then by path, so the same pin
 always gives the same selection. The code is `select_tier` in
 `anvai-io-writer`, without PostgreSQL. Each start looks up the files near it in an
-index instead of reading all files, and a cancel can end the search. `max_input_file_bytes` removes files before
+index instead of reading all files, and a cancel can end the search. After two
+million looks it leaves out more and more starts. A very large table of sorted
+files can then get a `noop` although some start would have counted. `max_input_file_bytes` removes files before
 step 2. `min_input_files` and `min_input_bytes` apply to the result.
 The default of three files leaves a single new file alone.
 
@@ -108,8 +116,9 @@ The new value needs no change of the SQL function and no extension version.
   full `sort` remains the way back to one.
 - Only the first key steers the selection. If it has few values, one value can
   fill many files and reads gain little.
-- Sorted groups that cannot be used up whole stay as they are until new data
-  comes, even if parts of them overlap.
+- Sorted groups that overlap only a little stay as they are until new data comes.
+  A few keys far from all others can hide a larger overlap, because spans are
+  measured in key values.
 - The cost depends on sorting often. One call on a table with many unsorted
   files takes all of them, as `sort` does.
 - Old files stay until snapshots expire. Less is written, so less is retained.
@@ -118,7 +127,7 @@ The new value needs no change of the SQL function and no extension version.
 
 | Gate | Witness |
 |---|---|
-| Selection | Rust tests without PostgreSQL: order independence, ties, NULLs at both ends, missing and wrong statistics, shared end points, one key over many files, limits of `bigint`. Random tables agree with a plain reading of the rules. Tables of 1 to 10 keys keep each key in at most 6 groups, and calls without new data end |
+| Selection | Rust tests without PostgreSQL: order independence, ties, NULLs at both ends, missing and wrong statistics, shared end points, one key over many files, limits of `bigint`. Random tables agree with a plain reading of the rules. Tables of 1 to 10 keys keep each key in at most 6 groups over 60 appends, and more over longer series. Groups that overlap in part are merged. Calls without new data end |
 | Agreement with the model | `tiers_tests.rs` repeats the model with the real selection for three of its four patterns, without the random one. Cost and files per key agree within 6% |
 | Correctness | `tiered-sort-check.py`: rows, order, claims, untouched files, lost reply, replay, stale call, managed tables, row security. `rewrite-crash-check.py` crashes a tiered sort at every request |
 | Cost | 30 appends of 1% to a real table: at most 10 times the new data written and at most 5 files per key. [Result](#measured) |

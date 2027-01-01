@@ -372,7 +372,7 @@ fn the_index_agrees_with_a_plain_scan() {
             let mut found = Vec::new();
             index.touching(&files, asked, |f| found.push(f));
             found.sort_unstable();
-            let KeyRange { low, high } = asked;
+            let KeyRange { low, high, .. } = asked;
             let plain = (0..files.len())
                 .filter(|&f| files[f].range.low <= high && low <= files[f].range.high);
             assert_eq!(found, plain.collect::<Vec<_>>());
@@ -412,7 +412,7 @@ fn plain(files: &[TierFile<'_>], target: u64) -> Vec<bool> {
             taken.extend(part);
         }
         loop {
-            let KeyRange { low, high } = hull(&taken);
+            let KeyRange { low, high, .. } = hull(&taken);
             let rest = (0..files.len()).filter(|f| !taken.contains(f));
             let rest = rest.collect::<Vec<_>>();
             let name = |f: usize| (files[f].sequence, files[f].path);
@@ -440,7 +440,13 @@ fn plain(files: &[TierFile<'_>], target: u64) -> Vec<bool> {
             taken.push(next);
         }
         let whole = |r: &&Run| r.files.iter().all(|f| taken.contains(f));
-        if !loose.is_empty() || runs.iter().filter(whole).count() >= 2 {
+        // These files hold no NULLs, so a span is a difference of two keys.
+        let span = |r: KeyRange| r.high - r.low;
+        let spans = taken.iter().map(|&f| span(files[f].range)).sum::<i128>();
+        if !loose.is_empty()
+            || runs.iter().filter(whole).count() >= 2
+            || 4 * spans > 5 * span(hull(&taken))
+        {
             return (0..files.len()).map(|f| taken.contains(&f)).collect();
         }
     }
@@ -534,6 +540,10 @@ fn files_of_an_end_key_go_along_and_every_call_leaves_fewer_runs() {
         file("y", 40, 2, range(6, 9)),
     ];
     assert_eq!(chosen(&inner, 30), "");
+    // Files that span the range more than once are one.
+    let mut wide = inner;
+    wide[0] = file("s", 30, 1, range(1, 4));
+    assert_eq!(chosen(&wide, 30), "sx");
     let mut new = inner;
     new[0] = file("s", 30, 0, range(3, 5));
     assert_eq!(chosen(&new, 30), "sx");
@@ -582,7 +592,7 @@ fn tables_of_few_keys_stay_bounded_and_calls_come_to_an_end() {
             held.push((format!("{sequence}-{i:03}"), sequence, rows));
         }
         let commits = held.iter().map(|f| f.1).collect::<BTreeSet<_>>();
-        assert!(loose || commits.len() < before);
+        assert!(loose || commits.len() <= before);
         true
     }
     let (mut seed, mut deepest) = (5, 0);
@@ -616,6 +626,62 @@ fn tables_of_few_keys_stay_bounded_and_calls_come_to_an_end() {
         }
     }
     assert!(deepest <= 6, "one key in {deepest} sorted groups");
+}
+
+/// Batches of keys that rise in two areas, each sorted by itself. The files
+/// between the areas all overlap, and no batch covers another one whole.
+fn two_areas(batches: i64, nulls: bool) -> Vec<(String, i64, KeyRange)> {
+    let mut files = Vec::new();
+    for batch in 0..batches {
+        let (a, b) = (10 * batch, 1_000_000 + 10 * batch);
+        let first = i64::from(nulls);
+        let first = KeyRange::new(stats(Some(first), Some(a), Some(a + 4)), false, true);
+        for (i, keys) in [first, range(a + 4, b), range(b, b + 9)]
+            .into_iter()
+            .enumerate()
+        {
+            files.push((format!("{batch:05}-{i}"), batch + 1, keys));
+        }
+    }
+    files
+}
+
+#[test]
+fn groups_that_overlap_in_part_are_merged_until_few_are_left() {
+    for (batches, nulls) in [(6, false), (40, false), (40, true)] {
+        let mut held = two_areas(batches, nulls);
+        let mut bytes = held.iter().map(|_| 30).collect::<Vec<u64>>();
+        let mut calls = 0;
+        loop {
+            let view = held
+                .iter()
+                .zip(&bytes)
+                .map(|((path, sequence, keys), &bytes)| file(path, bytes, *sequence, *keys))
+                .collect::<Vec<_>>();
+            let flags = select_tier(&view, 30, &|| Ok(())).unwrap();
+            let taken = (0..held.len()).filter(|&i| flags[i]).collect::<Vec<_>>();
+            if taken.is_empty() {
+                break;
+            }
+            calls += 1;
+            let all = taken.iter().map(|&i| held[i].2);
+            let all = all.reduce(KeyRange::join).unwrap();
+            let sum = taken.iter().map(|&i| bytes[i]).sum();
+            for &i in taken.iter().rev() {
+                held.remove(i);
+                bytes.remove(i);
+            }
+            held.push((format!("out-{calls}"), 1000 + calls, all));
+            bytes.push(sum);
+        }
+        let over = |at: i128| {
+            held.iter()
+                .filter(|f| f.2.low < at && at < f.2.high)
+                .count()
+        };
+        let deepest = (0..batches).map(|b| over(i128::from(500_000 + b))).max();
+        assert!(deepest <= Some(2) && calls <= 10, "{deepest:?} {calls}");
+    }
 }
 
 /// Every start looks only at files near it. With a look at all files for each
@@ -652,7 +718,8 @@ fn many_files_with_nothing_to_do_are_passed_quickly() {
         .unwrap()
         .contains(&false));
     // The worst case for the index: small files that each overlap the same
-    // many larger files, so that every start has to look at all of those.
+    // many larger files, so that every start has to look at all of those. The
+    // search reaches the larger ones although it cannot try every start.
     let mut stacked = view(1, 10, |i| i + 1);
     stacked.truncate(5000);
     stacked.extend(
@@ -671,6 +738,17 @@ fn many_files_with_nothing_to_do_are_passed_quickly() {
     assert!(!select_tier(&beside, u64::MAX, &probe)
         .unwrap()
         .contains(&false));
+    // Groups that overlap in part, and groups with a file at both ends, which
+    // gain nothing, however many starts are tried.
+    let areas = two_areas(20_000, false);
+    let areas = areas
+        .iter()
+        .map(|(path, sequence, keys)| file(path, 30, *sequence, *keys));
+    let areas = areas.collect::<Vec<_>>();
+    assert!(select_tier(&areas, 30, &probe).unwrap().contains(&true));
+    let ends = areas.iter().filter(|f| !f.path.ends_with('1'));
+    let ends = ends.copied().collect::<Vec<_>>();
+    assert!(!select_tier(&ends, 30, &probe).unwrap().contains(&true));
     let stop = select_tier(&full, 100, &|| Err("cancelled".into()));
     assert_eq!(stop.unwrap_err(), "cancelled");
 }

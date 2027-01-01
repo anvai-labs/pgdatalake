@@ -2,10 +2,16 @@
 //! and opens no file. The ranges may come from any writer. A wrong one makes
 //! the choice worse and never the sorted result, which is checked on its own.
 use crate::Probe;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Data joins a larger run once it weighs this part of what it would rewrite.
 pub const TIER_RATIO: u64 = 4;
+
+/// How many places of the index a search without new data may look at before
+/// it leaves out starts. Tables of a thousand files stay below this whatever
+/// their layout. Beyond it each step is twice as long as the one before.
+const SEARCH: usize = 1 << 21;
 
 /// The places a first key can have, in the order of the sort. NULL lies
 /// outside every value, and an unknown end outside of that.
@@ -26,7 +32,11 @@ pub struct KeyStats {
 pub struct KeyRange {
     low: i128,
     high: i128,
+    /// The ends without NULLs, or `NO_VALUES`.
+    values: (i128, i128),
 }
+
+const NO_VALUES: (i128, i128) = (OPEN, -OPEN);
 
 impl KeyRange {
     #[must_use]
@@ -34,6 +44,7 @@ impl KeyRange {
         let open = Self {
             low: -OPEN,
             high: OPEN,
+            values: NO_VALUES,
         };
         let Some(nulls) = stats.nulls.filter(|n| (0..=stats.rows).contains(n)) else {
             return open;
@@ -43,6 +54,7 @@ impl KeyRange {
             return Self {
                 low: null,
                 high: null,
+                values: NO_VALUES,
             };
         }
         let (Some(lower), Some(upper)) = (stats.lower, stats.upper) else {
@@ -56,14 +68,13 @@ impl KeyRange {
         } else {
             (lower.into(), upper.into())
         };
-        if nulls == 0 {
-            Self { low, high }
+        let values = (low, high);
+        let (low, high) = if nulls == 0 {
+            values
         } else {
-            Self {
-                low: low.min(null),
-                high: high.max(null),
-            }
-        }
+            (low.min(null), high.max(null))
+        };
+        Self { low, high, values }
     }
 
     /// Whether a file belongs to what is taken: it shares more than an end
@@ -80,6 +91,10 @@ impl KeyRange {
         Self {
             low: self.low.min(other.low),
             high: self.high.max(other.high),
+            values: (
+                self.values.0.min(other.values.0),
+                self.values.1.max(other.values.1),
+            ),
         }
     }
 }
@@ -110,6 +125,10 @@ struct Index {
     highest: Vec<i128>,
     /// The run of each file, where smaller runs come first.
     run: Vec<usize>,
+    /// The values of the whole table.
+    values: (i128, i128),
+    /// The places looked at so far.
+    looked: Cell<usize>,
 }
 
 impl Index {
@@ -138,6 +157,10 @@ impl Index {
             by_high,
             highest,
             run,
+            values: files.iter().fold(NO_VALUES, |(low, high), f| {
+                (low.min(f.range.values.0), high.max(f.range.values.1))
+            }),
+            looked: Cell::new(0),
         }
     }
 
@@ -155,6 +178,7 @@ impl Index {
         // Each node with its first leaf and the number of leaves below it.
         let mut open = vec![(1, 0, width)];
         while let Some((node, first, leaves)) = open.pop() {
+            self.looked.set(self.looked.get() + 1);
             if first >= end || self.highest[node] < range.low {
                 continue;
             }
@@ -166,6 +190,41 @@ impl Index {
                 visit(self.by_low[first]);
             }
         }
+    }
+
+    /// The files that `after` may cover and `before` did not. They begin at or
+    /// above its high end, or end at or below its low end.
+    fn beyond(
+        &self,
+        files: &[TierFile<'_>],
+        before: KeyRange,
+        after: KeyRange,
+        near: &mut Vec<usize>,
+    ) {
+        if after.high > before.high {
+            let first = self.begin_below(files, before.high);
+            let begin = self.by_low[first..].iter().copied();
+            near.extend(begin.take_while(|&f| files[f].range.low <= after.high));
+        }
+        if after.low < before.low {
+            let first = self
+                .by_high
+                .partition_point(|&f| files[f].range.high < after.low);
+            let end = self.by_high[first..].iter().copied();
+            near.extend(end.take_while(|&f| files[f].range.high <= before.low));
+        }
+        self.looked.set(self.looked.get() + near.len());
+    }
+
+    /// How many keys a range spans. NULLs count as the next key beyond the
+    /// values of the table, which no rewrite changes.
+    fn width(&self, range: KeyRange) -> i128 {
+        let (low, high) = self.values;
+        if low > high {
+            return 0;
+        }
+        let place = |at: i128| at.clamp(low - 1, high + 1);
+        place(range.high) - place(range.low)
     }
 
     /// Whether a file reaches into the open gap between two places. The
@@ -272,54 +331,56 @@ impl Taken {
         mut least: usize,
         probe: &Probe<'_>,
     ) -> Result<(), String> {
-        // The covered files by run. Only the parts by which the range grows
-        // are looked up again.
+        // The covered files by run.
         let mut covered = BTreeSet::new();
-        let mut parts = vec![self.range];
+        let mut near = Vec::new();
+        index.touching(files, self.range, |f| near.push(f));
         loop {
             probe()?;
-            for part in parts.drain(..) {
-                index.touching(files, part, |f| {
-                    let run = index.run[f];
-                    if run >= least
-                        && run < usize::MAX
-                        && !self.chosen.contains(&f)
-                        && self.range.covers(files[f].range)
-                    {
-                        covered.insert((run, f));
-                    }
-                });
+            for f in near.drain(..) {
+                let run = index.run[f];
+                if run >= least
+                    && run < usize::MAX
+                    && !self.chosen.contains(&f)
+                    && self.range.covers(files[f].range)
+                {
+                    covered.insert((run, f));
+                }
             }
-            let Some(&(run, _)) = covered.first() else {
+            let Some((run, file)) = covered.pop_first() else {
                 return Ok(());
             };
-            let later = covered.split_off(&(run + 1, 0));
-            let part = std::mem::replace(&mut covered, later);
+            let mut part = vec![file];
+            while covered.first().is_some_and(|next| next.0 == run) {
+                part.extend(covered.pop_first().map(|next| next.1));
+            }
             let bytes = part
                 .iter()
-                .fold(0_u64, |n, &(_, f)| n.saturating_add(files[f].bytes));
+                .fold(0_u64, |n, &f| n.saturating_add(files[f].bytes));
             if !self.outweighs(bytes) {
                 return Ok(());
             }
             let before = self.range;
-            for (_, file) in part {
+            for file in part {
                 self.add(files, file);
             }
             least = run + 1;
-            let KeyRange { low, high } = self.range;
-            if low < before.low {
-                let high = before.low;
-                parts.push(KeyRange { low, high });
-            }
-            if high > before.high {
-                let low = before.high;
-                parts.push(KeyRange { low, high });
-            }
+            index.beyond(files, before, self.range, &mut near);
         }
     }
 
-    /// Whether at least two runs are taken whole. The output is one run, so
-    /// there are then fewer than before.
+    /// Whether a rewrite of sorted files alone is worth it. Either way such
+    /// rewrites come to an end. The start is used up and the output is one
+    /// run, so there are never more runs than before.
+    ///
+    /// - With a second run taken whole, there are fewer.
+    /// - The output spans the taken range at most once. If the files together
+    ///   span a quarter more, the sum over the table falls.
+    fn gains(&self, files: &[TierFile<'_>], runs: &[Run], index: &Index) -> bool {
+        let spans = self.chosen.iter().map(|&f| index.width(files[f].range));
+        4 * spans.sum::<i128>() > 5 * index.width(self.range) || self.saves_a_run(runs, index)
+    }
+
     fn saves_a_run(&self, runs: &[Run], index: &Index) -> bool {
         let mut taken = BTreeMap::<usize, usize>::new();
         for &file in &self.chosen {
@@ -348,7 +409,7 @@ impl Neighbours {
         least: usize,
         target: u64,
     ) -> Option<usize> {
-        let KeyRange { low, high } = taken.range;
+        let KeyRange { low, high, .. } = taken.range;
         let ended = index
             .by_high
             .partition_point(|&f| files[f].range.high <= low);
@@ -415,9 +476,8 @@ fn runs(files: &[TierFile<'_>]) -> Vec<Run> {
 /// and `probe` ends the search when it fails.
 ///
 /// Files without a claim are always taken. Without any, the smallest run that
-/// can use up a larger one is taken with what joins it. It never starts from
-/// the larger side, which would rewrite much for little. Each such call leaves
-/// fewer runs, so calls without new data come to an end.
+/// gains from a larger one is taken with what joins it. It never starts from
+/// the larger side, which would rewrite much for little.
 ///
 /// # Errors
 /// Returns the error of `probe`, and no other.
@@ -442,16 +502,21 @@ pub fn select_tier(
         taken.grow(files, &index, 0, target, probe)?;
         return Ok(flags(taken.chosen));
     }
-    for (at, run) in runs.iter().enumerate() {
-        if at.is_multiple_of(64) {
+    let (mut at, mut step) = (0, 1);
+    while let Some(run) = runs.get(at) {
+        if at.is_multiple_of(64) || step > 1 {
             probe()?;
         }
         if let Some(mut taken) = Taken::start(files, &run.files) {
             taken.grow(files, &index, at + 1, target, probe)?;
-            if taken.saves_a_run(&runs, &index) {
+            if taken.gains(files, &runs, &index) {
                 return Ok(flags(taken.chosen));
             }
         }
+        if index.looked.get() > SEARCH {
+            step *= 2;
+        }
+        at += step;
     }
     Ok(flags(BTreeSet::new()))
 }
