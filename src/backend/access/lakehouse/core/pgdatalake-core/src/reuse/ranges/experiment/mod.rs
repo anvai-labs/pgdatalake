@@ -139,7 +139,7 @@ struct Pending {
     cancellation: cancel::Cancellation,
     conflict: Arc<Mutex<Fences>>,
     candidate: Option<Candidate>,
-    _comparison: Option<Receipt>,
+    comparison: Option<Receipt>,
     revision: Arc<()>,
     scope: u8,
     binding: Binding,
@@ -150,16 +150,25 @@ struct Pending {
 struct Compared(Pending);
 
 struct Retirement {
-    body: Arc<Body>,
+    displaced: Option<Arc<Body>>,
+    comparison: Option<Receipt>,
 }
 
 impl Retirement {
-    fn body(&self) -> &Arc<Body> {
-        &self.body
+    fn body(&self) -> Option<&Arc<Body>> {
+        self.displaced.as_ref()
     }
 
-    fn bytes(&self) -> &[u8] {
-        self.body.bytes.as_ref()
+    fn bytes(&self) -> Option<&[u8]> {
+        self.displaced.as_ref().map(|body| body.bytes.as_ref())
+    }
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        // Preserve Pending's candidate-before-comparison release order.
+        self.displaced = None;
+        self.comparison = None;
     }
 }
 
@@ -542,7 +551,7 @@ impl Owner {
             cancellation: cancel::Cancellation::default(),
             conflict: self.conflict.clone(),
             candidate,
-            _comparison: comparison,
+            comparison,
             revision: self.revision.clone(),
             scope,
             binding: *binding,
@@ -557,7 +566,10 @@ impl Owner {
 
     // Existing callers retire immediately. A test can instead hold the
     // displaced body past publication and measure settlement separately.
-    fn commit_deferred(&mut self, Compared(plan): Compared) -> Result<Option<Retirement>, Error> {
+    fn commit_deferred(
+        &mut self,
+        Compared(mut plan): Compared,
+    ) -> Result<Option<Retirement>, Error> {
         self.authorized(plan.scope, &plan.binding)?;
         if !Arc::ptr_eq(&plan.revision, &self.revision) {
             return Err(Error::Stale);
@@ -572,11 +584,18 @@ impl Owner {
             _metadata: plan.header.unwrap(),
         });
         file.extents.extend(plan.extents);
-        let retirement = plan.candidate.and_then(|candidate| {
-            candidate.link.then_some(Retirement {
-                body: candidate.body,
+        let displaced = plan
+            .candidate
+            .and_then(|candidate| candidate.link.then_some(candidate.body));
+        let comparison = plan.comparison.take();
+        let retirement = if displaced.is_some() || comparison.is_some() {
+            Some(Retirement {
+                displaced,
+                comparison,
             })
-        });
+        } else {
+            None
+        };
         self.changed();
         Ok(retirement)
     }

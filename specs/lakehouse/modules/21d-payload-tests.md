@@ -1330,26 +1330,34 @@ queue, scheduler, timing result or serving behavior changes.
 
 ```text
   ordinary commit   -> publish -> drop displaced body -> acknowledge
-  deferred commit   -> publish -> Retirement handle -> caller settles
+  deferred commit   -> publish -> handle holds body and comparison credit
   stale or refused  -> no publication -> drop candidate -> acknowledge
 
-  handle alive       physical charge remains
-  handle dropped     body memory is released, refund follows acknowledgement
+  handle alive       displaced body and comparison credit remain charged
+  handle dropped     body drops before comparison credit, then acknowledgements
 ```
 
 The [retirement tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/fixture/retirement.rs)
 check the body pointer and bytes, the donor remaining installed, delayed
 acknowledgements and final delivery. A linked fill retains 4,104 physical
-bytes while the handle lives. Dropping it produces a four-byte pending
-refund and 4,100 bytes after acknowledgement. Unlinked fills return no
-handle. A stale commit publishes nothing and refunds the body and two
-metadata receipts.
+and 4,108 logical bytes while the handle lives. Dropping it produces a
+four-byte pending refund in each book and 4,100 physical and 4,104 logical
+bytes after acknowledgement. Unlinked fills return comparison credit with
+no displaced body and return to 4,104 bytes in both books after settlement.
+A stale commit publishes nothing, refunds the body and two metadata
+receipts, and returns to 2,052 bytes in both books.
 
-Two linked readers retain 6,156 physical bytes while both handles live.
-The charges remain until both refunds are acknowledged, then fall to 6,148
-bytes. The logical total remains 6,156 bytes. Each displaced body is
+Two linked readers retain 6,156 physical and 6,164 logical bytes while
+both handles live. The charges remain until both refunds are acknowledged,
+then fall to 6,148 physical and 6,156 logical bytes. Each displaced body is
 refunded once. Dropping a handle does not create credit while its
-acknowledgement is delayed.
+acknowledgement is delayed. The handle explicitly drops its body before
+comparison credit, preserving the original `Pending` release order.
+
+After donor eviction and a resize to 2,736 bytes, the independent arm has
+2,056 logical and 2,052 physical bytes. The linked arm has 2,056 in both
+books. Both refuse a copy until settlement and both admit it afterward.
+This keeps comparison headroom equal and prevents a match-revealing refusal.
 
 This is an explicit lifetime seam for later controlled experiments. It
 does not show that deferral is faster or safer and does not approve a
