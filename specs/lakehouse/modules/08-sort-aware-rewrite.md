@@ -115,9 +115,11 @@ SELECT * FROM lakehouse.rewrite_data_files(
 - **Crash.** A server that stops at any request after the first upload leaves the
   old files readable. The identical call then replays the child if the commit
   reached the catalog, and else replaces the files once. If the commit of the
-  crashed call arrives only after that, the catalog refuses it. A managed table
-  may name the old snapshot after the restart. The same call moves it. Files that
-  the crashed call had uploaded stay in the store until an orphan cleanup.
+  crashed call arrives only after that, the catalog refuses it. If it arrives
+  while the retry runs, the retry can fail with `40001`. The next identical call
+  then replays the child. A managed table may name the old snapshot after the
+  restart. The same call moves it. Files that the crashed call had uploaded stay
+  in the store until an orphan cleanup.
 - **Memory budget.** With `lakehouse.memory_budget` on, a sort reserves all of
   `maintenance_work_mem` from it, whatever the size of the input.
 - **Restore.** After `main` moves back, a foreign table can be rewritten again.

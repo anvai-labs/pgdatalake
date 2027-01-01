@@ -22,8 +22,8 @@ import time
 import pyarrow.fs as fs
 
 sort = runpy.run_path(str(Path(__file__).with_name("sort-rewrite-check.py")))
-sql, objects, remote, head, version, multiset, insert, table_rows = (sort[k] for k in (
-    "sql", "objects", "remote", "head", "version", "multiset", "insert", "table_rows"))
+sql, refuse, objects, remote, head, version, multiset, insert, table_rows = (sort[k] for k in (
+    "sql", "refuse", "objects", "remote", "head", "version", "multiset", "insert", "table_rows"))
 CATALOG, STORE, WAIT = 8181, 9000, 60
 FILES = [[(n * 7 % 10, n, f"{f}-{n}") for n in range(f, 60, 3)] for f in range(3)]
 EXPECTED = multiset(row for part in FILES for row in part)
@@ -196,12 +196,23 @@ class Table:
         return done
 
 
+@contextmanager
+def calling(table):
+    """The rewrite in a client of its own. A check that fails ends the client, whose call may never return."""
+    with subprocess.Popen(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", table.db, "-c", table.call],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as client:
+        try:
+            yield client
+        except BaseException:
+            client.kill()
+            raise
+
+
 def crash_during(server, table, steps):
     """Start the rewrite and crash at the held request. False: it ended before that."""
     with gateway(CATALOG, steps) as catalog_port, gateway(STORE, steps) as store_port:
         point_at(table.db, catalog_port, store_port)
-        with subprocess.Popen(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", table.db, "-c", table.call],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as client:
+        with calling(table) as client:
             limit = time.monotonic() + WAIT
             while not steps.reached.wait(0.02) and client.poll() is None:
                 assert time.monotonic() < limit, steps.seen
@@ -254,10 +265,39 @@ def check_late_commit(server, db, tables, s3, managed):
         table.readable()
 
 
+class Overtaken(Steps):
+    """Delivers the commit of the crashed call just before the commit of the retry."""
+    def __init__(self, late):
+        super().__init__()
+        self.deliver, self.statuses = late, []
+
+    def handle(self, what, upload, commit, forward):
+        if not commit:
+            return forward()
+        self.statuses.append(self.deliver()[0])
+        reply = forward()
+        self.statuses.append(reply[0])
+        return reply
+
+
+def check_overtaken_retry(server, db, tables, s3, managed):
+    """The commit of the crashed call arrives while the retry runs. The retry fails, and the next call replays."""
+    name = f"overtaken_{'managed' if managed else 'foreign'}"
+    with remote(tables, name) as path:
+        table, steps = Table(db, name, path, managed, "sort", s3), Steps(commit_unsent=True)
+        assert crash_during(server, table, steps) and not table.landed()
+        retry = Overtaken(steps.late)
+        with gateway(CATALOG, retry) as catalog_port, gateway(STORE, retry) as store_port:
+            point_at(db, catalog_port, store_port)
+            refuse(db, table.call, "40001")
+        point_at(db, CATALOG, STORE)
+        assert retry.statuses == [200, 409], retry.statuses
+        table.recover(True)
+
+
 def crash_waiting(server, table, waiting):
     """Crash when the call's backend waits for something local."""
-    with subprocess.Popen(["psql", "-XqAt", "-d", table.db, "-c", table.call],
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as client:
+    with calling(table) as client:
         limit = time.monotonic() + WAIT
         while sql("postgres", f"""SELECT count(*) FROM pg_stat_activity WHERE wait_event = '{waiting}'
                                   AND query LIKE '%rewrite_data_files(''{table.name}''%'
@@ -297,7 +337,8 @@ CASES = {
     "foreign-sort": lambda *a: check_each_request(*a, False, "sort"),
     "managed-sort": lambda *a: check_each_request(*a, True, "sort"),
     "foreign-binpack": lambda *a: check_each_request(*a, False, "binpack"),
-    "late-commit": lambda *a: [check_late_commit(*a, managed) for managed in (False, True)],
+    "late-commit": lambda *a: [check(*a, managed) for check in (check_late_commit, check_overtaken_retry)
+                               for managed in (False, True)],
     "local-pointer": check_local_pointer,
 }
 
