@@ -861,7 +861,15 @@ then require the authenticated version to match the request during
 decoding. All [six checks](#scanunit-v1) still precede delete and
 data reads. Existing recorded reads retain their grant order.
 
-In a future test, give the artifact and executor v1 on route A
+**2026-12-31 · Version examples.** The [contracts replay](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/scan_unit_versions.rs)
+uses the [portable cases](../../../src/backend/access/lakehouse/core/anvai-io-contracts/tests/fixtures/scan-unit-versions-v1.json)
+for the decision below. It also omits and substitutes each profile
+dimension in turn. A matched synthetic profile still needs a valid
+tag, the exact authenticated version and a live grant. The replay
+simulates host events and performs no dispatch or I/O. Advertisement
+and execution remain open.
+
+Give the artifact and executor v1 on route A
 and v2 on route B. A request for v1 on A may proceed to the six
 checks. Swap only the executor's routes. Both sides still list
 v1 and A, but the same request must now fail. Also test missing
@@ -1013,6 +1021,17 @@ spends credit that the backend thread reserved before it started.
 4. The files move to `anvai-io-reader`. `pgdatalake_core` keeps the old
    paths as re-exports. SQL and the C header do not change.
 
+### F1 portable delivery expectations
+
+2026-12-31 · The [F1 input](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/fixtures/reader-f1-v1.json)
+sets out a cross-major C Stream test. Its [fixture checks](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/reader_f1_contract.rs)
+use the recorded F6 identity, duplicate nullable fields, two batches
+and eight lifecycle traces. Stream permits and retained arrays have
+independent lifetimes. The [native replay](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/recorded_sessions.rs)
+checks batch boundaries and all three projected columns through both
+recorded routes. No C Stream import, second Arrow major, binding
+or release is enabled. Actual cross-major execution remains open.
+
 ### Reader vectors
 
 **2026-12-28 · Groups 3–5 resumed.** The following checks extend
@@ -1073,6 +1092,15 @@ scans. Dispatch only after both checks pass. Change one ID and
 verify the four sends in input order. Then move the second scan's
 cut inside a tile and verify zero sends again. This exercises a
 minting host in tests only.
+
+**2026-12-31 · Retry observations.** The [retry test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/read_task_tests/embedded_cache/scan_inventory/authority/retry.rs)
+compares ten attempts with the [portable host input](../../../src/backend/access/lakehouse/core/pgdatalake-core/tests/fixtures/scan-unit-host-v1.json).
+Record the refusal, live checks, tile ends, metadata requests and
+transitions between payload files. Wrong enrollment and revoked
+grants stop before observation. A mismatched projection, changed
+inventory or incorrect cut must stop before loading even the delete
+file. The accepted original and renewal both read the equality delete
+then the assigned data file. Other executors still need their own replay.
 
 **2026-12-31 · Remint on retry.** Use the current and new
 attempts from `scan-unit-host-v1.json` on fresh recorded plans.

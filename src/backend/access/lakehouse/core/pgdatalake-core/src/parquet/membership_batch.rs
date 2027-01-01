@@ -1,17 +1,19 @@
 use super::{BatchSource, BatchView, LiveIndices, ParquetRows, ReadBudget, StorageError};
+use crate::memory::read::BufferPermit;
 use crate::shadow::membership::adaptive::reduce_checked;
 use std::sync::Arc;
 
 impl ParquetRows {
     /// A proven two-column membership producer only. The host must have
     /// resolved any visibility conditions outside the Reader first.
+    /// Keep the index permit until the view and its borrowed positions die.
     pub(crate) fn next_membership_batch(
         &mut self,
         key: usize,
         value: usize,
         budget: &Arc<ReadBudget>,
         mut poll: impl FnMut() -> Result<(), StorageError>,
-    ) -> Result<Option<BatchView>, StorageError> {
+    ) -> Result<Option<(BatchView, BufferPermit)>, StorageError> {
         if let BatchSource::Failed(error) = &self.batches {
             return Err(error.clone());
         }
@@ -27,11 +29,20 @@ impl ParquetRows {
                 )))
             }
         };
-        let Some(LiveIndices {
-            mut rows,
-            credit: (),
-        }) = self.next_live_indices(|_| Ok(()))?
-        else {
+        // The physical row count bounds the allocation before visibility.
+        // A shorter live list never gives this capacity back to the reducer.
+        let reserve = |count: usize| {
+            count
+                .checked_mul(size_of::<u32>())
+                .and_then(|n| u64::try_from(n).ok())
+                .and_then(|bytes| budget.claim_local(bytes))
+                .ok_or_else(|| {
+                    StorageError::MemoryBudgetExhausted(
+                        "membership live index exceeds local credit".into(),
+                    )
+                })
+        };
+        let Some(LiveIndices { mut rows, credit }) = self.next_live_indices(reserve)? else {
             return Ok(None);
         };
         // The shared kernel checks both Arrow widths before any fallback.
@@ -52,7 +63,7 @@ impl ParquetRows {
             rows.extend_from_slice(selection.indices());
         }
         poll().map_err(|error| self.stop_after_error(error))?;
-        self.current_view(rows).map(Some)
+        Ok(Some((self.current_view(rows)?, credit)))
     }
 }
 
@@ -109,8 +120,8 @@ fn fixture() -> (tempfile::TempDir, ParquetRows) {
 #[test]
 fn membership_uses_live_physical_positions_and_projected_ordinals() {
     let (_dir, mut rows) = fixture();
-    let budget = ReadBudget::for_test(1024);
-    let batch = rows
+    let budget = ReadBudget::for_test(259 * 4 + 1024);
+    let (batch, index_credit) = rows
         .next_membership_batch(1, 0, &budget, || Ok(()))
         .unwrap()
         .unwrap();
@@ -120,6 +131,9 @@ fn membership_uses_live_physical_positions_and_projected_ordinals() {
     assert_eq!(batch.cols[0].i64s[7], 7 + (1_i64 << 32));
     assert_eq!(batch.cols[1].i64s[128], 1);
     assert_eq!(budget.free(), 1024);
+    drop(batch);
+    drop(index_credit);
+    assert_eq!(budget.free(), 259 * 4 + 1024);
     assert!(rows
         .next_membership_batch(1, 0, &budget, || Ok(()))
         .unwrap()
@@ -129,19 +143,22 @@ fn membership_uses_live_physical_positions_and_projected_ordinals() {
 #[test]
 fn membership_refusal_keeps_all_and_only_visible_rows() {
     let (_dir, mut rows) = fixture();
-    let budget = ReadBudget::for_test(1023);
-    let batch = rows
+    let budget = ReadBudget::for_test(259 * 4 + 1023);
+    let (batch, index_credit) = rows
         .next_membership_batch(1, 0, &budget, || Ok(()))
         .unwrap()
         .unwrap();
-    assert!(batch.live_idx.into_iter().eq(3..259));
+    assert!(batch.live_idx.iter().copied().eq(3..259));
     assert_eq!(budget.free(), 1023);
+    drop(batch);
+    drop(index_credit);
+    assert_eq!(budget.free(), 259 * 4 + 1023);
 }
 
 #[test]
 fn membership_cancellation_releases_credit_and_stops_the_cursor() {
     let (_dir, mut rows) = fixture();
-    let budget = ReadBudget::for_test(1024);
+    let budget = ReadBudget::for_test(259 * 4 + 1024);
     let result = rows.next_membership_batch(1, 0, &budget, || {
         if budget.free() == 0 {
             return Err(StorageError::ReadInterrupted);
@@ -149,7 +166,7 @@ fn membership_cancellation_releases_credit_and_stops_the_cursor() {
         Ok(())
     });
     assert!(matches!(result, Err(StorageError::ReadInterrupted)));
-    assert_eq!(budget.free(), 1024);
+    assert_eq!(budget.free(), 259 * 4 + 1024);
     assert!(matches!(
         rows.next_batch(),
         Err(StorageError::ReadInterrupted)
@@ -167,6 +184,8 @@ fn membership_invalid_ordinals_and_unsupported_columns_stop_before_fallback() {
         ));
         assert!(matches!(rows.next_batch(), Err(StorageError::Config(_))));
     }
+    // One physical position, no remaining credit for optional selection.
+    let budget = ReadBudget::for_test(4);
     let batch = RecordBatch::try_from_iter([
         ("zone", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
         (
@@ -185,5 +204,21 @@ fn membership_invalid_ordinals_and_unsupported_columns_stop_before_fallback() {
             Err(StorageError::Config(_))
         ));
         assert!(matches!(rows.next_batch(), Err(StorageError::Config(_))));
+        assert_eq!(budget.free(), 4);
     }
+}
+
+#[test]
+fn membership_needs_index_credit_before_visibility_or_selection() {
+    let (_dir, mut rows) = fixture();
+    let budget = ReadBudget::for_test(259 * 4 - 1);
+    assert!(matches!(
+        rows.next_membership_batch(1, 0, &budget, || Ok(())),
+        Err(StorageError::MemoryBudgetExhausted(_))
+    ));
+    assert!(matches!(
+        rows.next_batch(),
+        Err(StorageError::MemoryBudgetExhausted(_))
+    ));
+    assert_eq!(budget.free(), 259 * 4 - 1);
 }

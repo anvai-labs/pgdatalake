@@ -10,6 +10,7 @@ mod retry;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Replay {
+    retry: retry::Retry,
     version: u8,
     first_keys: [i64; 2],
     cases: Vec<Case>,

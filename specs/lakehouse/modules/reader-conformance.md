@@ -17,7 +17,7 @@ two-table release. Use the installed package check and Rust
 inputs independently. These signatures concern table publication only.
 
 **2026-12-31 · Portable Reader inputs.** The reader ZIP also
-carries nineteen JSON examples under `specs/lakehouse/modules/fixtures`.
+carries twenty-one JSON examples under `specs/lakehouse/modules/fixtures`.
 Use `scan-unit-v1.json` for the record and tile boundaries,
 `reader-f5-v1.json` for admission, `reader-f6-v1.json` for
 cancellation and `reader-f5-f6-v1.json` for cancellation with a
@@ -34,6 +34,26 @@ byte, including the decimal strings for both signed snapshot limits.
 ```sh
 python3 -I -B scan_unit_v1.py | cmp - scan-unit-v1.json
 ```
+
+For `reader-f1-v1.json`, start each trace with a fresh reader,
+two output slots and enough bytes for both batches. The projection
+repeats field 7 around field 17. Use the listed schema even for empty
+input. Only `empty_schema` requests zero columns. In that trace keep
+the two batch row counts without importing any values.
+
+Each step gives the expected state after the event. `active_streams`
+counts Reader permits. `retained_batches` lists the zero-based outputs
+that still hold credit. Pull N imports batch N, read N checks its rows
+again and release N drops the last array reference to that batch.
+Close releases the stream without invalidating outstanding arrays.
+Inject a denied grant or cancellation before publishing batch 1 in
+the two failure traces. A repeated terminal pull preserves the outcome
+without another request.
+
+The Rust tests check these expectations and compare the projected rows
+to two native recorded reads. Arrow majors 60 and 59 are illustrative
+producer and consumer identities. Actual cross-major C Stream transfer
+still requires a binding and qualification.
 
 For `scan-unit-refusals-v1.json`, start each case from the exact
 UTF-8 text in the top-level `unit` of `scan-unit-v1.json`. If
@@ -91,6 +111,19 @@ across the statement and finish all checks before sending any unit.
 3. Keep the repair. Set the first end and last start in `second`
    to `invalid_cut`. Expect `misaligned_interval` and no sends.
 
+For `scan-unit-versions-v1.json`, compare the requested profile by
+all ten fields and the exact version against each list of pairs.
+Also compare the loaded generation with the pinned one. Every
+unsupported combination has an empty event trace. In admitted
+examples open the unchanged v1 seed from `scan-unit-v1.json`.
+The tag decision precedes comparison with the authenticated version.
+Only a matching version reaches the simulated grant. A revoked grant
+blocks resolution. The successful trace uses recorded inventory facts.
+
+The examples use illustrative generation labels, versions and event
+names. Dispatch, grant, resolution and origin events are simulated.
+They define no manifest format and qualify no new version.
+
 For `scan-unit-host-v1.json`, use the workspace test
 `replay_assignment_before_delete_loading`. It mints the first
 of two one-file assignments for statement `read`, attempt 1,
@@ -102,6 +135,22 @@ clock in milliseconds, grant state and generation. Compare the
 refusal code or `ok` and the number of live checks after opening.
 Use the loopback recorder and compare `first_keys` on two fresh
 plans. The test host supplies these decisions only for the fixture.
+
+For the `retry` table in the same file, use a fresh recorded plan
+for each admitted attempt. The original uses epoch 1 and the renewal
+uses epoch 2. Pair each with the other epoch and pair the renewed
+bytes with the old approval. Use epoch 1 for the other enrollment
+and revoked grant. Independently approve the three modified epoch 2
+assignments. Request unbound field 19, change the second file's
+sequence from 2 to 1, or raise the file limit to two while retaining
+the cut after one file.
+
+Compare the result, live callback count and every tile end consumed.
+For `none` expect no requests. For `plan` expect exactly the five
+`planned_reads`. For `tile` expect those reads followed by
+`payload_order`. Collapse adjacent requests for the same payload
+file only, since the Reader can request more than one range per file.
+The equality delete precedes the first data file on this test host.
 
 For `reader-f5-output-v1.json`, run the two cases separately.
 
@@ -274,7 +323,7 @@ and six rows with no projected columns.
 The governed-read replay uses only the standard library. It compares
 18 synthetic attempts against `governed-read-v1.json` in the Reader
 ZIP and checks that the CLI rejects ambiguous observations. This
-fixture is separate from the nineteen portable JSON inputs. It
+fixture is separate from the twenty-one portable JSON inputs. It
 cannot establish provider authorization or qualify a live deployment.
 
 The wire checks use `jsonschema[format-nongpl]==4.23.0`. The physical and

@@ -1,0 +1,85 @@
+{
+  "profiles": {
+    "A": {
+      "target": "linux", "architecture": "x86_64", "binding": "embedded",
+      "operation": "scan", "resolver": "catalog", "storage": "route-a",
+      "authorization": "scoped", "format": "iceberg-v2",
+      "deletes": "position-and-equality", "delivery": "arrow-batches"
+    },
+    "B": {
+      "target": "linux", "architecture": "x86_64", "binding": "embedded",
+      "operation": "scan", "resolver": "catalog", "storage": "route-b",
+      "authorization": "scoped", "format": "iceberg-v2",
+      "deletes": "position-and-equality", "delivery": "arrow-batches"
+    }
+  },
+  "pinned_generation": "g1",
+  "cases": [
+    {
+      "id": "match", "request": ["A", 1],
+      "qualified": [["A", 1], ["B", 2]], "loaded": [["A", 1], ["B", 2]],
+      "generation": "g1", "tag_accepted": true, "grant_live": true,
+      "outcome": "ready", "events": ["dispatch", "tag", "grant", "resolve", "origin"]
+    },
+    {
+      "id": "crossed_executor", "request": ["A", 1],
+      "qualified": [["A", 1], ["B", 2]], "loaded": [["A", 2], ["B", 1]],
+      "generation": "g1", "tag_accepted": true, "grant_live": true,
+      "outcome": "unsupported", "events": []
+    },
+    {
+      "id": "crossed_artifact", "request": ["A", 1],
+      "qualified": [["A", 2], ["B", 1]], "loaded": [["A", 1], ["B", 2]],
+      "generation": "g1", "tag_accepted": true, "grant_live": true,
+      "outcome": "unsupported", "events": []
+    },
+    {
+      "id": "wrong_route", "request": ["A", 2],
+      "qualified": [["A", 1], ["B", 2]], "loaded": [["A", 1], ["B", 2]],
+      "generation": "g1", "tag_accepted": true, "grant_live": true,
+      "outcome": "unsupported", "events": []
+    },
+    {
+      "id": "no_version_range", "request": ["A", 2],
+      "qualified": [["A", 1], ["A", 3]], "loaded": [["A", 1], ["A", 3]],
+      "generation": "g1", "tag_accepted": true, "grant_live": true,
+      "outcome": "unsupported", "events": []
+    },
+    {
+      "id": "no_qualification", "request": ["A", 1],
+      "qualified": [], "loaded": [["A", 1]],
+      "generation": "g1", "tag_accepted": true, "grant_live": true,
+      "outcome": "unsupported", "events": []
+    },
+    {
+      "id": "no_executor_support", "request": ["A", 1],
+      "qualified": [["A", 1]], "loaded": [],
+      "generation": "g1", "tag_accepted": true, "grant_live": true,
+      "outcome": "unsupported", "events": []
+    },
+    {
+      "id": "another_generation", "request": ["A", 1],
+      "qualified": [["A", 1]], "loaded": [["A", 1]],
+      "generation": "g2", "tag_accepted": true, "grant_live": true,
+      "outcome": "unsupported", "events": []
+    },
+    {
+      "id": "revoked", "request": ["A", 1],
+      "qualified": [["A", 1]], "loaded": [["A", 1]],
+      "generation": "g1", "tag_accepted": true, "grant_live": false,
+      "outcome": "revoked", "events": ["dispatch", "tag", "grant"]
+    },
+    {
+      "id": "tag_before_version", "request": ["A", 2],
+      "qualified": [["A", 2]], "loaded": [["A", 2]],
+      "generation": "g1", "tag_accepted": false, "grant_live": true,
+      "outcome": "invalid_tag", "events": ["dispatch", "tag"]
+    },
+    {
+      "id": "authenticated_version_mismatch", "request": ["A", 2],
+      "qualified": [["A", 2]], "loaded": [["A", 2]],
+      "generation": "g1", "tag_accepted": true, "grant_live": true,
+      "outcome": "version_mismatch", "events": ["dispatch", "tag"]
+    }
+  ]
+}
