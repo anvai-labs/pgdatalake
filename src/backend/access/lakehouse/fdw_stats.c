@@ -170,7 +170,8 @@ typedef struct LakehouseRelStats
 	Oid			loaded_as;		/* role that populated this entry */
 	char	   *selector;		/* NULL: the current snapshot */
 	bool		available;		/* the snapshot's metadata was read */
-	bool		scoped_pin;		/* use only local estimates for rewrite costs */
+	bool		recorded;		/* rewrite costs take pg_class and
+								 * pg_statistic */
 	int64		rows;			/* the data files' record count */
 	int64		snapshot_id;
 	int			natts;
@@ -1106,9 +1107,15 @@ lakehouse_stats_get(Oid relid, const char *selector)
 		 * not its whole view.
 		 */
 		if (!readable)
+		{
 			entry->available = false;
+#ifndef LAKEHOUSE_STOCK_FDW
+			/* A staged table, say: ordinary planning uses what ANALYZE left. */
+			entry->recorded = managed && !declined;
+#endif
+		}
 		else if (lakehouse_OptionsBindOrigin(&opts))
-			entry->scoped_pin = selector == NULL && opts.snapshot_id != NULL &&
+			entry->recorded = selector == NULL && opts.snapshot_id != NULL &&
 				opts.read_binding.expected_table_uuid != NULL;
 		else
 		{
@@ -1405,12 +1412,13 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum, bool need_margi
 	if (lakehouse_stats_dynamic())
 	{
 		entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
-		if (entry == NULL || (!entry->available && !entry->scoped_pin))
+		if (entry == NULL || (!entry->available && !entry->recorded))
 			return false;
 	}
 
 	/*
-	 * A scoped pin deliberately never opens a statistics head. Use the same
+	 * A scoped pin deliberately never opens a statistics head, and no
+	 * snapshot is the whole view of a staged managed table. Use the same
 	 * advisory pg_class and pg_statistic pair as recorded planning, never mix
 	 * a sampled row count into a live metadata estimate. This is a cost input
 	 * only, never evidence for a rewrite or conversion.

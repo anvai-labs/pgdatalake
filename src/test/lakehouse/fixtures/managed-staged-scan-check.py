@@ -165,6 +165,33 @@ def membership_between_scans(c):
         assert got == c.sql(setup + query) == member.count(have), (when, mode, got, member.count(have))
 
 
+def membership_costs(c):
+    """A staged table keeps the statistics of its last ANALYZE, so those decide
+    about grouped membership. Rows staged later change the plan only after the
+    next one. An old estimate gives a worse plan, never another answer."""
+    member = import_module("managed-membership-check")
+    dense, unique = ([(n % 40 * 2, n // 40 % 5, None) for n in range(4000)],
+                     [(n * 2 + 1, n % 3, None) for n in range(4000)])
+    query = member.ask("costs_st")
+    for source in ("dynamic", "recorded"):
+        for first, grouped, later, after in ((unique, False, dense, None), (dense, True, unique, None)):
+            c.sql("CREATE TABLE costs_st(k bigint, v bigint) USING lakehouse WITH (write_mode = 'staged'); "
+                  f"SELECT lakehouse.attach_table('costs_st', '{c.db}.events_keys', 'fdwcat')")
+            rows = []
+            for more, analyzed, expected in ((first, False, False), ([], True, grouped), (later, False, grouped),
+                                             ([], True, after)):
+                if more:
+                    rows += more
+                    c.sql("INSERT INTO costs_st VALUES " + ", ".join(f"({k}, {v})" for k, v, _ in more))
+                if analyzed:
+                    c.sql("ANALYZE costs_st")
+                setup = SERIAL + f"SET lakehouse.stats_source = {source}; "
+                chosen = member.GROUPED in c.sql(setup + "EXPLAIN (VERBOSE, COSTS OFF) " + query)
+                assert expected is None or chosen == expected, (source, len(rows), analyzed, chosen)
+                assert c.sql(setup + query) == member.count(rows), (source, len(rows), analyzed)
+            c.sql("DROP TABLE costs_st")
+
+
 def few_of_many(c, publish):
     """Two columns of a table with 200, from files and from rows not yet published."""
     names = [f"c{i}" for i in range(1, 201)]
@@ -961,6 +988,7 @@ def check(c):
     mode_in_transaction(c)
     mode_and_estimate(c)
     publish_during_read(c, publish)
+    membership_costs(c)  # before the table of the next one has files
     membership_between_scans(c)
     current_of(c)
     few_of_many(c, publish)

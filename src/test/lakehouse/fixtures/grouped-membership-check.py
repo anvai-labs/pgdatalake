@@ -92,13 +92,11 @@ def membership(key="device", value="source_id", *, table="signals", outer="AND s
 def check_managed(sql, calls, endpoint):
     # Both table kinds share the same pinned v2 files and position deletes.
     sql("CREATE SCHEMA managed")
-    for name in (*tables, "staged_signals"):
-        source = "signals" if name == "staged_signals" else name
-        mode = "staged" if name == "staged_signals" else "cow"
+    for name in tables:
         sql(f"""
-            CREATE TABLE managed.{name} (LIKE remote.{source}) USING lakehouse
-                WITH (write_mode='{mode}');
-            SELECT lakehouse.attach_table('managed.{name}', 'membership.{source}', 'catalog');
+            CREATE TABLE managed.{name} (LIKE remote.{name}) USING lakehouse
+                WITH (write_mode='cow');
+            SELECT lakehouse.attach_table('managed.{name}', 'membership.{name}', 'catalog');
             UPDATE lakehouse.managed_tables SET snapshot_id='501'
               WHERE relid='managed.{name}'::regclass;
         """)
@@ -134,6 +132,9 @@ def check_managed(sql, calls, endpoint):
     same(joined.replace("FROM web_returns", "FROM remote.web_returns"), True)
     same(dense.replace("FROM signals a, signals b", "FROM remote.signals a, remote.signals b"), True)
     same(dense.replace("signals b", "remote.signals b"), False, force=False)
+    # A scan that names its own snapshot is another input, even for the same one.
+    same(joined.replace("FROM web_returns", "FROM remote.web_returns")
+         .replace("= source_id)", "= source_id FOR VERSION AS OF 501)"), False, force=False)
     same(dense.replace(" IN (", " NOT IN (", 1), False, force=False)
 
 

@@ -12,7 +12,9 @@ Pins:
   3. A cached generic plan sees such changes, another role, and row security
      that is enabled later. It follows grants on the comparison functions.
   4. Row security keeps the rewrite out, for the owner too.
-  5. Parallel plans, and the reader's own reduction below the grouped producer.
+  5. A query that is left alone because of its cost keeps its plan for every
+     role, and its scans keep the filter of a join, on both kinds of table.
+  6. Parallel plans, and the reader's own reduction below the grouped producer.
 """
 from importlib import import_module
 import json
@@ -32,7 +34,9 @@ write, FIELDS, ICE = reduction.write, reduction.FIELDS, reduction.ICE
 ROWS = {
     # 40 keys of 100 rows. Every second key has one value.
     "dense": [(n % 40, n // 40 % 5 if n % 2 else 7, 0.5) for n in range(4000)],
-    "uniq": [(n, n % 3, 0.5) for n in range(4000)],
+    # Ten of 3990 keys have two rows, with two values. Each file has its own keys.
+    "uniq": sorted((n % 3990, n // 3990 + n % 3, 0.5) for n in range(4000)),
+    "few": [(3, 0, 0.5), (1500, 0, 0.5)],
 }
 NEXT = "SELECT '---NEXT---'; "
 SERIAL = "SET max_parallel_workers_per_gather = 0; "
@@ -57,8 +61,9 @@ def main(db, root):
     objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
     for name, rows in ROWS.items():
         write(root, db, objects, name, FIELDS, ICE, [
-            (f"part-{part}.parquet", [pa.array([row[n] for row in rows[part::2]], field.type)
-                                      for n, field in enumerate(FIELDS)], None) for part in range(2)])
+            (f"part-{part}.parquet", [pa.array([row[n] for row in own], field.type)
+                                      for n, field in enumerate(FIELDS)], None)
+            for part, own in enumerate([rows[:2000], rows[2000:]] if name == "uniq" else [rows[::2], rows[1::2]])])
     with reduction.pruning.delayed_origins(objects, {}) as (endpoint, _):
         sql(db, f"""
             CREATE EXTENSION lakehouse;
@@ -106,18 +111,33 @@ def main(db, root):
                              (f"{add}SAVEPOINT s; {cut}ROLLBACK TO s; ", dense + more)]:
             same("dense", rows, begin + change)
 
+        # The keys of this join lie in the first file, and the other one is left out.
+        sql(db, f"CREATE FOREIGN TABLE uniq_f (k integer, v bigint, f double precision) SERVER catalog "
+                f"OPTIONS (table '{db}.uniq'); ANALYZE uniq_f")
+        for t in ("uniq", "uniq_f"):
+            head, tests = ask(t).split(f"FROM {t} WHERE ")
+            joined = f"{head}FROM {t} o, few WHERE o.k = few.k AND {tests.replace('k IN', 'o.k IN')}"
+            for mode, grouped in (("off", False), ("auto", False), ("force", True)):
+                text = sql(db, SERIAL + "SET enable_nestloop = off; SET enable_mergejoin = off; "
+                               f"SET lakehouse.grouped_membership = {mode}; "
+                               f"EXPLAIN (ANALYZE, COSTS OFF, VERBOSE, TIMING OFF, SUMMARY OFF) {joined}; {NEXT}{joined}")
+                plan, got = text.split("---NEXT---")
+                assert (GROUPED in plan) == grouped and got.strip() == "2", (t, mode, got, plan)
+                assert grouped or "Iceberg row groups pruned: 1" in plan, (t, mode, plan)
+                checked += 1
+
         role = f"member_{os.getpid()}"
         acl = "EXECUTE ON FUNCTION pg_catalog.int8gt(bigint, bigint)"
-        sql(db, f"CREATE ROLE {role}; GRANT SELECT ON dense TO {role}; GRANT USAGE ON FOREIGN SERVER catalog TO {role}; "
+        sql(db, f"CREATE ROLE {role}; GRANT SELECT ON dense, uniq TO {role}; GRANT USAGE ON FOREIGN SERVER catalog TO {role}; "
                 f"CREATE USER MAPPING FOR {role} SERVER catalog OPTIONS "
                 f"(s3_access_key 'fixture', s3_secret_key 'fixture-secret')")
 
-        def cached(steps):
+        def cached(steps, t="dense", mode="force"):
             """Run one prepared generic plan after each step."""
             nonlocal checked
             explain = f"{NEXT}EXPLAIN (COSTS OFF, VERBOSE) EXECUTE cached; {NEXT}EXECUTE cached; "
-            text = sql(db, SERIAL + "SET lakehouse.grouped_membership = force; SET plan_cache_mode = force_generic_plan; "
-                           f"PREPARE cached AS {ask('dense')}; " + "".join(step + explain for step, _, _ in steps))
+            text = sql(db, SERIAL + f"SET lakehouse.grouped_membership = {mode}; SET plan_cache_mode = force_generic_plan; "
+                           f"PREPARE cached AS {ask(t)}; " + "".join(step + explain for step, _, _ in steps))
             parts = text.split("---NEXT---")[1:]
             for (step, rows, grouped), plan, got in zip(steps, parts[::2], parts[1::2], strict=True):
                 assert got.strip().splitlines()[0] == count(rows), (step, got, count(rows), plan)
@@ -130,6 +150,13 @@ def main(db, root):
                     (f"SET ROLE {role}; ", dense, True),
                     (f"RESET ROLE; REVOKE {acl} FROM PUBLIC; SET ROLE {role}; ", dense, False),
                     (f"RESET ROLE; GRANT {acl} TO PUBLIC; SET ROLE {role}; ", dense, True)])
+            # Planned with every grant and run without one, and the other way round.
+            # The first plan has no function that this role may not call.
+            revoked = f"RESET ROLE; REVOKE {acl} FROM PUBLIC; SET ROLE {role}; "
+            cached([(f"SET ROLE {role}; ", uniq, False), (revoked, uniq, False), ("RESET ROLE; ", uniq, False),
+                    (f"GRANT {acl} TO PUBLIC; SET ROLE {role}; ", uniq, False)], "uniq", "auto")
+            cached([(revoked, uniq, False), ("RESET ROLE; ", uniq, False),
+                    (f"GRANT {acl} TO PUBLIC; SET ROLE {role}; ", uniq, False)], "uniq", "auto")
             # Key 1 keeps the value 0 alone for this role, and the owner sees all.
             policy = f"ALTER TABLE dense ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON dense USING (k <> 1 OR v = 0); "
             held = f"{begin}{policy}SET ROLE {role}; "

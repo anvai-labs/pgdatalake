@@ -595,6 +595,7 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 	Oid			gt;
 	Node	   *limit = q->limitCount;
 	List	   *procs;
+	bool		executable = true;
 	bool		producer_pinned;
 
 	if (list_length(q->cteList) != 1 || !q->hasSubLinks || !q->hasAggs ||
@@ -671,13 +672,23 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 	/* GRANT can enable the fold just as REVOKE can disable it. */
 	procs = list_make4_oid(eqfn, value->vartype == INT8OID ? F_INT8NE : F_INT4NE,
 						   F_INT8GT, F_COUNT_ANY);
-	*checked_procs = procs;
 	foreach(lc, procs)
 	{
 		if (object_aclcheck(ProcedureRelationId, lfirst_oid(lc), GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
-			return false;
+			executable = false;
+	}
+	if (!executable)
+	{
+		*checked_procs = procs;
+		return false;
 	}
 
+	/*
+	 * A query left alone because of its cost has the plan that it would have
+	 * without this rewrite, which any role may use. Do not report the
+	 * functions: the plan would depend on the role, and its scans would get
+	 * no filter from a join or a top N.
+	 */
 	if (!force &&
 		prefer_grouping(first, key, value, width, cte->cterefcount,
 						producer_pinned) != MEMBERSHIP_GROUPED)
@@ -692,6 +703,7 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 	 * managed table too: its scan brings the rows that this transaction added
 	 * or removed, as either scan of the pair would have.
 	 */
+	*checked_procs = procs;
 	emit_grouped_producer(body, key, value, gt);
 	return true;
 }
