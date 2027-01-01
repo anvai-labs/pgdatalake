@@ -152,6 +152,15 @@ For `none` expect no requests. For `plan` expect exactly the five
 file only, since the Reader can request more than one range per file.
 The equality delete precedes the first data file on this test host.
 
+For the `handoff` table in the same file, mint one unit per tile with
+the listed projection and approve both once. Send the same bytes to two
+hosts in the order `hosts` gives, naming each unit by its start. Each
+host makes its own checks, plan and read, with its own request record.
+Compare `rows` in order, including the repeated 20 and the NULL, and
+`payload_order` as above. Both tiles together must equal one ordinary
+read of the pin. Both hosts run in one test process, so this replay
+qualifies no executor.
+
 For `reader-f5-output-v1.json`, run the two cases separately.
 
 - **Sort.** Make one batch per key with the indicated original

@@ -3,7 +3,9 @@ use super::*;
 use crate::published_reader::transport_schema;
 use anvai_io_contracts::predicate::bind_typed_pruning;
 use anvai_io_contracts::scan_unit::{ScanUnitRefusal as Refusal, SealedScanUnit};
+use arrow::array::Array;
 
+mod handoff;
 mod pruning;
 mod retry;
 
@@ -11,6 +13,7 @@ mod retry;
 #[serde(deny_unknown_fields)]
 struct Replay {
     retry: retry::Retry,
+    handoff: handoff::Handoff,
     version: u8,
     first_keys: [i64; 2],
     cases: Vec<Case>,
@@ -361,12 +364,26 @@ fn replay_assignment_before_delete_loading() {
     }
 }
 
-fn read_assignment(
-    fixture: &SignedFixture,
-    bound: BoundSnapshotPlan,
-    claims: &ScanUnitClaims,
-    expected_keys: [i64; 2],
-) {
+fn drain(mut stream: VisibleBatchStream) -> Vec<Vec<Option<i64>>> {
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.next_batch().unwrap() {
+        let batch = batch.record_batch();
+        for row in 0..batch.num_rows() {
+            rows.push(
+                (0..batch.num_columns())
+                    .map(|column| {
+                        let values = long_column(batch, column);
+                        values.is_valid(row).then(|| values.value(row))
+                    })
+                    .collect(),
+            );
+        }
+    }
+    rows
+}
+
+/// The visible rows of one assigned tile, in order, with the unit's projection.
+fn assigned_rows(bound: BoundSnapshotPlan, claims: &ScanUnitClaims) -> Vec<Vec<Option<i64>>> {
     let token = ReadCancellation::default();
     let plan = bound
         .prepare_visible(
@@ -385,11 +402,17 @@ fn read_assignment(
             tasks.start as u64 == claims.start && tasks.end as u64 == claims.end
         })
         .unwrap();
-    let mut stream = tile.open(token).unwrap();
-    let mut keys = Vec::new();
-    while let Some(batch) = stream.next_batch().unwrap() {
-        keys.extend(long_column(batch.record_batch(), 0).iter());
-    }
+    drain(tile.open(token).unwrap())
+}
+
+fn read_assignment(
+    fixture: &SignedFixture,
+    bound: BoundSnapshotPlan,
+    claims: &ScanUnitClaims,
+    expected_keys: [i64; 2],
+) {
+    let rows = assigned_rows(bound, claims);
+    let keys: Vec<_> = rows.iter().map(|row| row[0]).collect();
     assert_eq!(keys, expected_keys.map(Some));
     let calls = fixture.requests();
     for name in [DELETE, FIRST] {

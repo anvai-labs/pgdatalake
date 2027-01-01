@@ -19,6 +19,18 @@
       {"id": "invalid_cut", "result": "misaligned_interval", "live_checks": 1, "ends": [2], "reads": "plan"}
     ]
   },
+  "handoff": {
+    "field_ids": [7, 17],
+    "tiles": [
+      {"start": "0", "end": "1",
+       "payload_order": ["equality.parquet", "first.parquet"],
+       "rows": [[20, 11], [20, 12]]},
+      {"start": "1", "end": "2",
+       "payload_order": ["equality.parquet", "later.parquet"],
+       "rows": [[99, 20], [20, 21], [null, 22]]}
+    ],
+    "hosts": [["0", "1"], ["1", "0"]]
+  },
   "cases": [
     {
       "id": "widened", "audience": "reader-a", "epoch": "1", "now_ms": "0",
