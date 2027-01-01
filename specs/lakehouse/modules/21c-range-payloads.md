@@ -1330,7 +1330,7 @@ files, validation history, hit indicators or physical counters.
        |
        +-- current roster, mutual occupancy accepted
                  |
-                 +-- closed, ineligible or fenced ---> refuse
+                 +-- closed or fenced ---------------> refuse
                  |
                  +-- register one scoped reader
                            |
@@ -1348,6 +1348,13 @@ of the approved fixture. Only the path, generation, tag and length
 may differ between grants in this cut. They still have to match the
 individual grant and the exact physical candidate before linking.
 A valid file grant alone cannot enroll a context.
+
+Before either route, require current proof, nonzero length and all
+required coordinates, including the bucket, path, revision and strong
+validators. Zero means unknown even when the grant and request agree.
+An absent optional group domain permits independent routing. An
+explicit zero domain is malformed. A transform or nonzero validation
+age excludes a valid grant from the group.
 
 Choose the route at open. Keep policy in the host and reuse the
 existing scoped Reader path after registration. Readers outside the

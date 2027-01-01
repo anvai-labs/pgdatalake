@@ -130,10 +130,7 @@ mod dispatch {
                 .ok_or(Error::Denied)?;
             let reader = &self.readers[index];
             if requested != &reader.file
-                || !requested.proof_current
-                || requested.tag == 0
-                || requested.generation == 0
-                || requested.len == 0
+                || !requested.valid_pin()
                 || self.owner.revoked[index]
                 || !self.owner.grants.live_until(DEADLINE)
             {
@@ -143,7 +140,7 @@ mod dispatch {
             if !reader.enrolled(self.revision) {
                 return Ok(None);
             }
-            if self.closed || requested.candidate(0, requested.len).is_none() {
+            if self.closed {
                 return Err(Error::Denied);
             }
             let scope = u8::try_from(index).map_err(|_| Error::Denied)?;

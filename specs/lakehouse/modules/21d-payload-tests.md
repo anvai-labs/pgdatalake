@@ -1381,6 +1381,7 @@ resident file map nor the group conflict table.
 | Same grant, no enrollment | Independent before either fill, after each fill, under debt and after a group conflict. No registration, recency change, new charge or revision change |
 | Wrong cut, missing domain, stale consent or excluded representation | A separately authorized reader stays independent. A caller substituting the group's pin or an unknown context is denied |
 | Revoked, expired or weak evidence | Denied before the independent route can be selected |
+| Matching grant and request with each required coordinate zeroed in turn, explicit zero domain or stale proof | Deny before routing with absent, current and stale enrollment. Preserve generation, order, receipts and owner revision |
 | Contradictory response | The selected group returns conflict. The outsider still receives only the independent route |
 | Group closed during a compared fill and a prepared copy | Reject stale handles, commit and delivery. Drain the books. A new host rejects the old context and handle, starts its member cold and leaves a removed reader independent |
 

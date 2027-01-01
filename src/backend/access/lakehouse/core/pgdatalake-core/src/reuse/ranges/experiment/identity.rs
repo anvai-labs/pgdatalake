@@ -75,43 +75,46 @@ impl Binding {
         }
     }
 
+    // Missing group evidence permits independent handling. An explicit
+    // zero is an unknown coordinate, even on a matching grant.
+    pub(super) fn valid_pin(&self) -> bool {
+        self.proof_current
+            && self.domain != Some(0)
+            && ![
+                self.installation,
+                self.database,
+                self.tenant,
+                self.key_authority,
+                self.revision,
+                self.catalog,
+                self.server,
+                self.table,
+                self.snapshot,
+                self.schema,
+                self.provider,
+                self.endpoint,
+                self.region,
+                self.addressing,
+                self.bucket,
+                self.root,
+                self.path,
+                self.generation,
+                self.tag,
+                self.len,
+                self.representation,
+                self.encoding,
+            ]
+            .contains(&0)
+    }
+
     #[must_use]
     pub fn candidate(self, start: u64, size: u64) -> Option<Key> {
-        // Zero marks an unknown coordinate or weak validator. Transform
-        // and validation age must instead be explicitly off.
-        if self.transform != 0
+        if !self.valid_pin()
+            || self.domain.is_none()
+            || self.transform != 0
             || self.data_age != 0
-            || !self.proof_current
             || size == 0
             || start.checked_add(size)? > self.len
-        {
-            return None;
-        }
-        if [
-            self.installation,
-            self.database,
-            self.tenant,
-            self.key_authority,
-            self.domain?,
-            self.revision,
-            self.catalog,
-            self.server,
-            self.table,
-            self.snapshot,
-            self.schema,
-            self.provider,
-            self.endpoint,
-            self.region,
-            self.addressing,
-            self.bucket,
-            self.root,
-            self.path,
-            self.generation,
-            self.tag,
-            self.representation,
-            self.encoding,
-        ]
-        .contains(&0)
         {
             return None;
         }

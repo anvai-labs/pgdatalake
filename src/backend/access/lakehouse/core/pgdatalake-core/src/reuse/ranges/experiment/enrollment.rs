@@ -150,3 +150,58 @@ fn closing_the_group_fences_both_publication_and_delivery() {
         assert_eq!(book.snapshot(), Vec::new());
     }
 }
+
+#[test]
+fn deny_incomplete_pins_before_selecting_either_route() {
+    let file = Binding::approved();
+    let deny = |pin: Binding| {
+        for enrollment in [Independent, MutualOccupancy(1), MutualOccupancy(2)] {
+            let (mut host, [context]) = Host::with_policy(2, 1, [(pin, enrollment)]);
+            unchanged(&mut host, |h| {
+                assert_eq!(
+                    h.route(&context, &pin).err(),
+                    Some(Error::Denied),
+                    "{pin:?}"
+                );
+                assert_eq!(h.owner.grants.generation(0), 0);
+            });
+        }
+    };
+    macro_rules! unknown {
+        ($($field:ident),+) => {
+            $(deny(Binding { $field: 0, ..file });)+
+        };
+    }
+    unknown!(
+        path,
+        bucket,
+        installation,
+        database,
+        tenant,
+        key_authority,
+        revision,
+        catalog,
+        server,
+        table,
+        snapshot,
+        schema,
+        provider,
+        endpoint,
+        region,
+        addressing,
+        root,
+        generation,
+        tag,
+        len,
+        representation,
+        encoding
+    );
+    deny(Binding {
+        domain: Some(0),
+        ..file
+    });
+    deny(Binding {
+        proof_current: false,
+        ..file
+    });
+}
