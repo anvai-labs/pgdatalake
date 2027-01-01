@@ -195,7 +195,11 @@ fn costs(shape: Shape, data: &Bytes, later: bool, stop: bool) -> (Cost, Cost) {
                 let row = usize::try_from(view.start_abs).unwrap() + index as usize;
                 let numbers = 1 + shape.texts.len();
                 for (place, column) in view.cols.iter().enumerate().skip(numbers) {
-                    assert_eq!(column.i64s[index as usize], value(place, row), "row {row}");
+                    assert_eq!(
+                        column.i64s()[index as usize],
+                        value(place, row),
+                        "row {row}"
+                    );
                 }
             }
             found += view.live_idx.len();

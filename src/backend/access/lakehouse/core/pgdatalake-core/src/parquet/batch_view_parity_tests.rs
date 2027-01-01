@@ -60,7 +60,7 @@ enum Cell {
 /// arrays the view was made from are alive.
 #[allow(unsafe_code)]
 unsafe fn span_bytes(view: &BatchColumnView, row: usize) -> &[u8] {
-    let span = view.spans[row];
+    let span = view.spans()[row];
     let len = usize::try_from(span.len).expect("a span length");
     if len == 0 {
         return &[];
@@ -83,18 +83,18 @@ fn decode_view(view: &BatchColumnView, row: usize) -> Cell {
     #[allow(unsafe_code)]
     let span_bytes = |view, row| unsafe { span_bytes(view, row) };
     let text = || String::from_utf8(span_bytes(view, row).to_vec()).expect("UTF-8 in a span");
-    match view.kind {
-        BatchKind::Bool => Cell::Bool(view.bools[row] != 0),
-        BatchKind::Int64 => Cell::I64(view.i64s[row]),
-        BatchKind::Float64 => Cell::F64(view.f64s[row].to_bits()),
-        BatchKind::TimestampUs => Cell::TimestampUs(view.i64s[row]),
+    match view.kind() {
+        BatchKind::Bool => Cell::Bool(view.bools()[row] != 0),
+        BatchKind::Int64 => Cell::I64(view.i64s()[row]),
+        BatchKind::Float64 => Cell::F64(view.f64s()[row].to_bits()),
+        BatchKind::TimestampUs => Cell::TimestampUs(view.i64s()[row]),
         BatchKind::Text => Cell::Text(text()),
         BatchKind::Bytes => Cell::Bytes(span_bytes(view, row).to_vec()),
-        BatchKind::Date32 => Cell::DateDays(view.i64s[row]),
+        BatchKind::Date32 => Cell::DateDays(view.i64s()[row]),
         BatchKind::Rendered => Cell::Rendered(text()),
         BatchKind::Decimal64 => Cell::Decimal {
-            unscaled: view.i64s[row],
-            scale: view.decimal_scale,
+            unscaled: view.i64s()[row],
+            scale: view.decimal_scale(),
         },
     }
 }
@@ -120,7 +120,7 @@ const DECIMAL: Pinned = Pinned::Decimal {
 
 /// The kind of every Arrow type `array_columns` converts, as it is today.
 /// A change that moves a type to another kind edits its line here.
-const KINDS: [(&str, Pinned); 36] = [
+const KINDS: [(&str, Pinned); 37] = [
     ("boolean", Always(BatchKind::Bool)),
     ("int32", Always(BatchKind::Int64)),
     ("int64", Always(BatchKind::Int64)),
@@ -159,6 +159,8 @@ const KINDS: [(&str, Pinned); 36] = [
     // No file reaches the converter with this type: opening refuses it.
     // What it reads as is a defect, pinned only so that its fix is seen.
     ("int16", Always(BatchKind::Rendered)),
+    // The first scale that is not zero or more: see `first_negative_scale`.
+    ("decimal128(10,-1)", Always(BatchKind::Rendered)),
 ];
 
 /// The pinned kind of a source.
@@ -686,6 +688,19 @@ fn span_sources() -> Vec<Source> {
     ]
 }
 
+/// The first scale below zero, where the decimals that cross as 64 bits end.
+/// Every edge fits 64 bits, so its scale alone makes it text. It reads as
+/// the unscaled number, the defect that `decimal128(10,-2)` pins.
+fn first_negative_scale() -> Source {
+    primitive::<Decimal128Type>(
+        "decimal128(10,-1)",
+        DataType::Decimal128(10, -1),
+        &[0, 123, -123, 9_999_999_999],
+        |rng| i128::from(rng.i64()),
+        decimal_cell,
+    )
+}
+
 fn sources() -> Vec<Source> {
     let mut sources = number_sources();
     sources.extend(decimal_sources());
@@ -722,6 +737,8 @@ fn sources() -> Vec<Source> {
     }
     sources.extend(time_sources());
     sources.extend(span_sources());
+    // Last, so that the generator gives every source above the values it had.
+    sources.push(first_negative_scale());
     sources
 }
 
@@ -899,13 +916,13 @@ fn stored_elsewhere(arrays: &[ArrayRef]) -> (Vec<ArrayRef>, Vec<usize>) {
 /// Exactly the buffers of the kind are filled, one slot a row of the array.
 fn assert_shape(view: &BatchColumnView, rows: usize, context: &str) {
     let filled = [
-        view.bools.len(),
-        view.i64s.len(),
-        view.f64s.len(),
-        view.spans.len(),
-        view.rendered.len(),
+        view.bools().len(),
+        view.i64s().len(),
+        view.f64s().len(),
+        view.spans().len(),
+        view.rendered().len(),
     ];
-    let expected = match view.kind {
+    let expected = match view.kind() {
         BatchKind::Bool => [rows, 0, 0, 0, 0],
         BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32 | BatchKind::Decimal64 => {
             [0, rows, 0, 0, 0]
@@ -919,8 +936,8 @@ fn assert_shape(view: &BatchColumnView, rows: usize, context: &str) {
     // A pin of today's structure: the scale of a view that is no decimal is
     // zero. `batch_parts_for_c` copies it into C's structure for every
     // kind; C reads it for a decimal only.
-    if view.kind != BatchKind::Decimal64 {
-        assert_eq!(view.decimal_scale, 0, "{context}");
+    if view.kind() != BatchKind::Decimal64 {
+        assert_eq!(view.decimal_scale(), 0, "{context}");
     }
 }
 
@@ -1005,9 +1022,9 @@ fn compare_view(
     expected: &[(usize, Cell)],
     context: &str,
 ) {
-    assert_eq!(view.kind, kind, "{context}");
+    assert_eq!(view.kind(), kind, "{context}");
     assert_shape(view, array.len(), context);
-    assert_eq!(view.decimal_scale, scale_for(kind, array), "{context}");
+    assert_eq!(view.decimal_scale(), scale_for(kind, array), "{context}");
     for (row, cell) in expected {
         let (row, context) = (*row, format!("{context} row {row}"));
         let seen = decode_view(view, row);
@@ -1016,13 +1033,13 @@ fn compare_view(
         if seen == Cell::Null {
             continue;
         }
-        match view.kind {
-            BatchKind::Bool => assert!(view.bools[row] <= 1, "{context}"),
+        match view.kind() {
+            BatchKind::Bool => assert!(view.bools()[row] <= 1, "{context}"),
             // C reads the span; the text it leads to is the view's own.
             BatchKind::Rendered => {
                 assert_eq!(
-                    view.spans[row].ptr,
-                    view.rendered[row].as_ptr(),
+                    view.spans()[row].ptr,
+                    view.rendered()[row].as_ptr(),
                     "{context}"
                 );
             }
@@ -1468,8 +1485,11 @@ fn read(array: &ArrayRef) -> (BatchKind, Vec<Cell>) {
     let view = view_of(array, "edge", &live).expect("a view");
     let cells = live.iter().map(|&row| decode_view(&view, row as usize));
     let cells: Vec<(usize, Cell)> = cells.enumerate().collect();
-    compare(&view, array, &live, view.kind, &cells, "edge");
-    (view.kind, cells.into_iter().map(|(_, cell)| cell).collect())
+    compare(&view, array, &live, view.kind(), &cells, "edge");
+    (
+        view.kind(),
+        cells.into_iter().map(|(_, cell)| cell).collect(),
+    )
 }
 
 fn shared(array: impl Array + 'static) -> ArrayRef {
@@ -1706,7 +1726,7 @@ fn decimals_cross_as_64_bits_until_a_live_value_needs_more() {
     assert_eq!(cells, [text("-9223372036854775809")]);
     let alone = decimals(38, 0, &[1, 2, 3, i128::from(i64::MAX) + 1, 5, 6, 7, 8]);
     let view = view_of(&alone, "alone", &[3]).expect("a view");
-    assert_eq!(view.kind, BatchKind::Rendered);
+    assert_eq!(view.kind(), BatchKind::Rendered);
     assert_eq!(decode_view(&view, 3), text("9223372036854775808"));
 
     // One value past 64 bits and the whole column is text, also the rows
@@ -1732,7 +1752,7 @@ fn decimals_cross_as_64_bits_until_a_live_value_needs_more() {
     // The value past 64 bits decides only while it is live and not NULL.
     let wide = decimals(38, 2, &[nines(), 5, 6, 7, 8, 9, 10, 11]);
     let dead = view_of(&wide, "wide", &[1]).expect("a view");
-    assert_eq!(dead.kind, BatchKind::Decimal64);
+    assert_eq!(dead.kind(), BatchKind::Decimal64);
     assert_eq!(decode_view(&dead, 1), number(5, 2));
     let null = masked(&decimals(38, 2, &[5, nines()]), vec![true, false]);
     let (kind, cells) = read(&null);
@@ -2027,7 +2047,7 @@ fn a_timestamp_past_microseconds_is_refused_in_any_row_that_is_live_and_not_null
                 // over, with one row live only that row is filled.
                 for live in [others.clone(), vec![others[0]]] {
                     let view = view_of(&array, "stamp", &live).expect(&context);
-                    assert_eq!(view.kind, BatchKind::TimestampUs, "{context}");
+                    assert_eq!(view.kind(), BatchKind::TimestampUs, "{context}");
                     for &row in &live {
                         let row = row as usize;
                         assert_eq!(decode_view(&view, row), stamp(fits[row]), "{context}");
@@ -2080,11 +2100,11 @@ fn a_decimal_past_either_end_of_64_bits_decides_in_any_row_that_is_live_and_not_
             assert_eq!(kind, BatchKind::Rendered, "{context}");
             assert_eq!(cells, values.map(text), "{context}");
             let view = view_of(&array, "wide", &[row_of(place)]).expect(&context);
-            assert_eq!(view.kind, BatchKind::Rendered, "{context}");
+            assert_eq!(view.kind(), BatchKind::Rendered, "{context}");
             assert_eq!(decode_view(&view, place), text(past), "{context}");
 
             let view = view_of(&array, "wide", &others).expect(&context);
-            assert_eq!(view.kind, BatchKind::Decimal64, "{context}");
+            assert_eq!(view.kind(), BatchKind::Decimal64, "{context}");
             for &row in &others {
                 let row = row as usize;
                 assert_eq!(decode_view(&view, row), number(fits[row]), "{context}");
@@ -2141,7 +2161,7 @@ fn a_fixed_width_value_of_any_width_but_16_stops_the_batch_at_its_first_live_row
             continue;
         }
         let view = view_of(&array, "fixed", &[]).expect(&context);
-        assert_eq!(view.kind, BatchKind::Rendered, "{context}");
+        assert_eq!(view.kind(), BatchKind::Rendered, "{context}");
         refused(&array, &[0, 1, 2], &values[0], &context);
         refused(&array, &[1, 2], &values[1], &context);
         for place in 0..3 {
@@ -2206,7 +2226,7 @@ fn a_fixed_width_value_that_is_not_text_stops_the_batch_even_when_null() {
     );
     // Without a live row there is nothing to render.
     let view = view_of(&fixed, "fixed", &[]).expect("no live row");
-    assert_eq!(view.kind, BatchKind::Rendered);
+    assert_eq!(view.kind(), BatchKind::Rendered);
     // The error names the column by its place in the output, not by the
     // place of its array among the arrays.
     let both = [Arc::clone(&fixed), of::<Int64Type>(&[0; 3])];
@@ -2230,7 +2250,7 @@ fn a_fixed_width_value_that_is_not_text_stops_the_batch_even_when_null() {
 
 /// Where the 64-bit values of a view start.
 fn i64_start(view: &BatchColumnView) -> *const u8 {
-    view.i64s.as_ptr().cast()
+    view.i64s().as_ptr().cast()
 }
 
 fn values_start<T: ArrowPrimitiveType>(array: &ArrayRef) -> *const u8 {
@@ -2271,17 +2291,17 @@ fn the_buffers_a_view_shares_with_its_array_today() {
         };
         assert_eq!(i64_start(&view), start, "{name}");
         assert_eq!(i64_start(&view), first.wrapping_add(3 * 8), "{name}");
-        assert_eq!(view.i64s.len(), rows - 3, "{name}");
+        assert_eq!(view.i64s().len(), rows - 3, "{name}");
     }
     let whole = build("float64");
     let window = whole.slice(3, rows - 3);
     let view = view_of(&window, "float64", &live).expect("a view");
     let first = values_start::<Float64Type>(&whole);
     assert_eq!(
-        view.f64s.as_ptr().cast::<u8>(),
+        view.f64s().as_ptr().cast::<u8>(),
         values_start::<Float64Type>(&window)
     );
-    assert_eq!(view.f64s.as_ptr().cast::<u8>(), first.wrapping_add(3 * 8));
+    assert_eq!(view.f64s().as_ptr().cast::<u8>(), first.wrapping_add(3 * 8));
 
     // Changes in the narrow-kinds PR: the 32-bit types do NOT share today.
     let window = build("int32").slice(3, rows - 3);
@@ -2293,7 +2313,7 @@ fn the_buffers_a_view_shares_with_its_array_today() {
     let window = build("float32").slice(3, rows - 3);
     let view = view_of(&window, "float32", &live).expect("a view");
     assert_ne!(
-        view.f64s.as_ptr().cast::<u8>(),
+        view.f64s().as_ptr().cast::<u8>(),
         values_start::<Float32Type>(&window)
     );
 
@@ -2316,8 +2336,8 @@ fn the_buffers_a_view_shares_with_its_array_today() {
             "binary" => window.as_binary::<i32>().value(0).as_ptr(),
             _ => window.as_binary::<i64>().value(0).as_ptr(),
         };
-        assert_ne!(view.spans[0].len, 0, "{name}");
-        assert_eq!(view.spans[0].ptr, held, "{name}");
+        assert_ne!(view.spans()[0].len, 0, "{name}");
+        assert_eq!(view.spans()[0].ptr, held, "{name}");
     }
 
     // Changes in the narrow-kinds PR: a column without a NULL still gets

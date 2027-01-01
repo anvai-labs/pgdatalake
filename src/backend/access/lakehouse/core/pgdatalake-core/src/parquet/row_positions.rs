@@ -208,7 +208,7 @@ mod tests {
                 } else {
                     let last = cursor.next_batch().unwrap().unwrap();
                     assert_eq!((last.start_abs, last.live_idx), (5, vec![1]));
-                    assert_eq!(last.cols[0].i64s, [5, 6]);
+                    assert_eq!(last.cols[0].i64s(), [5, 6]);
                     assert_eq!(pulls.load(Ordering::Relaxed), 1);
                     assert_eq!(credit.free(), 0);
                     assert!(cursor.next_batch().unwrap().is_none());

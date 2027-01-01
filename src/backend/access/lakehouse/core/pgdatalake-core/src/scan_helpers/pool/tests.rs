@@ -792,7 +792,7 @@ fn helper_output_releases_schema_before_queueing() {
                     assert_eq!(crate::ffi::text_at(&views[index], 0), "ok");
                     assert_eq!(views[index].nulls[2], 1);
                 }
-                assert_eq!(views[1].i64s[2], 33);
+                assert_eq!(views[1].i64s()[2], 33);
                 let error = convert(&[1]).unwrap_err();
                 assert!(error.to_string().contains("column \"clé\""));
             }

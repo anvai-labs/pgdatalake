@@ -356,7 +356,7 @@ fn projected_and_count_only_handles_match_serial_physical_batches() {
                 for col in [0, 2] {
                     let value = err.cell(projected, col, last.into());
                     if scores.nulls[last as usize] == 0 {
-                        assert_eq!(value.unwrap(), scores.i64s[last as usize].to_string());
+                        assert_eq!(value.unwrap(), scores.i64s()[last as usize].to_string());
                     } else {
                         assert_eq!(value.unwrap_err(), "batch cell is NULL");
                     }

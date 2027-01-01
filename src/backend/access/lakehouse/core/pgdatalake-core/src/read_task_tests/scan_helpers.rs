@@ -126,7 +126,7 @@ fn one_file_preserves_serial_positions_filters_and_projected_values() {
                 let i = row as usize;
                 assert_eq!(
                     scores.iter().nth(i).unwrap(),
-                    (col.nulls[i] == 0).then(|| col.i64s[i])
+                    (col.nulls[i] == 0).then(|| col.i64s()[i])
                 );
             }
             let values: Vec<_> = scores.iter().skip(1).collect();

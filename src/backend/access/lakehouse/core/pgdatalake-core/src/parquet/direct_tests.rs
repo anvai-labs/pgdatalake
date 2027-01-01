@@ -501,7 +501,7 @@ fn projection_targets_match_resident_and_ranged_pulls() {
                 .unwrap();
             for i in 0..count {
                 assert_eq!(ids.value(i), row);
-                assert_eq!(view.cols[0].i64s[i], row);
+                assert_eq!(view.cols[0].i64s()[i], row);
                 if names.len() == 2 {
                     let absent = row % 2 != 0;
                     assert_eq!(batch.column(1).is_null(i), absent);

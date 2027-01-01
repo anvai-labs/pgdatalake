@@ -24,7 +24,7 @@ impl Required {
     }
 }
 
-// Keep in step with ParquetRows::array_columns. Unknown renderers have
+// Keep in step with column_data::column_data. Unknown renderers have
 // no bound yet. Never construct a temporary view to measure its size.
 pub(crate) fn required(
     columns: &[ArrayRef],

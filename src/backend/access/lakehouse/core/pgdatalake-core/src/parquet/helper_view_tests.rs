@@ -89,7 +89,7 @@ fn helper_identity_moves_the_batch_and_keeps_text_and_positions() {
         .downcast_ref::<StringArray>()
         .unwrap()
         .value(1);
-    let span = held.cols.as_ref().unwrap()[0].spans[1];
+    let span = held.cols.as_ref().unwrap()[0].spans()[1];
     assert_eq!(text, "été");
     assert_eq!((span.ptr, span.len), (text.as_ptr(), text.len() as u64));
     assert!(
@@ -405,8 +405,11 @@ fn helper_numeric_default_follows_the_last_duplicate_slice() {
         let mut rows = numeric_defaults(false);
         let view = rows.next_batch().unwrap().unwrap();
         assert_eq!(credit.free(), 0);
-        assert_eq!(view.cols[0].i64s.as_ptr(), view.cols[1].i64s.as_ptr());
-        let tail = view.cols[1].i64s.slice(1, 1);
+        assert_eq!(view.cols[0].i64s().as_ptr(), view.cols[1].i64s().as_ptr());
+        let crate::parquet::ColumnData::Int64(shared) = &view.cols[1].data else {
+            panic!("64-bit integers");
+        };
+        let tail = shared.slice(1, 1);
         drop(view);
         assert!(rows.next_batch().unwrap().is_none());
         drop(rows);

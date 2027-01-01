@@ -2529,28 +2529,15 @@ pub(crate) fn batch_parts_for_c(
 ) -> PgDatalakeRowBatch {
     columns.reserve(cols.len());
     for c in cols {
-        let (values, spans) = match c.kind {
-            crate::parquet::BatchKind::Bool => (
-                c.bools.as_ptr().cast::<std::ffi::c_void>(),
-                std::ptr::null(),
-            ),
-            crate::parquet::BatchKind::Int64
-            | crate::parquet::BatchKind::TimestampUs
-            | crate::parquet::BatchKind::Date32
-            | crate::parquet::BatchKind::Decimal64 => {
-                (c.i64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
-            }
-            crate::parquet::BatchKind::Float64 => {
-                (c.f64s.as_ptr().cast::<std::ffi::c_void>(), std::ptr::null())
-            }
-            _ => (std::ptr::null(), c.spans.as_ptr()),
-        };
+        // The kind, the values, the scale and the spans all come from the
+        // one variant the column holds.
+        let data = c.data.for_c();
         columns.push(PgDatalakeBatchColumn {
-            kind: c.kind as i32,
-            decimal_scale: c.decimal_scale,
-            values,
+            kind: data.kind as i32,
+            decimal_scale: data.decimal_scale,
+            values: data.values,
             nulls: c.nulls.as_ptr(),
-            spans,
+            spans: data.spans,
         });
     }
     PgDatalakeRowBatch {
@@ -2596,6 +2583,55 @@ pub struct PgDatalakeRowBatch {
     pub n_cols: u64,
     pub cols: *const PgDatalakeBatchColumn,
 }
+
+/// `PgDatalakeBatchColumn.kind` as C names it: the discriminants of
+/// `BatchKind`, which the header does not carry as an enum.
+pub const PG_DATALAKE_BATCH_KIND_BOOL: i32 = 1;
+pub const PG_DATALAKE_BATCH_KIND_INT64: i32 = 2;
+pub const PG_DATALAKE_BATCH_KIND_FLOAT64: i32 = 3;
+pub const PG_DATALAKE_BATCH_KIND_TIMESTAMP_US: i32 = 4;
+pub const PG_DATALAKE_BATCH_KIND_TEXT: i32 = 5;
+pub const PG_DATALAKE_BATCH_KIND_BYTES: i32 = 6;
+pub const PG_DATALAKE_BATCH_KIND_DATE32: i32 = 7;
+pub const PG_DATALAKE_BATCH_KIND_RENDERED: i32 = 8;
+pub const PG_DATALAKE_BATCH_KIND_DECIMAL64: i32 = 9;
+
+// The batch interface is fixed: C was compiled against these numbers and
+// this layout. A new kind takes a new number; none of these may move.
+const _: () = {
+    use crate::parquet::{BatchKind, BatchSpan};
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(BatchKind::Bool as i32 == 1 && PG_DATALAKE_BATCH_KIND_BOOL == 1);
+    assert!(BatchKind::Int64 as i32 == 2 && PG_DATALAKE_BATCH_KIND_INT64 == 2);
+    assert!(BatchKind::Float64 as i32 == 3 && PG_DATALAKE_BATCH_KIND_FLOAT64 == 3);
+    assert!(BatchKind::TimestampUs as i32 == 4 && PG_DATALAKE_BATCH_KIND_TIMESTAMP_US == 4);
+    assert!(BatchKind::Text as i32 == 5 && PG_DATALAKE_BATCH_KIND_TEXT == 5);
+    assert!(BatchKind::Bytes as i32 == 6 && PG_DATALAKE_BATCH_KIND_BYTES == 6);
+    assert!(BatchKind::Date32 as i32 == 7 && PG_DATALAKE_BATCH_KIND_DATE32 == 7);
+    assert!(BatchKind::Rendered as i32 == 8 && PG_DATALAKE_BATCH_KIND_RENDERED == 8);
+    assert!(BatchKind::Decimal64 as i32 == 9 && PG_DATALAKE_BATCH_KIND_DECIMAL64 == 9);
+    assert!(size_of::<BatchKind>() == 4);
+
+    assert!(size_of::<BatchSpan>() == 16 && align_of::<BatchSpan>() == 8);
+    assert!(offset_of!(BatchSpan, ptr) == 0 && offset_of!(BatchSpan, len) == 8);
+
+    assert!(size_of::<PgDatalakeBatchColumn>() == 32);
+    assert!(align_of::<PgDatalakeBatchColumn>() == 8);
+    assert!(offset_of!(PgDatalakeBatchColumn, kind) == 0);
+    assert!(offset_of!(PgDatalakeBatchColumn, decimal_scale) == 4);
+    assert!(offset_of!(PgDatalakeBatchColumn, values) == 8);
+    assert!(offset_of!(PgDatalakeBatchColumn, nulls) == 16);
+    assert!(offset_of!(PgDatalakeBatchColumn, spans) == 24);
+
+    assert!(size_of::<PgDatalakeRowBatch>() == 48);
+    assert!(align_of::<PgDatalakeRowBatch>() == 8);
+    assert!(offset_of!(PgDatalakeRowBatch, rows) == 0);
+    assert!(offset_of!(PgDatalakeRowBatch, live_count) == 8);
+    assert!(offset_of!(PgDatalakeRowBatch, live_idx) == 16);
+    assert!(offset_of!(PgDatalakeRowBatch, start_abs) == 24);
+    assert!(offset_of!(PgDatalakeRowBatch, n_cols) == 32);
+    assert!(offset_of!(PgDatalakeRowBatch, cols) == 40);
+};
 
 /// Render the current row into C strings; nulls become empty strings with
 /// the null flag set in parallel.
@@ -2971,7 +3007,7 @@ unsafe impl Send for crate::scan_helpers::ColumnViews {}
 /// The text PostgreSQL would read. The arrays behind `col` must be alive.
 #[cfg(test)]
 pub(crate) fn text_at(col: &crate::parquet::BatchColumnView, row: usize) -> &str {
-    let span = &col.spans[row];
+    let span = &col.spans()[row];
     // SAFETY: the caller keeps the arrays the span leads into.
     let bytes = unsafe { std::slice::from_raw_parts(span.ptr, usize::try_from(span.len).unwrap()) };
     std::str::from_utf8(bytes).unwrap()
@@ -2985,34 +3021,34 @@ pub(crate) unsafe fn render_batch_cell(
     cview: &crate::parquet::BatchColumnView,
     r: usize,
 ) -> CString {
-    use crate::parquet::BatchKind;
-    let rendered = match cview.kind {
-        BatchKind::Bool => {
-            if cview.bools[r] != 0 {
+    use crate::parquet::ColumnData;
+    let rendered = match &cview.data {
+        ColumnData::Bool(values) => {
+            if values[r] != 0 {
                 "t".into()
             } else {
                 "f".into()
             }
         }
-        BatchKind::Int64 => cview.i64s[r].to_string(),
-        BatchKind::TimestampUs => crate::parquet::format_timestamp_micros(cview.i64s[r]),
+        ColumnData::Int64(values) => values[r].to_string(),
+        ColumnData::TimestampUs(values) => crate::parquet::format_timestamp_micros(values[r]),
         // A day count held in an i64 column, and a scale of at most 18: the
         // low bits of each, as the casts took them.
-        BatchKind::Date32 => crate::parquet::format_date32(crate::num::low_32(cview.i64s[r])),
-        BatchKind::Decimal64 => {
-            let [scale, ..] = cview.decimal_scale.to_le_bytes();
-            crate::parquet::format_decimal128(i128::from(cview.i64s[r]), scale.cast_signed())
+        ColumnData::Date32(values) => crate::parquet::format_date32(crate::num::low_32(values[r])),
+        ColumnData::Decimal64 { unscaled, scale } => {
+            let [scale, ..] = scale.to_le_bytes();
+            crate::parquet::format_decimal128(i128::from(unscaled[r]), scale.cast_signed())
         }
-        BatchKind::Float64 => crate::parquet::format_f64(cview.f64s[r]),
-        BatchKind::Text | BatchKind::Rendered => {
-            let sp = &cview.spans[r];
+        ColumnData::Float64(values) => crate::parquet::format_f64(values[r]),
+        ColumnData::Text(spans) | ColumnData::Rendered { spans, .. } => {
+            let sp = &spans[r];
             let len = usize::try_from(sp.len).unwrap_or(0);
             std::str::from_utf8(unsafe { std::slice::from_raw_parts(sp.ptr, len) })
                 .unwrap_or("")
                 .to_string()
         }
-        BatchKind::Bytes => {
-            let sp = &cview.spans[r];
+        ColumnData::Bytes(spans) => {
+            let sp = &spans[r];
             let len = usize::try_from(sp.len).unwrap_or(0);
             let b = unsafe { std::slice::from_raw_parts(sp.ptr, len) };
             crate::parquet::hex_escape_bytes(b)

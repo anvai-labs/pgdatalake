@@ -83,6 +83,42 @@ StaticAssertDecl(LAKE_PG_DATE_MIN_DAYS ==
 				 "lakehouse date lower bound equals PostgreSQL's");
 
 /*
+ * The batch interface of the reader is fixed: the numbers of the kinds and
+ * the layout of the structures this file reads. The reader asserts the same
+ * on its side. A new kind takes a new number; none of these may move.
+ */
+StaticAssertDecl(PG_DATALAKE_BATCH_KIND_BOOL == 1 &&
+				 PG_DATALAKE_BATCH_KIND_INT64 == 2 &&
+				 PG_DATALAKE_BATCH_KIND_FLOAT64 == 3 &&
+				 PG_DATALAKE_BATCH_KIND_TIMESTAMP_US == 4 &&
+				 PG_DATALAKE_BATCH_KIND_TEXT == 5 &&
+				 PG_DATALAKE_BATCH_KIND_BYTES == 6 &&
+				 PG_DATALAKE_BATCH_KIND_DATE32 == 7 &&
+				 PG_DATALAKE_BATCH_KIND_RENDERED == 8 &&
+				 PG_DATALAKE_BATCH_KIND_DECIMAL64 == 9 &&
+				 LAKE_BATCH_INT64 == 2,
+				 "batch kinds keep their numbers");
+StaticAssertDecl(sizeof(BatchSpan) == 16 &&
+				 offsetof(BatchSpan, ptr) == 0 &&
+				 offsetof(BatchSpan, len) == 8,
+				 "BatchSpan keeps its layout");
+StaticAssertDecl(sizeof(PgDatalakeBatchColumn) == 32 &&
+				 offsetof(PgDatalakeBatchColumn, kind) == 0 &&
+				 offsetof(PgDatalakeBatchColumn, decimal_scale) == 4 &&
+				 offsetof(PgDatalakeBatchColumn, values) == 8 &&
+				 offsetof(PgDatalakeBatchColumn, nulls) == 16 &&
+				 offsetof(PgDatalakeBatchColumn, spans) == 24,
+				 "PgDatalakeBatchColumn keeps its layout");
+StaticAssertDecl(sizeof(PgDatalakeRowBatch) == 48 &&
+				 offsetof(PgDatalakeRowBatch, rows) == 0 &&
+				 offsetof(PgDatalakeRowBatch, live_count) == 8 &&
+				 offsetof(PgDatalakeRowBatch, live_idx) == 16 &&
+				 offsetof(PgDatalakeRowBatch, start_abs) == 24 &&
+				 offsetof(PgDatalakeRowBatch, n_cols) == 32 &&
+				 offsetof(PgDatalakeRowBatch, cols) == 40,
+				 "PgDatalakeRowBatch keeps its layout");
+
+/*
  * An Iceberg date value (days since 1970-01-01) in PostgreSQL's epoch and
  * range (IS_VALID_DATE), or false when outside. #204: the fast path's upper
  * bound was PG_INT32_MAX, 2,451,699 days past date_in's 5874897-12-31, so a
@@ -136,12 +172,12 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 
 	switch (col->kind)
 	{
-		case 1:					/* Bool */
+		case PG_DATALAKE_BATCH_KIND_BOOL:
 			if (attr->atttypid == BOOLOID)
 				map->target = LAKE_FAST_BOOL;
 			break;
 
-		case LAKE_BATCH_INT64:	/* Int64 (Int64/Date64 raw, Int32 widened) */
+		case PG_DATALAKE_BATCH_KIND_INT64:	/* Int64/Date64 raw, Int32 widened */
 			if (attr->atttypid == INT8OID)
 				map->target = LAKE_FAST_INT8;
 			else if (attr->atttypid == INT4OID || attr->atttypid == INT2OID)
@@ -174,7 +210,7 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 			}
 			break;
 
-		case 3:					/* Float64 */
+		case PG_DATALAKE_BATCH_KIND_FLOAT64:
 			if (attr->atttypid == FLOAT8OID)
 				map->target = LAKE_FAST_FLOAT8;
 
@@ -184,7 +220,7 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 			 */
 			break;
 
-		case 4:					/* TimestampUs (epoch micros) */
+		case PG_DATALAKE_BATCH_KIND_TIMESTAMP_US:	/* epoch micros */
 			if ((attr->atttypid == TIMESTAMPOID ||
 				 attr->atttypid == TIMESTAMPTZOID) &&
 				(attr->atttypmod == -1 || attr->atttypmod >= 0) &&
@@ -201,12 +237,12 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 			}
 			break;
 
-		case 7:					/* Date32 (days since 1970-01-01) */
+		case PG_DATALAKE_BATCH_KIND_DATE32: /* days since 1970-01-01 */
 			if (attr->atttypid == DATEOID && attr->atttypmod == -1)
 				map->target = LAKE_FAST_DATE;
 			break;
 
-		case 5:					/* Text (UTF-8 span) */
+		case PG_DATALAKE_BATCH_KIND_TEXT:	/* UTF-8 span */
 			if (GetDatabaseEncoding() != PG_UTF8)
 				break;			/* convert before applying server typmods */
 			if (attr->atttypid == TEXTOID)
@@ -221,12 +257,12 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 				map->target = LAKE_FAST_NAME;	/* truncated per row */
 			break;
 
-		case 6:					/* Bytes (raw span) */
+		case PG_DATALAKE_BATCH_KIND_BYTES:	/* raw span */
 			if (attr->atttypid == BYTEAOID)
 				map->target = LAKE_FAST_BYTEA;
 			break;
 
-		case 9:					/* Decimal64 (i64 * 10^-decimal_scale) */
+		case PG_DATALAKE_BATCH_KIND_DECIMAL64:	/* i64 * 10^-decimal_scale */
 			if (attr->atttypid == NUMERICOID &&
 				col->decimal_scale >= 0 &&
 				col->decimal_scale <= NUMERIC_MAX_DISPLAY_SCALE)

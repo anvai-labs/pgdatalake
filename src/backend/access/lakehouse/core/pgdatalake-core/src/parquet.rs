@@ -47,6 +47,8 @@ mod batch_kind_tests;
 #[cfg(test)]
 mod batch_view_parity_tests;
 mod coalescing;
+mod column_data;
+pub use column_data::ColumnData;
 #[cfg(feature = "host-integration")]
 pub(crate) mod column_budget;
 mod decimal_mask;
@@ -2518,8 +2520,9 @@ impl LoadedDeletes {
 }
 
 /// Typed batch view kinds (M3-R1, 13-review perf #3). The discriminants
-/// are the FFI ABI values (cbindgen exports the enum); adding a variant
-/// is a breaking change for the C consumers.
+/// are the numbers C reads in `PgDatalakeBatchColumn.kind`. `ffi.rs` names
+/// them for the header and asserts each; a kind added takes a new number,
+/// and C must learn it before a reader hands it out.
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BatchKind {
@@ -2531,16 +2534,16 @@ pub enum BatchKind {
     Float64 = 3,
     /// i64 micros-since-epoch per row (any timestamp unit, doc 05 §4 rules)
     TimestampUs = 4,
-    /// zero-copy UTF-8 spans (`spans`)
+    /// zero-copy UTF-8 spans
     Text = 5,
-    /// zero-copy raw spans (`spans`); interior NUL allowed
+    /// zero-copy raw spans; interior NUL allowed
     Bytes = 6,
     /// i64 days-since-1970 per row
     Date32 = 7,
     /// input-function-compatible text spans, rendered once per batch
     /// (date/time/decimal/uuid) — identical bytes to the per-row path
     Rendered = 8,
-    /// i64 unscaled decimal value per row (`i64s`) with `decimal_scale >= 0`
+    /// i64 unscaled decimal value per row with `decimal_scale >= 0`
     /// (value = `i64 * 10^(-decimal_scale)`), matching `Decimal128` cells that
     /// fit in `i64`
     Decimal64 = 9,
@@ -2559,18 +2562,11 @@ pub struct BatchSpan {
 /// One column of a materialized batch. Matching fixed-width Arrow buffers
 /// share ownership, including the slice offset. Widening and conversions
 /// materialize a new buffer. C still borrows only until next pull or close.
-/// Exactly one of the buffers is
-/// populated per `kind` (checked by `next_batch`'s construction).
+/// The kind is not stored: it is the variant of `data`.
 #[derive(Debug)]
 pub struct BatchColumnView {
-    pub kind: BatchKind,
-    pub decimal_scale: i32,
-    pub bools: Vec<u8>,
-    pub i64s: arrow::buffer::ScalarBuffer<i64>,
-    pub f64s: arrow::buffer::ScalarBuffer<f64>,
-    pub spans: Vec<BatchSpan>,
-    /// backing store for Rendered spans
-    pub rendered: Vec<String>,
+    /// the values, one variant a kind
+    pub data: ColumnData,
     /// byte per row, 1 = NULL
     pub nulls: Vec<u8>,
 }
@@ -5594,7 +5590,6 @@ impl ParquetRows {
         live: &[u32],
     ) -> Result<Vec<BatchColumnView>, StorageError> {
         use arrow::array::Array as _;
-        use arrow::datatypes::DataType as DT;
         #[cfg(test)]
         CONVERTED.set(CONVERTED.get() + 1);
         let mut cols = Vec::with_capacity(indices.len());
@@ -5606,30 +5601,8 @@ impl ParquetRows {
             } else {
                 per_row(nrows, live, |r| u8::from(col.is_null(r)))
             };
-            let mut view = BatchColumnView::rendered(nulls);
-            match col.data_type() {
-                DT::Boolean => bool_column(&mut view, col, nrows, live),
-                DT::Int32 => int32_column(&mut view, col, nrows, live),
-                DT::Int64 => int64_column(&mut view, col),
-                DT::Date64 => date64_column(&mut view, col),
-                DT::Float32 => float32_column(&mut view, col, nrows, live),
-                DT::Float64 => float64_column(&mut view, col),
-                DT::Decimal128(_, scale) if *scale >= 0 => {
-                    decimal_column(&mut view, col, *scale, nrows, live);
-                }
-                DT::Timestamp(unit, _) => timestamp_column(&mut view, col, *unit, nrows, live)
-                    .map_err(|beyond| beyond.refusal(names.get(c)))?,
-                DT::Date32 => date32_column(&mut view, col, nrows, live),
-                DT::Utf8 => utf8_column(&mut view, col, live, names.get(c))?,
-                DT::LargeUtf8 => large_utf8_column(&mut view, col, live, names.get(c))?,
-                DT::Binary => binary_column(&mut view, col, nrows, live),
-                DT::LargeBinary => large_binary_column(&mut view, col, nrows, live),
-                // date/time/decimal/uuid/fixed-binary: the same
-                // cell_from_arrow rendering as the per-row path, once
-                // per batch instead of once per row
-                _ => rendered_column(&mut view, col, nrows, live, names.get(c))?,
-            }
-            cols.push(view);
+            let data = column_data::column_data(col, &nulls, live, names.get(c))?;
+            cols.push(BatchColumnView { data, nulls });
         }
         Ok(cols)
     }
@@ -7062,293 +7035,6 @@ fn is_supported_arrow_type(ty: &arrow::datatypes::DataType) -> bool {
     }
 }
 
-impl BatchColumnView {
-    /// A rendered column without values yet.
-    fn rendered(nulls: Vec<u8>) -> Self {
-        Self {
-            kind: BatchKind::Rendered,
-            decimal_scale: 0,
-            bools: Vec::new(),
-            i64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
-            f64s: arrow::buffer::ScalarBuffer::from(Vec::new()),
-            spans: Vec::new(),
-            rendered: Vec::new(),
-            nulls,
-        }
-    }
-}
-
-/// Booleans, one byte a row.
-fn bool_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Bool;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::BooleanArray>()
-        .expect("boolean array");
-    view.bools = per_row(nrows, live, |r| u8::from(a.value(r)));
-}
-
-/// 32-bit integers, widened.
-fn int32_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Int64;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::Int32Array>()
-        .expect("int32 array");
-    let v = a.values();
-    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
-}
-
-/// 64-bit integers, borrowed.
-fn int64_column(view: &mut BatchColumnView, col: &ArrayRef) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Int64;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::Int64Array>()
-        .expect("int64 array");
-    view.i64s = a.values().clone();
-}
-
-/// Milliseconds since the epoch, borrowed.
-fn date64_column(view: &mut BatchColumnView, col: &ArrayRef) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Int64;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::Date64Array>()
-        .expect("date64 array");
-    view.i64s = a.values().clone();
-}
-
-/// 32-bit floats, widened.
-fn float32_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Float64;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::Float32Array>()
-        .expect("float32 array");
-    let v = a.values();
-    view.f64s = per_row(nrows, live, |r| f64::from(v[r])).into();
-}
-
-/// 64-bit floats, borrowed.
-fn float64_column(view: &mut BatchColumnView, col: &ArrayRef) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Float64;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::Float64Array>()
-        .expect("float64 array");
-    view.f64s = a.values().clone();
-}
-
-/// Decimals of a non-negative scale: 64-bit when every live value fits,
-/// rendered otherwise.
-fn decimal_column(
-    view: &mut BatchColumnView,
-    col: &ArrayRef,
-    scale: i8,
-    nrows: usize,
-    live: &[u32],
-) {
-    use arrow::array::Array as _;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::Decimal128Array>()
-        .expect("decimal128 array");
-    let vals = a.values();
-    let mut i64s = vec![0i64; nrows];
-    let mut all_fit = true;
-    for r in live.iter().map(|&r| r as usize) {
-        if view.nulls[r] == 0 {
-            let Ok(v) = i64::try_from(vals[r]) else {
-                all_fit = false;
-                break;
-            };
-            i64s[r] = v;
-        }
-    }
-    if all_fit {
-        view.kind = BatchKind::Decimal64;
-        view.decimal_scale = i32::from(scale);
-        view.i64s = i64s.into();
-    } else {
-        drop(i64s);
-        view.kind = BatchKind::Rendered;
-        view.rendered = vec![String::new(); nrows];
-        for r in live.iter().map(|&r| r as usize) {
-            if view.nulls[r] == 0 {
-                view.rendered[r] = format_decimal128(vals[r], scale);
-            }
-        }
-        view.spans = rendered_spans(&view.rendered);
-    }
-}
-
-/// Timestamps in microseconds.
-fn timestamp_column(
-    view: &mut BatchColumnView,
-    col: &ArrayRef,
-    unit: arrow::datatypes::TimeUnit,
-    nrows: usize,
-    live: &[u32],
-) -> Result<(), TimestampOverflow> {
-    use arrow::array::Array as _;
-    use arrow::array::{
-        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-        TimestampSecondArray,
-    };
-    view.kind = BatchKind::TimestampUs;
-    // exactly cell_from_arrow's per-unit rules (doc 05 §4);
-    // temporal arrays are their own primitive types
-    {
-        let scaled: Vec<i64> = match unit {
-            arrow::datatypes::TimeUnit::Second => {
-                let a = col
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .expect("timestamp array");
-                column_micros(a.values(), SECONDS, &view.nulls, live)?
-            }
-            arrow::datatypes::TimeUnit::Millisecond => {
-                let a = col
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .expect("timestamp array");
-                column_micros(a.values(), MILLISECONDS, &view.nulls, live)?
-            }
-            arrow::datatypes::TimeUnit::Microsecond => {
-                let a = col
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .expect("timestamp array");
-                a.values().to_vec()
-            }
-            arrow::datatypes::TimeUnit::Nanosecond => {
-                let a = col
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .expect("timestamp array");
-                let v = a.values();
-                per_row(nrows, live, |r| v[r] / 1_000)
-            }
-        };
-        view.i64s = scaled.into();
-    }
-    Ok(())
-}
-
-/// Days since the epoch.
-fn date32_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Date32;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::Date32Array>()
-        .expect("date32 array");
-    let v = a.values();
-    view.i64s = per_row(nrows, live, |r| i64::from(v[r])).into();
-}
-
-/// Text, borrowed from the array.
-fn utf8_column(
-    view: &mut BatchColumnView,
-    col: &ArrayRef,
-    live: &[u32],
-    name: Option<&String>,
-) -> Result<(), StorageError> {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Text;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::StringArray>()
-        .expect("utf8");
-    view.spans = text_spans(a, live, name)?;
-    Ok(())
-}
-
-/// Text with 64-bit offsets, borrowed from the array.
-fn large_utf8_column(
-    view: &mut BatchColumnView,
-    col: &ArrayRef,
-    live: &[u32],
-    name: Option<&String>,
-) -> Result<(), StorageError> {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Text;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::LargeStringArray>()
-        .expect("large utf8");
-    view.spans = text_spans(a, live, name)?;
-    Ok(())
-}
-
-/// Binary, borrowed from the array.
-fn binary_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Bytes;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::BinaryArray>()
-        .expect("binary");
-    view.spans = vec![BatchSpan::of(&[]); nrows];
-    for r in live.iter().map(|&r| r as usize) {
-        if view.nulls[r] == 0 {
-            view.spans[r] = BatchSpan::of(a.value(r));
-        }
-    }
-}
-
-/// Binary with 64-bit offsets, borrowed from the array.
-fn large_binary_column(view: &mut BatchColumnView, col: &ArrayRef, nrows: usize, live: &[u32]) {
-    use arrow::array::Array as _;
-    view.kind = BatchKind::Bytes;
-    let a = col
-        .as_any()
-        .downcast_ref::<arrow::array::LargeBinaryArray>()
-        .expect("large binary");
-    view.spans = vec![BatchSpan::of(&[]); nrows];
-    for r in live.iter().map(|&r| r as usize) {
-        if view.nulls[r] == 0 {
-            view.spans[r] = BatchSpan::of(a.value(r));
-        }
-    }
-}
-
-/// Every other type, rendered as text.
-fn rendered_column(
-    view: &mut BatchColumnView,
-    col: &ArrayRef,
-    nrows: usize,
-    live: &[u32],
-    name: Option<&String>,
-) -> Result<(), StorageError> {
-    view.kind = BatchKind::Rendered;
-    view.rendered = vec![String::new(); nrows];
-    for r in live.iter().map(|&r| r as usize) {
-        let s = match cell_from_arrow(col, r).map_err(|beyond| beyond.refusal(name))? {
-            CellValue::Str(s) => s,
-            CellValue::Null => String::new(),
-            other => {
-                let error = StorageError::Decode(format!(
-                    "batch render: unexpected cell {:?} for column {:?}",
-                    other,
-                    name.map_or("", String::as_str)
-                ));
-                return Err(error);
-            }
-        };
-        view.rendered[r] = s;
-    }
-    view.spans = rendered_spans(&view.rendered);
-    Ok(())
-}
-
 fn cell_from_arrow(
     col: &dyn arrow::array::Array,
     row: usize,
@@ -7759,7 +7445,7 @@ mod tests {
             let last = rows.next_batch().unwrap().unwrap();
             assert_eq!(last.start_abs, 4);
             assert_eq!(last.live_idx, [1]);
-            assert_eq!(last.cols[0].i64s, [4, 5]);
+            assert_eq!(last.cols[0].i64s(), [4, 5]);
             for _ in 0..2 {
                 if cancel {
                     assert!(matches!(
@@ -8128,15 +7814,15 @@ mod tests {
         // Positions stay those of the file.
         assert_eq!((view.rows, view.start_abs), (40, 0));
         assert_eq!(view.live_idx, [7, 9]);
-        assert_eq!((view.cols[0].i64s[7], view.cols[0].i64s[9]), (7, 9));
+        assert_eq!((view.cols[0].i64s()[7], view.cols[0].i64s()[9]), (7, 9));
         assert_eq!(
-            (view.cols[1].spans[9].len, view.cols[2].spans[9].len),
+            (view.cols[1].spans()[9].len, view.cols[2].spans()[9].len),
             (2, 1)
         );
         // Nothing of the other rows was read or converted.
-        assert_eq!(view.cols[0].i64s[8], 0);
+        assert_eq!(view.cols[0].i64s()[8], 0);
         assert_eq!(
-            (view.cols[1].spans[8].len, view.cols[2].spans[8].len),
+            (view.cols[1].spans()[8].len, view.cols[2].spans()[8].len),
             (0, 0)
         );
     }
@@ -8258,8 +7944,8 @@ mod tests {
         let mut got = Vec::new();
         while let Some(view) = rows.next_batch().unwrap() {
             for row in view.live_idx.iter().map(|&row| row as usize) {
-                assert_eq!(view.cols[0].spans[row].len, 3);
-                got.push(view.cols[1].i64s[row]);
+                assert_eq!(view.cols[0].spans()[row].len, 3);
+                got.push(view.cols[1].i64s()[row]);
             }
         }
         let want: Vec<i64> = (0..i64::from(2 * ROWS))
@@ -8309,11 +7995,11 @@ mod tests {
             views.into_iter().next().unwrap()
         };
         let fast = convert(&[0, 2]);
-        assert_eq!((fast.kind, fast.i64s[0]), (BatchKind::Decimal64, 125));
+        assert_eq!((fast.kind(), fast.i64s()[0]), (BatchKind::Decimal64, 125));
         assert_eq!(fast.nulls, [0, 0, 1]);
         let rendered = convert(&[0, 1]);
-        assert_eq!(rendered.kind, BatchKind::Rendered);
-        assert_eq!(rendered.rendered[1], "92233720368547758.08");
+        assert_eq!(rendered.kind(), BatchKind::Rendered);
+        assert_eq!(rendered.rendered()[1], "92233720368547758.08");
     }
 
     #[test]
@@ -8458,8 +8144,8 @@ mod tests {
         assert_eq!(row.value(0), CellValue::Int64(86_400_000));
         let mut batches = open();
         let batch = batches.next_batch().unwrap().unwrap();
-        assert_eq!(batch.cols[0].kind, BatchKind::Int64);
-        assert_eq!(batch.cols[0].i64s, [86_400_000]);
+        assert_eq!(batch.cols[0].kind(), BatchKind::Int64);
+        assert_eq!(batch.cols[0].i64s(), [86_400_000]);
         assert_eq!(batch.cols[0].nulls, [0]);
 
         // Equality deletes use the row decoder even for batch consumers.
@@ -8573,7 +8259,10 @@ mod tests {
             let mut ids = Vec::new();
             while let Some(view) = rows.next_batch().unwrap() {
                 for i in view.live_idx {
-                    ids.push((view.start_abs + u64::from(i), view.cols[0].i64s[i as usize]));
+                    ids.push((
+                        view.start_abs + u64::from(i),
+                        view.cols[0].i64s()[i as usize],
+                    ));
                 }
             }
             (rows.row_groups_pruned, ids)
@@ -10675,9 +10364,9 @@ mod tests {
         let view = open().next_batch().unwrap().unwrap();
         assert_eq!(view.rows, 3);
         assert_eq!(view.live_idx, vec![0, 1, 2]);
-        assert_eq!(view.cols[0].kind, BatchKind::Int64);
+        assert_eq!(view.cols[0].kind(), BatchKind::Int64);
         assert_eq!(
-            view.cols[1].kind,
+            view.cols[1].kind(),
             BatchKind::Text,
             "NULLs of the column's own type"
         );
@@ -10686,8 +10375,8 @@ mod tests {
             vec![1, 1, 1],
             "every row of the absent column is NULL"
         );
-        assert!(view.cols[1].spans.iter().all(|span| span.len == 0));
-        assert_eq!(view.cols[2].kind, BatchKind::Text);
+        assert!(view.cols[1].spans().iter().all(|span| span.len == 0));
+        assert_eq!(view.cols[2].kind(), BatchKind::Text);
 
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, true),
@@ -11529,7 +11218,7 @@ mod tests {
                 for row in batch.live_idx {
                     got.push((
                         batch.start_abs + u64::from(row),
-                        batch.cols[0].i64s[row as usize],
+                        batch.cols[0].i64s()[row as usize],
                     ));
                 }
             }
@@ -11588,7 +11277,7 @@ mod tests {
             for row in batch.live_idx {
                 got.push((
                     batch.start_abs + u64::from(row),
-                    batch.cols[0].i64s[row as usize],
+                    batch.cols[0].i64s()[row as usize],
                 ));
             }
         }
@@ -11665,7 +11354,7 @@ mod tests {
                         batch
                             .live_idx
                             .iter()
-                            .map(|&index| batch.cols[0].i64s[index as usize]),
+                            .map(|&index| batch.cols[0].i64s()[index as usize]),
                     );
                 }
                 assert_eq!(got, [1, 2, 3, 4], "{predicate:?}");
@@ -12930,12 +12619,12 @@ mod pos_delete_applicability_tests {
         cursor.column_names.push("b".into());
         cursor.projection_len = 2;
         let view = cursor.next_batch().unwrap().unwrap();
-        assert_eq!(view.cols[0].i64s.as_ptr(), pa);
-        assert_eq!(view.cols[1].f64s.as_ptr(), pb);
+        assert_eq!(view.cols[0].i64s().as_ptr(), pa);
+        assert_eq!(view.cols[1].f64s().as_ptr(), pb);
         drop(cursor);
         assert_eq!(view.cols[0].nulls, [0, 1, 0]);
-        assert_eq!(view.cols[0].i64s[2], -4);
-        assert_eq!(view.cols[1].f64s[0], 2.);
+        assert_eq!(view.cols[0].i64s()[2], -4);
+        assert_eq!(view.cols[1].f64s()[0], 2.);
     }
 
     #[test]
@@ -13016,7 +12705,7 @@ mod pos_delete_applicability_tests {
             while let Some(batch) = cursor.next_batch().unwrap() {
                 assert_eq!(batch.start_abs, seen as u64);
                 assert_eq!(batch.rows, rows.min(131_089 - seen));
-                assert_eq!(batch.cols[1].i64s[0], i64::try_from(seen).unwrap());
+                assert_eq!(batch.cols[1].i64s()[0], i64::try_from(seen).unwrap());
                 assert_eq!(batch.live_idx.len(), batch.rows);
                 seen += batch.rows;
             }
@@ -13163,7 +12852,7 @@ mod pos_delete_applicability_tests {
             let mut early = open();
             let footer_reads = fixture.ranges().len();
             let first = early.next_batch().unwrap().unwrap();
-            assert_eq!(first.cols[0].i64s, (0..1024).collect::<Vec<_>>());
+            assert_eq!(first.cols[0].i64s(), (0..1024).collect::<Vec<_>>());
             drop(early);
             let reads = fixture.ranges();
             assert!(reads.len() > footer_reads);
@@ -13187,7 +12876,7 @@ mod pos_delete_applicability_tests {
                 if by_batch {
                     let first = rows.next_batch().unwrap().unwrap();
                     assert_eq!(first.start_abs, 0);
-                    assert_eq!(first.cols[0].i64s, (0..1024).collect::<Vec<_>>());
+                    assert_eq!(first.cols[0].i64s(), (0..1024).collect::<Vec<_>>());
                 } else {
                     for value in 0..1024 {
                         assert!(rows.advance().unwrap());
@@ -15202,7 +14891,7 @@ mod pos_delete_applicability_tests {
                 for &row in &view.live_idx {
                     let position = view.start_abs + u64::from(row);
                     assert_eq!(
-                        view.cols[0].i64s[row as usize],
+                        view.cols[0].i64s()[row as usize],
                         i64::try_from(position).unwrap()
                     );
                     got.push(position);
@@ -15345,12 +15034,12 @@ mod pos_delete_applicability_tests {
                     pulls += 1;
                     for row in batch.live_idx {
                         let index = row as usize;
-                        let id = batch.cols[0].i64s[index];
+                        let id = batch.cols[0].i64s()[index];
                         if id < i64::try_from(second).unwrap() {
                             result.push((
                                 batch.start_abs + u64::from(row),
                                 id,
-                                batch.cols[1].i64s[index],
+                                batch.cols[1].i64s()[index],
                             ));
                         }
                     }
@@ -15436,8 +15125,8 @@ mod pos_delete_applicability_tests {
             "first original row of the middle group"
         );
         assert_eq!(batch.live_idx.len(), 1024);
-        assert_eq!(batch.cols[0].i64s, (1024..2048).collect::<Vec<_>>());
-        assert_eq!(batch.cols[1].i64s, batch.cols[0].i64s);
+        assert_eq!(batch.cols[0].i64s(), (1024..2048).collect::<Vec<_>>());
+        assert_eq!(batch.cols[1].i64s(), batch.cols[0].i64s());
         assert!(rows.next_batch().unwrap().is_none());
         let expected =
             usize::try_from(start).unwrap()..usize::try_from(end_start + end_size).unwrap();
@@ -17388,10 +17077,10 @@ mod pos_delete_applicability_tests {
             while let Some(batch) = rows.next_batch().unwrap() {
                 for &idx in &batch.live_idx {
                     let r = i64::try_from(batch.start_abs + u64::from(idx)).unwrap();
-                    assert_eq!(batch.cols[0].i64s[idx as usize], r);
-                    assert_eq!(batch.cols[1].i64s[idx as usize], 20_000 + r);
-                    assert_eq!(batch.cols[2].i64s[idx as usize], 40_000 + r);
-                    assert_eq!(batch.cols[3].i64s[idx as usize], 50_000 + r);
+                    assert_eq!(batch.cols[0].i64s()[idx as usize], r);
+                    assert_eq!(batch.cols[1].i64s()[idx as usize], 20_000 + r);
+                    assert_eq!(batch.cols[2].i64s()[idx as usize], 40_000 + r);
+                    assert_eq!(batch.cols[3].i64s()[idx as usize], 50_000 + r);
                 }
                 total += batch.live_idx.len();
             }
@@ -17561,7 +17250,7 @@ mod pos_delete_applicability_tests {
             let mut sum: i64 = (0..1024).sum();
             while let Some(batch) = rows.next_batch().unwrap() {
                 for &idx in &batch.live_idx {
-                    let v = batch.cols[0].i64s[idx as usize];
+                    let v = batch.cols[0].i64s()[idx as usize];
                     assert_eq!(v, i64::try_from(batch.start_abs + u64::from(idx)).unwrap());
                     sum += v;
                 }
@@ -17666,9 +17355,9 @@ mod pos_delete_applicability_tests {
         while let Some(batch) = retry.next_batch().unwrap() {
             for &idx in &batch.live_idx {
                 let r = i64::try_from(batch.start_abs + u64::from(idx)).unwrap();
-                assert_eq!(batch.cols[0].i64s[idx as usize], r);
-                assert_eq!(batch.cols[1].i64s[idx as usize], 20_000 + r);
-                assert_eq!(batch.cols[2].i64s[idx as usize], 40_000 + r);
+                assert_eq!(batch.cols[0].i64s()[idx as usize], r);
+                assert_eq!(batch.cols[1].i64s()[idx as usize], 20_000 + r);
+                assert_eq!(batch.cols[2].i64s()[idx as usize], 40_000 + r);
             }
             total += batch.live_idx.len();
         }
@@ -17838,11 +17527,11 @@ mod pos_delete_applicability_tests {
             assert_eq!(b1.live_idx.len(), 1024);
             for &idx in &b1.live_idx {
                 let r = i64::try_from(b1.start_abs + u64::from(idx)).unwrap();
-                assert_eq!(b1.cols[0].i64s[idx as usize], r);
-                assert_eq!(b1.cols[1].i64s[idx as usize], r * 3);
+                assert_eq!(b1.cols[0].i64s()[idx as usize], r);
+                assert_eq!(b1.cols[1].i64s()[idx as usize], r * 3);
                 if merge {
-                    assert_eq!(b1.cols[2].i64s[idx as usize], r);
-                    assert_eq!(b1.cols[3].i64s[idx as usize], r * 3);
+                    assert_eq!(b1.cols[2].i64s()[idx as usize], r);
+                    assert_eq!(b1.cols[3].i64s()[idx as usize], r * 3);
                 }
             }
             assert!(rows.next_batch().unwrap().is_none());
@@ -17914,7 +17603,7 @@ mod pos_delete_applicability_tests {
                 assert!(!deletes.positions.contains(&abs));
                 assert_ne!(i64::try_from(abs).unwrap() % 97, 13);
                 assert_eq!(
-                    batch.cols[0].i64s[idx as usize],
+                    batch.cols[0].i64s()[idx as usize],
                     i64::try_from(abs).unwrap()
                 );
                 live_count += 1;
@@ -17997,8 +17686,8 @@ mod pos_delete_applicability_tests {
             let mut count = 0;
             while let Some(view) = rows.next_batch().unwrap() {
                 for &idx in &view.live_idx {
-                    assert_eq!(view.cols[0].i64s[idx as usize], count);
-                    assert_eq!(view.cols[1].i64s[idx as usize], 100_000 + count);
+                    assert_eq!(view.cols[0].i64s()[idx as usize], count);
+                    assert_eq!(view.cols[1].i64s()[idx as usize], 100_000 + count);
                     count += 1;
                 }
             }
@@ -18062,7 +17751,7 @@ mod pos_delete_applicability_tests {
                                 "c2" => 400_000,
                                 _ => unreachable!(),
                             };
-                            assert_eq!(col.i64s[idx as usize], base + count);
+                            assert_eq!(col.i64s()[idx as usize], base + count);
                         }
                         count += 1;
                     }
@@ -18200,9 +17889,9 @@ mod pos_delete_applicability_tests {
             while let Some(view) = rows.next_batch().unwrap() {
                 for &idx in &view.live_idx {
                     let r = i64::try_from(view.start_abs + u64::from(idx)).unwrap();
-                    assert_eq!(view.cols[0].i64s[idx as usize], r);
-                    assert_eq!(view.cols[1].i64s[idx as usize], 200_000 + r);
-                    assert_eq!(view.cols[2].i64s[idx as usize], 400_000 + r);
+                    assert_eq!(view.cols[0].i64s()[idx as usize], r);
+                    assert_eq!(view.cols[1].i64s()[idx as usize], 200_000 + r);
+                    assert_eq!(view.cols[2].i64s()[idx as usize], 400_000 + r);
                 }
                 total += view.live_idx.len();
             }
@@ -18274,8 +17963,8 @@ mod pos_delete_applicability_tests {
                 let mut total = 0;
                 while let Some(batch) = rows.next_batch().unwrap() {
                     for &idx in &batch.live_idx {
-                        assert_eq!(batch.cols[0].i64s[idx as usize], total);
-                        assert_eq!(batch.cols[1].i64s[idx as usize], n + total);
+                        assert_eq!(batch.cols[0].i64s()[idx as usize], total);
+                        assert_eq!(batch.cols[1].i64s()[idx as usize], n + total);
                         total += 1;
                     }
                 }
@@ -18357,8 +18046,8 @@ mod pos_delete_applicability_tests {
         while let Some(view) = rows.next_batch().unwrap() {
             for &idx in &view.live_idx {
                 let r = i64::try_from(view.start_abs + u64::from(idx)).unwrap();
-                assert_eq!(view.cols[0].i64s[idx as usize], 1_000_000 + r);
-                assert_eq!(view.cols[3].i64s[idx as usize], r);
+                assert_eq!(view.cols[0].i64s()[idx as usize], 1_000_000 + r);
+                assert_eq!(view.cols[3].i64s()[idx as usize], r);
             }
             total += view.live_idx.len();
         }
@@ -18450,9 +18139,9 @@ mod pos_delete_applicability_tests {
             while let Some(view) = rows.next_batch().unwrap() {
                 for &idx in &view.live_idx {
                     let r = i64::try_from(view.start_abs + u64::from(idx)).unwrap();
-                    assert_eq!(view.cols[0].i64s[idx as usize], r);
-                    assert_eq!(view.cols[1].i64s[idx as usize], 200_000 + r);
-                    assert_eq!(view.cols[2].i64s[idx as usize], 400_000 + r);
+                    assert_eq!(view.cols[0].i64s()[idx as usize], r);
+                    assert_eq!(view.cols[1].i64s()[idx as usize], 200_000 + r);
+                    assert_eq!(view.cols[2].i64s()[idx as usize], 400_000 + r);
                 }
                 total += view.live_idx.len();
             }
@@ -18521,15 +18210,18 @@ mod pos_delete_applicability_tests {
         )
         .unwrap();
         let view = rows.next_batch().unwrap().unwrap();
-        assert_eq!(view.cols[0].kind, BatchKind::Decimal64);
-        assert_eq!(view.cols[0].decimal_scale, 2);
-        assert_eq!(view.cols[0].rendered.len(), 0);
-        assert_eq!(view.cols[0].i64s, vec![0, -1, 12_345, 0, -9_999_999]);
+        assert_eq!(view.cols[0].kind(), BatchKind::Decimal64);
+        assert_eq!(view.cols[0].decimal_scale(), 2);
+        assert_eq!(view.cols[0].rendered().len(), 0);
+        assert_eq!(view.cols[0].i64s(), vec![0, -1, 12_345, 0, -9_999_999]);
         assert_eq!(view.cols[0].nulls, vec![0, 0, 0, 1, 0]);
 
-        assert_eq!(view.cols[1].kind, BatchKind::Rendered);
-        assert_eq!(view.cols[1].rendered[0], "12345678901234567890123456.7890");
-        assert_eq!(view.cols[1].rendered[1], "-0.0001");
+        assert_eq!(view.cols[1].kind(), BatchKind::Rendered);
+        assert_eq!(
+            view.cols[1].rendered()[0],
+            "12345678901234567890123456.7890"
+        );
+        assert_eq!(view.cols[1].rendered()[1], "-0.0001");
         assert_eq!(view.cols[1].nulls[3], 1);
     }
 }

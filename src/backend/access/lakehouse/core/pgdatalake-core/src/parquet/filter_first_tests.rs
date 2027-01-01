@@ -138,10 +138,10 @@ fn run(io: &StorageIo, predicate: &ScanPredicate, deletes: RowDeletes, off: bool
             let row = usize::try_from(view.start_abs).unwrap() + index;
             for (place, name) in ALL.iter().enumerate().skip(1) {
                 let column = &view.cols[place];
-                let read = (column.nulls[index] == 0).then(|| column.i64s[index]);
+                let read = (column.nulls[index] == 0).then(|| column.i64s()[index]);
                 assert_eq!(read, value(name, row), "{name} of {row}");
             }
-            let span = &view.cols[0].spans[index];
+            let span = &view.cols[0].spans()[index];
             // SAFETY: the span borrows the batch the cursor still holds.
             #[allow(unsafe_code)]
             let text =
@@ -762,7 +762,7 @@ fn validated_decimals_save_payload_reads_in_both_demand_modes() {
                     for &index in &view.live_idx {
                         let position = view.start_abs + u64::from(index);
                         let values: Vec<_> =
-                            view.cols.iter().map(|c| c.i64s[index as usize]).collect();
+                            view.cols.iter().map(|c| c.i64s()[index as usize]).collect();
                         found.push((position, values));
                     }
                 }
@@ -803,7 +803,7 @@ fn an_overflow_in_an_unfiltered_decimal_reaches_the_host() {
                 for &index in &view.live_idx {
                     found.push((
                         view.start_abs + u64::from(index),
-                        view.cols[4].i64s[index as usize],
+                        view.cols[4].i64s()[index as usize],
                     ));
                 }
             }

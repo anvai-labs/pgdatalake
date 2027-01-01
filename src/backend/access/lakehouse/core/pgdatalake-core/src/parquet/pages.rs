@@ -1196,9 +1196,12 @@ mod tests {
         while let Some(view) = rows.next_batch().unwrap() {
             for &index in &view.live_idx {
                 let row = usize::try_from(view.start_abs).unwrap() + index as usize;
-                assert_eq!(view.cols[2].i64s[index as usize], value("up", row).unwrap());
                 assert_eq!(
-                    view.cols[3].i64s[index as usize],
+                    view.cols[2].i64s()[index as usize],
+                    value("up", row).unwrap()
+                );
+                assert_eq!(
+                    view.cols[3].i64s()[index as usize],
                     value("near", row).unwrap()
                 );
                 found.push(row);
@@ -2025,7 +2028,7 @@ mod tests {
         let mut found = Vec::new();
         while let Some(batch) = rows.next_batch().unwrap() {
             for &i in &batch.live_idx {
-                found.push(batch.cols[0].i64s[i as usize]);
+                found.push(batch.cols[0].i64s()[i as usize]);
             }
         }
         assert_eq!(found, expected, "{predicate:?}");
@@ -2321,7 +2324,7 @@ mod tests {
     fn matches_of(rows: &mut ParquetRows) -> usize {
         let mut found = 0;
         while let Some(view) = rows.next_batch().unwrap() {
-            let values = &view.cols[0].i64s;
+            let values = &view.cols[0].i64s();
             let live = view.live_idx.iter();
             found += live
                 .filter(|&&row| values[row as usize] == 5_000_015)

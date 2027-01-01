@@ -24,9 +24,9 @@
 //!   `helper_text_follows_the_current_live_batch_without_advancing` in
 //!   `ffi/scan_helpers_tests.rs`;
 //! - `pg_datalake_delta_cell_text` in `ffi/staged.rs` looks its column up
-//!   too, and reads `i64s` of the view itself for a staged date and a staged
-//!   time without going through `render_batch_cell`. No test of this crate
-//!   calls it: only the host's fixtures of staged rows reach it;
+//!   too, and reads the 64-bit values of the view itself for a staged date
+//!   and a staged time without going through `render_batch_cell`. Its test
+//!   is `staged_cell_text_reads_dates_and_times_from_the_view` there;
 //! - `ColumnViews::charge` reads the buffers of a view for their sizes. It
 //!   gives PostgreSQL no value and has tests of its own.
 

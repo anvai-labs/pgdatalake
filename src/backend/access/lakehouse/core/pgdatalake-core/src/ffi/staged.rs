@@ -244,8 +244,10 @@ pub unsafe extern "C" fn pg_datalake_delta_cell_text(
             return std::ptr::null();
         };
         handle.fallback = match handle.logical[column] {
-            IT::Date => CString::new(crate::writer::format_date_days(col.i64s[row])).expect("date"),
-            IT::Time => CString::new(crate::writer::format_time_us(col.i64s[row])).expect("time"),
+            IT::Date => {
+                CString::new(crate::writer::format_date_days(col.i64s()[row])).expect("date")
+            }
+            IT::Time => CString::new(crate::writer::format_time_us(col.i64s()[row])).expect("time"),
             // The handle owns the batch for the lifetime of its spans.
             _ => render_batch_cell(col, row),
         };
@@ -333,6 +335,172 @@ mod tests {
             assert!(handle.materialize(0, Some(&bytes[..8])).is_err());
         }
         assert!(!append(&mut decoder, &mut bytes, &mut count));
+        unsafe { pg_datalake_delta_decoder_close(decoder) };
+    }
+
+    /// A decoder of `columns` staged columns that holds the four rows of
+    /// `payload` and has no current batch.
+    fn holding(schema: &CStr, columns: usize, payload: &[u8]) -> *mut DeltaDecoder {
+        extern "C" fn sink(_: *mut std::ffi::c_void, _: *const u8, _: usize) -> bool {
+            true
+        }
+        let mut decoder = std::ptr::null_mut();
+        let mut count = 0;
+        let mut err = [0 as c_char; 256];
+        assert!(unsafe {
+            pg_datalake_delta_rows_stream(
+                &raw mut decoder,
+                1024,
+                schema.as_ptr(),
+                vec![true; columns].as_ptr(),
+                columns,
+                payload.as_ptr(),
+                payload.len(),
+                Some(sink),
+                std::ptr::null_mut(),
+                &raw mut count,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        });
+        assert_eq!(count, 4);
+        decoder
+    }
+
+    /// Make the first retained batch the current one.
+    fn first_batch(decoder: *mut DeltaDecoder) -> PgDatalakeRowBatch {
+        let mut out = PgDatalakeRowBatch::default();
+        let mut err = [0 as c_char; 256];
+        let (spill, err_buf) = (std::ptr::null(), err.as_mut_ptr());
+        assert!(unsafe {
+            pg_datalake_delta_batch(decoder, 0, spill, 0, &raw mut out, err_buf, 256)
+        });
+        out
+    }
+
+    /// What the export returns for one cell, and what it left in the error
+    /// buffer. Without a cell to read it returns NULL and writes no error. A
+    /// contained panic returns NULL too, with its text in the buffer.
+    fn answer(decoder: *mut DeltaDecoder, column: usize, row: usize) -> (Option<String>, String) {
+        let mut err = [0 as c_char; 256];
+        unsafe {
+            let cell = pg_datalake_delta_cell_text(decoder, column, row, err.as_mut_ptr(), 256);
+            let owned = |text: *const c_char| CStr::from_ptr(text).to_str().unwrap().to_owned();
+            ((!cell.is_null()).then(|| owned(cell)), owned(err.as_ptr()))
+        }
+    }
+
+    fn text(decoder: *mut DeltaDecoder, column: usize, row: usize) -> String {
+        let (text, error) = answer(decoder, column, row);
+        assert_eq!(error, "", "column {column}, row {row}");
+        text.unwrap()
+    }
+
+    /// The text of a staged cell, as C asks for it. A staged date and a
+    /// staged time are read from the 64-bit values of the view and formatted
+    /// here. Every other type goes through `render_batch_cell`.
+    #[test]
+    fn staged_cell_text_reads_dates_and_times_from_the_view() {
+        let schema = cr#"[{"name":"d","type":"date"},{"name":"t","type":"time"},
+            {"name":"n","type":"long"},{"name":"s","type":"string"},
+            {"name":"at","type":"timestamp"},{"name":"b","type":"boolean"},
+            {"name":"f","type":"double"}]"#;
+        let payload = br#"[[{"d":0},{"t":0},7,"first",{"ts":0},true,1.5],
+            [null,null,null,null,null,null,null],
+            [{"d":11016},{"t":3723000004},-5,"",{"ts":951782400000001},false,-0.25],
+            [{"d":-1},{"t":86399999999},9223372036854775807,"last",{"ts":-1},true,2.0]]"#;
+        let no_cell = (None, String::new());
+        let decoder = holding(schema, 7, payload);
+        // No batch yet: there is no cell to read.
+        assert_eq!(answer(decoder, 0, 0), no_cell);
+        let out = first_batch(decoder);
+        assert_eq!((out.rows, out.live_count, out.n_cols), (4, 4, 7));
+        let column = |column: usize| {
+            (0..4)
+                .map(|row| text(decoder, column, row))
+                .collect::<Vec<_>>()
+        };
+        // Row 1 is NULL in every column. C reads its NULL byte and never
+        // asks for its text; the slot holds what the builder left there.
+        assert_eq!(
+            column(0),
+            ["1970-01-01", "1970-01-01", "2000-02-29", "1969-12-31"]
+        );
+        assert_eq!(
+            column(1),
+            [
+                "00:00:00.000000",
+                "00:00:00.000000",
+                "01:02:03.000004",
+                "23:59:59.999999"
+            ]
+        );
+        assert_eq!(column(2), ["7", "0", "-5", "9223372036854775807"]);
+        assert_eq!(column(3), ["first", "", "", "last"]);
+        assert_eq!(
+            column(4),
+            [
+                "1970-01-01 00:00:00.000000+00",
+                "1970-01-01 00:00:00.000000+00",
+                "2000-02-29 00:00:00.000001+00",
+                "1969-12-31 23:59:59.999999+00"
+            ]
+        );
+        assert_eq!(column(5), ["t", "f", "f", "t"]);
+        assert_eq!(column(6), ["1.5", "0", "-0.25", "2"]);
+        let view = unsafe { (*decoder).view.as_ref().unwrap() };
+        for nulls in view.cols.iter().map(|col| &col.nulls) {
+            assert_eq!(nulls, &[0, 1, 0, 0]);
+        }
+        // A row or a column outside the batch, and no decoder, give no text
+        // and no error: nothing was read.
+        for (column, row) in [(0, 4), (1, usize::MAX), (3, 4), (7, 0), (usize::MAX, 0)] {
+            assert_eq!(answer(decoder, column, row), no_cell, "{column}, {row}");
+        }
+        assert_eq!(answer(std::ptr::null_mut(), 0, 0), no_cell);
+        // The text belongs to the handle until its next call.
+        assert_eq!(text(decoder, 1, 3), "23:59:59.999999");
+        unsafe {
+            pg_datalake_delta_clear(decoder);
+            assert_eq!(answer(decoder, 0, 0), no_cell);
+            pg_datalake_delta_decoder_close(decoder);
+        }
+    }
+
+    /// A staged date or time whose column holds no 64-bit integers is a
+    /// defect of the reader. The export contains it: NULL and the error, never
+    /// the text of a buffer the column does not have.
+    #[test]
+    fn a_staged_date_or_time_of_another_kind_is_an_error() {
+        use crate::parquet::ColumnData;
+        let schema = cr#"[{"name":"d","type":"date"},{"name":"t","type":"time"}]"#;
+        let payload = br#"[[{"d":0},{"t":0}],[{"d":1},{"t":1}],
+            [{"d":2},{"t":2}],[{"d":3},{"t":3}]]"#;
+        let decoder = holding(schema, 2, payload);
+        assert_eq!(first_batch(decoder).rows, 4);
+        for column in [0, 1] {
+            for data in [
+                ColumnData::Bool(vec![1; 4]),
+                ColumnData::Float64(vec![1.5; 4].into()),
+                ColumnData::Text(Vec::new()),
+                ColumnData::Bytes(Vec::new()),
+                ColumnData::Rendered {
+                    spans: Vec::new(),
+                    text: vec!["1970-01-02".into(); 4],
+                },
+            ] {
+                let context = format!("{column}: {data:?}");
+                let view = unsafe { (*decoder).view.as_mut().unwrap() };
+                view.cols[column].data = data;
+                for row in [0, 3] {
+                    let error = format!(
+                        "delta cell: internal panic: index out of bounds: \
+                         the len is 0 but the index is {row}"
+                    );
+                    assert_eq!(answer(decoder, column, row), (None, error), "{context}");
+                }
+            }
+        }
         unsafe { pg_datalake_delta_decoder_close(decoder) };
     }
 }
