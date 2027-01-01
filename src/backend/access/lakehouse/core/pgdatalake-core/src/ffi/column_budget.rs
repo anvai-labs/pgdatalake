@@ -22,7 +22,7 @@ pub(super) fn admit(columns: &[ArrayRef], limit: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parquet::{BatchColumnView, BatchSpan, ParquetRows};
+    use crate::parquet::{BatchColumnView, BatchSpan, ColumnData, ParquetRows};
     use arrow::array::{
         ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array,
         Int32Array, Int64Array, LargeBinaryArray, TimestampMicrosecondArray,
@@ -72,14 +72,26 @@ mod tests {
             );
             let mut measured = views.capacity() * size_of::<BatchColumnView>()
                 + size_of::<PgDatalakeBatchColumn>()
-                + v.nulls.capacity()
-                + v.bools.capacity()
-                + v.spans.capacity() * size_of::<BatchSpan>()
-                + v.rendered.capacity() * size_of::<String>()
-                + v.rendered.iter().map(String::capacity).sum::<usize>();
-            if !borrowed {
-                measured += v.i64s.inner().capacity() + v.f64s.inner().capacity();
-            }
+                + v.nulls.capacity();
+            measured += match &v.data {
+                ColumnData::Bool(values) => values.capacity(),
+                ColumnData::Int64(values)
+                | ColumnData::TimestampUs(values)
+                | ColumnData::Date32(values)
+                | ColumnData::Decimal64 {
+                    unscaled: values, ..
+                } if !borrowed => values.inner().capacity(),
+                ColumnData::Float64(values) if !borrowed => values.inner().capacity(),
+                ColumnData::Text(spans) | ColumnData::Bytes(spans) => {
+                    spans.capacity() * size_of::<BatchSpan>()
+                }
+                ColumnData::Rendered { spans, text } => {
+                    spans.capacity() * size_of::<BatchSpan>()
+                        + text.capacity() * size_of::<String>()
+                        + text.iter().map(String::capacity).sum::<usize>()
+                }
+                _ => 0,
+            };
             assert_eq!(
                 required(batch.columns()),
                 Some(measured),
@@ -235,7 +247,7 @@ mod tests {
                     assert_eq!(got, some(value).then(|| text(value)), "{kind} row {row}");
                     // Its text form wraps to 32 bits. PostgreSQL reads the number.
                     if kind == DataType::Date32 && some(value) {
-                        assert_eq!(views[0].i64s[row], i64::from(signed(value)));
+                        assert_eq!(views[0].i64s()[row], i64::from(signed(value)));
                     }
                 }
             }
@@ -329,10 +341,10 @@ mod tests {
         };
         for (array, want) in numbers {
             let (all, _batch) = convert(array.clone(), &[0, 1, 2, 3]).unwrap();
-            assert_eq!(all.i64s, want, "{}", array.data_type());
+            assert_eq!(all.i64s(), want, "{}", array.data_type());
             for (row, want) in (0_u32..).zip(want) {
                 let (one, _batch) = convert(sparse(&array), &[row]).unwrap();
-                let got = one.i64s[row as usize];
+                let got = one.i64s()[row as usize];
                 assert_eq!(got, want, "{} row {row}", array.data_type());
             }
         }
@@ -342,9 +354,9 @@ mod tests {
         let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let every = [0, 1, 2, 3, 4, 5];
         let (got, _batch) = convert(Arc::new(Float32Array::from(small.to_vec())), &every).unwrap();
-        assert_eq!(bits(&got.f64s), bits(&small.map(f64::from)));
+        assert_eq!(bits(got.f64s()), bits(&small.map(f64::from)));
         let (got, _batch) = convert(Arc::new(Float64Array::from(wide.to_vec())), &every).unwrap();
-        assert_eq!(bits(&got.f64s), bits(&wide));
+        assert_eq!(bits(got.f64s()), bits(&wide));
 
         // The ends of the fast decimal form, and one step beyond each.
         let ends = [i64::MIN, i64::MAX].map(i128::from);
@@ -353,10 +365,10 @@ mod tests {
             Arc::new(array.with_precision_and_scale(38, 0).unwrap()) as ArrayRef
         };
         let (fast, _batch) = convert(decimal(ends), &[0, 1]).unwrap();
-        assert_eq!(fast.i64s, [i64::MIN, i64::MAX]);
+        assert_eq!(fast.i64s(), [i64::MIN, i64::MAX]);
         let beyond = [ends[0] - 1, ends[1] + 1];
         let (text, _batch) = convert(decimal(beyond), &[0, 1]).unwrap();
-        assert_eq!(text.rendered, beyond.map(|value| value.to_string()));
+        assert_eq!(text.rendered(), beyond.map(|value| value.to_string()));
 
         // A text longer than two length bytes, and a NUL wherever it stands.
         let long = "é".repeat(40_000);

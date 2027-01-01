@@ -40,7 +40,7 @@ pg_datalake_rows_batch_next(RowsHandle *rows, PgDatalakeRowBatch *batch,
 {
 	static const uint32_t indices[] = {1, 3};
 	static const int64_t values[] = {90, 20, 92, 20};
-	static const PgDatalakeBatchColumn column = {.kind = 2, .values = values};
+	static const PgDatalakeBatchColumn column = {.kind = LAKE_BATCH_INT64, .values = values};
 
 	assert(rows == &reader && rows->pulls < rows->count);
 	switch (rows->steps[rows->pulls++])

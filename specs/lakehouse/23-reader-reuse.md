@@ -3022,6 +3022,62 @@ Validity mapping, widening and unsupported conversions still require work.
 PostgreSQL consumes projected values as Datums in tuple slots. Embedded
 visible batches keep their own compaction and admission accounting.
 
+### One payload per column
+
+Since 2027-01-01 a `BatchColumnView` holds the NULL bytes of a column and
+one `ColumnData`. A variant of `ColumnData` is a kind of the C interface
+together with the one buffer that kind reads: `Bool`, `Int64`, `Float64`,
+`TimestampUs`, `Text`, `Bytes`, `Date32`, `Rendered` (the spans and the
+text they lead into) and `Decimal64` (the unscaled values and the scale).
+The view stores no kind, so a kind cannot disagree with its buffer.
+
+Follow these rules when adding a kind:
+
+- The kind is derived from the data. `ColumnData::for_c` gives the kind,
+  the value pointer, the scale and the span pointer of a variant in one
+  match, and `batch_parts_for_c` copies them into `PgDatalakeBatchColumn`.
+  No other code selects a buffer by kind. A reader in Rust matches on the
+  variant, or calls an accessor such as `i64s()`. Outside the tests each of
+  these matches names every variant, so a new one does not compile until
+  all of them handle it.
+- One table maps an Arrow type to its variant: `column_data` in
+  [`column_data.rs`](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/column_data.rs).
+  `array_columns` only walks the projection, makes the NULL bytes and
+  names the column in an error.
+- The numbers of the kinds, 1 through 9, and the layouts of `BatchSpan`,
+  `PgDatalakeBatchColumn` and `PgDatalakeRowBatch` are fixed. Rust asserts
+  each number, size, alignment and field offset at compile time beside the
+  structures in `ffi.rs`. `batch_fill.c` asserts the same numbers, sizes
+  and offsets with `StaticAssertDecl`. A new kind takes a new number.
+- The generated header names the kinds `PG_DATALAKE_BATCH_KIND_*`. C
+  compares `kind` with those names, never with a number.
+- The views of `batch_view_parity_tests` pin what every Arrow type hands
+  to C. Change how a test reads a view when the view changes, never what
+  it expects.
+
+The change that introduced `ColumnData` left every batch as it was: the
+kinds, values, NULL bytes, spans, scales, shared buffers, cell texts and
+errors that reach C are the same, and the parity matrix passes with its
+expectations untouched. The charge for the buffers of a column is the same
+for every kind.
+
+One number that PostgreSQL prints did change. The view itself shrank from
+152 to 72 bytes on a 64-bit build, and a view is charged at its true size:
+
+- A batch that waits in a helper queue with its converted columns counts 80
+  bytes less for each projected column. For the same batches in the queue,
+  `Lakehouse Helper Queue Peak Bytes` in `EXPLAIN (ANALYZE)` is lower by
+  that much.
+- The byte limit of that queue counts the same bytes, so it has that much
+  more room before a helper waits.
+- `column_budget::required`, which reserves a view under a memory budget,
+  is lower by the same 80 bytes a column. PostgreSQL starts no helper under
+  a budget today, so no scan shows it.
+
+A test pins the 72 bytes and the charge of a column without rows, which is
+its slot alone. A change of that size moves the line of `EXPLAIN` again:
+state it in the same change.
+
 ## REST configuration lifetime (2026-12-20)
 
 Use `lakehouse.catalog_config_ttl_sec` to control retention of configuration

@@ -112,7 +112,7 @@ fn held(column: &ArrayRef, row: usize) -> &[u8] {
 
 /// The span of `row`, which must be exactly `bytes`, where they are.
 fn spanned<'a>(view: &BatchColumnView, row: usize, bytes: &'a [u8]) -> &'a [u8] {
-    let span = view.spans[row];
+    let span = view.spans()[row];
     assert_eq!(span.ptr, bytes.as_ptr());
     assert_eq!(span.len, bytes.len() as u64);
     bytes
@@ -127,30 +127,31 @@ fn describe(live: &[u32]) -> Vec<String> {
     for (column, (name, view)) in names.iter().zip(&views).enumerate() {
         assert_eq!(view.nulls.len(), ROWS, "{name}");
         let filled = [
-            view.bools.len(),
-            view.i64s.len(),
-            view.f64s.len(),
-            view.spans.len(),
-            view.rendered.len(),
+            view.bools().len(),
+            view.i64s().len(),
+            view.f64s().len(),
+            view.spans().len(),
+            view.rendered().len(),
         ];
         out.push(format!(
             "{name}: {:?} scale {} filled {filled:?}",
-            view.kind, view.decimal_scale
+            view.kind(),
+            view.decimal_scale()
         ));
         for row in live.iter().map(|&row| row as usize) {
             let value = if view.nulls[row] == 1 {
                 "NULL".to_string()
             } else {
-                match view.kind {
-                    BatchKind::Bool => view.bools[row].to_string(),
+                match view.kind() {
+                    BatchKind::Bool => view.bools()[row].to_string(),
                     BatchKind::Int64
                     | BatchKind::TimestampUs
                     | BatchKind::Date32
-                    | BatchKind::Decimal64 => view.i64s[row].to_string(),
-                    BatchKind::Float64 => view.f64s[row].to_string(),
+                    | BatchKind::Decimal64 => view.i64s()[row].to_string(),
+                    BatchKind::Float64 => view.f64s()[row].to_string(),
                     BatchKind::Rendered => {
-                        spanned(view, row, view.rendered[row].as_bytes());
-                        view.rendered[row].clone()
+                        spanned(view, row, view.rendered()[row].as_bytes());
+                        view.rendered()[row].clone()
                     }
                     BatchKind::Text => {
                         let text = spanned(view, row, held(batch.column(column), row));
@@ -371,7 +372,7 @@ fn a_live_timestamp_beyond_microseconds_fails_the_batch_and_the_cell_alike() {
             let column = make(around(stored), None);
             let refusal = beyond("c", stored, unit);
             for live in [&EVERY[..], &[4, 5, 6], &[5]] {
-                let got = converted(&column, live).map(|view| view.i64s[5]);
+                let got = converted(&column, live).map(|view| view.i64s()[5]);
                 assert_eq!(got, Err(refusal.clone()), "{unit} {stored} {live:?}");
             }
             assert_eq!(cell(&column, 5), Err(refusal), "{unit} {stored}");
@@ -395,11 +396,11 @@ fn a_dead_or_null_row_beyond_microseconds_fails_nothing() {
             let dead = make(around(stored), None);
             for live in [&[0, 1, 2, 3, 4, 6, 7][..], &[4]] {
                 let view = converted(&dead, live).unwrap_or_else(|text| panic!("{unit}: {text}"));
-                assert_eq!(view.kind, BatchKind::TimestampUs);
+                assert_eq!(view.kind(), BatchKind::TimestampUs);
                 for row in live.iter().map(|&row| row as usize) {
                     let wanted = (i64::try_from(row).unwrap() + 1) * factor;
                     assert_eq!(
-                        (view.nulls[row], view.i64s[row]),
+                        (view.nulls[row], view.i64s()[row]),
                         (0, wanted),
                         "{unit} {row}"
                     );
@@ -413,7 +414,7 @@ fn a_dead_or_null_row_beyond_microseconds_fails_nothing() {
                 assert_eq!(view.nulls[5], 1, "{unit} {stored}");
             }
             let view = converted(&null, &EVERY).unwrap();
-            assert_eq!((view.nulls[4], view.i64s[4]), (0, 5 * factor));
+            assert_eq!((view.nulls[4], view.i64s()[4]), (0, 5 * factor));
         }
     }
 }
@@ -430,7 +431,7 @@ fn the_last_timestamps_that_fit_keep_their_value() {
             let column = make(around(stored), None);
             let micros = stored.checked_mul(factor).unwrap();
             for live in [&EVERY[..], &[5]] {
-                let got = converted(&column, live).map(|view| view.i64s[5]);
+                let got = converted(&column, live).map(|view| view.i64s()[5]);
                 assert_eq!(got, Ok(micros), "{unit} {stored} {live:?}");
             }
             let stamp = CellValue::TimestampMicros(micros);
@@ -482,7 +483,10 @@ fn a_file_of_milliseconds_beyond_microseconds_fails_its_live_row_only() {
 
     let view = open(&[1]).next_batch().unwrap().unwrap();
     assert_eq!(view.live_idx, [0, 2]);
-    assert_eq!((view.cols[0].i64s[0], view.cols[0].i64s[2]), (1_000, 3_000));
+    assert_eq!(
+        (view.cols[0].i64s()[0], view.cols[0].i64s()[2]),
+        (1_000, 3_000)
+    );
     let mut rows = open(&[1]);
     assert!(rows.advance().unwrap());
     assert_eq!(cell_at(&rows), stamp(1_000));
@@ -553,7 +557,7 @@ fn a_moment_beyond_microseconds_equals_no_equality_delete_key() {
         let view = read(&["id"], keys, *pair).next_batch().unwrap().unwrap();
         assert_eq!(view.live_idx, live, "{keys:?}");
         let ids: Vec<i64> = live.iter().map(|&row| 10 + i64::from(row)).collect();
-        assert_eq!(view.cols[0].i64s[..live.len()], ids[..], "{keys:?}");
+        assert_eq!(view.cols[0].i64s()[..live.len()], ids[..], "{keys:?}");
         let mut rows = read(&["id"], keys, *pair);
         for id in ids {
             assert!(rows.advance().unwrap());
@@ -674,7 +678,10 @@ fn a_row_that_the_row_filter_excluded_fails_nothing() {
 
     let view = open(Some(&ten)).next_batch().unwrap().unwrap();
     assert_eq!(view.live_idx, [0]);
-    assert_eq!((view.cols[0].i64s[0], view.cols[1].i64s[0]), (10, 1_000));
+    assert_eq!(
+        (view.cols[0].i64s()[0], view.cols[1].i64s()[0]),
+        (10, 1_000)
+    );
 
     let error = open(None).next_batch().unwrap_err();
     assert_eq!(text(error), beyond("at", stored, "ms"));

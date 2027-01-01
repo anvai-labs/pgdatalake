@@ -100,7 +100,7 @@ fn more_absent_names_than_roots_preserve_projection_and_deletes() {
                     &StringArray::from(vec!["été", "été"])
                 );
                 for row in [0, 2] {
-                    assert_eq!(view.cols[col].spans[row].len, "été".len() as u64);
+                    assert_eq!(view.cols[col].spans()[row].len, "été".len() as u64);
                 }
             }
             for (col, values) in [(1, [1, 3]), (2, [9, 9])] {
@@ -108,7 +108,7 @@ fn more_absent_names_than_roots_preserve_projection_and_deletes() {
                     batch.column(col).as_primitive::<Int64Type>(),
                     &Int64Array::from(values.to_vec())
                 );
-                assert_eq!([view.cols[col].i64s[0], view.cols[col].i64s[2]], values);
+                assert_eq!([view.cols[col].i64s()[0], view.cols[col].i64s()[2]], values);
             }
         }
         assert!(owned.next_visible_batch(&schema).unwrap().is_none());

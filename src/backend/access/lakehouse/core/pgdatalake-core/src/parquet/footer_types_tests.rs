@@ -128,9 +128,9 @@ fn read(
     while let Some(view) = rows.next_batch().unwrap() {
         for &index in &view.live_idx {
             let at = index as usize;
-            kind = Some(view.cols[0].kind);
+            kind = Some(view.cols[0].kind());
             assert_eq!(view.cols[0].nulls[at], 0);
-            found.push((view.cols[0].i64s[at], view.cols[1].i64s[at]));
+            found.push((view.cols[0].i64s()[at], view.cols[1].i64s()[at]));
         }
     }
     (kind, found)
@@ -543,13 +543,13 @@ fn signed_int96_respects_nulls_pruned_groups_and_short_batches() {
     for sizes in [514_i64..1538, 1538..1542] {
         let sizes: Vec<_> = sizes.collect();
         let view = rows.next_batch().unwrap().unwrap();
-        assert_eq!(&view.cols[1].i64s[..], sizes.as_slice());
+        assert_eq!(view.cols[1].i64s(), sizes.as_slice());
         for (at, &key) in sizes.iter().enumerate() {
             let present = if key % 2 == 0 { 0 } else { 2 };
             assert_eq!(view.cols[present].nulls[at], 0);
             assert_eq!(view.cols[2 - present].nulls[at], 1);
             assert_eq!(
-                view.cols[present].i64s[at],
+                view.cols[present].i64s()[at],
                 if present == 0 { -key / 514 } else { key / 514 }
             );
         }

@@ -1578,15 +1578,15 @@ fn prepared_task_reads_renamed_columns_and_deletes_without_opening_later_files()
         assert_eq!(batch.cols.len(), projection.len());
         for (&name, column) in projection.iter().zip(&batch.cols) {
             if name == "label" {
-                assert_eq!(column.kind, BatchKind::Text);
+                assert_eq!(column.kind(), BatchKind::Text);
                 assert_eq!(column.nulls[1..], [1, 0]);
                 assert_eq!([1, 2].map(|r| crate::ffi::text_at(column, r)), ["", "keep"]);
-                assert!(column.rendered.is_empty(), "text needs no copy");
+                assert!(column.rendered().is_empty(), "text needs no copy");
             } else {
-                assert_eq!(column.kind, BatchKind::Int64);
+                assert_eq!(column.kind(), BatchKind::Int64);
                 assert_eq!(column.nulls[1..], [0, 0]);
                 let values = if name == "score" { [20, 20] } else { [11, 12] };
-                assert_eq!(column.i64s[1..], values);
+                assert_eq!(column.i64s()[1..], values);
             }
         }
         assert!(batches.next_batch().unwrap().is_none());

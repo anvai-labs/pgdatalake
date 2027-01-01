@@ -67,7 +67,7 @@ lakehouse_slot_profile_flush(const LakehouseSlotProfile *profile)
 }
 
 /* PgDatalakeBatchColumn.kind for the native, widened int64 buffer. */
-#define LAKE_BATCH_INT64 2
+#define LAKE_BATCH_INT64 PG_DATALAKE_BATCH_KIND_INT64
 
 /* fast-path targets chosen per (kind, atttypid, typmod) */
 typedef enum LakehouseFastTarget
