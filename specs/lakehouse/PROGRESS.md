@@ -277,6 +277,12 @@ and installation are Outside, context and denied controls also flag,
 and warm copy is Within. Active work was recorded and no privacy or
 linking approval follows. No retry, serving, protocol or settings change.
 
+**C2y · 2027-01-01.** The [test owner](modules/21d-payload-tests.md#bounded-fanout-check)
+stops counting attached references once the link decision is certain.
+Authorization, byte comparison and synchronous settlement stay intact.
+These are untimed work bounds. [A9 and C3](modules/06o-portable-advice.md#c2-exit-checks)
+remain open. No serving or settings change.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
