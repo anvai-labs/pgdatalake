@@ -1285,12 +1285,12 @@ and leave all consumer predicates intact.
 
 **Admission.** Require one nonrecursive CTE with default materialization,
 at least two references and exactly two aliases of the same
-lakehouse foreign table. Its only predicates are `a.k = b.k` and
+lakehouse table, foreign or managed. Its only predicates are `a.k = b.k` and
 `a.v <> b.v` in either order or direction. The output starts with the
 key and can include the compared values. The key and value independently
 support int4 or int8. Every reference must be accounted for by a direct
 positive membership test or the equality intersection above. Require
-flat foreign inputs throughout, supported local comparisons and
+flat lakehouse inputs throughout, supported local comparisons and
 a single aggregate result row using count(*), count of distinct keys
 or numeric sums of columns. A bare count wrapper is transparent.
 Decline volatile expressions, payload readers, negative membership,
@@ -1307,8 +1307,8 @@ Keep both permission records. A prepared plan stores no current snapshot
 and reopens the producer on execution. Independent outer scans retain
 their own visibility rules. This does not guarantee that separate opens
 across a concurrent publish see the same snapshot. The rewrite requires
-no cache hit. A bound server still requires a pin. Any managed input
-keeps the whole candidate in the pinned shadow described below.
+no cache hit. A bound server still requires a pin. Managed tables are
+[served by the same rule](#managed-membership).
 
 A current producer uses column marginals only. Never reuse a paired
 summary without the producer pin, even when a different input is pinned.
@@ -1423,31 +1423,34 @@ considered only the pinned membership shape. Paired-statistics collection and th
 guard are separate.
 [Fork samples, snapshot IDs and cost scope](modules/fixtures/sf10-membership-default.json).
 
-#### Managed membership in shadow
+#### Managed membership
 
-With `lakehouse.reader_shadow` enabled for the authenticated superuser,
-the PostgreSQL matcher can also visit a managed producer, outer input
-or joined membership input. Keep the same checks for every alias,
-positive membership consumer, built-in operator and permission. Any
-managed input prevents the rewrite, including under `force`. Setting
-`lakehouse.grouped_membership` to `off` disables the comparison.
+**2027-01-01 · Owner decision.** A managed and a foreign table hold the
+same Iceberg data, and the same query takes the same path. Only the
+lifecycle differs: dropping a managed table drops its data. So one matcher,
+one cost comparison and `lakehouse.grouped_membership` serve both, alone or
+mixed in one statement, on the fork and in the managed extension of the
+PostgreSQL 19 package.
 
-Save the cost inputs before core plans the query. After planning, require
-each relation to have an available, same-role, outermost dynamic statistics
-entry with a positive snapshot matching its explicit pin. Foreign tables
-use table options. Managed tables require a copy-on-write attachment
-without inline identity overrides, row security or capture binding.
-Reject statement selectors and local write entries. Missing evidence
-leaves the choice unknown. Never open a statistics head for this check.
+| Question | Answer for a managed table |
+|---|---|
+| Is the rewrite legal? | The proof above speaks of the rows that a statement sees. It needs no pin, no common snapshot and no file identity |
+| Rows of this transaction | Its scan adds what the transaction inserted and leaves out what it deleted or truncated, as either scan of the pair would |
+| A publication while the statement runs | Each scan of a capture-bound table chooses its own snapshot and takes committed rows that are missing there from this server. The rows are the same in every scan, the snapshots need not be. An unbound table asks the catalog once per statement, with `lakehouse.reuse_scope` at its default `statement` |
+| Row security | Declined, for the owner too |
+| A cached plan | Keeps no snapshot, attachment or staged row. Enabling row security or changing a grant on a comparison function plans it again |
+| Costs | Column estimates of the configured statistics source. Paired counts stay with pinned foreign tables |
+| A staged table | Keeps what its last `ANALYZE` recorded, also with `stats_source = dynamic`, as in ordinary planning. Rows staged since then can make the chosen plan the slower one. They cannot change an answer: the estimate only chooses between two plans that are right for any rows |
+| A capture-bound table | `auto` leaves it alone with `stats_source = dynamic`, the default. It takes no `ANALYZE`, so with `recorded` too unless statistics were restored into it. `force` rewrites |
+| A query left alone because of its cost | Keeps the plan that it has with the setting off, and the join filters of its scans. This holds for foreign tables too. The plan is safe for every role, so a cached one is not made again for another. The estimate needs `SELECT` on the whole table: a plan cached for a role with column grants alone is kept for a role that would have got the grouped one, which costs speed and no answer. A rewritten plan and one that a missing function grant kept out [get none](modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs) |
 
-The host uses the existing producer model. Managed estimates use column
-marginals because the paired summary signature requires foreign table
-options. Report `grouped membership shadow choice=grouped` or
-`choice=pairs` at DEBUG1 when a comparison is possible. The observation
-is scoped to planning. It makes no claim about execution after a role,
-pin, attachment or transaction change. Serving would require a separate
-review of visibility and invalidation across cached plan reuse.
-[Fixture and scope](modules/06o-grouped-controls.md#pinned-membership-in-shadow).
+[One fixture](../../src/test/lakehouse/fixtures/managed-membership-check.py)
+compares `off`, `auto` and `force` with counts that Python forms, over
+changes of the transaction, cached plans, roles, row security and parallel
+plans. [Another](../../src/test/lakehouse/fixtures/capture-membership-check.py)
+publishes between two scans of one statement under capture, and the
+[staged fixture](../../src/test/lakehouse/fixtures/managed-staged-scan-check.py)
+does so without capture.
 
 #### Sparse and skewed keys under concurrent reads
 
@@ -2241,11 +2244,17 @@ remains SeaweedFS until the compose-swap slice lands.
 
 ## Superseded
 
+2027-01-01 · Any managed input kept an entry 4 candidate in shadow: the
+matcher compared costs for pinned inputs under `lakehouse.reader_shadow` and
+rewrote nothing, also under `force`. The owner decided that both kinds of
+table share one path, so managed tables are [served](#managed-membership) and
+that observation is gone.
+
 2026-12-31 · Entry 4 required a positive snapshot pin on every foreign
 input. This excluded ordinary catalog-current tables even when the
 producer can obtain both values from a single authorized scan. For
 that case the owner reopened admission. Keep the pin requirement for
-bound servers, paired evidence and the managed shadow. The earlier
+bound servers and paired evidence. The earlier
 catalog-current EXPLAIN comparison records the old behavior.
 
 2026-12-27. The [shadow assessment](#shadow-aggregation-decision) proposed

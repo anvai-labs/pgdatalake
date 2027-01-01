@@ -59,6 +59,8 @@ def write_origin(objects, tables, hooks):
       conflict_type       the error type of those 409 answers
       fail_status         {table: http status} answered, nothing applied
       drop_reply          tables whose commit is applied but answered 504
+      before_load         what to call before the next load of a table is answered
+      before_data         what to call before the next read of a data file is answered
       fail_loads          tables whose every load is answered 503
       moved_by_loads      tables that another writer appends to after every
                           answer to a load of them
@@ -185,6 +187,8 @@ def write_origin(objects, tables, hooks):
                          if self.path == t["route"]), None)
             if name is not None:
                 loads.append(name)
+                if callback := hooks.pop("before_load", None):
+                    callback()
                 if name in hooks.get("fail_loads", ()):
                     return self.reply(503, b"")
                 data = json.dumps({
@@ -193,6 +197,8 @@ def write_origin(objects, tables, hooks):
                 if name in hooks.get("moved_by_loads", ()):
                     move_main(state[name], json.loads(state[name]["metadata"]), 7_000_000 + len(loads))
             elif self.path in objects:
+                if self.path.endswith(".parquet") and (callback := hooks.pop("before_data", None)):
+                    callback()
                 data = objects[self.path]
             else:
                 return self.send_error(404)
@@ -1932,7 +1938,7 @@ def b16_policy_rollback(c, stock):
 def exercise(db, directory, stock, latin=False, only=None):
     """Run every case, or `only` this one, against a fresh origin."""
     ns_uuid = {"cow_repeat": uuid4(), "repair_binary": uuid4(), "repair": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
-               "events_nan": uuid4(), "events_wide": uuid4(), "events_many": uuid4(),
+               "events_nan": uuid4(), "events_wide": uuid4(), "events_many": uuid4(), "events_keys": uuid4(),
                "events_part": uuid4()}
     ns_uuid["restored"] = uuid4()
     ns_uuid["float_bits"] = uuid4()
@@ -1971,6 +1977,8 @@ def exercise(db, directory, stock, latin=False, only=None):
                         {"id": 1, "name": "score", "type": "long", "required": False},
                         {"id": 2, "name": "label", "type": "string", "required": False},
                         {"id": 3, "name": "f", "type": "double", "required": False}],
+                     "events_keys": [
+                        {"id": i, "name": n, "type": "long", "required": False} for i, n in enumerate("kv", 1)],
                      "events_part": [
                         {"id": 1, "name": "score", "type": "long", "required": False},
                         {"id": 2, "name": "label", "type": "string", "required": False}],

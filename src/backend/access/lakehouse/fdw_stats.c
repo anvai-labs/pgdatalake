@@ -170,10 +170,8 @@ typedef struct LakehouseRelStats
 	Oid			loaded_as;		/* role that populated this entry */
 	char	   *selector;		/* NULL: the current snapshot */
 	bool		available;		/* the snapshot's metadata was read */
-	bool		scoped_pin;		/* use only local estimates for rewrite costs */
-#ifndef LAKEHOUSE_STOCK_FDW
-	bool		shadow_pinned;	/* outer planner read the attachment's pin */
-#endif
+	bool		recorded;		/* rewrite costs take pg_class and
+								 * pg_statistic */
 	int64		rows;			/* the data files' record count */
 	int64		snapshot_id;
 	int			natts;
@@ -1036,27 +1034,6 @@ lakehouse_stats_find(Oid relid, const char *selector)
 	return NULL;
 }
 
-#ifndef LAKEHOUSE_STOCK_FDW
-/*
- * Inspect only the enclosing planner's completed statistics walk. Nested
- * planners share the memo and may have populated it under another role.
- * A local write can make the snapshot an incomplete view of the relation.
- */
-bool
-lakehouse_stats_shadow_pinned(Oid relid)
-{
-	LakehouseRelStats *entry;
-
-	if (!lakehouse_stats_dynamic() || lakehouse_stats_depth != 1)
-		return false;
-	entry = lakehouse_stats_find(relid, NULL);
-	return entry != NULL && entry->available && entry->shadow_pinned &&
-		entry->loaded_as == GetUserId() &&
-		lakehouse_find_write_entry(relid) == NULL &&
-		!lakehouse_fdw_has_write_entry(relid);
-}
-#endif
-
 /*
  * The statistics of one table at one snapshot, fetched at most once per
  * planning cycle. A table whose metadata cannot be read is remembered as
@@ -1118,13 +1095,8 @@ lakehouse_stats_get(Oid relid, const char *selector)
 		LakehouseOptions opts;
 		bool		readable = !declined;
 #ifndef LAKEHOUSE_STOCK_FDW
-		bool		managed_pin = false;
-		bool		observe = selector == NULL && lakehouse_stats_depth == 1 &&
-			lakehouse_reader_shadow_active();
-
 		if (managed && readable)
-			readable = lakehouse_managed_stats_options(relid, &opts,
-													   observe ? &managed_pin : NULL);
+			readable = lakehouse_managed_stats_options(relid, &opts);
 		else if (!managed)
 #endif
 			ExtractOptions(relid, GetUserId(), &opts);
@@ -1135,9 +1107,15 @@ lakehouse_stats_get(Oid relid, const char *selector)
 		 * not its whole view.
 		 */
 		if (!readable)
+		{
 			entry->available = false;
+#ifndef LAKEHOUSE_STOCK_FDW
+			/* A staged table, say: ordinary planning uses what ANALYZE left. */
+			entry->recorded = managed && !declined;
+#endif
+		}
 		else if (lakehouse_OptionsBindOrigin(&opts))
-			entry->scoped_pin = selector == NULL && opts.snapshot_id != NULL &&
+			entry->recorded = selector == NULL && opts.snapshot_id != NULL &&
 				opts.read_binding.expected_table_uuid != NULL;
 		else
 		{
@@ -1155,12 +1133,6 @@ lakehouse_stats_get(Oid relid, const char *selector)
 				MemoryContextSwitchTo(lakehouse_stats_ctx);
 				entry->rows = pg_datalake_stats_head_rows(head);
 				entry->snapshot_id = pg_datalake_stats_head_snapshot(head);
-#ifndef LAKEHOUSE_STOCK_FDW
-				/* stats_head_open already parsed this pin for the selector. */
-				entry->shadow_pinned = observe && (!managed || managed_pin) &&
-					opts.snapshot_id != NULL && entry->snapshot_id > 0 &&
-					pg_strtoint64(opts.snapshot_id) == entry->snapshot_id;
-#endif
 				entry->natts = tupdesc->natts;
 				entry->attrs = (LakehouseAttrStats *)
 					palloc0(sizeof(LakehouseAttrStats) * Max(tupdesc->natts, 1));
@@ -1440,12 +1412,13 @@ lakehouse_column_estimate(RangeTblEntry *rte, AttrNumber attnum, bool need_margi
 	if (lakehouse_stats_dynamic())
 	{
 		entry = lakehouse_stats_get(rte->relid, stats_rte_selector(rte));
-		if (entry == NULL || (!entry->available && !entry->scoped_pin))
+		if (entry == NULL || (!entry->available && !entry->recorded))
 			return false;
 	}
 
 	/*
-	 * A scoped pin deliberately never opens a statistics head. Use the same
+	 * A scoped pin deliberately never opens a statistics head, and no
+	 * snapshot is the whole view of a staged managed table. Use the same
 	 * advisory pg_class and pg_statistic pair as recorded planning, never mix
 	 * a sampled row count into a live metadata estimate. This is a cost input
 	 * only, never evidence for a rewrite or conversion.
@@ -1594,7 +1567,7 @@ stats_batch_options(Oid relid, LakehouseOptions *opts)
 	{
 #ifndef LAKEHOUSE_STOCK_FDW
 		if (managed)
-			readable = lakehouse_managed_stats_options(relid, opts, NULL);
+			readable = lakehouse_managed_stats_options(relid, opts);
 		else
 #endif
 			ExtractOptions(relid, GetUserId(), opts);

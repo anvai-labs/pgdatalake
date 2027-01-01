@@ -134,6 +134,64 @@ def publish_during_read(c, publish):
     c.sql("DROP TABLE released; ALTER TABLE st SET (write_mode = 'staged')")
 
 
+def membership_between_scans(c):
+    """Pending rows reach the lake while a self-join runs, before its one catalog
+    answer or once it has opened a file. Grouped membership leaves two of its three
+    scans. No row is lost or read twice."""
+    member = import_module("managed-membership-check")
+    c.sql(f"CREATE TABLE pairs_st(k bigint, v bigint) USING lakehouse WITH (write_mode = 'staged'); "
+          f"SELECT lakehouse.attach_table('pairs_st', '{c.db}.events_keys', 'fdwcat')")
+    have = []
+
+    def add(*pairs):
+        have.extend((k, v, None) for k, v in pairs)
+        return "INSERT INTO pairs_st VALUES " + ", ".join(f"({k}, {v})" for k, v in pairs)
+
+    publish = "SELECT lakehouse.publish_staged('pairs_st')"
+    c.sql(add(*((k, v) for k in range(1, 9) for v in ((1, 2) if k < 3 else (5, 5)))))
+    assert int(c.sql(publish)) == 1
+    query, hooks = member.ask("pairs_st"), c.origin["hooks"]
+    rounds = [(when, mode) for when in ("before_load", "before_data") for mode in ("off", "force")]
+    for key, (when, mode) in enumerate(rounds, 3):
+        setup = SERIAL + f"SET lakehouse.grouped_membership = {mode}; "
+        assert (member.GROUPED in c.sql(setup + "EXPLAIN (VERBOSE, COSTS OFF) " + query)) == (mode == "force")
+        c.sql(add((key, 6), (key + 10, 1), (key + 10, 2)))
+        c.origin["loads"].clear()
+        published = []
+        hooks[when] = lambda: published.append((list(c.origin["loads"]), int(c.sql(publish))))
+        got = c.sql(setup + query)
+        # The statement asked once, and its rows were published before it ended.
+        assert published == [(["events_keys"], 1)], (when, mode, published)
+        assert got == c.sql(setup + query) == member.count(have), (when, mode, got, member.count(have))
+
+
+def membership_costs(c):
+    """A staged table keeps the statistics of its last ANALYZE, so those decide
+    about grouped membership. Rows staged later change the plan only after the
+    next one. An old estimate gives a worse plan, never another answer."""
+    member = import_module("managed-membership-check")
+    dense, unique = ([(n % 40 * 2, n // 40 % 5, None) for n in range(4000)],
+                     [(n * 2 + 1, n % 3, None) for n in range(4000)])
+    query = member.ask("costs_st")
+    for source in ("dynamic", "recorded"):
+        for first, grouped, later, after in ((unique, False, dense, None), (dense, True, unique, None)):
+            c.sql("CREATE TABLE costs_st(k bigint, v bigint) USING lakehouse WITH (write_mode = 'staged'); "
+                  f"SELECT lakehouse.attach_table('costs_st', '{c.db}.events_keys', 'fdwcat')")
+            rows = []
+            for more, analyzed, expected in ((first, False, False), ([], True, grouped), (later, False, grouped),
+                                             ([], True, after)):
+                if more:
+                    rows += more
+                    c.sql("INSERT INTO costs_st VALUES " + ", ".join(f"({k}, {v})" for k, v, _ in more))
+                if analyzed:
+                    c.sql("ANALYZE costs_st")
+                setup = SERIAL + f"SET lakehouse.stats_source = {source}; "
+                chosen = member.GROUPED in c.sql(setup + "EXPLAIN (VERBOSE, COSTS OFF) " + query)
+                assert expected is None or chosen == expected, (source, len(rows), analyzed, chosen)
+                assert c.sql(setup + query) == member.count(rows), (source, len(rows), analyzed)
+            c.sql("DROP TABLE costs_st")
+
+
 def few_of_many(c, publish):
     """Two columns of a table with 200, from files and from rows not yet published."""
     names = [f"c{i}" for i in range(1, 201)]
@@ -930,6 +988,8 @@ def check(c):
     mode_in_transaction(c)
     mode_and_estimate(c)
     publish_during_read(c, publish)
+    membership_costs(c)  # before the table of the next one has files
+    membership_between_scans(c)
     current_of(c)
     few_of_many(c, publish)
     backwards(c)

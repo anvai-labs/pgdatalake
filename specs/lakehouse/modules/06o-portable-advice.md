@@ -694,6 +694,10 @@ using the current dynamic planning memo. No new scan fact, request,
 preference field or serving selector. The [08d observation gate](08d-join-cardinality.md#membership-observation)
 still applies.
 
+*(2027-01-01: PostgreSQL now [serves](../19-query-shape-taxonomy-and-cost-model.md#managed-membership)
+managed inputs by the rule for foreign ones, and the observation is gone.
+This adds no scan fact, request or preference field.)*
+
 ## 2026-12-29 · Verify experiment settings
 
 The [sweep](../../../scripts/perf/README.md#re-baseline-sweep-with-both-ledgers)

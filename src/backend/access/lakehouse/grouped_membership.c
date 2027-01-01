@@ -71,27 +71,13 @@ flat_select(Query *q)
 
 /*
  * The same walk visits producer aliases, outer inputs and IN consumers.
- * A managed input confines the entire candidate to pinned observation.
- * Ordinary foreign tables may instead resolve at execution.
+ * A table without a pin resolves at execution.
  */
 typedef struct MembershipInputs
 {
 	Oid			extid;
-	bool		observe;
-	bool		managed;
 	bool		has_current;
-	List	   *relids;
 } MembershipInputs;
-
-struct LakehouseMembershipShadow
-{
-	List	   *relids;
-	RangeTblEntry *source;
-	Var		   *key;
-	Var		   *value;
-	int			width;
-	int			readers;
-};
 
 /*
  * Absence selects the current table. Never interpret a malformed pin as
@@ -145,8 +131,10 @@ membership_reader(Query *q, RangeTblEntry *rte, MembershipInputs *inputs)
 #ifdef LAKEHOUSE_STOCK_FDW
 		return false;
 #else
-		if (!inputs->observe || !lakehouse_rel_is_managed(rte->relid))
+		if (!lakehouse_rel_is_managed(rte->relid))
 			return false;
+		/* The scan finds its own snapshot and adds this transaction's rows. */
+		inputs->has_current = true;
 #endif
 	}
 	else if (rte->relkind != RELKIND_FOREIGN_TABLE ||
@@ -159,15 +147,7 @@ membership_reader(Query *q, RangeTblEntry *rte, MembershipInputs *inputs)
 	unsafe = (constraints && constraints->has_generated_virtual) ||
 		(managed && rel->rd_rel->relrowsecurity);
 	table_close(rel, NoLock);
-	if (unsafe)
-		return false;
-
-	if (inputs->observe)
-	{
-		inputs->managed |= managed;
-		inputs->relids = lappend_oid(inputs->relids, rte->relid);
-	}
-	return true;
+	return !unsafe;
 }
 
 static bool
@@ -539,33 +519,6 @@ prefer_grouping(RangeTblEntry *rte, Var *key, Var *value, int width, int readers
 		MEMBERSHIP_GROUPED : MEMBERSHIP_PAIRS;
 }
 
-#ifndef LAKEHOUSE_STOCK_FDW
-/*
- * Cost only with evidence already acquired by ordinary planning. Recheck
- * the role and every input before calling the shared estimator. No query,
- * plan or permission dependency is handed back to the serving path.
- */
-void
-lakehouse_membership_observe(const LakehouseMembershipShadow *shadow)
-{
-	MembershipChoice choice;
-	ListCell   *lc;
-
-	if (!lakehouse_reader_shadow_active() || !lakehouse_stats_dynamic())
-		return;
-	foreach(lc, shadow->relids)
-	{
-		if (!lakehouse_stats_shadow_pinned(lfirst_oid(lc)))
-			return;
-	}
-	choice = prefer_grouping(shadow->source, shadow->key, shadow->value,
-							 shadow->width, shadow->readers, true);
-	if (choice != MEMBERSHIP_UNKNOWN)
-		elog(DEBUG1, "lakehouse: grouped membership shadow choice=%s",
-			 choice == MEMBERSHIP_GROUPED ? "grouped" : "pairs");
-}
-#endif
-
 /* Construct the replacement only after admission and selection. */
 static void
 emit_grouped_producer(Query *body, Var *key, Var *value, Oid gt)
@@ -624,8 +577,7 @@ emit_grouped_producer(Query *body, Var *key, Var *value, Oid gt)
 }
 
 bool
-lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
-								   LakehouseMembershipShadow **shadow)
+lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 {
 	CommonTableExpr *cte;
 	Query	   *body;
@@ -643,6 +595,7 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 	Oid			gt;
 	Node	   *limit = q->limitCount;
 	List	   *procs;
+	bool		executable = true;
 	bool		producer_pinned;
 
 	if (list_length(q->cteList) != 1 || !q->hasSubLinks || !q->hasAggs ||
@@ -676,7 +629,6 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 	first = linitial_node(RangeTblEntry, body->rtable);
 	second = lsecond_node(RangeTblEntry, body->rtable);
 	inputs.extid = get_extension_oid("lakehouse", true);
-	inputs.observe = lakehouse_reader_shadow_active() && lakehouse_stats_dynamic();
 	if (!OidIsValid(inputs.extid) || first->relid != second->relid ||
 		!membership_reader(body, first, &inputs) ||
 		!membership_reader(body, second, &inputs))
@@ -711,8 +663,7 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 			return false;
 		width += get_typlen(coltype);
 	}
-	if (!membership_consumers(q, cte, type, eqfn, &inputs) ||
-		(inputs.managed && inputs.has_current))
+	if (!membership_consumers(q, cte, type, eqfn, &inputs))
 		return false;
 	get_sort_group_operators(INT8OID, false, false, true, NULL, NULL, &gt, NULL);
 	if (gt >= FirstUnpinnedObjectId || get_opcode(gt) != F_INT8GT)
@@ -721,29 +672,25 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 	/* GRANT can enable the fold just as REVOKE can disable it. */
 	procs = list_make4_oid(eqfn, value->vartype == INT8OID ? F_INT8NE : F_INT4NE,
 						   F_INT8GT, F_COUNT_ANY);
-	if (!inputs.managed)
-		*checked_procs = procs;
 	foreach(lc, procs)
 	{
 		if (object_aclcheck(ProcedureRelationId, lfirst_oid(lc), GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
-			return false;
+			executable = false;
 	}
-
-	if (inputs.managed)
+	if (!executable)
 	{
-		/* Core may destructively plan the tree. Keep only the cost inputs. */
-		LakehouseMembershipShadow *candidate = palloc_object(LakehouseMembershipShadow);
-
-		candidate->relids = inputs.relids;
-		candidate->source = copyObject(first);
-		candidate->key = copyObject(key);
-		candidate->value = copyObject(value);
-		candidate->width = width;
-		candidate->readers = cte->cterefcount;
-		*shadow = candidate;
+		*checked_procs = procs;
 		return false;
 	}
 
+	/*
+	 * A query left alone because of its cost has the plan that it would have
+	 * without this rewrite, which is safe for any role. Do not report the
+	 * functions: the plan would depend on the role, and its scans would get
+	 * no filter from a join. The price is that the estimate does need SELECT
+	 * on the table: a cached plan made for a role without it also serves a
+	 * role that would have got the grouped one.
+	 */
 	if (!force &&
 		prefer_grouping(first, key, value, width, cte->cterefcount,
 						producer_pinned) != MEMBERSHIP_GROUPED)
@@ -754,8 +701,11 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force,
 	 * invoker and selector. One physical scan supplies both sides of the
 	 * membership test, including on a cached plan. The executor opens its
 	 * normal authorized input once per execution. Neither a planning snapshot
-	 * nor a hit in the optional statement cache is required.
+	 * nor a hit in the optional statement cache is required. That holds for a
+	 * managed table too: its scan brings the rows that this transaction added
+	 * or removed, as either scan of the pair would have.
 	 */
+	*checked_procs = procs;
 	emit_grouped_producer(body, key, value, gt);
 	return true;
 }

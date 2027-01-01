@@ -62,6 +62,8 @@ struct Fixture {
     approved_target: Option<BindingDescriptor>,
     dispatch_hint: Option<PublicationDispatchHint>,
     member_byte_budget: Option<usize>,
+    /// The captured bigint columns in table order, by default `id` alone.
+    columns: Option<Vec<String>>,
     #[serde(flatten)]
     legacy: Option<LegacyTarget>,
 }
@@ -195,6 +197,14 @@ fn s3_options() -> S3Options {
 }
 
 impl Fixture {
+    fn columns(&self) -> Vec<(String, IcebergType)> {
+        let names = self.columns.clone().unwrap_or_else(|| vec!["id".into()]);
+        names
+            .into_iter()
+            .map(|name| (name, IcebergType::Long))
+            .collect()
+    }
+
     fn captured_bytes(&self) -> usize {
         self.member_byte_budget.unwrap_or(CAPTURED_BYTES)
     }
@@ -483,7 +493,7 @@ impl FixtureCatalog<'_> {
             target,
             purpose,
             credentials,
-            vec![("id".into(), IcebergType::Long)],
+            self.target.columns(),
             PublicationLimits {
                 captured_bytes: self.target.captured_bytes(),
                 captured_rows: CAPTURED_ROWS,

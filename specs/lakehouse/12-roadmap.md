@@ -380,6 +380,12 @@ loaded stock FDW. Verify the existing auto decision and result with the
 original SF10 statement. Other selector work, grouped experiments,
 managed serving and release gates remain closed.
 
+**2027-01-01 · Managed tables take the membership rewrite.** The owner
+decided that managed and foreign tables share one query path, with
+`lakehouse.grouped_membership` on `auto` for both
+([rule and evidence](19-query-shape-taxonomy-and-cost-model.md#managed-membership)).
+This ends the gate of the next entry. Row security still declines.
+
 **2026-12-31 · Managed membership in shadow, recorded after the merge.**
 #819 merged on 2026-12-30 UTC and added no entry here. With
 `lakehouse.reader_shadow` on, one PostgreSQL matcher now visits both
@@ -396,7 +402,7 @@ plans for managed inputs stays gated. The owner had this entry
 recorded on 2026-12-31, because the pull request carried none.
 
 [pinned819]: modules/06o-grouped-controls.md#pinned-membership-in-shadow
-[shadow819]: 19-query-shape-taxonomy-and-cost-model.md#managed-membership-in-shadow
+[shadow819]: 19-query-shape-taxonomy-and-cost-model.md#managed-membership
 
 **2026-12-31 · Capture-bound row security, recorded after the merge.**
 #789 merged on 2026-12-29 UTC: opt-in PostgreSQL row security on

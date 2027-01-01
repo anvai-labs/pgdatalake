@@ -553,7 +553,7 @@ sh() {
             "publisher-scope-check.sh", "publisher-reload-check.sh", "publisher-deadline-check.sh",
             "publisher-standby-check.sh", "text-order-pushdown-check.py", "fixture_suite.py",
             "condition-pushdown-check.py", "metadata-aggregates-check.py", "top-n-pruning-check.py",
-            "membership-reduction-check.py",
+            "membership-reduction-check.py", "managed-membership-check.py",
             "start-value-pushdown-check.py",
             "bloom-pushdown-check.py", "bloom-writer-check.py", "page-skipping-check.py",
         ))

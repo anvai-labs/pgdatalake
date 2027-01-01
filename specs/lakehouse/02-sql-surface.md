@@ -442,8 +442,8 @@ See [setup, scope and caveats](08-maintenance.md#42-estimate-groups-with-multipl
 
 **`lakehouse.grouped_membership`** (2026-12-24: not on the PostgreSQL 17 stock package, [module 06n](modules/06n-pg-compat.md)) (`PGC_USERSET`, default `auto` on both
 hosts) controls a cost-based rewrite of a repeated self-join CTE used
-only in positive integer key membership tests on eligible lakehouse foreign
-tables. On stock PG19, have an administrator
+only in positive integer key membership tests on eligible lakehouse tables,
+[foreign and managed](19-query-shape-taxonomy-and-cost-model.md#managed-membership). On stock PG19, have an administrator
 [preload the module or run `LOAD 'anvai_lake_fdw'` in the session](../../src/backend/access/lakehouse/stock/README.md#opt-in-cte-pivot)
 before planning. Setting the variable alone cannot install the hook.
 Use `SET LOCAL lakehouse.grouped_membership = off` before planning
