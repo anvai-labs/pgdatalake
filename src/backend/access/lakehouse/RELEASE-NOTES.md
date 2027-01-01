@@ -37,6 +37,15 @@ The [stock README](stock/README.md) describes the packages.
   and helps where equal keys stand together in the files. A stored value that
   its column cannot take no longer raises an error if its row is left out.
   [Rules](../../../../specs/lakehouse/modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
+- **Fixed: some queries read more files than needed.** A query that
+  `lakehouse.grouped_membership` rewrote, or could not rewrite because a
+  function grant was missing, lost join key pruning, and the two filters that
+  you can turn on, `lakehouse.top_n_pruning` and
+  `lakehouse.membership_reduction`. So did one whose `UNION ALL` branches
+  `lakehouse.cte_pivot` merged.
+  Results were right. Such a plan still goes without if it reads a table under
+  row security.
+  [Rules](../../../../specs/lakehouse/modules/02d-embedded-published-reader.md#plans-that-depend-on-the-role).
 - **Fixed: on an unmodified PostgreSQL, `lakehouse.top_n_pruning = on` could
   lose rows when a parallel subquery ran again with a larger `LIMIT` or
   `OFFSET`, or without a `LIMIT`.** The subquery has to hold `ORDER BY key LIMIT
