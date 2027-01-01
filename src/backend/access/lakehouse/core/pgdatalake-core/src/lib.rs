@@ -80,6 +80,8 @@ pub mod staged;
 pub mod stat_bounds;
 pub(crate) mod stats_head;
 pub mod storage;
+mod support;
+pub use support::support_record;
 #[cfg(feature = "host-integration")]
 mod table_reader;
 #[cfg(all(test, feature = "host-integration"))]

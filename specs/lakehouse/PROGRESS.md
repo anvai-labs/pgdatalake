@@ -1,5 +1,13 @@
 # Lakehouse progress and release gates
 
+## Support record for scan units
+
+2027-01-01 · A build and a release now use one
+[record](modules/06h-lake-io-frame.md#support-record-v1) to say which scan
+unit versions they support, and a host compares both. The list of this
+build is empty. The [kit](modules/reader-conformance.md) carries 23
+portable JSON inputs. Execution and release manifests remain open.
+
 ## Portable F2 table and F5 and F6 evidence
 
 2026-12-31 · The [kit](modules/reader-conformance.md) carries 22 portable

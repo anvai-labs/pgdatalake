@@ -1,0 +1,152 @@
+{
+  "accepted": [
+    {
+      "id": "no_identity",
+      "record": "{\"version\":1,\"build\":null,\"scan_units\":[]}"
+    },
+    {
+      "id": "empty_list",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[]}"
+    },
+    {
+      "id": "two_profiles",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[1]},{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-b\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[1,3]}]}"
+    },
+    {
+      "id": "sha256_commit",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[]}"
+    }
+  ],
+  "refused": [
+    {
+      "id": "entries_without_identity",
+      "record": "{\"version\":1,\"build\":null,\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[1]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "missing_build",
+      "record": "{\"version\":1,\"scan_units\":[]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "missing_list",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "unknown_member",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[],\"extra\":1}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "unknown_build_member",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"dirty\":true},\"scan_units\":[]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "unknown_profile_part",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\",\"region\":\"x\"},\"versions\":[1]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "missing_profile_part",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"delivery\":\"arrow-batches\"},\"versions\":[1]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "blank_profile_part",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\" \",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[1]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "repeated_profile",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[1]},{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[2]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "no_versions",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "version_zero",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[0,1]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "repeated_version",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[1,1]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "descending_versions",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[2,1]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "version_as_text",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":[\"1\"]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "version_range",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},\"versions\":{\"from\":1,\"to\":3}}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "short_commit",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "changed_tree",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111-dirty\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "uppercase_commit",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "short_settings",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "build_as_array",
+      "record": "{\"version\":1,\"build\":[\"1111111111111111111111111111111111111111\",\"0000000000000000000000000000000000000000000000000000000000000000\"],\"scan_units\":[]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "entry_as_array",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[[{\"target\":\"linux\",\"architecture\":\"x86_64\",\"binding\":\"embedded\",\"operation\":\"scan\",\"resolver\":\"catalog\",\"storage\":\"route-a\",\"authorization\":\"scoped\",\"format\":\"iceberg-v2\",\"deletes\":\"position-and-equality\",\"delivery\":\"arrow-batches\"},[1]]]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "profile_as_array",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[{\"profile\":[\"linux\",\"x86_64\",\"embedded\",\"scan\",\"catalog\",\"route-a\",\"scoped\",\"iceberg-v2\",\"position-and-equality\",\"arrow-batches\"],\"versions\":[1]}]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "repeated_member",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[],\"scan_units\":[]}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "trailing_text",
+      "record": "{\"version\":1,\"build\":{\"source_commit\":\"1111111111111111111111111111111111111111\",\"settings\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"scan_units\":[]}{}",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "not_an_object",
+      "record": "[]",
+      "code": "invalid_support_record"
+    },
+    {
+      "id": "another_record_version",
+      "record": "{\"version\":2,\"capabilities\":{}}",
+      "code": "unsupported_contract"
+    }
+  ]
+}
