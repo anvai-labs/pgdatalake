@@ -11,7 +11,7 @@ fn deferred_commit_keeps_the_displaced_body_charged_until_release() {
     let incoming = Arc::as_ptr(&staged.extents[&0].payload.body);
     owner.physical.delay_releases(true);
     let retirement = owner.commit_deferred(staged.compare()).unwrap().unwrap();
-    assert_eq!(Arc::as_ptr(retirement.body().unwrap()), incoming);
+    assert_eq!(std::ptr::from_ref(retirement.body().unwrap()), incoming);
     assert_eq!(retirement.bytes().unwrap(), DATA);
     assert_eq!(
         Arc::as_ptr(&owner.files[&READER].extents[&0].payload.body),

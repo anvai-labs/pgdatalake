@@ -155,8 +155,8 @@ struct Retirement {
 }
 
 impl Retirement {
-    fn body(&self) -> Option<&Arc<Body>> {
-        self.displaced.as_ref()
+    fn body(&self) -> Option<&Body> {
+        self.displaced.as_deref()
     }
 
     fn bytes(&self) -> Option<&[u8]> {
