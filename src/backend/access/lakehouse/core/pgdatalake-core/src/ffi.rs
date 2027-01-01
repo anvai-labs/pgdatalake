@@ -2575,7 +2575,8 @@ pub(crate) fn batch_parts_for_c(
 /// Date32 → `values` as *const i64; Float64 → `values` as *const f64;
 /// Int32/Date32Days → `values` as *const i32; Float32 → `values` as *const
 /// f32; Decimal64 → `values` as *const i64 unscaled, with `decimal_scale`
-/// the power of ten to divide by (0 or more); Text/Bytes/Rendered → `spans`.
+/// the power of ten to divide by (0 or more); Bytes16 → `values` as *const u8,
+/// 16 bytes per row; Text/Bytes/Rendered → `spans`.
 /// `nulls` is a byte per batch row (1 = NULL). All pointers are valid until
 /// the next advance or close.
 #[repr(C)]
@@ -2619,6 +2620,7 @@ pub const PG_DATALAKE_BATCH_KIND_DECIMAL64: i32 = 9;
 pub const PG_DATALAKE_BATCH_KIND_INT32: i32 = 10;
 pub const PG_DATALAKE_BATCH_KIND_FLOAT32: i32 = 11;
 pub const PG_DATALAKE_BATCH_KIND_DATE32_DAYS: i32 = 12;
+pub const PG_DATALAKE_BATCH_KIND_BYTES16: i32 = 15;
 
 // The batch interface is fixed: C was compiled against these numbers and
 // this layout. A new kind takes a new number; none of these may move.
@@ -2637,6 +2639,7 @@ const _: () = {
     assert!(BatchKind::Int32 as i32 == 10 && PG_DATALAKE_BATCH_KIND_INT32 == 10);
     assert!(BatchKind::Float32 as i32 == 11 && PG_DATALAKE_BATCH_KIND_FLOAT32 == 11);
     assert!(BatchKind::Date32Days as i32 == 12 && PG_DATALAKE_BATCH_KIND_DATE32_DAYS == 12);
+    assert!(BatchKind::Bytes16 as i32 == 15 && PG_DATALAKE_BATCH_KIND_BYTES16 == 15);
     assert!(size_of::<BatchKind>() == 4);
 
     assert!(size_of::<BatchSpan>() == 16 && align_of::<BatchSpan>() == 8);
@@ -3067,6 +3070,7 @@ pub(crate) unsafe fn render_batch_cell(
         // 32 bits reads 0.10000000149011612.
         ColumnData::Float32(values) => crate::parquet::format_f64(f64::from(values[r])),
         ColumnData::Date32Days(values) => crate::parquet::format_date32(values[r]),
+        ColumnData::Bytes16(_) => crate::parquet::format_uuid16(&cview.bytes16()[r]),
         ColumnData::Text(spans) | ColumnData::Rendered { spans, .. } => {
             let sp = &spans[r];
             let len = usize::try_from(sp.len).unwrap_or(0);

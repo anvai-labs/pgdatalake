@@ -52,6 +52,7 @@ enum Cell {
         unscaled: i64,
         scale: i32,
     },
+    Bytes16([u8; 16]),
 }
 
 /// The bytes of the span of `row` of a view: a pointer and a length.
@@ -100,6 +101,7 @@ fn decode_view(view: &BatchColumnView, row: usize) -> Cell {
         BatchKind::Int32 => Cell::I64(i64::from(view.i32s()[row])),
         BatchKind::Float32 => Cell::F64(f64::from(view.f32s()[row]).to_bits()),
         BatchKind::Date32Days => Cell::DateDays(i64::from(view.i32s()[row])),
+        BatchKind::Bytes16 => Cell::Bytes16(view.bytes16()[row]),
     }
 }
 
@@ -159,7 +161,7 @@ const KINDS: [(&str, Pinned); 37] = [
     ("time32(ms)", Always(BatchKind::Rendered)),
     ("time64(us)", Always(BatchKind::Rendered)),
     ("time64(ns)", Always(BatchKind::Rendered)),
-    ("fixed_size_binary(16)", Always(BatchKind::Rendered)),
+    ("fixed_size_binary(16)", Always(BatchKind::Bytes16)),
     // No file reaches the converter with this type: opening refuses it.
     // What it reads as is a defect, pinned only so that its fix is seen.
     ("int16", Always(BatchKind::Rendered)),
@@ -687,7 +689,10 @@ fn span_sources() -> Vec<Source> {
                         .expect("16 bytes a value"),
                 )
             }),
-            |array, row| Cell::Rendered(uuid_text(array.as_fixed_size_binary().value(row))),
+            |array, row| {
+                let value = array.as_fixed_size_binary().value(row);
+                Cell::Bytes16(value.try_into().expect("16 bytes a value"))
+            },
         ),
     ]
 }
@@ -927,17 +932,19 @@ fn assert_shape(view: &BatchColumnView, rows: usize, context: &str) {
         view.rendered().len(),
         view.i32s().len(),
         view.f32s().len(),
+        view.bytes16().len(),
     ];
     let expected = match view.kind() {
-        BatchKind::Bool => [rows, 0, 0, 0, 0, 0, 0],
+        BatchKind::Bool => [rows, 0, 0, 0, 0, 0, 0, 0],
         BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32 | BatchKind::Decimal64 => {
-            [0, rows, 0, 0, 0, 0, 0]
+            [0, rows, 0, 0, 0, 0, 0, 0]
         }
-        BatchKind::Float64 => [0, 0, rows, 0, 0, 0, 0],
-        BatchKind::Text | BatchKind::Bytes => [0, 0, 0, rows, 0, 0, 0],
-        BatchKind::Rendered => [0, 0, 0, rows, rows, 0, 0],
-        BatchKind::Int32 | BatchKind::Date32Days => [0, 0, 0, 0, 0, rows, 0],
-        BatchKind::Float32 => [0, 0, 0, 0, 0, 0, rows],
+        BatchKind::Float64 => [0, 0, rows, 0, 0, 0, 0, 0],
+        BatchKind::Text | BatchKind::Bytes => [0, 0, 0, rows, 0, 0, 0, 0],
+        BatchKind::Rendered => [0, 0, 0, rows, rows, 0, 0, 0],
+        BatchKind::Int32 | BatchKind::Date32Days => [0, 0, 0, 0, 0, rows, 0, 0],
+        BatchKind::Float32 => [0, 0, 0, 0, 0, 0, rows, 0],
+        BatchKind::Bytes16 => [0, 0, 0, 0, 0, 0, 0, rows],
     };
     assert_eq!(filled, expected, "{context}");
     assert_eq!(view.nulls.len(), rows, "{context}");
@@ -979,6 +986,7 @@ fn row_path_agrees(seen: &Cell, cell: &CellValue) -> bool {
             let scale = i8::try_from(*scale).expect("a decimal scale");
             format_decimal128(i128::from(*unscaled), scale) == *b
         }
+        (Cell::Bytes16(a), CellValue::Str(b)) => uuid_text(a) == *b,
         _ => false,
     }
 }
@@ -1253,7 +1261,7 @@ fn every_arrow_type_reads_back_from_its_view_in_every_arrangement() {
 /// The columns of the batch of several columns, each with its NULLs. No two
 /// columns have the same NULLs, whatever their kinds: one has none, one has
 /// only NULLs, and every other has a generated mask of its own.
-const SEVERAL: [(&str, Nulls); 26] = [
+const SEVERAL: [(&str, Nulls); 28] = [
     ("boolean", Nulls::Some),
     ("int32", Nulls::Some),
     ("utf8", Nulls::Some),
@@ -1282,6 +1290,8 @@ const SEVERAL: [(&str, Nulls); 26] = [
     ("float32", Nulls::Some),
     ("float64", Nulls::Some),
     ("int64", Nulls::Some),
+    ("fixed_size_binary(16)", Nulls::Some),
+    ("fixed_size_binary(16)", Nulls::Some),
 ];
 
 const SEVERAL_ROWS: usize = 97;
@@ -1320,7 +1330,7 @@ fn several_lists() -> [Vec<u32>; 4] {
 }
 
 /// The kinds an Arrow type converts to: every one but `Date32`.
-const PRODUCED_KINDS: [BatchKind; 11] = [
+const PRODUCED_KINDS: [BatchKind; 12] = [
     BatchKind::Bool,
     BatchKind::Int64,
     BatchKind::Float64,
@@ -1332,15 +1342,17 @@ const PRODUCED_KINDS: [BatchKind; 11] = [
     BatchKind::Int32,
     BatchKind::Float32,
     BatchKind::Date32Days,
+    BatchKind::Bytes16,
 ];
 
 /// A value as C reads it, without its kind: one byte, an integer, a float,
-/// or a span. Two kinds whose buffers are of one type have the same form here.
+/// sixteen bytes or a span. Two kinds whose buffers are of one type have the same form here.
 #[derive(PartialEq)]
 enum Raw {
     Byte(bool),
     Wide(i64),
     Float(u64),
+    Sixteen([u8; 16]),
     Span(Vec<u8>),
 }
 
@@ -1353,6 +1365,7 @@ fn raw(cell: &Cell) -> Option<Raw> {
         Cell::F64(bits) => Raw::Float(*bits),
         Cell::Text(text) | Cell::Rendered(text) => Raw::Span(text.clone().into_bytes()),
         Cell::Bytes(bytes) => Raw::Span(bytes.clone()),
+        Cell::Bytes16(bytes) => Raw::Sixteen(*bytes),
     })
 }
 
@@ -1365,6 +1378,7 @@ fn one_buffer_type(one: BatchKind, other: BatchKind) -> bool {
         BatchKind::Text | BatchKind::Bytes | BatchKind::Rendered => 3,
         BatchKind::Int32 | BatchKind::Date32Days => 4,
         BatchKind::Float32 => 5,
+        BatchKind::Bytes16 => 6,
     };
     buffer(one) == buffer(other)
 }
@@ -1811,14 +1825,16 @@ fn times_uuids_text_and_bytes_cross_at_their_limits() {
     let uuids = [[0; 16], [0xff; 16], mixed].into_iter();
     let uuids: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_iter(uuids).expect("uuids"));
     let (kind, cells) = read(&uuids);
-    assert_eq!(kind, BatchKind::Rendered);
-    assert_eq!(
-        cells,
-        [
-            text("00000000-0000-0000-0000-000000000000"),
-            text("ffffffff-ffff-ffff-ffff-ffffffffffff"),
-            text("01234567-89ab-cdef-00ff-102030405060"),
-        ]
+    assert_eq!(kind, BatchKind::Bytes16);
+    assert_eq!(cells, [[0; 16], [0xff; 16], mixed].map(Cell::Bytes16));
+    // The text that a column of another type than uuid gets.
+    assert_fallback(
+        &uuids,
+        &[
+            "00000000-0000-0000-0000-000000000000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            "01234567-89ab-cdef-00ff-102030405060",
+        ],
     );
 
     let words = ["", "été", "日本語 🎉"];
@@ -2150,7 +2166,7 @@ fn a_decimal_past_either_end_of_64_bits_decides_in_any_row_that_is_live_and_not_
 }
 
 /// The refusal of a fixed-width value at each of its boundaries: a width
-/// of one byte, and of one byte less and one more than the 16 that render;
+/// of one byte, and of one byte less and one more than the 16 that cross;
 /// the first, the middle and the last row live. Every row of such a column
 /// is refused, so the only list that passes is the empty one, and a dead
 /// row is never what stops the batch: the error carries the bytes of the
@@ -2174,9 +2190,10 @@ fn a_fixed_width_value_of_any_width_but_16_stops_the_batch_at_its_first_live_row
         let context = format!("{width} bytes a value");
         if width == 16 {
             let (kind, cells) = read(&array);
-            assert_eq!(kind, BatchKind::Rendered);
-            let texts = values.iter().map(|value| Cell::Rendered(uuid_text(value)));
-            assert_eq!(cells, texts.collect::<Vec<Cell>>(), "{context}");
+            assert_eq!(kind, BatchKind::Bytes16);
+            let stored = values.iter().map(|value| value[..].try_into().unwrap());
+            let stored: Vec<Cell> = stored.map(Cell::Bytes16).collect();
+            assert_eq!(cells, stored, "{context}");
             continue;
         }
         let view = view_of(&array, "fixed", &[]).expect(&context);
@@ -2282,6 +2299,7 @@ fn shared_start(view: &BatchColumnView) -> (*const u8, usize) {
             (view.i32s().as_ptr().cast(), view.i32s().len())
         }
         BatchKind::Float32 => (view.f32s().as_ptr().cast(), view.f32s().len()),
+        BatchKind::Bytes16 => (view.bytes16().as_ptr().cast(), view.bytes16().len()),
         other => panic!("{other:?} shares no value buffer"),
     };
     assert_eq!(view.data.for_c().values.cast::<u8>(), start);
@@ -2302,11 +2320,20 @@ fn array_start(name: &str, array: &ArrayRef) -> (*const u8, usize) {
         "int32" => (values_start::<Int32Type>(array), 4),
         "float32" => (values_start::<Float32Type>(array), 4),
         "date32" => (values_start::<Date32Type>(array), 4),
+        "fixed_size_binary(16)" => (array.as_fixed_size_binary().value_data().as_ptr(), 16),
         other => panic!("{other} is not shared"),
     }
 }
 
-const SHARED: [&str; 6] = ["int64", "date64", "float64", "int32", "float32", "date32"];
+const SHARED: [&str; 7] = [
+    "int64",
+    "date64",
+    "float64",
+    "int32",
+    "float32",
+    "date32",
+    "fixed_size_binary(16)",
+];
 
 /// The view of a fixed-width type that C reads as stored holds the buffer of
 /// its array: of the whole array and of a window of it, whatever its NULLs

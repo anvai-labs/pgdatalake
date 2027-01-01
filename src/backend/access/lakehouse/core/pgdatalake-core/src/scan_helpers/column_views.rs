@@ -43,6 +43,7 @@ impl ColumnViews {
                 ColumnData::Float64(values) => own(values.inner()),
                 ColumnData::Int32(values) | ColumnData::Date32Days(values) => own(values.inner()),
                 ColumnData::Float32(values) => own(values.inner()),
+                ColumnData::Bytes16(values) => own(values),
                 ColumnData::Text(held) | ColumnData::Bytes(held) => spans(held)?,
                 ColumnData::Rendered { spans: held, text } => {
                     let mut own = spans(held)?
@@ -65,8 +66,8 @@ mod tests {
     use crate::parquet::column_budget;
     use arrow::array::{
         Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
-        Float32Array, Float64Array, Int32Array, Int64Array, StringArray, Time64MicrosecondArray,
-        TimestampMicrosecondArray,
+        FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
+        Time64MicrosecondArray, TimestampMicrosecondArray,
     };
     use arrow::datatypes::DataType;
     use std::sync::Arc;
@@ -113,6 +114,11 @@ mod tests {
         Arc::new(values.with_precision_and_scale(38, 2).unwrap())
     }
 
+    fn uuids(rows: usize) -> ArrayRef {
+        let values = vec![Some([7; 16]); rows].into_iter();
+        Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(values, 16).unwrap())
+    }
+
     /// Every kind pays a byte a row for its NULL flags. Beyond that it pays
     /// for the buffers of its own and for nothing it shares with the array.
     #[test]
@@ -126,7 +132,7 @@ mod tests {
         beyond[ROWS / 2] = None;
         // (array, bytes a row beyond the flag, bytes a row of those that it
         // shares with the array, bytes of rendered text in all)
-        let cases: [(&str, ArrayRef, usize, usize, usize); 14] = [
+        let cases: [(&str, ArrayRef, usize, usize, usize); 15] = [
             (
                 "bool",
                 Arc::new(BooleanArray::from(vec![true; ROWS])),
@@ -159,6 +165,7 @@ mod tests {
                 0,
             ),
             ("date32", Arc::new(Date32Array::from(narrow)), 4, 4, 0),
+            ("uuid", uuids(ROWS), 16, 16, 0),
             (
                 "decimal in 64 bits",
                 decimal(vec![Some(12_345); ROWS]),
@@ -236,7 +243,7 @@ mod tests {
         // limit of the queue with it. State that in the change that does it.
         #[cfg(target_pointer_width = "64")]
         assert_eq!(size_of::<BatchColumnView>(), 72);
-        let empty: [ArrayRef; 9] = [
+        let empty: [ArrayRef; 10] = [
             Arc::new(BooleanArray::from(Vec::<bool>::new())),
             Arc::new(Int64Array::from(Vec::<i64>::new())),
             Arc::new(Float64Array::from(Vec::<f64>::new())),
@@ -245,6 +252,7 @@ mod tests {
             Arc::new(BinaryArray::from(Vec::<&[u8]>::new())),
             Arc::new(Date32Array::from(Vec::<i32>::new())),
             Arc::new(Decimal128Array::from(Vec::<i128>::new())),
+            uuids(0),
             // Rendered: the one kind here without a bound to reserve.
             Arc::new(Time64MicrosecondArray::from(Vec::<i64>::new())),
         ];

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::storage::StorageError;
 use arrow::array::{Array as _, ArrayRef};
-use arrow::buffer::ScalarBuffer;
+use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::{DataType, TimeUnit};
 
 /// The values of one column, one slot a physical row. A variant is a kind of
@@ -52,6 +52,9 @@ pub enum ColumnData {
     Float32(ScalarBuffer<f32>),
     /// Days since 1970-01-01: Arrow's Date32 as stored.
     Date32Days(ScalarBuffer<i32>),
+    /// Sixteen bytes a row, the first byte of a uuid first: Arrow's
+    /// `FixedSizeBinary(16)` as stored.
+    Bytes16(Buffer),
 }
 
 /// One column as the C structure states it. Each is read from the same
@@ -114,6 +117,7 @@ impl ColumnData {
             Self::Int32(values) => by_value(BatchKind::Int32, values.as_ptr().cast(), 0),
             Self::Float32(values) => by_value(BatchKind::Float32, values.as_ptr().cast(), 0),
             Self::Date32Days(values) => by_value(BatchKind::Date32Days, values.as_ptr().cast(), 0),
+            Self::Bytes16(values) => by_value(BatchKind::Bytes16, values.as_ptr().cast(), 0),
         }
     }
 }
@@ -151,7 +155,8 @@ impl BatchColumnView {
             | ColumnData::Decimal64 { .. }
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
-            | ColumnData::Date32Days(_) => &[],
+            | ColumnData::Date32Days(_)
+            | ColumnData::Bytes16(_) => &[],
         }
     }
 
@@ -173,7 +178,8 @@ impl BatchColumnView {
             | ColumnData::Rendered { .. }
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
-            | ColumnData::Date32Days(_) => &[],
+            | ColumnData::Date32Days(_)
+            | ColumnData::Bytes16(_) => &[],
         }
     }
 
@@ -192,7 +198,8 @@ impl BatchColumnView {
             | ColumnData::Date32(_)
             | ColumnData::Rendered { .. }
             | ColumnData::Decimal64 { .. }
-            | ColumnData::Float32(_) => &[],
+            | ColumnData::Float32(_)
+            | ColumnData::Bytes16(_) => &[],
         }
     }
 
@@ -211,7 +218,8 @@ impl BatchColumnView {
             | ColumnData::Rendered { .. }
             | ColumnData::Decimal64 { .. }
             | ColumnData::Int32(_)
-            | ColumnData::Date32Days(_) => &[],
+            | ColumnData::Date32Days(_)
+            | ColumnData::Bytes16(_) => &[],
         }
     }
 
@@ -222,6 +230,27 @@ impl BatchColumnView {
             ColumnData::Float64(values) => values,
             ColumnData::Bool(_)
             | ColumnData::Int64(_)
+            | ColumnData::TimestampUs(_)
+            | ColumnData::Text(_)
+            | ColumnData::Bytes(_)
+            | ColumnData::Date32(_)
+            | ColumnData::Rendered { .. }
+            | ColumnData::Decimal64 { .. }
+            | ColumnData::Int32(_)
+            | ColumnData::Float32(_)
+            | ColumnData::Date32Days(_)
+            | ColumnData::Bytes16(_) => &[],
+        }
+    }
+
+    /// The sixteen bytes a row of a column of such values. Empty for any other.
+    #[must_use]
+    pub fn bytes16(&self) -> &[[u8; 16]] {
+        match &self.data {
+            ColumnData::Bytes16(values) => values.as_slice().as_chunks().0,
+            ColumnData::Bool(_)
+            | ColumnData::Int64(_)
+            | ColumnData::Float64(_)
             | ColumnData::TimestampUs(_)
             | ColumnData::Text(_)
             | ColumnData::Bytes(_)
@@ -250,7 +279,8 @@ impl BatchColumnView {
             | ColumnData::Decimal64 { .. }
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
-            | ColumnData::Date32Days(_) => &[],
+            | ColumnData::Date32Days(_)
+            | ColumnData::Bytes16(_) => &[],
         }
     }
 
@@ -269,7 +299,8 @@ impl BatchColumnView {
             | ColumnData::Decimal64 { .. }
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
-            | ColumnData::Date32Days(_) => &[],
+            | ColumnData::Date32Days(_)
+            | ColumnData::Bytes16(_) => &[],
         }
     }
 }
@@ -309,7 +340,8 @@ pub(super) fn column_data(
         DataType::LargeUtf8 => ColumnData::Text(text::<i64>(array, live, name)?),
         DataType::Binary => ColumnData::Bytes(bytes::<i32>(array, nulls, live)),
         DataType::LargeBinary => ColumnData::Bytes(bytes::<i64>(array, nulls, live)),
-        // date/time/decimal/uuid/fixed-binary: the same
+        DataType::FixedSizeBinary(16) => ColumnData::Bytes16(bytes16(array)),
+        // times and fixed-binary of another width: the same
         // cell_from_arrow rendering as the per-row path, once
         // per batch instead of once per row
         _ => rendered(array, live, name)?,
@@ -408,6 +440,16 @@ fn text<O: arrow::array::OffsetSizeTrait>(
     text_spans(a, live, name)
 }
 
+/// Sixteen bytes a row, shared with the array as [`shared`] does.
+fn bytes16(array: &ArrayRef) -> Buffer {
+    array
+        .as_any()
+        .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+        .expect("sixteen bytes a value")
+        .values()
+        .clone()
+}
+
 /// Binary, borrowed from the array.
 fn bytes<O: arrow::array::OffsetSizeTrait>(
     array: &ArrayRef,
@@ -456,9 +498,9 @@ fn rendered(
 mod tests {
     use super::*;
 
-    /// The lengths of a view by bools, i64s, f64s, spans, rendered, i32s and
-    /// f32s.
-    fn held(view: &BatchColumnView) -> [usize; 7] {
+    /// The lengths of a view by bools, i64s, f64s, spans, rendered, i32s,
+    /// f32s and bytes16.
+    fn held(view: &BatchColumnView) -> [usize; 8] {
         [
             view.bools().len(),
             view.i64s().len(),
@@ -467,6 +509,7 @@ mod tests {
             view.rendered().len(),
             view.i32s().len(),
             view.f32s().len(),
+            view.bytes16().len(),
         ]
     }
 
@@ -483,49 +526,49 @@ mod tests {
                 ColumnData::Bool(vec![1]),
                 BatchKind::Bool,
                 0,
-                [1, 0, 0, 0, 0, 0, 0],
+                [1, 0, 0, 0, 0, 0, 0, 0],
             ),
             (
                 ColumnData::Int64(ints()),
                 BatchKind::Int64,
                 0,
-                [0, 1, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0, 0, 0],
             ),
             (
                 ColumnData::Float64(vec![7.0].into()),
                 BatchKind::Float64,
                 0,
-                [0, 0, 1, 0, 0, 0, 0],
+                [0, 0, 1, 0, 0, 0, 0, 0],
             ),
             (
                 ColumnData::TimestampUs(ints()),
                 BatchKind::TimestampUs,
                 0,
-                [0, 1, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0, 0, 0],
             ),
             (
                 ColumnData::Text(spans()),
                 BatchKind::Text,
                 0,
-                [0, 0, 0, 1, 0, 0, 0],
+                [0, 0, 0, 1, 0, 0, 0, 0],
             ),
             (
                 ColumnData::Bytes(spans()),
                 BatchKind::Bytes,
                 0,
-                [0, 0, 0, 1, 0, 0, 0],
+                [0, 0, 0, 1, 0, 0, 0, 0],
             ),
             (
                 ColumnData::Date32(ints()),
                 BatchKind::Date32,
                 0,
-                [0, 1, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0, 0, 0],
             ),
             (
                 ColumnData::rendered(vec!["7".into()]),
                 BatchKind::Rendered,
                 0,
-                [0, 0, 0, 1, 1, 0, 0],
+                [0, 0, 0, 1, 1, 0, 0, 0],
             ),
             (
                 ColumnData::Decimal64 {
@@ -534,25 +577,31 @@ mod tests {
                 },
                 BatchKind::Decimal64,
                 2,
-                [0, 1, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0, 0, 0],
             ),
             (
                 ColumnData::Int32(days()),
                 BatchKind::Int32,
                 0,
-                [0, 0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0, 1, 0, 0],
             ),
             (
                 ColumnData::Float32(vec![7.0].into()),
                 BatchKind::Float32,
                 0,
-                [0, 0, 0, 0, 0, 0, 1],
+                [0, 0, 0, 0, 0, 0, 1, 0],
             ),
             (
                 ColumnData::Date32Days(days()),
                 BatchKind::Date32Days,
                 0,
-                [0, 0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0, 1, 0, 0],
+            ),
+            (
+                ColumnData::Bytes16(vec![7_u8; 16].into()),
+                BatchKind::Bytes16,
+                0,
+                [0, 0, 0, 0, 0, 0, 0, 1],
             ),
         ];
         for (data, kind, scale, lengths) in cases {

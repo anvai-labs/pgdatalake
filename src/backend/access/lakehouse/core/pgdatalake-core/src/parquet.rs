@@ -2562,7 +2562,7 @@ pub enum BatchKind {
     /// `Date32Days`; it keeps its number, and C still reads it.
     Date32 = 7,
     /// input-function-compatible text spans, rendered once per batch
-    /// (date/time/decimal/uuid) — identical bytes to the per-row path
+    /// (time/decimal) — identical bytes to the per-row path
     Rendered = 8,
     /// i64 unscaled decimal value per row with `decimal_scale >= 0`
     /// (value = `i64 * 10^(-decimal_scale)`), matching `Decimal128` cells that
@@ -2574,6 +2574,8 @@ pub enum BatchKind {
     Float32 = 11,
     /// i32 days-since-1970 per row (Arrow Date32 as stored)
     Date32Days = 12,
+    /// 16 bytes per row (`FixedSizeBinary(16)` as stored, which is a uuid)
+    Bytes16 = 15,
 }
 
 /// A length-delimited byte range pointing INTO the current arrow batch.
@@ -7571,7 +7573,7 @@ fn format_time(us: i64) -> String {
 }
 
 /// Canonical lowercase hyphenated UUID from 16 big-endian bytes.
-fn format_uuid16(b: &[u8]) -> String {
+pub(crate) fn format_uuid16(b: &[u8]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-\
          {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",

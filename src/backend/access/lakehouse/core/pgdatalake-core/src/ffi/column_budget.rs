@@ -24,9 +24,10 @@ mod tests {
     use super::*;
     use crate::parquet::{BatchColumnView, BatchSpan, ColumnData, ParquetRows};
     use arrow::array::{
-        ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array,
-        Int32Array, Int64Array, LargeBinaryArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
+        ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, FixedSizeBinaryArray,
+        Float32Array, Float64Array, Int32Array, Int64Array, LargeBinaryArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt32Array,
     };
     use arrow::array::{Decimal128Array, LargeStringArray, StringArray};
     use arrow::datatypes::DataType;
@@ -43,6 +44,7 @@ mod tests {
             Arc::new(Int32Array::from(vec![1, 2])),
             Arc::new(Float32Array::from(vec![1., 2.])),
             Arc::new(Date32Array::from(vec![1, 2])),
+            Arc::new(FixedSizeBinaryArray::try_from_iter([[1; 16], [2; 16]].into_iter()).unwrap()),
             Arc::new(TimestampSecondArray::from(vec![1, 2])),
             Arc::new(TimestampMillisecondArray::from(vec![1, 2])),
             Arc::new(TimestampMicrosecondArray::from(vec![1, 2])),
@@ -74,6 +76,7 @@ mod tests {
                     | DataType::Int32
                     | DataType::Float32
                     | DataType::Date32
+                    | DataType::FixedSizeBinary(16)
             );
             let mut measured = views.capacity() * size_of::<BatchColumnView>()
                 + size_of::<PgDatalakeBatchColumn>()

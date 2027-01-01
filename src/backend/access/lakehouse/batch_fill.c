@@ -15,6 +15,7 @@
 #include "utils/builtins.h"
 #include "utils/float.h"
 #include "utils/numeric.h"
+#include "utils/uuid.h"
 #include "datatype/timestamp.h"
 #include "varatt.h"
 
@@ -100,6 +101,7 @@ StaticAssertDecl(PG_DATALAKE_BATCH_KIND_BOOL == 1 &&
 				 PG_DATALAKE_BATCH_KIND_INT32 == 10 &&
 				 PG_DATALAKE_BATCH_KIND_FLOAT32 == 11 &&
 				 PG_DATALAKE_BATCH_KIND_DATE32_DAYS == 12 &&
+				 PG_DATALAKE_BATCH_KIND_BYTES16 == 15 &&
 				 LAKE_BATCH_INT64 == 2 && LAKE_BATCH_INT32 == 10,
 				 "batch kinds keep their numbers");
 StaticAssertDecl(sizeof(BatchSpan) == 16 &&
@@ -283,6 +285,11 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 		case PG_DATALAKE_BATCH_KIND_DATE32_DAYS:	/* the same in 32 bits */
 			if (attr->atttypid == DATEOID && attr->atttypmod == -1)
 				map->target = LAKE_FAST_DATE32_DAYS;
+			break;
+
+		case PG_DATALAKE_BATCH_KIND_BYTES16:	/* a uuid, first byte first */
+			if (attr->atttypid == UUIDOID)
+				map->target = LAKE_FAST_UUID;
 			break;
 
 		case PG_DATALAKE_BATCH_KIND_TEXT:	/* UTF-8 span */
@@ -514,6 +521,14 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 							 errmsg("lakehouse: date value out of range for column \"%s\"",
 									attname)));
 				return Int32GetDatum(d);
+			}
+
+		case LAKE_FAST_UUID:
+			{
+				pg_uuid_t  *uuid = palloc(sizeof(pg_uuid_t));
+
+				memcpy(uuid->data, (const uint8 *) col->values + (Size) r * UUID_LEN, UUID_LEN);
+				return UUIDPGetDatum(uuid);
 			}
 
 		case LAKE_FAST_TEXT:

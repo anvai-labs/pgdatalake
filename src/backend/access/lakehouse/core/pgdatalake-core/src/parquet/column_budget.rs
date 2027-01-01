@@ -43,7 +43,8 @@ pub(crate) fn required(
             | DataType::Float64
             | DataType::Int32
             | DataType::Float32
-            | DataType::Date32 => {}
+            | DataType::Date32
+            | DataType::FixedSizeBinary(16) => {}
             DataType::Boolean => bytes.add::<u8>(rows)?,
             DataType::Timestamp(_, _) => bytes.add::<i64>(rows)?,
             DataType::Binary | DataType::LargeBinary | DataType::Utf8 | DataType::LargeUtf8 => {

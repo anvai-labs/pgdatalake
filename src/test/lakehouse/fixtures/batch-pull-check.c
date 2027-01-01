@@ -11,6 +11,7 @@
 #include "datatype/timestamp.h"
 #include "mb/pg_wchar.h"
 #include "utils/numeric.h"
+#include "utils/uuid.h"
 #include "batch_fill.h"
 
 /* libc suffices here: do not link PostgreSQL's port library. */
@@ -141,7 +142,7 @@ ExceptionalCondition(const char *condition, const char *file, int line)
 	abort();
 }
 
-/* --- the rest of the adapter: no number below reaches any of these --- */
+/* --- the rest of the adapter: what aborts is not reached below --- */
 
 int
 GetDatabaseEncoding(void)
@@ -149,10 +150,17 @@ GetDatabaseEncoding(void)
 	return PG_UTF8;
 }
 
+/* One value at a time: the last one allocated is the one under test. */
+static char allocated[64];
+static Size allocated_size;
+
 void *
 palloc(Size size)
 {
-	abort();
+	assert(size <= sizeof(allocated));
+	memset(allocated, 0x7f, sizeof(allocated));
+	allocated_size = size;
+	return allocated;
 }
 
 void *
@@ -390,6 +398,35 @@ check_dates(void)
 	}
 }
 
+/* Sixteen bytes a row are a uuid in their order, and nothing else directly. */
+static void
+check_uuids(void)
+{
+	static const Oid others[] = {BYTEAOID, TEXTOID, VARCHAROID, BPCHAROID, NAMEOID, NUMERICOID, INT8OID, TIMEOID};
+	uint8		values[1 + 4 * UUID_LEN];
+	PgDatalakeBatchColumn col = {.kind = PG_DATALAKE_BATCH_KIND_BYTES16, .values = values + 1};
+	LakehouseBatchMap map;
+
+	/* all zero, all one, and two in which every byte differs; not aligned */
+	for (int i = 0; i < UUID_LEN; i++)
+	{
+		values[1 + i] = 0;
+		values[1 + UUID_LEN + i] = 0xff;
+		values[1 + 2 * UUID_LEN + i] = (uint8) i;
+		values[1 + 3 * UUID_LEN + i] = (uint8) (0xf0 - i);
+	}
+	map = mapped(&col, 4, UUIDOID, -1);
+	assert(map.target == LAKE_FAST_UUID);
+	check_fallback(&col, others, lengthof(others));
+	for (uint32 r = 0; r < 4; r++)
+	{
+		pg_uuid_t  *uuid = DatumGetUUIDP(lakehouse_batch_col_datum(&map, &col, r, "u"));
+
+		assert((char *) uuid == allocated && allocated_size == UUID_LEN);
+		assert(memcmp(uuid->data, values + 1 + r * UUID_LEN, UUID_LEN) == 0);
+	}
+}
+
 int
 main(void)
 {
@@ -497,5 +534,6 @@ main(void)
 	check_integers();
 	check_floats();
 	check_dates();
+	check_uuids();
 	return 0;
 }

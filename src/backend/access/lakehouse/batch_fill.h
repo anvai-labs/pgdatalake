@@ -116,6 +116,7 @@ typedef enum LakehouseFastTarget
 	LAKE_FAST_FLOAT32_FLOAT8,
 	LAKE_FAST_FLOAT32_FLOAT4,
 	LAKE_FAST_DATE32_DAYS,
+	LAKE_FAST_UUID,
 } LakehouseFastTarget;
 
 typedef struct LakehouseBatchMap
