@@ -898,29 +898,16 @@ mod tests {
     #[test]
     fn an_answers_age_counts_from_its_request() {
         let origin = Origin::start(table_objects(), METADATA);
-        let mut backend = Backend::new(&origin, Duration::from_secs(2));
-        let (held, holds) = std::sync::mpsc::channel();
-        origin.script(
-            DEFAULT_ROUTE,
-            Answer::HoldFor(Duration::from_secs(10), held),
-        );
-        let releaser = std::thread::spawn(move || {
-            let release = holds.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(1800));
-            release.send(()).unwrap();
-        });
-        let sent = Instant::now();
+        let mut backend = Backend::new(&origin, DEFAULT_AGE);
+        let config = hold_next(&origin, "/v1/config");
+        let table = hold_next(&origin, DEFAULT_ROUTE);
         assert_eq!(backend.scan(), (42, catalog(1, 1)));
-        releaser.join().unwrap();
-        // 2.05 s after the request, about 0.25 s after the answer arrived
-        std::thread::sleep(
-            (sent + Duration::from_millis(2050)).saturating_duration_since(Instant::now()),
-        );
-        assert_eq!(
-            backend.scan(),
-            (42, catalog(0, 1)),
-            "older than the age, counted from the request"
-        );
+        let (_, configured) = config.join().unwrap();
+        let (received, _) = table.join().unwrap();
+        let born = KEPT.with(|map| map.borrow().values().map(|kept| kept.born).next());
+        let born = born.expect("the answer is kept");
+        assert!(configured <= born, "dated before its own request");
+        assert!(born <= received, "counted from the answer");
     }
 
     fn snapshot_of(

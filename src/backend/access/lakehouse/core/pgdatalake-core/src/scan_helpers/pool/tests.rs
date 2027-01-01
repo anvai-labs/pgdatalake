@@ -1386,10 +1386,10 @@ fn pull_like_a_backend(workers: usize, permits: u32, full: u64, wanted: usize) -
     let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
     let token = plan.token().clone();
     let counts = Arc::new([const { AtomicU64::new(0) }; 3]);
-    let seen = counts.clone();
+    let (seen, sent) = (counts.clone(), AtomicU64::new(0));
     let mut pool = ScanPool::launch_inner(
         FILES,
-        token,
+        token.clone(),
         Limits {
             bytes: FILES * batch(0, 0).charge().unwrap(),
             ..limits(workers)
@@ -1400,10 +1400,17 @@ fn pull_like_a_backend(workers: usize, permits: u32, full: u64, wanted: usize) -
             files.fetch_add(1, Ordering::SeqCst);
             most.fetch_max(opening.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             thread::sleep(Duration::from_micros(500 + 700 * (file % 3)));
+            // A file without rows opens after all rows are out. Otherwise many
+            // of them may open while a busy machine holds back one with rows.
+            while file >= full && sent.load(Ordering::SeqCst) < full {
+                token.check()?;
+                thread::sleep(Duration::from_micros(100));
+            }
             opening.fetch_sub(1, Ordering::SeqCst);
             opened(RowGroupStats::default(), 0, 0);
             if file < full {
                 emit(batch(file, 0))?;
+                sent.fetch_add(1, Ordering::SeqCst);
             }
             Ok(false)
         },
@@ -1713,8 +1720,10 @@ fn one_file_is_open_until_a_row_is_out() {
 #[test]
 fn the_pool_counts_what_each_worker_queued_and_what_waited() {
     // Two workers fill a queue of two; file 0 gives three batches, file 1 one.
+    // File 0 waits until file 1 is taken, or a fast worker could read both.
     let (release, held) = mpsc::channel();
-    let held = Mutex::new(held);
+    let (take, taken) = mpsc::channel();
+    let (held, taken) = (Mutex::new(held), Mutex::new(taken));
     let mut pool = ScanPool::launch(
         2,
         ReadCancellation::default(),
@@ -1724,9 +1733,11 @@ fn the_pool_counts_what_each_worker_queued_and_what_waited() {
         },
         move |file, emit| {
             if file == 1 {
+                take.send(()).unwrap();
                 held.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
                 return emit(batch(1, 0));
             }
+            taken.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
             (0..3).try_for_each(|start| emit(batch(0, start)))
         },
         spawn,
