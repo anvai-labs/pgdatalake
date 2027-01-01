@@ -10,6 +10,7 @@
 #include "catalog/pg_type_d.h"
 #include "datatype/timestamp.h"
 #include "mb/pg_wchar.h"
+#include "utils/date.h"
 #include "utils/numeric.h"
 #include "utils/uuid.h"
 #include "batch_fill.h"
@@ -427,6 +428,58 @@ check_uuids(void)
 	}
 }
 
+/* PostgreSQL's function is not linked: note what it was asked and change it. */
+static int32 adjusted_typmod;
+
+void
+AdjustTimeForTypmod(TimeADT *time, int32 typmod)
+{
+	adjusted_typmod = typmod;
+	*time += 7;
+}
+
+/* A time within the day goes to PostgreSQL's rounding, any other to the text. */
+static void
+check_times(void)
+{
+	static const int64 good[] = {0, USECS_PER_DAY, USECS_PER_DAY - 1, 1};
+	static const int64 bad[] = {-1, USECS_PER_DAY + 1, PG_INT64_MIN, PG_INT64_MAX, INT64CONST(1) << 40};
+	static const Oid others[] = {TIMETZOID, INTERVALOID, INT8OID, TEXTOID, TIMESTAMPOID, UUIDOID};
+
+	/* the map looks at the value behind a NULL too */
+	static const uint8 nulls[] = {0, 1, 0, 0};
+	int64		rows[4];
+	PgDatalakeBatchColumn col = {.kind = PG_DATALAKE_BATCH_KIND_TIME64_US, .values = good, .nulls = nulls};
+	PgDatalakeBatchColumn staged = {.kind = PG_DATALAKE_BATCH_KIND_INT64, .values = good, .nulls = nulls};
+
+	check_fallback(&col, others, lengthof(others));
+	for (int32 typmod = -1; typmod <= MAX_TIME_PRECISION; typmod++)
+	{
+		LakehouseBatchMap map = mapped(&col, lengthof(good), TIMEOID, typmod);
+
+		assert(map.target == LAKE_FAST_TIME);
+		for (uint32 r = 0; r < lengthof(good); r++)
+		{
+			adjusted_typmod = -2;
+			assert(DatumGetTimeADT(lakehouse_batch_col_datum(&map, &col, r, "t")) == good[r] + 7);
+			assert(adjusted_typmod == typmod);
+		}
+	}
+	/* a staged time is an integer, and its text is its own */
+	assert(mapped(&staged, lengthof(good), TIMEOID, -1).target == LAKE_FAST_NONE);
+
+	/* each alone, in the first, a NULL and the last row, and past the batch */
+	col.values = rows;
+	for (int i = 0; i < lengthof(bad); i++)
+		for (int at = 0; at < 4; at++)
+		{
+			memcpy(rows, good, sizeof(rows));
+			rows[at] = bad[i];
+			assert(mapped(&col, 4, TIMEOID, -1).target == LAKE_FAST_NONE);
+			assert(mapped(&col, at, TIMEOID, -1).target == LAKE_FAST_TIME);
+		}
+}
+
 int
 main(void)
 {
@@ -535,5 +588,6 @@ main(void)
 	check_floats();
 	check_dates();
 	check_uuids();
+	check_times();
 	return 0;
 }

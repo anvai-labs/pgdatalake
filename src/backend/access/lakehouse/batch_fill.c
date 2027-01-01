@@ -13,6 +13,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
 #include "utils/float.h"
 #include "utils/numeric.h"
 #include "utils/uuid.h"
@@ -101,6 +102,7 @@ StaticAssertDecl(PG_DATALAKE_BATCH_KIND_BOOL == 1 &&
 				 PG_DATALAKE_BATCH_KIND_INT32 == 10 &&
 				 PG_DATALAKE_BATCH_KIND_FLOAT32 == 11 &&
 				 PG_DATALAKE_BATCH_KIND_DATE32_DAYS == 12 &&
+				 PG_DATALAKE_BATCH_KIND_TIME64_US == 14 &&
 				 PG_DATALAKE_BATCH_KIND_BYTES16 == 15 &&
 				 LAKE_BATCH_INT64 == 2 && LAKE_BATCH_INT32 == 10,
 				 "batch kinds keep their numbers");
@@ -285,6 +287,29 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 		case PG_DATALAKE_BATCH_KIND_DATE32_DAYS:	/* the same in 32 bits */
 			if (attr->atttypid == DATEOID && attr->atttypmod == -1)
 				map->target = LAKE_FAST_DATE32_DAYS;
+			break;
+
+		case PG_DATALAKE_BATCH_KIND_TIME64_US:	/* microseconds of a day */
+			if (attr->atttypid == TIMEOID)
+			{
+				/*
+				 * time_in's range, which includes 24:00:00, over every
+				 * physical row. What the input function makes of the text of
+				 * another value is its own, so such a batch falls back as the
+				 * integers above do.
+				 */
+				const int64 *v = (const int64 *) col->values;
+
+				map->target = LAKE_FAST_TIME;
+				for (uint64 i = 0; i < nrows; i++)
+				{
+					if (v[i] < 0 || v[i] > USECS_PER_DAY)
+					{
+						map->target = LAKE_FAST_NONE;
+						break;
+					}
+				}
+			}
 			break;
 
 		case PG_DATALAKE_BATCH_KIND_BYTES16:	/* a uuid, first byte first */
@@ -521,6 +546,15 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 							 errmsg("lakehouse: date value out of range for column \"%s\"",
 									attname)));
 				return Int32GetDatum(d);
+			}
+
+		case LAKE_FAST_TIME:
+			{
+				TimeADT		t = ((const int64 *) col->values)[r];
+
+				/* the rounding of time_in, by the same function */
+				AdjustTimeForTypmod(&t, map->typmod);
+				return TimeADTGetDatum(t);
 			}
 
 		case LAKE_FAST_UUID:

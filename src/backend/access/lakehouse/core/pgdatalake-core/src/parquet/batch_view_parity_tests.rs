@@ -53,6 +53,7 @@ enum Cell {
         scale: i32,
     },
     Bytes16([u8; 16]),
+    TimeUs(i64),
 }
 
 /// The bytes of the span of `row` of a view: a pointer and a length.
@@ -102,6 +103,7 @@ fn decode_view(view: &BatchColumnView, row: usize) -> Cell {
         BatchKind::Float32 => Cell::F64(f64::from(view.f32s()[row]).to_bits()),
         BatchKind::Date32Days => Cell::DateDays(i64::from(view.i32s()[row])),
         BatchKind::Bytes16 => Cell::Bytes16(view.bytes16()[row]),
+        BatchKind::Time64Us => Cell::TimeUs(view.i64s()[row]),
     }
 }
 
@@ -157,10 +159,10 @@ const KINDS: [(&str, Pinned); 37] = [
     ("large_utf8", Always(BatchKind::Text)),
     ("binary", Always(BatchKind::Bytes)),
     ("large_binary", Always(BatchKind::Bytes)),
-    ("time32(s)", Always(BatchKind::Rendered)),
-    ("time32(ms)", Always(BatchKind::Rendered)),
-    ("time64(us)", Always(BatchKind::Rendered)),
-    ("time64(ns)", Always(BatchKind::Rendered)),
+    ("time32(s)", Always(BatchKind::Time64Us)),
+    ("time32(ms)", Always(BatchKind::Time64Us)),
+    ("time64(us)", Always(BatchKind::Time64Us)),
+    ("time64(ns)", Always(BatchKind::Time64Us)),
     ("fixed_size_binary(16)", Always(BatchKind::Bytes16)),
     // No file reaches the converter with this type: opening refuses it.
     // What it reads as is a defect, pinned only so that its fix is seen.
@@ -566,7 +568,7 @@ fn time_sources() -> Vec<Source> {
             |rng| i32::try_from(rng.time(86_400)).expect("a time of day"),
             |array, row| {
                 let value = i64::from(native::<Time32SecondType>(array, row));
-                Cell::Rendered(time_text(value * 1_000_000))
+                Cell::TimeUs(value * 1_000_000)
             },
         ),
         primitive::<Time32MillisecondType>(
@@ -576,7 +578,7 @@ fn time_sources() -> Vec<Source> {
             |rng| i32::try_from(rng.time(86_400_000)).expect("a time of day"),
             |array, row| {
                 let value = i64::from(native::<Time32MillisecondType>(array, row));
-                Cell::Rendered(time_text(value * 1_000))
+                Cell::TimeUs(value * 1_000)
             },
         ),
         primitive::<Time64MicrosecondType>(
@@ -584,7 +586,7 @@ fn time_sources() -> Vec<Source> {
             DataType::Time64(TimeUnit::Microsecond),
             &[0, 86_399_999_999, 5, 3_723_000_005],
             |rng| rng.time(86_400_000_000),
-            |array, row| Cell::Rendered(time_text(native::<Time64MicrosecondType>(array, row))),
+            |array, row| Cell::TimeUs(native::<Time64MicrosecondType>(array, row)),
         ),
         primitive::<Time64NanosecondType>(
             "time64(ns)",
@@ -593,7 +595,7 @@ fn time_sources() -> Vec<Source> {
             |rng| rng.time(86_400_000_000_000),
             |array, row| {
                 let value = native::<Time64NanosecondType>(array, row);
-                Cell::Rendered(time_text(value / 1_000))
+                Cell::TimeUs(value / 1_000)
             },
         ),
     ]
@@ -904,7 +906,7 @@ fn view_beside(decoy: &ArrayRef, array: &ArrayRef, name: &str, live: &[u32]) -> 
 /// the output takes it from another column.
 fn stored_elsewhere(arrays: &[ArrayRef]) -> (Vec<ArrayRef>, Vec<usize>) {
     let count = arrays.len();
-    let places: Vec<usize> = (0..count).map(|column| (column * 5 + 3) % count).collect();
+    let places: Vec<usize> = (0..count).map(|column| (column * 7 + 3) % count).collect();
     assert!(
         places
             .iter()
@@ -936,9 +938,11 @@ fn assert_shape(view: &BatchColumnView, rows: usize, context: &str) {
     ];
     let expected = match view.kind() {
         BatchKind::Bool => [rows, 0, 0, 0, 0, 0, 0, 0],
-        BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32 | BatchKind::Decimal64 => {
-            [0, rows, 0, 0, 0, 0, 0, 0]
-        }
+        BatchKind::Int64
+        | BatchKind::TimestampUs
+        | BatchKind::Date32
+        | BatchKind::Decimal64
+        | BatchKind::Time64Us => [0, rows, 0, 0, 0, 0, 0, 0],
         BatchKind::Float64 => [0, 0, rows, 0, 0, 0, 0, 0],
         BatchKind::Text | BatchKind::Bytes => [0, 0, 0, rows, 0, 0, 0, 0],
         BatchKind::Rendered => [0, 0, 0, rows, rows, 0, 0, 0],
@@ -987,6 +991,7 @@ fn row_path_agrees(seen: &Cell, cell: &CellValue) -> bool {
             format_decimal128(i128::from(*unscaled), scale) == *b
         }
         (Cell::Bytes16(a), CellValue::Str(b)) => uuid_text(a) == *b,
+        (Cell::TimeUs(a), CellValue::Str(b)) => time_text(*a) == *b,
         _ => false,
     }
 }
@@ -1261,7 +1266,7 @@ fn every_arrow_type_reads_back_from_its_view_in_every_arrangement() {
 /// The columns of the batch of several columns, each with its NULLs. No two
 /// columns have the same NULLs, whatever their kinds: one has none, one has
 /// only NULLs, and every other has a generated mask of its own.
-const SEVERAL: [(&str, Nulls); 28] = [
+const SEVERAL: [(&str, Nulls); 30] = [
     ("boolean", Nulls::Some),
     ("int32", Nulls::Some),
     ("utf8", Nulls::Some),
@@ -1292,6 +1297,9 @@ const SEVERAL: [(&str, Nulls); 28] = [
     ("int64", Nulls::Some),
     ("fixed_size_binary(16)", Nulls::Some),
     ("fixed_size_binary(16)", Nulls::Some),
+    // What is still text, now that a time is not.
+    ("decimal128(10,-2)", Nulls::Some),
+    ("decimal128(10,-1)", Nulls::Some),
 ];
 
 const SEVERAL_ROWS: usize = 97;
@@ -1330,7 +1338,7 @@ fn several_lists() -> [Vec<u32>; 4] {
 }
 
 /// The kinds an Arrow type converts to: every one but `Date32`.
-const PRODUCED_KINDS: [BatchKind; 12] = [
+const PRODUCED_KINDS: [BatchKind; 13] = [
     BatchKind::Bool,
     BatchKind::Int64,
     BatchKind::Float64,
@@ -1343,6 +1351,7 @@ const PRODUCED_KINDS: [BatchKind; 12] = [
     BatchKind::Float32,
     BatchKind::Date32Days,
     BatchKind::Bytes16,
+    BatchKind::Time64Us,
 ];
 
 /// A value as C reads it, without its kind: one byte, an integer, a float,
@@ -1360,7 +1369,10 @@ fn raw(cell: &Cell) -> Option<Raw> {
     Some(match cell {
         Cell::Null => return None,
         Cell::Bool(value) => Raw::Byte(*value),
-        Cell::I64(value) | Cell::TimestampUs(value) | Cell::DateDays(value) => Raw::Wide(*value),
+        Cell::I64(value)
+        | Cell::TimestampUs(value)
+        | Cell::DateDays(value)
+        | Cell::TimeUs(value) => Raw::Wide(*value),
         Cell::Decimal { unscaled, .. } => Raw::Wide(*unscaled),
         Cell::F64(bits) => Raw::Float(*bits),
         Cell::Text(text) | Cell::Rendered(text) => Raw::Span(text.clone().into_bytes()),
@@ -1373,7 +1385,11 @@ fn raw(cell: &Cell) -> Option<Raw> {
 fn one_buffer_type(one: BatchKind, other: BatchKind) -> bool {
     let buffer = |kind| match kind {
         BatchKind::Bool => 0,
-        BatchKind::Int64 | BatchKind::TimestampUs | BatchKind::Date32 | BatchKind::Decimal64 => 1,
+        BatchKind::Int64
+        | BatchKind::TimestampUs
+        | BatchKind::Date32
+        | BatchKind::Decimal64
+        | BatchKind::Time64Us => 1,
         BatchKind::Float64 => 2,
         BatchKind::Text | BatchKind::Bytes | BatchKind::Rendered => 3,
         BatchKind::Int32 | BatchKind::Date32Days => 4,
@@ -1402,7 +1418,7 @@ fn scale_of(column: &[(usize, Cell)]) -> Option<i32> {
 /// 2. NULL bytes: every pair of columns, whatever their kinds, differs in
 ///    its NULLs on a live row;
 /// 3. values and spans: every pair of columns whose kinds have buffers of
-///    one type (`one_buffer_type`: the four kinds of 64-bit integers
+///    one type (`one_buffer_type`: the five kinds of 64-bit integers
 ///    together, the two of 32-bit integers, the three kinds of spans) and
 ///    that both have a value differs in a value, read without its kind, on a
 ///    live row that is NULL in neither. A decimal counts by its unscaled
@@ -1523,6 +1539,14 @@ fn read(array: &ArrayRef) -> (BatchKind, Vec<Cell>) {
         view.kind(),
         cells.into_iter().map(|(_, cell)| cell).collect(),
     )
+}
+
+/// The same through the view alone, for values whose text is not checked.
+fn read_without_text(array: &ArrayRef) -> (BatchKind, Vec<Cell>) {
+    let live = every_row(array.len());
+    let view = view_of(array, "edge", &live).expect("a view");
+    let cells = live.iter().map(|&row| decode_view(&view, row as usize));
+    (view.kind(), cells.collect())
 }
 
 fn shared(array: impl Array + 'static) -> ArrayRef {
@@ -1803,23 +1827,52 @@ const E18_I64: i64 = 1_000_000_000_000_000_000;
 
 #[test]
 fn times_uuids_text_and_bytes_cross_at_their_limits() {
-    let text = |value: &str| Cell::Rendered(value.to_string());
-    let (kind, cells) = read(&of::<Time64MicrosecondType>(&[0, 86_399_999_999, 5]));
-    assert_eq!(kind, BatchKind::Rendered);
-    assert_eq!(
-        cells,
-        [
-            text("00:00:00.000000"),
-            text("23:59:59.999999"),
-            text("00:00:00.000005")
-        ]
+    // Microseconds, and the text that a column of another type than time
+    // gets. The last second may be the 24th hour, as PostgreSQL has it.
+    let time = |array: ArrayRef, micros: &[i64], texts: &[&str]| {
+        let (kind, cells) = read(&array);
+        assert_eq!(kind, BatchKind::Time64Us);
+        let expected: Vec<Cell> = micros.iter().copied().map(Cell::TimeUs).collect();
+        assert_eq!(cells, expected);
+        assert_fallback(&array, texts);
+    };
+    let micros = [0, DAY - 1, 5, DAY];
+    let texts = [
+        "00:00:00.000000",
+        "23:59:59.999999",
+        "00:00:00.000005",
+        "24:00:00.000000",
+    ];
+    time(of::<Time64MicrosecondType>(&micros), &micros, &texts);
+    time(
+        of::<Time64NanosecondType>(&[86_399_999_999_999, 999, 1_000, -999]),
+        &[DAY - 1, 0, 1, 0],
+        &[
+            "23:59:59.999999",
+            "00:00:00.000000",
+            "00:00:00.000001",
+            "00:00:00.000000",
+        ],
     );
-    let (_, cells) = read(&of::<Time64NanosecondType>(&[86_399_999_999_999, 999]));
-    assert_eq!(cells, [text("23:59:59.999999"), text("00:00:00.000000")]);
-    let (_, cells) = read(&of::<Time32MillisecondType>(&[86_399_999, 5]));
-    assert_eq!(cells, [text("23:59:59.999000"), text("00:00:00.005000")]);
-    let (_, cells) = read(&of::<Time32SecondType>(&[0, 86_399]));
-    assert_eq!(cells, [text("00:00:00.000000"), text("23:59:59.000000")]);
+    time(
+        of::<Time32MillisecondType>(&[86_399_999, 5]),
+        &[86_399_999_000, 5_000],
+        &["23:59:59.999000", "00:00:00.005000"],
+    );
+    time(
+        of::<Time32SecondType>(&[0, 86_399]),
+        &[0, 86_399_000_000],
+        &["00:00:00.000000", "23:59:59.000000"],
+    );
+    // No time of day. C sees each as it is and leaves it to the text, whose
+    // odd spelling is the one that PostgreSQL always got.
+    let (_, cells) = read_without_text(&of::<Time64MicrosecondType>(&[-1, DAY + 1, i64::MIN]));
+    assert_eq!(cells, [-1, DAY + 1, i64::MIN].map(Cell::TimeUs));
+    let none = of::<Time64MicrosecondType>(&[-1, DAY + 1]);
+    assert_fallback(&none, &["00:00:00.-00001", "24:00:00.000001"]);
+    let (_, cells) = read_without_text(&of::<Time32SecondType>(&[i32::MIN, i32::MAX]));
+    let ends = [i64::from(i32::MIN), i64::from(i32::MAX)];
+    assert_eq!(cells, ends.map(|seconds| Cell::TimeUs(seconds * 1_000_000)));
 
     let mixed = *b"\x01\x23\x45\x67\x89\xab\xcd\xef\x00\xff\x10\x20\x30\x40\x50\x60";
     let uuids = [[0; 16], [0xff; 16], mixed].into_iter();
@@ -2293,7 +2346,7 @@ fn i64_start(view: &BatchColumnView) -> *const u8 {
 /// the pointer C gets, and their number.
 fn shared_start(view: &BatchColumnView) -> (*const u8, usize) {
     let (start, count) = match view.kind() {
-        BatchKind::Int64 => (view.i64s().as_ptr().cast(), view.i64s().len()),
+        BatchKind::Int64 | BatchKind::Time64Us => (view.i64s().as_ptr().cast(), view.i64s().len()),
         BatchKind::Float64 => (view.f64s().as_ptr().cast(), view.f64s().len()),
         BatchKind::Int32 | BatchKind::Date32Days => {
             (view.i32s().as_ptr().cast(), view.i32s().len())
@@ -2320,12 +2373,13 @@ fn array_start(name: &str, array: &ArrayRef) -> (*const u8, usize) {
         "int32" => (values_start::<Int32Type>(array), 4),
         "float32" => (values_start::<Float32Type>(array), 4),
         "date32" => (values_start::<Date32Type>(array), 4),
+        "time64(us)" => (values_start::<Time64MicrosecondType>(array), 8),
         "fixed_size_binary(16)" => (array.as_fixed_size_binary().value_data().as_ptr(), 16),
         other => panic!("{other} is not shared"),
     }
 }
 
-const SHARED: [&str; 7] = [
+const SHARED: [&str; 8] = [
     "int64",
     "date64",
     "float64",
@@ -2333,6 +2387,7 @@ const SHARED: [&str; 7] = [
     "float32",
     "date32",
     "fixed_size_binary(16)",
+    "time64(us)",
 ];
 
 /// The view of a fixed-width type that C reads as stored holds the buffer of

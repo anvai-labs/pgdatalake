@@ -55,6 +55,8 @@ pub enum ColumnData {
     /// Sixteen bytes a row, the first byte of a uuid first: Arrow's
     /// `FixedSizeBinary(16)` as stored.
     Bytes16(Buffer),
+    /// A time of day in microseconds, from any unit a file stores.
+    Time64Us(ScalarBuffer<i64>),
 }
 
 /// One column as the C structure states it. Each is read from the same
@@ -118,6 +120,7 @@ impl ColumnData {
             Self::Float32(values) => by_value(BatchKind::Float32, values.as_ptr().cast(), 0),
             Self::Date32Days(values) => by_value(BatchKind::Date32Days, values.as_ptr().cast(), 0),
             Self::Bytes16(values) => by_value(BatchKind::Bytes16, values.as_ptr().cast(), 0),
+            Self::Time64Us(values) => by_value(BatchKind::Time64Us, values.as_ptr().cast(), 0),
         }
     }
 }
@@ -156,12 +159,13 @@ impl BatchColumnView {
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
-            | ColumnData::Bytes16(_) => &[],
+            | ColumnData::Bytes16(_)
+            | ColumnData::Time64Us(_) => &[],
         }
     }
 
-    /// The 64-bit integer a row of a 64-bit integer, timestamp, 64-bit date
-    /// or 64-bit decimal column. Empty for any other.
+    /// The 64-bit integer a row of a 64-bit integer, timestamp, time, 64-bit
+    /// date or 64-bit decimal column. Empty for any other.
     #[must_use]
     pub fn i64s(&self) -> &[i64] {
         match &self.data {
@@ -170,7 +174,8 @@ impl BatchColumnView {
             | ColumnData::Date32(values)
             | ColumnData::Decimal64 {
                 unscaled: values, ..
-            } => values,
+            }
+            | ColumnData::Time64Us(values) => values,
             ColumnData::Bool(_)
             | ColumnData::Float64(_)
             | ColumnData::Text(_)
@@ -199,7 +204,8 @@ impl BatchColumnView {
             | ColumnData::Rendered { .. }
             | ColumnData::Decimal64 { .. }
             | ColumnData::Float32(_)
-            | ColumnData::Bytes16(_) => &[],
+            | ColumnData::Bytes16(_)
+            | ColumnData::Time64Us(_) => &[],
         }
     }
 
@@ -219,7 +225,8 @@ impl BatchColumnView {
             | ColumnData::Decimal64 { .. }
             | ColumnData::Int32(_)
             | ColumnData::Date32Days(_)
-            | ColumnData::Bytes16(_) => &[],
+            | ColumnData::Bytes16(_)
+            | ColumnData::Time64Us(_) => &[],
         }
     }
 
@@ -239,7 +246,8 @@ impl BatchColumnView {
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
-            | ColumnData::Bytes16(_) => &[],
+            | ColumnData::Bytes16(_)
+            | ColumnData::Time64Us(_) => &[],
         }
     }
 
@@ -259,7 +267,8 @@ impl BatchColumnView {
             | ColumnData::Decimal64 { .. }
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
-            | ColumnData::Date32Days(_) => &[],
+            | ColumnData::Date32Days(_)
+            | ColumnData::Time64Us(_) => &[],
         }
     }
 
@@ -280,7 +289,8 @@ impl BatchColumnView {
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
-            | ColumnData::Bytes16(_) => &[],
+            | ColumnData::Bytes16(_)
+            | ColumnData::Time64Us(_) => &[],
         }
     }
 
@@ -300,7 +310,8 @@ impl BatchColumnView {
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
-            | ColumnData::Bytes16(_) => &[],
+            | ColumnData::Bytes16(_)
+            | ColumnData::Time64Us(_) => &[],
         }
     }
 }
@@ -341,7 +352,10 @@ pub(super) fn column_data(
         DataType::Binary => ColumnData::Bytes(bytes::<i32>(array, nulls, live)),
         DataType::LargeBinary => ColumnData::Bytes(bytes::<i64>(array, nulls, live)),
         DataType::FixedSizeBinary(16) => ColumnData::Bytes16(bytes16(array)),
-        // times and fixed-binary of another width: the same
+        DataType::Time32(unit) | DataType::Time64(unit) => {
+            ColumnData::Time64Us(time_micros(array, *unit, live))
+        }
+        // fixed-binary of another width: the same
         // cell_from_arrow rendering as the per-row path, once
         // per batch instead of once per row
         _ => rendered(array, live, name)?,
@@ -440,6 +454,29 @@ fn text<O: arrow::array::OffsetSizeTrait>(
     text_spans(a, live, name)
 }
 
+/// Times of day in microseconds: exactly `cell_from_arrow`'s rules for each
+/// unit. A file holds microseconds, which are shared with the array. Seconds
+/// and milliseconds have 32 bits and cannot overflow.
+fn time_micros(array: &ArrayRef, unit: TimeUnit, live: &[u32]) -> ScalarBuffer<i64> {
+    use arrow::datatypes as dt;
+    let rows = array.len();
+    match unit {
+        TimeUnit::Second => {
+            let v = primitive::<dt::Time32SecondType>(array);
+            per_row(rows, live, |r| i64::from(v[r]) * 1_000_000).into()
+        }
+        TimeUnit::Millisecond => {
+            let v = primitive::<dt::Time32MillisecondType>(array);
+            per_row(rows, live, |r| i64::from(v[r]) * 1_000).into()
+        }
+        TimeUnit::Microsecond => shared::<dt::Time64MicrosecondType>(array),
+        TimeUnit::Nanosecond => {
+            let v = primitive::<dt::Time64NanosecondType>(array);
+            per_row(rows, live, |r| v[r] / 1_000).into()
+        }
+    }
+}
+
 /// Sixteen bytes a row, shared with the array as [`shared`] does.
 fn bytes16(array: &ArrayRef) -> Buffer {
     array
@@ -517,104 +554,49 @@ mod tests {
     /// empty to every accessor of a buffer it does not hold.
     #[test]
     fn each_variant_hands_out_its_own_buffer_and_no_other() {
+        use BatchKind as Kind;
         let ints = || ScalarBuffer::from(vec![7_i64]);
         let spans = || vec![BatchSpan::of(b"7")];
         let days = || ScalarBuffer::from(vec![7_i32]);
-        // (data, kind, scale, lengths as `held` gives them)
-        let cases = [
-            (
-                ColumnData::Bool(vec![1]),
-                BatchKind::Bool,
-                0,
-                [1, 0, 0, 0, 0, 0, 0, 0],
-            ),
-            (
-                ColumnData::Int64(ints()),
-                BatchKind::Int64,
-                0,
-                [0, 1, 0, 0, 0, 0, 0, 0],
-            ),
-            (
-                ColumnData::Float64(vec![7.0].into()),
-                BatchKind::Float64,
-                0,
-                [0, 0, 1, 0, 0, 0, 0, 0],
-            ),
-            (
-                ColumnData::TimestampUs(ints()),
-                BatchKind::TimestampUs,
-                0,
-                [0, 1, 0, 0, 0, 0, 0, 0],
-            ),
-            (
-                ColumnData::Text(spans()),
-                BatchKind::Text,
-                0,
-                [0, 0, 0, 1, 0, 0, 0, 0],
-            ),
-            (
-                ColumnData::Bytes(spans()),
-                BatchKind::Bytes,
-                0,
-                [0, 0, 0, 1, 0, 0, 0, 0],
-            ),
-            (
-                ColumnData::Date32(ints()),
-                BatchKind::Date32,
-                0,
-                [0, 1, 0, 0, 0, 0, 0, 0],
-            ),
-            (
-                ColumnData::rendered(vec!["7".into()]),
-                BatchKind::Rendered,
-                0,
-                [0, 0, 0, 1, 1, 0, 0, 0],
-            ),
-            (
-                ColumnData::Decimal64 {
-                    unscaled: ints(),
-                    scale: 2,
-                },
-                BatchKind::Decimal64,
-                2,
-                [0, 1, 0, 0, 0, 0, 0, 0],
-            ),
-            (
-                ColumnData::Int32(days()),
-                BatchKind::Int32,
-                0,
-                [0, 0, 0, 0, 0, 1, 0, 0],
-            ),
-            (
-                ColumnData::Float32(vec![7.0].into()),
-                BatchKind::Float32,
-                0,
-                [0, 0, 0, 0, 0, 0, 1, 0],
-            ),
-            (
-                ColumnData::Date32Days(days()),
-                BatchKind::Date32Days,
-                0,
-                [0, 0, 0, 0, 0, 1, 0, 0],
-            ),
-            (
-                ColumnData::Bytes16(vec![7_u8; 16].into()),
-                BatchKind::Bytes16,
-                0,
-                [0, 0, 0, 0, 0, 0, 0, 1],
-            ),
+        let text = ColumnData::rendered(vec!["7".into()]);
+        let cents = ColumnData::Decimal64 {
+            unscaled: ints(),
+            scale: 2,
+        };
+        let sixteen = Buffer::from(vec![7_u8; 16]);
+        // (data, kind, the places in `held` of the buffers it fills)
+        let cases: [(ColumnData, Kind, &[usize]); 14] = [
+            (ColumnData::Bool(vec![1]), Kind::Bool, &[0]),
+            (ColumnData::Int64(ints()), Kind::Int64, &[1]),
+            (ColumnData::Float64(vec![7.0].into()), Kind::Float64, &[2]),
+            (ColumnData::TimestampUs(ints()), Kind::TimestampUs, &[1]),
+            (ColumnData::Text(spans()), Kind::Text, &[3]),
+            (ColumnData::Bytes(spans()), Kind::Bytes, &[3]),
+            (ColumnData::Date32(ints()), Kind::Date32, &[1]),
+            (text, Kind::Rendered, &[3, 4]),
+            (cents, Kind::Decimal64, &[1]),
+            (ColumnData::Int32(days()), Kind::Int32, &[5]),
+            (ColumnData::Float32(vec![7.0].into()), Kind::Float32, &[6]),
+            (ColumnData::Date32Days(days()), Kind::Date32Days, &[5]),
+            (ColumnData::Time64Us(ints()), Kind::Time64Us, &[1]),
+            (ColumnData::Bytes16(sixteen), Kind::Bytes16, &[7]),
         ];
-        for (data, kind, scale, lengths) in cases {
+        for (data, kind, filled) in cases {
             let view = BatchColumnView {
                 data,
                 nulls: vec![0],
             };
             let c = view.data.for_c();
-            assert_eq!((c.kind, c.decimal_scale), (kind, scale));
-            let by_span = lengths[3] == 1;
+            assert_eq!(c.kind, kind);
+            let scale = if kind == Kind::Decimal64 { 2 } else { 0 };
+            assert_eq!(c.decimal_scale, scale, "{kind:?}");
+            let by_span = filled.contains(&3);
             assert_eq!(c.spans.is_null(), !by_span, "{kind:?}");
             assert_eq!(c.values.is_null(), by_span, "{kind:?}");
-            assert_eq!(held(&view), lengths, "{kind:?}");
+            for (place, length) in held(&view).into_iter().enumerate() {
+                let expected = usize::from(filled.contains(&place));
+                assert_eq!(length, expected, "{kind:?} buffer {place}");
+            }
         }
     }
 }

@@ -4,7 +4,7 @@ use super::{decimal128_len, BatchColumnView, BatchSpan};
 use crate::memory::front::{self, ExecutionPermit};
 use crate::storage::StorageError;
 use arrow::array::{ArrayRef, Decimal128Array};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use std::alloc::Layout;
 
@@ -44,9 +44,12 @@ pub(crate) fn required(
             | DataType::Int32
             | DataType::Float32
             | DataType::Date32
-            | DataType::FixedSizeBinary(16) => {}
+            | DataType::FixedSizeBinary(16)
+            | DataType::Time64(TimeUnit::Microsecond) => {}
             DataType::Boolean => bytes.add::<u8>(rows)?,
-            DataType::Timestamp(_, _) => bytes.add::<i64>(rows)?,
+            DataType::Timestamp(_, _) | DataType::Time32(_) | DataType::Time64(_) => {
+                bytes.add::<i64>(rows)?;
+            }
             DataType::Binary | DataType::LargeBinary | DataType::Utf8 | DataType::LargeUtf8 => {
                 bytes.add::<BatchSpan>(rows)?;
             }

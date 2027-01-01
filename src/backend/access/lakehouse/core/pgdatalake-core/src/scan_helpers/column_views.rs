@@ -37,6 +37,7 @@ impl ColumnViews {
                 ColumnData::Int64(values)
                 | ColumnData::TimestampUs(values)
                 | ColumnData::Date32(values)
+                | ColumnData::Time64Us(values)
                 | ColumnData::Decimal64 {
                     unscaled: values, ..
                 } => own(values.inner()),
@@ -67,9 +68,8 @@ mod tests {
     use arrow::array::{
         Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
         FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
-        Time64MicrosecondArray, TimestampMicrosecondArray,
+        Time32SecondArray, Time64MicrosecondArray, TimestampMicrosecondArray, UInt32Array,
     };
-    use arrow::datatypes::DataType;
     use std::sync::Arc;
 
     const ROWS: usize = 100;
@@ -98,14 +98,12 @@ mod tests {
                 .any(|held| held.data_ptr().as_ptr().cast_const() == buffer)
         };
         let beside_array = views.charge(of_array).unwrap();
-        match column_budget::required(std::slice::from_ref(array), 0..1) {
-            Some(reserved) => assert!(
-                beside_array <= reserved,
-                "{}: holds {beside_array}, reserved {reserved}",
-                array.data_type()
-            ),
-            None => assert!(matches!(array.data_type(), DataType::Time64(_))),
-        }
+        let reserved = column_budget::required(std::slice::from_ref(array), 0..1).expect("a bound");
+        assert!(
+            beside_array <= reserved,
+            "{}: holds {beside_array}, reserved {reserved}",
+            array.data_type()
+        );
         (beside_array - slot, views.charge(|_| false).unwrap() - slot)
     }
 
@@ -119,58 +117,63 @@ mod tests {
         Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(values, 16).unwrap())
     }
 
+    /// An array of each type that crosses as stored, and its bytes a row.
+    fn as_stored() -> [(&'static str, ArrayRef, usize); 9] {
+        let ints: Vec<i64> = (0..i64::try_from(ROWS).unwrap()).collect();
+        let narrow: Vec<i32> = (0..i32::try_from(ROWS).unwrap()).collect();
+        let (wide, small) = (vec![1.5; ROWS], vec![1.5; ROWS]);
+        [
+            ("int64", Arc::new(Int64Array::from(ints.clone())), 8),
+            ("date64", Arc::new(Date64Array::from(ints.clone())), 8),
+            ("int32", Arc::new(Int32Array::from(narrow.clone())), 4),
+            ("float64", Arc::new(Float64Array::from(wide)), 8),
+            ("float32", Arc::new(Float32Array::from(small)), 4),
+            ("date32", Arc::new(Date32Array::from(narrow)), 4),
+            ("time", Arc::new(Time64MicrosecondArray::from(ints)), 8),
+            ("uuid", uuids(ROWS), 16),
+            // The view holds the whole allocation alive, not its slice.
+            (
+                "a slice of int64",
+                Arc::new(Int64Array::from(vec![7; ROWS * 3]).slice(3, ROWS)),
+                24,
+            ),
+        ]
+    }
+
     /// Every kind pays a byte a row for its NULL flags. Beyond that it pays
     /// for the buffers of its own and for nothing it shares with the array.
     #[test]
     fn each_kind_is_charged_for_exactly_its_own_buffers() {
+        for (name, array, held) in as_stored() {
+            let (beside_array, alone) = charged(&array);
+            assert_eq!(alone, ROWS + ROWS * held, "{name}");
+            assert_eq!(beside_array, ROWS, "{name}");
+        }
         let span = size_of::<BatchSpan>();
         let text = size_of::<String>();
-        let ints: Vec<i64> = (0..i64::try_from(ROWS).unwrap()).collect();
-        let narrow: Vec<i32> = (0..i32::try_from(ROWS).unwrap()).collect();
+        let stamps: Vec<i64> = (0..i64::try_from(ROWS).unwrap()).collect();
         // A NULL row of a decimal that renders owns no text.
         let mut beyond = vec![Some(10_i128.pow(30)); ROWS];
         beyond[ROWS / 2] = None;
-        // (array, bytes a row beyond the flag, bytes a row of those that it
-        // shares with the array, bytes of rendered text in all)
-        let cases: [(&str, ArrayRef, usize, usize, usize); 15] = [
-            (
-                "bool",
-                Arc::new(BooleanArray::from(vec![true; ROWS])),
-                1,
-                0,
-                0,
-            ),
-            ("int64", Arc::new(Int64Array::from(ints.clone())), 8, 8, 0),
-            ("date64", Arc::new(Date64Array::from(ints.clone())), 8, 8, 0),
-            ("int32", Arc::new(Int32Array::from(narrow.clone())), 4, 4, 0),
-            (
-                "float64",
-                Arc::new(Float64Array::from(vec![1.5; ROWS])),
-                8,
-                8,
-                0,
-            ),
-            (
-                "float32",
-                Arc::new(Float32Array::from(vec![1.5; ROWS])),
-                4,
-                4,
-                0,
-            ),
+        // (array, bytes a row beyond the flag, bytes of rendered text in all)
+        let cases: [(&str, ArrayRef, usize, usize); 7] = [
+            ("bool", Arc::new(BooleanArray::from(vec![true; ROWS])), 1, 0),
             (
                 "timestamp",
-                Arc::new(TimestampMicrosecondArray::from(ints.clone())),
+                Arc::new(TimestampMicrosecondArray::from(stamps)),
                 8,
                 0,
+            ),
+            (
+                "time in seconds",
+                Arc::new(Time32SecondArray::from(vec![7; ROWS])),
+                8,
                 0,
             ),
-            ("date32", Arc::new(Date32Array::from(narrow)), 4, 4, 0),
-            ("uuid", uuids(ROWS), 16, 16, 0),
             (
                 "decimal in 64 bits",
                 decimal(vec![Some(12_345); ROWS]),
                 8,
-                0,
                 0,
             ),
             (
@@ -178,60 +181,30 @@ mod tests {
                 Arc::new(StringArray::from(vec!["text"; ROWS])),
                 span,
                 0,
-                0,
             ),
             (
                 "bytes",
                 Arc::new(BinaryArray::from(vec![&b"\0raw"[..]; ROWS])),
                 span,
                 0,
-                0,
             ),
             (
                 "decimal beyond 64 bits",
                 decimal(beyond),
                 span + text,
-                0,
                 RENDERED_DECIMAL * (ROWS - 1),
             ),
-            (
-                "rendered time",
-                Arc::new(Time64MicrosecondArray::from(ints)),
-                span + text,
-                0,
-                RENDERED_TIME * ROWS,
-            ),
-            (
-                "a slice of int64",
-                Arc::new(Int64Array::from(vec![7; ROWS + 28]).slice(3, ROWS)),
-                0,
-                0,
-                0,
-            ),
         ];
-        for (name, array, own, shared, rendered) in cases {
+        for (name, array, own, rendered) in cases {
             assert_eq!(array.len(), ROWS, "{name}");
-            let (beside_array, alone) = charged(&array);
-            let whole = if name == "a slice of int64" {
-                // The view holds the whole allocation alive, not its slice.
-                (ROWS + 28) * 8
-            } else {
-                ROWS * own
-            };
-            assert_eq!(alone, ROWS + whole + rendered, "{name}");
-            let kept = if name == "a slice of int64" {
-                whole
-            } else {
-                ROWS * shared
-            };
-            assert_eq!(beside_array, alone - kept, "{name}");
+            let whole = ROWS + ROWS * own + rendered;
+            assert_eq!(charged(&array), (whole, whole), "{name}");
         }
     }
 
     /// The capacity the renderer gave one text of the test above: 32 bytes
-    /// for the 32 characters of the decimal, 16 for the 15 of the time.
+    /// for the 32 characters of the decimal.
     const RENDERED_DECIMAL: usize = 32;
-    const RENDERED_TIME: usize = 16;
 
     /// A column without a row holds no buffer, so it costs its slot alone, in
     /// the charge and in the reservation.
@@ -243,7 +216,7 @@ mod tests {
         // limit of the queue with it. State that in the change that does it.
         #[cfg(target_pointer_width = "64")]
         assert_eq!(size_of::<BatchColumnView>(), 72);
-        let empty: [ArrayRef; 10] = [
+        let empty: [ArrayRef; 11] = [
             Arc::new(BooleanArray::from(Vec::<bool>::new())),
             Arc::new(Int64Array::from(Vec::<i64>::new())),
             Arc::new(Float64Array::from(Vec::<f64>::new())),
@@ -253,8 +226,9 @@ mod tests {
             Arc::new(Date32Array::from(Vec::<i32>::new())),
             Arc::new(Decimal128Array::from(Vec::<i128>::new())),
             uuids(0),
-            // Rendered: the one kind here without a bound to reserve.
             Arc::new(Time64MicrosecondArray::from(Vec::<i64>::new())),
+            // Rendered: the one type here without a bound to reserve.
+            Arc::new(UInt32Array::from(Vec::<u32>::new())),
         ];
         for n in 0..=empty.len() {
             let slots = n * size_of::<BatchColumnView>();

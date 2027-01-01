@@ -2562,7 +2562,7 @@ pub enum BatchKind {
     /// `Date32Days`; it keeps its number, and C still reads it.
     Date32 = 7,
     /// input-function-compatible text spans, rendered once per batch
-    /// (time/decimal) — identical bytes to the per-row path
+    /// (decimal) — identical bytes to the per-row path
     Rendered = 8,
     /// i64 unscaled decimal value per row with `decimal_scale >= 0`
     /// (value = `i64 * 10^(-decimal_scale)`), matching `Decimal128` cells that
@@ -2574,6 +2574,8 @@ pub enum BatchKind {
     Float32 = 11,
     /// i32 days-since-1970 per row (Arrow Date32 as stored)
     Date32Days = 12,
+    /// i64 microseconds since midnight per row (any time unit)
+    Time64Us = 14,
     /// 16 bytes per row (`FixedSizeBinary(16)` as stored, which is a uuid)
     Bytes16 = 15,
 }
@@ -7564,7 +7566,7 @@ pub(crate) fn format_decimal128(v: i128, scale: i8) -> String {
 /// `HH:MM:SS.ffffff` from a time of day in microseconds. The fraction always
 /// has six digits: a narrower one would drop the leading zeros of a value
 /// under a tenth of a second.
-fn format_time(us: i64) -> String {
+pub(crate) fn format_time(us: i64) -> String {
     let h = us / 3_600_000_000;
     let mi = (us / 60_000_000) % 60;
     let s = (us / 1_000_000) % 60;

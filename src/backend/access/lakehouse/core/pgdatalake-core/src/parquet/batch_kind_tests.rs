@@ -160,7 +160,8 @@ fn describe(live: &[u32]) -> Vec<String> {
                     BatchKind::Int64
                     | BatchKind::TimestampUs
                     | BatchKind::Date32
-                    | BatchKind::Decimal64 => view.i64s()[row].to_string(),
+                    | BatchKind::Decimal64
+                    | BatchKind::Time64Us => view.i64s()[row].to_string(),
                     BatchKind::Float64 => view.f64s()[row].to_string(),
                     BatchKind::Int32 | BatchKind::Date32Days => view.i32s()[row].to_string(),
                     BatchKind::Float32 => view.f32s()[row].to_string(),
@@ -202,7 +203,7 @@ const KINDS: [&str; 19] = [
     "large_utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0]",
     "binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0]",
     "large_binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0]",
-    "time: Rendered scale 0 filled [0, 0, 0, 8, 8, 0, 0, 0]",
+    "time: Time64Us scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0]",
     "uuid: Bytes16 scale 0 filled [0, 0, 0, 0, 0, 0, 0, 8]",
 ];
 
@@ -225,7 +226,7 @@ const ROW_FIVE: [&str; 19] = [
     "large 5",
     "[0, 5]",
     "[5, 0, 7]",
-    "05:10:15.000005",
+    "18615000005",
     "[05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05]",
 ];
 
@@ -259,7 +260,7 @@ fn every_arrow_type_converts_to_its_kind_for_dense_and_sparse_live_rows() {
     assert_eq!(dense[11 * 9 + 1], "ts_ns[0] = -5000");
     assert_eq!(dense[15 * 9 + 8], "binary[7] = [0, 7]");
     assert_eq!(dense[16 * 9 + 1], "large_binary[0] = [0, 0, 7]");
-    assert_eq!(dense[17 * 9 + 1], "time[0] = 00:00:00.000000");
+    assert_eq!(dense[17 * 9 + 1], "time[0] = 0");
 }
 
 #[test]

@@ -26,11 +26,12 @@ mod tests {
     use arrow::array::{
         ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, FixedSizeBinaryArray,
         Float32Array, Float64Array, Int32Array, Int64Array, LargeBinaryArray,
+        Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         TimestampSecondArray, UInt32Array,
     };
     use arrow::array::{Decimal128Array, LargeStringArray, StringArray};
-    use arrow::datatypes::DataType;
+    use arrow::datatypes::{DataType, TimeUnit};
     use arrow::record_batch::RecordBatch;
     use std::sync::Arc;
 
@@ -45,6 +46,10 @@ mod tests {
             Arc::new(Float32Array::from(vec![1., 2.])),
             Arc::new(Date32Array::from(vec![1, 2])),
             Arc::new(FixedSizeBinaryArray::try_from_iter([[1; 16], [2; 16]].into_iter()).unwrap()),
+            Arc::new(Time64MicrosecondArray::from(vec![1, 2])),
+            Arc::new(Time64NanosecondArray::from(vec![1, 2])),
+            Arc::new(Time32SecondArray::from(vec![1, 2])),
+            Arc::new(Time32MillisecondArray::from(vec![1, 2])),
             Arc::new(TimestampSecondArray::from(vec![1, 2])),
             Arc::new(TimestampMillisecondArray::from(vec![1, 2])),
             Arc::new(TimestampMicrosecondArray::from(vec![1, 2])),
@@ -77,6 +82,7 @@ mod tests {
                     | DataType::Float32
                     | DataType::Date32
                     | DataType::FixedSizeBinary(16)
+                    | DataType::Time64(TimeUnit::Microsecond)
             );
             let mut measured = views.capacity() * size_of::<BatchColumnView>()
                 + size_of::<PgDatalakeBatchColumn>()
@@ -86,6 +92,7 @@ mod tests {
                 ColumnData::Int64(values)
                 | ColumnData::TimestampUs(values)
                 | ColumnData::Date32(values)
+                | ColumnData::Time64Us(values)
                 | ColumnData::Decimal64 {
                     unscaled: values, ..
                 } if !borrowed => values.inner().capacity(),
