@@ -290,6 +290,13 @@ gets no group handle. Closing the group fences pending work.
 [A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) remain open.
 No serving, settings, adapter or timing change.
 
+**C2aa · 2027-01-01.** The [fixed-budget replay](modules/21c-range-payloads.md#independent-demand-under-group-pressure)
+keeps one independent reader's grants and cache separate during group
+pressure and closure. A [loopback control](modules/21d-payload-tests.md#private-pressure-controls)
+checks conditional requests, failures and eviction order.
+[A9 and C3](modules/06o-portable-advice.md#c2-exit-checks) remain open.
+No serving, adapter, settings or timing change.
+
 ## Shared range accounting
 
 2026-12-30 · [C2a](modules/21c-range-payloads.md#c2a--pricing-a-scoped-fill)
