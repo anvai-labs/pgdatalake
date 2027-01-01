@@ -1,5 +1,17 @@
 # 06o · Scan evidence delivery ledger
 
+2026-12-31 · The [parallel fixtures](06h-lake-io-frame.md#f2-evidence-by-clause)
+move the catalog after the leader plans. Workers keep the leader's rows
+and files on both table faces. F2 now lists its evidence by clause.
+
+2026-12-31 · The [handoff replay](06h-lake-io-frame.md#reader-vectors)
+reads both tiles on two synthetic hosts from the same units. No executor
+accepts a unit.
+
+2026-12-31 · A [host contract](06o-grouped-controls.md#proposed-host-contract)
+for Arrow membership is proposed. It takes its proof from the finished
+aggregate and keeps the full cost estimate. It awaits an owner decision.
+
 2026-12-31 · The [test producer](06o-grouped-controls.md#producer-selection-before-conversion)
 funds physical indexes through the last host borrow. Scratch refusal
 keeps every live row. [Host adoption](06o-grouped-controls.md#conditions-for-host-adoption)
