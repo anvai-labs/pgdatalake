@@ -149,11 +149,23 @@ struct Pending {
 
 struct Compared(Pending);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    CandidateProbe,
+    BodyComparison,
+    BodySwap,
+}
+
 impl Pending {
     // No owner borrow, ledger lock or directory walk during comparison.
     // The host fence survives cancellation, unrelated mutations and restart.
-    fn compare(mut self) -> Compared {
+    fn compare(self) -> Compared {
+        self.compare_observed(|_| {})
+    }
+
+    fn compare_observed(mut self, mut observe: impl FnMut(Operation)) -> Compared {
         if let Some(candidate) = self.candidate.as_mut() {
+            observe(Operation::BodyComparison);
             let extent = self.extents.values_mut().next().unwrap();
             let incoming = Arc::get_mut(&mut extent.payload).unwrap();
             if incoming.body.bytes != candidate.body.bytes {
@@ -162,6 +174,7 @@ impl Pending {
                 // Hold the displaced body until the matching comparison
                 // allowance retires, including on cancellation.
                 std::mem::swap(&mut incoming.body, &mut candidate.body);
+                observe(Operation::BodySwap);
             }
         }
         Compared(self)
@@ -365,7 +378,14 @@ impl Owner {
 
     // The fixture uses at most 256 visible files. Search their live edges
     // directly so no directory entry or pin can resurrect retired storage.
-    fn candidate(&self, key: identity::Key, start: u64, limit: usize) -> Option<Candidate> {
+    fn candidate(
+        &self,
+        key: identity::Key,
+        start: u64,
+        limit: usize,
+        observe: &mut impl FnMut(Operation),
+    ) -> Option<Candidate> {
+        observe(Operation::CandidateProbe);
         // Enrollment authorizes the comparison even at zero fanout.
         // Only the decision to install another edge depends on the limit.
         let body = self.files.iter().find_map(|(&scope, file)| {
@@ -397,7 +417,18 @@ impl Owner {
         start: u64,
         data: &[u8],
     ) -> Result<Pending, Error> {
-        self.stage_with(scope, binding, start, data, || true)
+        self.stage_observed(scope, binding, start, data, |_| {})
+    }
+
+    fn stage_observed(
+        &self,
+        scope: u8,
+        binding: &Binding,
+        start: u64,
+        data: &[u8],
+        observe: impl FnMut(Operation),
+    ) -> Result<Pending, Error> {
+        self.stage_with_observed(scope, binding, start, data, || true, observe)
     }
 
     fn stage_with(
@@ -406,7 +437,19 @@ impl Owner {
         binding: &Binding,
         start: u64,
         data: &[u8],
+        allow_allocation: impl FnMut() -> bool,
+    ) -> Result<Pending, Error> {
+        self.stage_with_observed(scope, binding, start, data, allow_allocation, |_| {})
+    }
+
+    fn stage_with_observed(
+        &self,
+        scope: u8,
+        binding: &Binding,
+        start: u64,
+        data: &[u8],
         mut allow_allocation: impl FnMut() -> bool,
+        mut observe: impl FnMut(Operation),
     ) -> Result<Pending, Error> {
         self.authorized(scope, binding)?;
         if !binding.proof_current || binding.tag == 0 {
@@ -479,7 +522,8 @@ impl Owner {
         let comparison = eligible
             .map(|_| self.logical.reserve(size).ok_or(Error::Full))
             .transpose()?;
-        let candidate = eligible.and_then(|(limit, key)| self.candidate(key, start, limit));
+        let candidate =
+            eligible.and_then(|(limit, key)| self.candidate(key, start, limit, &mut observe));
         Ok(Pending {
             cancellation: cancel::Cancellation::default(),
             conflict: self.conflict.clone(),

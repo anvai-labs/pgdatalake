@@ -1148,6 +1148,58 @@ control.
 Run both controls with `cargo test -p pgdatalake-core --lib experiment::paired::fixture`,
 then repeat with `--no-default-features` before the filter.
 
+### Operation traces by request
+
+**2027-01-01 · C2w, untimed.** The [trace test](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/paired/fixture/work.rs)
+records three events without adding state to the owner or reading a
+clock. `CandidateProbe` marks one candidate lookup after comparison
+funding. `BodyComparison` marks one candidate body entering byte
+comparison. `BodySwap` marks one completed backing exchange. Existing
+callers supply an empty observer. The allocation-failure wrapper keeps
+that empty observer too.
+
+```text
+  request -> scoped hit? -------------------------------> deliver
+     |                                                       ^
+     +-- miss -> stage -> fund comparison -> probe            |
+                                |                            |
+                                +-- candidate -> compare     |
+                                      |          |           |
+                                      |          +-- swap?    |
+                                      |                      |
+                                      +-- commit -> scoped hit+
+
+  denied -> authorization error, no candidate or body events
+  warm   -> scoped hit, no candidate or body events
+```
+
+| Demand | Peer | Limit | Exact event order |
+|---|---|---:|---|
+| Denied | Any | 0 or 2 | Empty |
+| Warm | Any | 0 or 2 | Empty |
+| Cold | Absent, evicted or unrelated | 0 or 2 | Probe |
+| Cold | Matching | 0 | Probe, comparison |
+| Cold | Matching | 2 | Probe, comparison, swap |
+| Contradictory final byte | Matching | 0 or 2 | Probe, comparison, no swap |
+| Contradictory final byte | Unrelated | 0 or 2 | Probe, no comparison or swap |
+
+A probe reports one lookup invocation. It does not count file iterations,
+key comparisons, authorization checks or bytes inspected. A comparison
+concerns one four-byte candidate body in this fixture. A swap follows the
+actual pointer exchange. The trace contains no identity, path, grant,
+allocation ID or user datum and remains inside the test.
+
+The observer is a source seam, not evidence of zero machine-code or
+timing overhead. Event counts are work descriptions, not elapsed time,
+a cost model or a privacy bound. In particular, an empty denied or warm
+trace does not measure authorization, lookup, queue or copy cost. Use
+these fixed differences to design a separate approved timing study.
+Do not rerun the old pilot or infer a causal explanation for its load.
+
+Run `cargo test -p pgdatalake-core --lib experiment::paired::fixture::work`,
+then repeat with `--no-default-features` before the filter. The complete
+paired suite keeps its functional and synthetic-clock checks.
+
 ### C2a partitioned owner cases
 
 Run the [shared Rust tests](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges_tests.rs)
