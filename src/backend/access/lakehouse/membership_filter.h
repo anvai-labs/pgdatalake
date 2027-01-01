@@ -14,6 +14,8 @@ struct LakehouseMembershipFilter
 {
 	const char *key;			/* the relation's attribute names */
 	const char *value;
+	AttrNumber	key_att;		/* and their numbers */
+	AttrNumber	value_att;
 	bool		retired;		/* never again */
 	bool		used;			/* some file was read with it */
 	PgDatalakeReduction total;	/* of the files read and closed */
@@ -25,6 +27,17 @@ extern void lakehouse_membership_filter_attach(PlanState *root);
 /* This process opened a file, and closes one. */
 extern void lakehouse_membership_filter_open(LakehouseJoinFilter *filter, RowsHandle *rows);
 extern void lakehouse_membership_filter_close(LakehouseJoinFilter *filter, const RowsHandle *rows);
+
+/*
+ * A scan that workers share. The leader publishes what it proved before they
+ * start, each worker follows that alone, and the leader collects the counters.
+ */
+extern void lakehouse_membership_filter_publish(const LakehouseJoinFilter *filter,
+												LakehouseJoinFilterShared *shared);
+extern void lakehouse_membership_filter_follow(LakehouseJoinFilter *filter,
+											   const LakehouseJoinFilterShared *shared);
+extern void lakehouse_membership_filter_collect(LakehouseJoinFilter *filter,
+												LakehouseJoinFilterShared *shared);
 
 /* The scan may add or hide rows after the reader: read the rest in full. */
 extern void lakehouse_membership_filter_retire(LakehouseJoinFilter *filter);

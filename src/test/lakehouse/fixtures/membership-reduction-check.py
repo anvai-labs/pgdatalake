@@ -55,6 +55,7 @@ ON = SERIAL    # by default
 OFF = SERIAL + "SET lakehouse.membership_reduction = off; "
 PARALLEL = ("SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; "
             "SET max_parallel_workers_per_gather = 2; ")
+GATHER_MERGE, GATHER = PARALLEL, PARALLEL + "SET enable_gathermerge = off; "
 # A serial plan by its cost, since a limit of no workers also leaves no helper.
 HELPERS = ("SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; ")
 READ, KEPT = "Iceberg membership rows read", "Iceberg membership rows kept"
@@ -203,6 +204,23 @@ def main(db, root):
         with ThreadPoolExecutor(4) as pool:
             checked = sum(pool.map(answers, TABLES))
 
+        def parallel_reduced(settings, more, table, merges, launched):
+            """A scan that workers share returns few rows, and the answer stays. The plan is older than "more"."""
+            kind = "Gather Merge" if merges else "Gather"
+            settings += f"SET plan_cache_mode = force_generic_plan; PREPARE q AS {ask(table)}; EXPLAIN EXECUTE q; {more}SELECT 'plan'; "
+            text = sql(db, settings + "EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) EXECUTE q").split("plan\n")[-1]
+            nodes, seen = [json.loads(text)[0]["Plan"]], []
+            while nodes:
+                seen.append(nodes.pop())
+                nodes += seen[-1].get("Plans", [])
+            gather, = (node for node in seen if node["Node Type"].startswith("Gather"))
+            scan, = (node for node in seen if "Relation Name" in node)
+            assert gather["Node Type"] == kind and scan["Parallel Aware"], text
+            assert (gather["Workers Launched"] > 0) == launched, text
+            assert scan.get(READ) == 7500 and scan[KEPT] < 3750 and scan[REDUCED] > 0 == scan[DECLINED], (settings, scan)
+            assert gather["Actual Rows"] == scan[KEPT] or not merges, text
+            assert sorted(sql(db, settings + "EXECUTE q").split("plan\n")[-1].split("\n")) == groups(table.removeprefix("m_")), settings
+
         # Pin 3.
         def other(face):
             t = face + "runs"
@@ -233,8 +251,13 @@ def main(db, root):
             ):
                 whole(ON, query)
                 assert sql(db, ON + query) == sql(db, OFF + query), query
-            # Workers read in full.
-            whole(PARALLEL, ask(t))
+            # Every process reduces what it reads, also if the leader only waits, or reads alone.
+            for more in ("", "SET parallel_leader_participation = off; ", "SET max_parallel_workers = 0; "):
+                for shape in (GATHER_MERGE, GATHER):
+                    parallel_reduced(shape, more, t, shape == GATHER_MERGE, "workers = 0" not in more)
+            # A Gather that runs again.
+            again = f"SELECT id, q.k FROM loc, LATERAL (SELECT k FROM ({ask(t)} OFFSET 0) s WHERE k > id * 4 ORDER BY k LIMIT 2) q ORDER BY id, k"
+            assert sql(db, GATHER_MERGE + "SET enable_material = off; " + again) == sql(db, OFF + again)
             # One sort on the key alone, if PostgreSQL does not sort for the DISTINCT.
             node, = report(ON + "SET enable_presorted_aggregate = off; ", ask(t))
             assert node[REDUCED] > 0, node
