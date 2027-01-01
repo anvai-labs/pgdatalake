@@ -91,12 +91,12 @@ gh attestation verify anvai-lake-fdw-<label>-pg<major>-debian13-amd64.tar.gz \
 
 What it does not say:
 
-- Nothing about the container image: no image is attested, and none has been pushed.
+- Nothing about the container image: no image is attested, including those pushed for `v0.1.0-rc.4`.
 - Nothing about what is inside the files beyond their digests. There is no SBOM; the two notices files below are what the build collects.
 - Not that the build is reproducible, and not that the sources were reviewed: it names the commit, and the job that signs downloads the files a previous job of the same run built.
 - Not that a release exists. The files are still a run artifact that expires after seven days, so an attestation outlives the file it names until a release keeps the files.
 
-Nothing is published yet: no release, no image in a registry. The module links its Rust dependencies statically. The build writes two notices files and installs them with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry them; `collect` refuses a tarball without them ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)):
+No release of this package is published yet, and the images pushed for `v0.1.0-rc.4` are private. The module links its Rust dependencies statically. The build writes two notices files and installs them with the package's documentation (`pg_config --docdir`, under `extension/`), so the tarball and the image carry them; `collect` refuses a tarball without them ([RULES §9](../../../../../specs/lakehouse/RULES.md#9-smoke-test-ceremony-mandatory-at-every-release--milestone-checkpoint)):
 
 - `lakehouse-third-party-notices.txt` lists the third-party crates the locked dependency set names for the module, each with its licence expression and every licence, copying and notice file found in its package. The list is longer than what the module links: it keeps crates used only while building and a few optional ones the build does not compile.
 - `lakehouse-rust-library-notices.html` is the Rust toolchain's own notices of the standard library, which the module also links, copied as the toolchain ships it. It is not checked against what the toolchain builds into the library: for toolchain 1.100.0 it does not name the `addr2line` and `object` crates, which are built in and are in neither file.
@@ -105,7 +105,7 @@ These files are what the build can collect; they are not a legal review, and no 
 
 ### Releases
 
-No binary package has been released and no image has been pushed; this is what the workflow does when one is. The pre-releases the repository has (`v0.1.0-reader.1`, `v0.1.0-reader.2`) are source checkpoints of the fork with no files of this package, and tags of that series start nothing here.
+No binary package has been released. The workflow has run the steps below for release candidates only: it has made draft releases, and on 2027-01-01 it pushed the three images of `v0.1.0-rc.4`, which stay private until the release. The pre-releases the repository has (`v0.1.0-reader.1`, `v0.1.0-reader.2`) are source checkpoints of the fork with no files of this package, and tags of that series start nothing here.
 
 A release tag is `v<n>.<n>.<n>` (for example `v0.1.0`) or `v<n>.<n>.<n>-rc.<n>` (`v0.1.0-rc.1`, a pre-release), and nothing else. The push of one runs the same jobs at the tag: build, quickstart and `verify` for 17, 18 and 19, then the signatures of [Build provenance](#build-provenance) for the tag's ref, and their check. The job `release-draft` then creates a **draft** release for the tag. A draft is not public until someone with write access publishes it. An `-rc.` tag is marked a pre-release. The draft holds, with `<tag>` as the label:
 
@@ -125,7 +125,7 @@ The image is pushed only by a manual run on a release tag with the input `push_i
 gh workflow run stock-package.yml -R anvai-labs/pgdatalake --ref <tag> -f push_image=true
 ```
 
-That run builds, runs the quickstart and verifies the package as every run does, then checks the same commit out again, builds the image of each major and pushes `ghcr.io/anvai-labs/anvai-lake:<version>-pg<major>`, where `<version>` is the tag without its `v`. It is the same recipe as the image the quickstart ran, not the same bytes. No other tag is pushed: there is no `latest` and no tag that moves. The job pushes only when the registry answers that the tag is absent; a tag it already has, a refusal and no answer all stop the job, and two runs for one tag and major wait for each other (of more than two, GitHub cancels all waiting ones but the newest). The answers it takes for "absent" come from the registry protocol's error names and have not been seen from this registry: if they differ, the first push is refused and the job needs a change. On a branch, and on a tag that does not begin with `v`, the input does nothing; on another tag that begins with `v` the job fails before it builds. The image is not signed. Treat a pushed image as public from the first push: the repository is public, and whether the registry starts a new package private has not been tried here. A leg that goes red after its push line has pushed its image.
+That run builds, runs the quickstart and verifies the package as every run does, then checks the same commit out again, builds the image of each major and pushes `ghcr.io/anvai-labs/anvai-lake:<version>-pg<major>`, where `<version>` is the tag without its `v`. It is the same recipe as the image the quickstart ran, not the same bytes. No other tag is pushed: there is no `latest` and no tag that moves. The job pushes only when the registry answers that the tag is absent; a tag it already has, a refusal and no answer all stop the job, and two runs for one tag and major wait for each other (of more than two, GitHub cancels all waiting ones but the newest). The first push, of `v0.1.0-rc.4`, showed that the check recognises an absent tag in this registry; with any other answer the job refuses to push. On a branch, and on a tag that does not begin with `v`, the input does nothing; on another tag that begins with `v` the job fails before it builds. The image is not signed. Treat a pushed image as public from the first push: the registry created this package private at that first push, but once its owner makes it public, every image in it is public, and that cannot be undone. A leg that goes red after its push line has pushed its image.
 
 ## Managed tables on PostgreSQL 19
 
