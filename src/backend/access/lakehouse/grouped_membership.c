@@ -685,9 +685,11 @@ lakehouse_grouped_membership_apply(Query *q, List **checked_procs, bool force)
 
 	/*
 	 * A query left alone because of its cost has the plan that it would have
-	 * without this rewrite, which any role may use. Do not report the
+	 * without this rewrite, which is safe for any role. Do not report the
 	 * functions: the plan would depend on the role, and its scans would get
-	 * no filter from a join or a top N.
+	 * no filter from a join. The price is that the estimate does need SELECT
+	 * on the table: a cached plan made for a role without it also serves a
+	 * role that would have got the grouped one.
 	 */
 	if (!force &&
 		prefer_grouping(first, key, value, width, cte->cterefcount,

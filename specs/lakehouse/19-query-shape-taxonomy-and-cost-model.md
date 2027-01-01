@@ -1441,8 +1441,8 @@ PostgreSQL 19 package.
 | A cached plan | Keeps no snapshot, attachment or staged row. Enabling row security or changing a grant on a comparison function plans it again |
 | Costs | Column estimates of the configured statistics source. Paired counts stay with pinned foreign tables |
 | A staged table | Keeps what its last `ANALYZE` recorded, also with `stats_source = dynamic`, as in ordinary planning. Rows staged since then can make the chosen plan the slower one. They cannot change an answer: the estimate only chooses between two plans that are right for any rows |
-| A capture-bound table | `auto` leaves it alone, since it takes no `ANALYZE` and has no other estimate. `force` rewrites |
-| A query left alone because of its cost | Keeps the plan that it has with the setting off, for every role, and the reader filters of its scans. This holds for foreign tables too. A rewritten plan and one that a missing function grant kept out [get none](modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs) |
+| A capture-bound table | `auto` leaves it alone with `stats_source = dynamic`, the default. It takes no `ANALYZE`, so with `recorded` too unless statistics were restored into it. `force` rewrites |
+| A query left alone because of its cost | Keeps the plan that it has with the setting off, and the join filters of its scans. This holds for foreign tables too. The plan is safe for every role, so a cached one is not made again for another. The estimate needs `SELECT` on the whole table: a plan cached for a role with column grants alone is kept for a role that would have got the grouped one, which costs speed and no answer. A rewritten plan and one that a missing function grant kept out [get none](modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs) |
 
 [One fixture](../../src/test/lakehouse/fixtures/managed-membership-check.py)
 compares `off`, `auto` and `force` with counts that Python forms, over
