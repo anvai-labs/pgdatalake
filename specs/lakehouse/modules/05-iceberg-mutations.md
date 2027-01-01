@@ -33,6 +33,7 @@ oracle: [cow-boundary-check.py](../../../src/test/lakehouse/fixtures/cow-boundar
 | T7 | savepoint rollback of a COW mutation | row restored, no tombstone residue, no new snapshot |
 | T8 | delete-bearing snapshot refusal | `0A000` before any rewrite request |
 | T9 | committed-unpublished rows (staged append) | direct UPDATE/DELETE refuses `55000` ("cannot modify a row that is not published yet") until the publisher drains |
+| T10 | a file that stores a string column without marking it as text | each change of it fails ([spec 05 §2](../05-types.md#2-precision-rules)); same snapshot, files and rows; the session, a savepoint and the other files go on. [cow-stored-type-check.py](../../../src/test/lakehouse/fixtures/cow-stored-type-check.py), on the fork and on stock 19 |
 
 Concurrent-conflict (`40001`) and neighboring-delete-resurrection controls
 remain in [cow-delete-guard.sh](../../../src/test/lakehouse/fixtures/cow-delete-guard.sh).

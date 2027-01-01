@@ -3785,6 +3785,39 @@ fn validate_iceberg_type(
     }
 }
 
+/// Text and bytes look alike in Parquet but for an annotation, and the cells
+/// of the one are not those of the other: bytes are copied as the text
+/// `\x62`, and the text `\x62` as one byte. So a string has to come from text
+/// and a binary value from bytes. The stored type decides, not the values.
+#[cfg(feature = "host-integration")]
+fn check_copied_type(
+    column: &crate::writer::WriteColumn,
+    stored: &arrow::datatypes::DataType,
+) -> Result<(), StorageError> {
+    use crate::catalog::metadata::IcebergType;
+    use arrow::datatypes::DataType;
+    let bytes = *stored == DataType::Binary;
+    let same = match column.ty {
+        IcebergType::String => *stored == DataType::Utf8,
+        IcebergType::Binary => bytes,
+        _ => true,
+    };
+    if same {
+        return Ok(());
+    }
+    let advice = if bytes {
+        "that reads these bytes as text and writes the string annotation, or wait for a release \
+         that reads them"
+    } else {
+        "that stores the column as the table declares it"
+    };
+    Err(StorageError::Decode(format!(
+        "column {:?} is {:?} in the table and {stored} in this file, so a rewrite could store \
+         other values than the file holds. Rewrite the table's files with an engine {advice}",
+        column.name, column.ty
+    )))
+}
+
 fn validate_read_field(
     name: &str,
     ty: &arrow::datatypes::DataType,
@@ -4343,6 +4376,38 @@ impl ParquetRows {
         read: FileRead<'_>,
     ) -> Result<Self, StorageError> {
         Self::open_internal_columns(io, key, read, crate::cache::global())
+    }
+
+    /// Open a file whose rows are copied into a new file of the table through
+    /// their text. A column whose text would be another value there is an
+    /// error that names it.
+    #[cfg(feature = "host-integration")]
+    pub(crate) fn open_to_copy(
+        io: &StorageIo,
+        key: &str,
+        projection: &[&str],
+        columns: &[crate::writer::WriteColumn],
+    ) -> Result<Self, StorageError> {
+        let read_budget = ReadBudget::start(io.read_interrupt())?;
+        let mut ranged = RangedReader::new(io, crate::cache::global(), key, io.stat_len(key)?);
+        ranged.read_budget = read_budget;
+        let builder = ranged.finish_read(file_reader(ranged.clone()), "parquet open")?;
+        for column in columns {
+            // The read finds a column by its name as well, and reports one
+            // that the file lacks.
+            if let Some((_, field)) = builder.schema().column_with_name(&column.name) {
+                check_copied_type(column, field.data_type())?;
+            }
+        }
+        let read = FileRead {
+            projection,
+            deletes: RowDeletes::default(),
+            predicate: FilePredicates::default(),
+            binding: None,
+            columns: None,
+            guarded: None,
+        };
+        Self::open_projected(ranged, builder, read)
     }
 
     /// Decode physical types as in an ordinary scan. For a rewrite, also
