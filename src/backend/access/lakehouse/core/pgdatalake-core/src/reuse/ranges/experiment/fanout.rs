@@ -19,7 +19,7 @@ fn observe(limit: usize, unique: bool) {
         path: if unique { i as u64 + 1 } else { 1 },
         ..Binding::approved()
     });
-    let (mut host, readers) = Host::with_files(limit, files);
+    let (mut host, readers) = Host::with_enrolled_files(limit, files);
     for (i, file) in files.iter().enumerate() {
         if unique && i > 0 {
             assert_eq!(
@@ -156,7 +156,7 @@ fn even_a_known_context_cannot_enroll_an_ineligible_file() {
         },
         Binding { tag: 0, ..good },
     ] {
-        let (mut host, [reader]) = Host::with_files(LIMIT, [file]);
+        let (mut host, [reader]) = Host::with_enrolled_files(LIMIT, [file]);
         assert_eq!(host.issue(&reader, &file).err(), Some(super::Error::Denied));
         assert!(!host.owner.grants.permits(0));
     }

@@ -248,7 +248,7 @@ pub(in crate::reuse::ranges) fn registered_copy(
         return None;
     }
     partial::with_origin(file, |origin, cut| {
-        let (mut host, [sibling, reader]) = Host::with_files(limit, [file; 2]);
+        let (mut host, [sibling, reader]) = Host::with_enrolled_files(limit, [file; 2]);
         let enroll = |host: &mut Host, context: &Arc<()>| {
             let opened = host.issue(context, &file).unwrap();
             let mark = origin.mark();

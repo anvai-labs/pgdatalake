@@ -20,7 +20,7 @@ fn stalled_bodies_cannot_supply_data_or_validation() {
     };
     partial::with_origin(file, |origin, cut| {
         for limit in [0, 2] {
-            let (mut host, [a, b]) = Host::with_files(limit, [file; 2]);
+            let (mut host, [a, b]) = Host::with_enrolled_files(limit, [file; 2]);
             let peer = host.issue(&a, &file).unwrap();
             assert_eq!(read(origin, &mut host, &peer, file, true).unwrap(), b"efgh");
             let opened = host.issue(&b, &file).unwrap();

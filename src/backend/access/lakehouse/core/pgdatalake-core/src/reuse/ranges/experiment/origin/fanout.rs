@@ -76,7 +76,7 @@ fn run(origin: &Origin, limit: usize, unique: bool) -> Vec<Vec<Observation>> {
             ..Binding::approved()
         }
     });
-    let (mut host, readers) = Host::with_files(limit, files);
+    let (mut host, readers) = Host::with_enrolled_files(limit, files);
     let mut trace = Vec::new();
     for (i, (reader, file)) in readers.iter().zip(files).enumerate() {
         let opened = host.issue(reader, &file).unwrap();
