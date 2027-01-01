@@ -2750,6 +2750,9 @@ it. On the two-scan statement they remove 287 of 462, 62%: the 112 HEADs
 by the manifest-length open, and the second scan's walk of seven requests,
 112 footer ranges and 56 data ranges by the scope. The time saved is the
 emulated latency of the requests removed and is not a provider claim.
+*(2027-01-01: two scans with the settings off now send 460 requests. The second
+scan takes the statement's catalog answer, which saves one configuration and one
+load-table request. The receipt was not taken again.)*
 
 ## Cache lifetime, denial and reclamation checks
 

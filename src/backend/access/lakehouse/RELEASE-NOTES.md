@@ -54,26 +54,32 @@ The [stock README](stock/README.md) describes the packages.
   `SET NOT NULL` could accept what a newly committed row violated. `ANALYZE` could
   count old rows, also of a foreign table, until the next one. Each command now
   reads the table as it is then.
-  - A constraint that was accepted wrongly stays so after the upgrade. Check it
-    again if a function may have added or validated it. PostgreSQL does not
-    record that, so this `psql` statement counts the rows that violate each
-    checked constraint of every managed table in the database. It reads each
-    table once for each constraint:
+  - What was accepted wrongly stays so after the upgrade. Check it again if a
+    function or trigger may have added or validated a constraint. PostgreSQL does
+    not record that. Work outside a function, in this order:
+    1. For a NOT NULL column, run `ALTER COLUMN c DROP NOT NULL`. While it is set,
+       no query finds a NULL, because the planner relies on it.
+    2. Run this in `psql`. It counts the rows that violate each checked constraint
+       of every managed table in the database, and reads a table once for each:
 
-    ```sql
-    SELECT format('SELECT %L AS table_name, %L AS constraint_name, count(*) AS violations FROM %s WHERE (%s) IS FALSE',
-                  c.conrelid::regclass, c.conname, c.conrelid::regclass,
-                  pg_get_expr(c.conbin, c.conrelid))
-      FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
-           JOIN pg_am a ON a.oid = t.relam
-     WHERE a.amname = 'lakehouse' AND c.contype = 'c' AND c.convalidated
-    \gexec
-    ```
+       ```sql
+       SET constraint_exclusion = off;
+       SELECT format('SELECT %L AS table_name, %L AS constraint_name, count(*) AS violations FROM ONLY %s WHERE (%s) IS FALSE',
+                     c.conrelid::regclass, c.conname, c.conrelid::regclass,
+                     pg_get_expr(c.conbin, c.conrelid))
+         FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+              JOIN pg_am a ON a.oid = t.relam
+        WHERE a.amname = 'lakehouse' AND c.contype = 'c' AND c.convalidated
+       \gexec
+       ```
 
-  - If it finds rows, correct them, then drop the constraint and add it again.
-  - A query does not find a wrong NOT NULL, because the planner relies on it. Run
-    `ALTER COLUMN c DROP NOT NULL` and then `SET NOT NULL` again, outside a
-    function. The second command reads the table and fails if it finds a NULL.
+    3. If it finds rows, correct them, then drop the constraint and add it again.
+    4. Run `ALTER COLUMN c SET NOT NULL`. It fails if it finds a NULL.
+    5. Domains and partitions had the same fault, and the statement above covers
+       neither. For a domain that a managed table uses, drop each check and add
+       it again, and run `ALTER DOMAIN d DROP NOT NULL` and then `SET NOT NULL`.
+       For a managed table attached as a partition, detach it and attach it
+       again. These commands fail if a row does not fit.
   [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
 - **Fixed, and it concerns the default settings: a statement that reads more
   than 256 tables could see two snapshots of one.** It kept what it learned of
