@@ -14,6 +14,8 @@ mod parquet_retention;
 mod peer_exit;
 #[path = "instance_tests/registration.rs"]
 mod registration;
+#[path = "instance_tests/staged_prefix.rs"]
+mod staged_prefix;
 
 use super::super::segments;
 use super::{Budget, Client, GrantClass, ReleaseOutcome};
