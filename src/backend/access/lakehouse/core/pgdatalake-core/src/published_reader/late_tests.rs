@@ -3,8 +3,8 @@
 use super::pruning::Coverage;
 use super::{
     IntegerComparison, IntegerCondition, IntegerPredicate, KeyOrder, MembershipDecline,
-    MembershipReduction, ReadCancellation, ReadPreferences, VisibleBatchStream, VisibleReadError,
-    NO_CUTOFF, TOP_KEYS_MAX,
+    MembershipOutcome, MembershipReduction, MembershipRefusal, ReadCancellation, ReadPreferences,
+    VisibleBatchStream, VisibleReadError, NO_CUTOFF, TOP_KEYS_MAX,
 };
 use crate::catalog::digest::{hex_digest, sha256};
 use crate::manifest::encode::{build_manifest_bytes_entries, build_manifest_list_bytes};
@@ -798,17 +798,27 @@ fn a_reduced_stream_finds_the_same_keys_over_files_batches_and_deletes() {
 
 #[test]
 fn a_stream_reduces_only_two_integer_fields_and_before_its_first_pull() {
-    let refused = |table: &mut Table, key, value| {
+    use MembershipRefusal::{FieldType, Fields, Filter, Started};
+
+    let refused = |table: &mut Table, key, value, reason| {
         assert!(!table.stream.reduce_membership(key, value));
+        let outcome = table.stream.membership_outcome().unwrap();
+        assert_eq!((outcome.refused, outcome.counts), (Some(reason), None));
     };
     let mut table = Table::new(&stairs(), PLAIN);
-    for (key, value) in [(KEY, KEY), (KEY, NOTE), (KEY, 99), (99, ROW)] {
-        refused(&mut table, key, value);
+    assert_eq!(table.stream.membership_outcome(), None);
+    for (key, value, reason) in [
+        (KEY, KEY, Fields),
+        (KEY, NOTE, Fields),
+        (KEY, 99, Fields),
+        (99, ROW, Fields),
+    ] {
+        refused(&mut table, key, value, reason);
     }
     table.next().unwrap();
-    refused(&mut table, KEY, ROW);
+    refused(&mut table, KEY, ROW, Started);
     assert_eq!(table.rest().len(), 9);
-    refused(&mut table, KEY, ROW);
+    refused(&mut table, KEY, ROW, Started);
     assert_eq!(
         table.stream.membership_reduction(),
         MembershipReduction::default()
@@ -818,17 +828,31 @@ fn a_stream_reduces_only_two_integer_fields_and_before_its_first_pull() {
         &mut Table::reading(&[KEY, ROW, NOTE], &stairs(), PLAIN),
         KEY,
         ROW,
+        Fields,
     );
     refused(
         &mut Table::reading(&[KEY, NOTE], &stairs(), PLAIN),
         KEY,
         NOTE,
+        FieldType,
     );
     let days = Shape {
         key_type: "date",
         ..PLAIN
     };
-    refused(&mut Table::new(&stairs(), days), KEY, ROW);
+    refused(&mut Table::new(&stairs(), days), KEY, ROW, FieldType);
+    let mut table = Table::new(&stairs(), PLAIN);
+    assert!(table.stream.narrow_to_range(ROW, 0, 9));
+    refused(&mut table, KEY, ROW, Filter);
+    // A call that fits takes the place of a refused one, and not the other way.
+    let mut table = Table::new(&stairs(), PLAIN);
+    refused(&mut table, KEY, KEY, Fields);
+    for (key, value) in [(KEY, ROW), (KEY, KEY)] {
+        assert_eq!(table.stream.reduce_membership(key, value), key != value);
+        let outcome = table.stream.membership_outcome().unwrap();
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.counts, Some(MembershipReduction::default()));
+    }
 }
 
 /// Reducing first would choose rows that go afterwards, and lose their key.
@@ -934,8 +958,15 @@ fn a_filter_on_the_value_and_a_reduction_exclude_each_other() {
     // After it, the condition ends the reduction.
     let mut table = open(&[]);
     assert!(table.stream.reduce_membership(KEY, ROW));
+    assert!(table.stream.membership_outcome().unwrap().counts.is_some());
     assert!(table.stream.narrow_to_range(ROW, 6, 9));
+    let ended = Some(MembershipOutcome {
+        refused: Some(MembershipRefusal::Filter),
+        counts: None,
+    });
+    assert_eq!(table.stream.membership_outcome(), ended);
     assert_eq!(found(&mut table), 200);
+    assert_eq!(table.stream.membership_outcome(), ended);
     // Too late for the rows that are gone: an error and no wrong answer.
     let mut table = open(&[]);
     assert!(table.stream.reduce_membership(KEY, ROW));
@@ -945,6 +976,11 @@ fn a_filter_on_the_value_and_a_reduction_exclude_each_other() {
     assert!(!table.stream.narrow_to_range(ROW, 6, 9));
     // What it did so far can still be asked.
     assert_eq!(table.stream.membership_reduction(), counts);
+    let outcome = MembershipOutcome {
+        refused: None,
+        counts: Some(counts),
+    };
+    assert_eq!(table.stream.membership_outcome(), Some(outcome));
     for _ in 0..2 {
         let refused = table.stream.next_batch().unwrap_err();
         assert!(
@@ -961,4 +997,49 @@ fn a_filter_on_the_value_and_a_reduction_exclude_each_other() {
     rows.retain(|(key, _)| (Some(6)..=Some(99)).contains(key));
     assert_eq!(with_two_values(&rows).len(), 94);
     assert!(table.stream.membership_reduction().batches_reduced > 0);
+}
+
+/// A reduction for one of the two directions drops rows that the other needs.
+#[test]
+fn two_questions_to_one_stream_get_every_row() {
+    // Each key has three values, and each value has every key.
+    let keys = vec![(0..600).map(|i| Some(i / 5)).collect::<Rows>()];
+    let values = vec![(0..600).map(|i| Some(i % 3)).collect::<Rows>()];
+    let open = || Table::holding(&[KEY, ROW], &keys, &values, &[], PLAIN);
+    let refused = |table: &Table| table.stream.membership_outcome().unwrap().refused;
+    for pair in [(KEY, ROW), (ROW, KEY)] {
+        let mut table = open();
+        // The same question twice is one.
+        assert!(table.stream.reduce_membership(pair.0, pair.1));
+        assert!(table.stream.reduce_membership(pair.0, pair.1));
+        // The other one ends it, and then neither direction comes back.
+        for (key, value) in [(pair.1, pair.0), pair, (pair.1, pair.0)] {
+            assert!(!table.stream.reduce_membership(key, value));
+            assert_eq!(refused(&table), Some(MembershipRefusal::SecondPair));
+        }
+        let rows = table.pairs();
+        assert_eq!(rows.len(), 600);
+        assert_eq!(with_two_values(&rows).len(), 120);
+    }
+
+    // After the first pull it is too late to ask, and the report still says
+    // that rows are missing.
+    let mut table = open();
+    assert!(table.stream.reduce_membership(KEY, ROW));
+    assert!(table.stream.next_batch().unwrap().is_some());
+    assert!(!table.stream.reduce_membership(ROW, KEY));
+    let outcome = table.stream.membership_outcome().unwrap();
+    assert_eq!(outcome.refused, None);
+    assert!(outcome.counts.unwrap().batches_reduced > 0);
+
+    // A filter on the value rules out the first question, and would allow the
+    // second. Its rows would still have to answer the first one too.
+    let mut table = open();
+    assert!(table.stream.narrow_to_range(ROW, 1, 2));
+    assert!(!table.stream.reduce_membership(KEY, ROW));
+    assert_eq!(refused(&table), Some(MembershipRefusal::Filter));
+    assert!(!table.stream.reduce_membership(ROW, KEY));
+    let mut rows = table.pairs();
+    rows.retain(|(_, value)| *value > Some(0));
+    assert_eq!(with_two_values(&rows).len(), 120);
 }

@@ -964,7 +964,9 @@ struct Scan {
     order: Option<VisitOrder>,
     /// The fields that the host filters or orders by, as far as it told.
     filtered: Vec<i64>,
-    /// The key and the value, once the host asked for a reduction.
+    /// Each pair of key and value that the host asked a reduction for.
+    asked: Vec<(i64, i64)>,
+    /// The key and the value, while a reduction is in force.
     membership: Option<(String, String)>,
     /// What the reduction did with the files before the open one.
     reduced: MembershipReduction,
@@ -1035,6 +1037,35 @@ pub struct ReaderScanObservation {
     pub file_open_queue: FileOpenStats,
 }
 
+/// Why a stream does not reduce its rows, though the host asked: see
+/// [`VisibleBatchStream::reduce_membership`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MembershipRefusal {
+    /// The stream does not read exactly these two fields, or cannot tell one of
+    /// them for certain in every file.
+    Fields,
+    /// A field is neither an `int` nor a `long`.
+    FieldType,
+    /// The host asked for both directions, and one reduction cannot serve both.
+    SecondPair,
+    /// The host filters or orders by another field than the key.
+    Filter,
+    /// The call came after the first pull.
+    Started,
+}
+
+/// What became of a call of [`VisibleBatchStream::reduce_membership`]. Just one
+/// of the two is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MembershipOutcome {
+    /// Why the reduction leaves out no row. Filters of the host still can.
+    pub refused: Option<MembershipRefusal>,
+    /// What the accepted reduction did. All zero if no batch came.
+    #[serde(flatten)]
+    pub counts: Option<MembershipReduction>,
+}
+
 /// Serial pull stream. Successful EOF and errors are terminal. Dropping the stream
 /// closes the current task. Returned batches keep their output buffers independently.
 pub struct VisibleBatchStream {
@@ -1047,8 +1078,10 @@ pub struct VisibleBatchStream {
     file_open: FileOpenQueue,
     group_counts: RowGroupStats,
     files_skipped: u64,
-    /// The scan's counters, once it has ended.
-    reduced: MembershipReduction,
+    /// Once the scan has ended, what its reduction did, if it had one.
+    reduced: Option<MembershipReduction>,
+    /// Why the last call for a reduction, or the reduction itself, came to nothing.
+    reduction_refused: Option<MembershipRefusal>,
     /// Shared with the scan, which ends before the stream does.
     rows_skipped: Arc<AtomicU64>,
 }
@@ -1068,6 +1101,7 @@ impl VisibleBatchStream {
                 file: None,
                 late,
                 order: None,
+                asked: Vec::new(),
                 membership: None,
                 reduced: MembershipReduction::default(),
                 preferences: read.preferences,
@@ -1081,7 +1115,8 @@ impl VisibleBatchStream {
             file_open: FileOpenQueue::new(read.file_open_concurrency),
             group_counts: RowGroupStats::default(),
             files_skipped: 0,
-            reduced: MembershipReduction::default(),
+            reduced: None,
+            reduction_refused: None,
         }
     }
 
@@ -1211,36 +1246,75 @@ impl VisibleBatchStream {
     ///
     /// Call this before the first pull. The stream must read exactly these two
     /// fields, each an `int` or a `long`, and have no hint, late condition or top N
-    /// on another field than the key, whether it applied or not. Otherwise this returns false and
-    /// changes nothing, so an earlier call that was accepted holds. It is off unless a host asks.
+    /// on another field than the key, whether it applied or not. Otherwise this
+    /// returns false and changes nothing, so an earlier call that was accepted
+    /// holds. One stream answers one question: before the first pull, a call with
+    /// the two fields exchanged also returns false, and ends the reduction for
+    /// both. After it, the accepted reduction goes on, and the rows cannot answer
+    /// the other question. It is off unless a host asks.
     pub fn reduce_membership(&mut self, key_field: i64, value_field: i64) -> bool {
-        let Some(scan) = self.scan.as_mut().filter(|scan| !scan.opened_task) else {
-            return false;
-        };
+        let refusal = self.start_reduction(key_field, value_field).err();
+        self.reduction_refused = refusal;
+        refusal.is_none()
+    }
+
+    fn start_reduction(
+        &mut self,
+        key_field: i64,
+        value_field: i64,
+    ) -> Result<(), MembershipRefusal> {
+        let scan = (self.scan.as_mut().filter(|scan| !scan.opened_task))
+            .ok_or(MembershipRefusal::Started)?;
         let name = |id| {
-            let (_, name, _) = scan.late_field(id)?;
-            let (_, field) = self.schema.column_with_name(name)?;
-            matches!(field.data_type(), DataType::Int32 | DataType::Int64).then(|| name.to_owned())
+            let (_, name, _) = scan.late_field(id).ok_or(MembershipRefusal::Fields)?;
+            let (_, field) =
+                (self.schema.column_with_name(name)).ok_or(MembershipRefusal::Fields)?;
+            match field.data_type() {
+                DataType::Int32 | DataType::Int64 => Ok(name.to_owned()),
+                _ => Err(MembershipRefusal::FieldType),
+            }
         };
-        let (Some(key), Some(value)) = (name(key_field), name(value_field)) else {
-            return false;
-        };
+        let (key, value) = (name(key_field)?, name(value_field)?);
         if key == value || self.schema.fields().len() != 2 {
-            return false;
+            return Err(MembershipRefusal::Fields);
+        }
+        // One reduction drops rows that the other direction needs. That holds
+        // too if only the first call was refused.
+        if !scan.asked.contains(&(key_field, value_field)) {
+            scan.asked.push((key_field, value_field));
+        }
+        if scan.asked.len() > 1 {
+            scan.membership = None;
+            return Err(MembershipRefusal::SecondPair);
         }
         // All rows of a key pass a filter on the key, or none does. Any other
         // filter of the host could drop just the rows that a reduction keeps.
         if scan.filtered.iter().any(|&field| field != key_field) {
-            return false;
+            return Err(MembershipRefusal::Filter);
         }
         scan.membership = Some((key, value));
-        true
+        Ok(())
     }
 
     /// What [`Self::reduce_membership`] did so far. All zero without it.
     #[must_use]
     pub fn membership_reduction(&self) -> MembershipReduction {
-        (self.scan.as_ref()).map_or(self.reduced, Scan::reduction)
+        (self.scan.as_ref()).map_or_else(|| self.reduced.unwrap_or_default(), Scan::reduction)
+    }
+
+    /// What became of [`Self::reduce_membership`]. `None` if the host never
+    /// asked. While a reduction is in force, and after the stream has ended with
+    /// one, this has its counts. Otherwise it says why the reduction leaves out
+    /// no row: the last call was refused, or has ended the one before it, or a
+    /// filter on another field has.
+    #[must_use]
+    pub fn membership_outcome(&self) -> Option<MembershipOutcome> {
+        let counts = match &self.scan {
+            Some(scan) => scan.membership.is_some().then(|| scan.reduction()),
+            None => self.reduced,
+        };
+        let refused = self.reduction_refused.filter(|_| counts.is_none());
+        (counts.is_some() || refused.is_some()).then_some(MembershipOutcome { refused, counts })
     }
 
     /// Files left out by the conditions above. None of their rows was read. The
@@ -1274,7 +1348,7 @@ impl VisibleBatchStream {
             if scan.opened_task {
                 // Rows that this filter needs are gone already.
                 self.file_open.reset();
-                self.reduced = scan.reduction();
+                self.reduced = scan.membership.is_some().then(|| scan.reduction());
                 self.scan = None;
                 self.terminal_error = Some(VisibleReadError::Unsupported(
                     "a reduced stream cannot take a filter on another field than the key".into(),
@@ -1282,6 +1356,7 @@ impl VisibleBatchStream {
                 return false;
             }
             scan.membership = None;
+            self.reduction_refused = Some(MembershipRefusal::Filter);
         }
         let mut late = std::mem::take(&mut scan.late);
         let changed = scan
@@ -1369,7 +1444,7 @@ impl VisibleBatchStream {
         );
         if !matches!(result, Ok(Some(_))) {
             self.file_open.reset();
-            self.reduced = scan.reduction();
+            self.reduced = scan.membership.is_some().then(|| scan.reduction());
             self.scan = None;
             self.terminal_error = result.as_ref().err().cloned();
         }

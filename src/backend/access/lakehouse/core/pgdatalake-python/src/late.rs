@@ -38,15 +38,20 @@ enum Told {
         keys: Vec<i64>,
         nulls: usize,
     },
+    Reduce {
+        key: i64,
+        value: i64,
+    },
 }
 
 impl Told {
-    fn field_id(&self) -> Option<i64> {
+    fn field_ids(&self) -> [Option<i64>; 2] {
         match self {
             Self::Range { field_id, .. }
             | Self::Keys { field_id, .. }
-            | Self::Top { field_id, .. } => Some(*field_id),
-            Self::Offer { .. } => None,
+            | Self::Top { field_id, .. } => [Some(*field_id), None],
+            Self::Offer { .. } => [None, None],
+            Self::Reduce { key, value } => [Some(*key), Some(*value)],
         }
     }
 
@@ -61,11 +66,21 @@ impl Told {
                 order,
             } => stream.start_top(*field_id, *bound, *order),
             Self::Offer { keys, nulls } => stream.offer_top(keys, *nulls),
+            // Refused, it leaves an ordinary read with the same answer. The
+            // report says which of both it was.
+            Self::Reduce { key, value } => {
+                stream.reduce_membership(*key, *value);
+                true
+            }
         }
     }
 
     fn refusal(&self, offered: bool) -> PyErr {
         let (field_id, takes) = match self {
+            // Not reached: `tell` leaves a refusal to the report.
+            Self::Reduce { .. } => {
+                return PyRuntimeError::new_err("the reader refused the reduction")
+            }
             Self::Offer { .. } => {
                 return PyValueError::new_err(
                     "the reader has given up the top N: a key of offer_top does not fit its field",
@@ -113,6 +128,7 @@ impl State {
     fn admit(&mut self, told: Told) -> PyResult<()> {
         let is_offer = matches!(told, Told::Offer { .. });
         let is_top = matches!(told, Told::Top { .. });
+        let is_reduce = matches!(told, Told::Reduce { .. });
         let wrong = match &self.phase {
             Phase::Ended => Some("the scan of these late filters has ended: create new ones"),
             Phase::New if is_offer => Some("offer_top belongs in on_batch, for rows of the scan"),
@@ -123,6 +139,9 @@ impl State {
                 in_batch: false, ..
             } => Some("a running scan takes late filters only inside on_batch"),
             Phase::Scanning { .. } if is_top => Some("call start_top before the scan starts"),
+            Phase::Scanning { .. } if is_reduce => {
+                Some("call reduce_membership before the scan starts")
+            }
             Phase::Scanning { .. } if is_offer && !self.has_top => {
                 Some("offer_top needs start_top before the scan starts")
             }
@@ -142,11 +161,12 @@ impl State {
 
 /// The caller decides each row by these fields, so the scan has to return them.
 fn check_field(told: &Told, fields: &[i32]) -> PyResult<()> {
-    match told.field_id() {
-        Some(id) if !fields.iter().any(|&field| i64::from(field) == id) => Err(
-            PyValueError::new_err(format!("field {id} is not among the fields of this run")),
-        ),
-        _ => Ok(()),
+    let missing = |id: &i64| !fields.iter().any(|&field| i64::from(field) == *id);
+    match told.field_ids().into_iter().flatten().find(missing) {
+        Some(id) => Err(PyValueError::new_err(format!(
+            "field {id} is not among the fields of this run"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -154,10 +174,10 @@ fn check_field(told: &Told, fields: &[i32]) -> PyResult<()> {
 /// groups, pages and rows. Create one object for one scan, and pass it as
 /// `late_filters`. A retry needs a new one.
 ///
-/// Call `narrow_to_keys`, `narrow_to_range` and `start_top` before the scan: they
-/// hold from its start. Inside `on_batch`, call the first two with what you have
-/// learned, and `offer_top` with the rows you keep. That holds from the next
-/// batch on. All conditions add up (AND).
+/// Call `narrow_to_keys`, `narrow_to_range`, `start_top` and `reduce_membership`
+/// before the scan: they hold from its start. Inside `on_batch`, call the first two
+/// with what you have learned, and `offer_top` with the rows you keep. That holds
+/// from the next batch on. Keys, ranges and the top N add up (AND).
 ///
 /// The scan still returns rows that do not match. Keep your own filter, join
 /// and sort over every batch. A row that is left out raises no error either,
@@ -273,6 +293,37 @@ impl LateFilters {
         let (keys, nulls) = read_keys(keys, true)?;
         self.lock().admit(Told::Offer { keys, nulls })
     }
+
+    /// You only ask which keys have more than one distinct value, as in
+    /// `GROUP BY key HAVING count(DISTINCT value) > 1`. The scan may then leave out
+    /// rows that repeat a value of their key. Call this before the scan, which
+    /// has to return exactly these two int or long fields.
+    ///
+    /// The keys with two values stay the same. Anything else that you compute
+    /// from the rows goes wrong without an error: a count of rows, a sum, or how
+    /// many values a key has. So you answer for this:
+    /// - You leave out NULL values, as count(DISTINCT) does.
+    /// - You filter and join on nothing but the key, and hide or add no rows of
+    ///   your own, such as your own deletes. Tell the scan about a filter on the
+    ///   value, in `integer_pruning` or here. Before the scan it switches the
+    ///   reduction off. Inside `on_batch` it is too late, and the scan raises
+    ///   `ValueError`. The scan cannot know of a filter that you keep to yourself,
+    ///   or of one whose call raised.
+    ///
+    /// One scan answers one question. If you ask for both directions, neither is
+    /// reduced. Scan once for each instead.
+    ///
+    /// Nothing is returned here, because only the open table shows whether the
+    /// reader accepts. If it refuses, it leaves out no row for this. With `observe=True`
+    /// `report["membership"]["refused"]` says why, or is None.
+    fn reduce_membership(
+        &self,
+        key_field: &Bound<'_, PyAny>,
+        value_field: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (key, value) = (field(key_field)?, field(value_field)?);
+        self.lock().admit(Told::Reduce { key, value })
+    }
 }
 
 impl LateFilters {
@@ -309,6 +360,9 @@ impl LateScan<'_> {
         let mut state = self.0.lock();
         for told in std::mem::take(&mut state.told) {
             if !told.tell(stream) {
+                if let Some(failure) = stream.failure() {
+                    return Err(super::scan_error(failure));
+                }
                 return Err(told.refusal(state.offered));
             }
             state.offered |= matches!(&told, Told::Offer { keys, nulls }

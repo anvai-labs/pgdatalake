@@ -151,8 +151,9 @@ def scan_local(enrollment, run, *, directory, published_root, metadata_uri, meta
     observe=True returns Reader coverage counters only after successful EOF.
     read_preferences supplies optional physical hints. None inherits.
     Use window_growth="bulk" only when you expect to consume the full input.
-    late_filters takes one new LateFilters object: join keys, ranges and a top N
-    that leave out rows during the scan. Its docstring states the contract.
+    late_filters takes one new LateFilters object: join keys, ranges, a top N or a
+    test for distinct values that leave out rows during the scan. Its docstring
+    states the contract.
     """
     if enrollment.validator_limits is not None or run.validator_sha256 is not None:
         raise ValueError("S3 validator evidence requires an S3 route")

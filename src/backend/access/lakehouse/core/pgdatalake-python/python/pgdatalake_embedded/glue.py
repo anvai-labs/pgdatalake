@@ -61,8 +61,9 @@ def scan_glue(enrollment, run, *, table, published_root, storage_endpoint, regio
     observe=True returns Reader coverage counters only after successful EOF.
     read_preferences supplies optional physical hints. None inherits.
     Use window_growth="bulk" only when you expect to consume the full input.
-    late_filters takes one new LateFilters object: join keys, ranges and a top N
-    that leave out rows during the scan. Its docstring states the contract.
+    late_filters takes one new LateFilters object: join keys, ranges, a top N or a
+    test for distinct values that leave out rows during the scan. Its docstring
+    states the contract.
     """
     if table.client.meta.region_name != region:
         raise ValueError("Glue client region differs from the enrolled MVP region")

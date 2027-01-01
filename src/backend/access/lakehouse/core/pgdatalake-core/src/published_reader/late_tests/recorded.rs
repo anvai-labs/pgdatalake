@@ -20,11 +20,18 @@ struct Recorded {
 }
 
 fn publish_run(files: &[Rows], shape: Shape, deleted: &[i64]) -> Recorded {
-    let (dir, digest) = publish(files, shape, deleted);
+    record_run(publish(files, shape, deleted), shape, &[KEY, ROW, NOTE])
+}
+
+fn record_run(
+    (dir, digest): (tempfile::TempDir, String),
+    shape: Shape,
+    fields: &[i64],
+) -> Recorded {
     let selection = json!({"kind": "exact"});
     let mut input = json!({"resolved_by": "static_metadata", "authority": "trial",
         "profile": "local", "binding_id": "events", "generation": 1, "table_uuid": TABLE,
-        "ref": "main", "field_ids": [KEY, ROW, NOTE], "snapshot_id": PIN.to_string(),
+        "ref": "main", "field_ids": fields, "snapshot_id": PIN.to_string(),
         "metadata_identity": {"kind": "sha256", "value": digest}});
     let wire = json!({"version": 1, "selection": selection, "inputs": {"events": input}});
     let request = RunRequest::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
@@ -442,4 +449,99 @@ fn many_small_files_ask_at_most_once_each() {
     assert_eq!(asked(&beside, wanted()), (1, FILES - 1 + pulls));
     // The manifest rules out the files, and none is opened.
     assert_eq!(asked(&table([1, 2], true), wanted()), (1, pulls));
+}
+
+/// Runs of five rows with one key, whose values are 5, 5, 6, 7 and 7.
+fn pairs_run() -> Recorded {
+    let keys = [0, 50].map(|low| (0..500).map(|i| Some(low + i / 5)).collect::<Rows>());
+    let value = |i: i64| Some([5, 5, 6, 7, 7][usize::try_from(i % 5).unwrap()]);
+    let values = [0; 2].map(|_| (0..500).map(value).collect::<Rows>());
+    // The first run of the first file, so that no gap comes up.
+    let places: Vec<_> = (0..5).map(|i| (0, i)).collect();
+    let table = publish_holding(&keys, &values, PLAIN, &[], &places);
+    record_run(table, PLAIN, &[KEY, ROW])
+}
+
+fn keys_above(rows: &Pairs, low: i64) -> usize {
+    let mut seen = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    for &(key, value) in rows.iter().filter(|(_, value)| *value > low) {
+        seen.entry(key).or_default().insert(value);
+    }
+    seen.values().filter(|values| values.len() > 1).count()
+}
+
+#[test]
+fn a_recorded_run_reduces_on_request_and_says_so() {
+    let run = pairs_run();
+    let open = || run.open(&ReadCancellation::default(), || Ok(GRANTED));
+    let rest = |stream: &mut RunStream<'_>| -> Pairs {
+        std::iter::from_fn(|| next(stream)).flatten().collect()
+    };
+    let mut stream = open();
+    let all = rest(&mut stream);
+    assert_eq!((all.len(), keys_above(&all, 0)), (995, 149));
+    assert_eq!(stream.completed_observation().unwrap().membership, None);
+    assert!(!stream.reduce_membership(KEY, ROW), "the run has ended");
+
+    let mut stream = open();
+    assert!(stream.reduce_membership(KEY, ROW));
+    assert!(!stream.reduce_membership(KEY, KEY));
+    let kept = rest(&mut stream);
+    assert_eq!(keys_above(&kept, 0), 149);
+    let observed = stream.completed_observation().unwrap();
+    let counts = observed.membership.unwrap().counts.unwrap();
+    assert_eq!((counts.live, counts.batches_reduced), (995, 2));
+    assert_eq!(counts.emitted, kept.len() as u64);
+    assert!(kept.len() < 500, "{counts:?}");
+    assert_eq!(observed.late, None);
+    let wire = serde_json::to_value(observed).unwrap();
+    assert_eq!(wire["membership"]["live"], 995);
+    assert_eq!(wire["membership"]["first_decline"], "none");
+    assert_eq!(wire["membership"]["refused"], serde_json::Value::Null);
+
+    // A filter on the value before the first pull leaves an ordinary read, and
+    // the observation says why.
+    for first in [false, true] {
+        let mut stream = open();
+        assert!(!first || stream.reduce_membership(KEY, ROW));
+        assert!(stream.narrow_to_range(ROW, 6, 9));
+        assert!(first || !stream.reduce_membership(KEY, ROW));
+        assert!(stream.failure().is_none());
+        assert_eq!(keys_above(&rest(&mut stream), 5), 149);
+        let wire = serde_json::to_value(stream.completed_observation()).unwrap();
+        assert_eq!(wire["membership"], json!({"refused": "filter"}));
+    }
+
+    // After it, the run fails, and a grant that is gone by then comes first.
+    let allowed = std::cell::Cell::new(true);
+    let grant = || {
+        let revoked = || VisibleReadError::PermissionDenied("revoked".into());
+        allowed.get().then_some(GRANTED).ok_or_else(revoked)
+    };
+    let mut stream = run.open(&ReadCancellation::default(), grant);
+    assert!(stream.reduce_membership(KEY, ROW));
+    assert!(next(&mut stream).is_some());
+    assert!(!stream.narrow_to_range(ROW, 6, 9));
+    allowed.set(false);
+    for _ in 0..2 {
+        let refused = stream.next_batch().unwrap_err();
+        let denied = |e: &VisibleReadError| matches!(e, VisibleReadError::PermissionDenied(_));
+        assert!(denied(&refused) && denied(stream.failure().unwrap()));
+    }
+
+    // It can say why before the next pull.
+    let mut stream = open();
+    assert!(stream.reduce_membership(KEY, ROW));
+    assert!(next(&mut stream).is_some());
+    assert!(!stream.reduce_membership(KEY, ROW));
+    assert!(stream.narrow_to_keys(KEY, &[1, 60]));
+    assert!(stream.failure().is_none());
+    assert!(!stream.narrow_to_range(ROW, 6, 9));
+    let why = stream.failure().unwrap().to_string();
+    assert!(why.contains("another field than the key"), "{why}");
+    for _ in 0..2 {
+        assert_eq!(stream.next_batch().unwrap_err().to_string(), why);
+        assert_eq!(stream.failure().unwrap().to_string(), why);
+    }
+    assert_eq!(stream.completed_observation(), None);
 }
