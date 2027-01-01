@@ -191,7 +191,10 @@ declares and the store's response confirms; a differing length is an error,
 no HEAD follows it, and the mismatched file has cost at most two footer
 reads (spec 23 §5).
 The reuse setting is on by default since 2026-12-06 (spec 23 §9); with it
-off nothing is shared.
+off a statement keeps, for each table it has read, the metadata pointer and the
+storage options, which include the secret key, to its end or, for a cursor, to
+its CLOSE (spec 23 §4). They serve the same catalog token and storage
+credentials only. Nothing else is shared.
 
 The scope serves only its statement, and only while that statement runs: it
 ends with the statement, including one that failed inside a savepoint, so no

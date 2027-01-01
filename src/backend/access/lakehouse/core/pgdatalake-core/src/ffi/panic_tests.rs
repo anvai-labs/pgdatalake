@@ -153,6 +153,9 @@ fn read_scopes_contain_a_panic_and_still_return_credit() {
     refuses("read scope clear", &(), || {
         pg_datalake_core_read_scope_clear();
     });
+    refuses("read scope command", &(), || {
+        pg_datalake_core_read_scope_command(false);
+    });
     refuses("table answers ask", &(), || {
         pg_datalake_core_table_answers_ask(false);
     });

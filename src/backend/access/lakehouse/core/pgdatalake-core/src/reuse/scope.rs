@@ -38,7 +38,9 @@ use crate::storage::{parse_location, Location, S3Options, StorageError, StorageI
 /// What a statement may share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReuseScope {
-    /// Nothing: every scan is a full walk through handles of its own.
+    /// Each table's catalog answer alone, so that a statement reads one
+    /// snapshot of it. Every scan reads the metadata and the manifests itself,
+    /// through handles of its own.
     Off,
     /// Scans inside one statement share what the statement already observed.
     Statement,
@@ -56,6 +58,9 @@ thread_local! {
     /// The scopes whose statements the host is running, the one it took up
     /// last on top: that is the statement executing now.
     static RUNNING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// For each command the host runs now, one inside another ([`set_command`]),
+    /// the statements that were running when it began.
+    static ASIDE: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
     /// The planning cycles the host is in: how many nest, and the scope of
     /// the outermost. A nested cycle shares that scope, as it shares the
     /// outer cycle's statistics. It is not a statement and never runs:
@@ -88,7 +93,7 @@ pub(crate) struct PlannedLoad {
 }
 
 /// The most a statement keeps of each kind. Past it a scan still runs; it
-/// just shares nothing further.
+/// shares nothing further but each table's answer ([`answer`]).
 pub(crate) const CAPACITY: usize = 256;
 /// The id of the scope that covers one scan opened outside the executor.
 const IMPLICIT: u64 = u64::MAX;
@@ -96,8 +101,8 @@ const IMPLICIT: u64 = u64::MAX;
 struct Scope {
     id: u64,
     /// Whether the setting was on when the statement started. A statement
-    /// that started with it off never shares, whatever a function does to
-    /// the setting meanwhile.
+    /// that started with it off shares its `answers` alone, whatever a
+    /// function does to the setting meanwhile.
     enabled: bool,
     /// The statement writes, or runs for one that does: what it reads may
     /// decide what is written, so it takes no table answer kept from an
@@ -105,6 +110,10 @@ struct Scope {
     writes: bool,
     configs: BTreeMap<[u8; 32], Arc<CatalogBootstrap>>,
     observations: BTreeMap<[u8; 32], Arc<TableObservation>>,
+    /// Where the statement found each table whose observation it does not
+    /// keep, because it does not share or is full ([`CAPACITY`]). Sharing is
+    /// for speed; that two scans of one table read one snapshot is not.
+    answers: BTreeMap<[u8; 32], Arc<PlannedLoad>>,
     handles: BTreeMap<[u8; 32], StorageIo>,
     /// In a planning cycle, what its walks loaded; in a statement, what the
     /// cycle that planned it loaded and no scan has taken yet.
@@ -260,6 +269,7 @@ impl Scope {
             writes,
             configs: BTreeMap::new(),
             observations: BTreeMap::new(),
+            answers: BTreeMap::new(),
             handles: BTreeMap::new(),
             loads: BTreeMap::new(),
             batched: BTreeMap::new(),
@@ -311,6 +321,21 @@ pub(crate) fn set_asking(begin: bool) {
             depth.get().saturating_sub(1)
         });
     });
+}
+
+/// The host begins (`true`) or ends a command that is no executor statement,
+/// such as COPY or ANALYZE. It asks ([`set_asking`]), and it is no part of a
+/// statement around it, one that called the function that runs it: until it
+/// ends, its scans share nothing with that statement, as if it stood alone.
+pub(crate) fn set_command(begin: bool) {
+    set_asking(begin);
+    if begin {
+        let around = RUNNING.take();
+        ASIDE.with_borrow_mut(|aside| aside.push(around));
+    } else if let Some(around) = ASIDE.with_borrow_mut(Vec::pop) {
+        // none where the transaction ended inside the command ([`clear`])
+        RUNNING.set(around);
+    }
 }
 
 /// Whether the host runs or plans a statement now. A scan opened at any
@@ -369,6 +394,11 @@ fn is_running(id: u64) -> bool {
     RUNNING.with(|stack| stack.borrow().contains(&id))
 }
 
+/// Whether statement `id` waits for a command that runs inside it.
+fn is_aside(id: u64) -> bool {
+    ASIDE.with_borrow(|aside| aside.iter().flatten().any(|around| *around == id))
+}
+
 /// The scope of the statement being run, whether or not it shares: the one
 /// the host took up last.
 fn running_scope<R>(f: impl FnOnce(&Scope) -> R) -> Option<R> {
@@ -420,7 +450,7 @@ pub(crate) fn paused() -> usize {
         stack
             .borrow()
             .iter()
-            .filter(|scope| !is_running(scope.id))
+            .filter(|scope| !is_running(scope.id) && !is_aside(scope.id))
             .count()
     })
 }
@@ -431,6 +461,7 @@ pub(crate) fn paused() -> usize {
 pub(crate) fn clear() {
     let ended = (STACK.take(), PLAN.take(), PENDING.take());
     RUNNING.take();
+    ASIDE.take();
     PLAN_DEPTH.set(0);
     drop(ended);
 }
@@ -702,11 +733,16 @@ fn with_plan<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
 /// last. A statement that does not share is still the statement being run,
 /// so nothing reaches a sharing statement below it.
 fn with_scope<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
+    with_running(|scope| scope.enabled.then(|| f(scope))).flatten()
+}
+
+/// The scope of the statement being run, whether it shares or not.
+fn with_running<R>(f: impl FnOnce(&mut Scope) -> R) -> Option<R> {
     let running = RUNNING.with(|stack| stack.borrow().last().copied())?;
     STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
         let scope = stack.iter_mut().rev().find(|scope| scope.id == running)?;
-        scope.enabled.then(|| f(scope))
+        Some(f(scope))
     })
 }
 
@@ -724,7 +760,7 @@ pub(crate) fn catalog(key: &[u8; 32]) -> Option<RestCatalog> {
 
 fn bootstrap(key: &[u8; 32]) -> Option<Arc<CatalogBootstrap>> {
     let in_scope = |scope: &mut Scope| scope.configs.get(key).cloned();
-    if in_a_statement() {
+    if a_statement_runs() {
         // an executor never finds the planning scope, even one that runs
         // while a planner evaluates a function
         return with_scope(in_scope).flatten();
@@ -736,8 +772,14 @@ fn bootstrap(key: &[u8; 32]) -> Option<Arc<CatalogBootstrap>> {
 
 /// Whether the host is running a statement's executor now: a scope other
 /// than the one of a scan opened outside the executor is on top.
-fn in_a_statement() -> bool {
+fn a_statement_runs() -> bool {
     RUNNING.with(|stack| stack.borrow().last().is_some_and(|id| *id != IMPLICIT))
+}
+
+/// Whether a statement's executor runs now, or a command inside one
+/// ([`set_command`]). What is planned in either takes over no answer.
+fn in_a_statement() -> bool {
+    a_statement_runs() || ASIDE.with_borrow(|aside| aside.iter().any(|around| !around.is_empty()))
 }
 
 /// Keep a configuration response where the walks that follow look for it:
@@ -751,7 +793,7 @@ pub(crate) fn remember_config(key: [u8; 32], config: Arc<CatalogConfig>, rest: R
             scope.configs.insert(key, Arc::clone(&known));
         }
     };
-    if !in_a_statement() && plan_open() {
+    if !a_statement_runs() && plan_open() {
         with_plan(keep);
     } else {
         with_scope(keep);
@@ -773,12 +815,34 @@ pub(crate) fn observation(key: &[u8; 32]) -> Option<Arc<TableObservation>> {
     observation
 }
 
-pub(crate) fn remember_observation(key: [u8; 32], observation: Arc<TableObservation>) {
-    with_scope(|scope| {
-        if scope.observations.len() < CAPACITY {
+/// Keep what the statement observed at `pointer`, whose metadata was read:
+/// the observation when it shares and has room, else the answer alone.
+pub(crate) fn remember_observation(
+    key: [u8; 32],
+    pointer: &str,
+    observation: Arc<TableObservation>,
+) {
+    with_running(|scope| {
+        let room = scope.observations.len() < CAPACITY || scope.observations.contains_key(&key);
+        if scope.enabled && room {
             scope.observations.insert(key, observation);
+        } else {
+            let answer = PlannedLoad {
+                pointer: pointer.to_string(),
+                s3: observation.s3().clone(),
+                source: observation.source(),
+                lists: Vec::new(),
+            };
+            scope.answers.insert(key, Arc::new(answer));
         }
     });
+}
+
+/// The catalog's answer the statement being run already read the table
+/// under `key` at, where it keeps no observation of it. A later scan reads
+/// the metadata at that pointer again, through a handle of its own.
+pub(crate) fn answer(key: &[u8; 32]) -> Option<Arc<PlannedLoad>> {
+    with_running(|scope| scope.answers.get(key).cloned()).flatten()
 }
 
 /// Both authority paths use the same admission and capacity rules.

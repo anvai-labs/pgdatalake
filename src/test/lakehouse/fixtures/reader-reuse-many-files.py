@@ -92,8 +92,9 @@ def drop_table(backend, tag):
 def sample(backend, origin, objects, relation, arm, statement):
     """One statement on `relation` under `arm`, checked against the shape the
     arm is specified to produce: with all three settings off every scan walks
-    and sends a HEAD per file; under the defaults the scans share one walk
-    and no open sends a HEAD. Neither arm sends a probe."""
+    from the statement's one catalog answer and sends a HEAD per file; under
+    the defaults the scans share one walk and no open sends a HEAD. Neither
+    arm sends a probe."""
     if arm == "default":
         backend.must(RESET)
         rows = smoke.check_arm_premise(backend)
@@ -107,7 +108,7 @@ def sample(backend, origin, objects, relation, arm, statement):
     shared = smoke.reuses(arm)
     smoke.check(taken, scans=statement.scans,
                 walks=statement.walks if shared else statement.scans,
-                manifests=MANIFESTS, files=FILES, skip_head=shared)
+                manifests=MANIFESTS, files=FILES, skip_head=shared, answers=statement.walks)
     taken["settings"] = rows
     return taken
 

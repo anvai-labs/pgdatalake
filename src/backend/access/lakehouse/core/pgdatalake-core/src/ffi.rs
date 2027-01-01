@@ -5371,8 +5371,22 @@ pub const PG_DATALAKE_CATALOG_CONCURRENCY_MAX: i32 = 32;
 /// The default of `lakehouse.catalog_concurrency`.
 pub const PG_DATALAKE_CATALOG_CONCURRENCY_DEFAULT: i32 = 8;
 
-/// Begin (`true`) or end a command that is no executor statement and may
-/// store what is read in it, or the write state a transaction has of managed
+/// Begin (`true`) or end a command that is no executor statement, such as
+/// COPY or ANALYZE. Until it ends no kept table answer is used, as with
+/// `pg_datalake_core_table_answers_ask`, and its scans share nothing with a
+/// statement around it (spec 23 §4). Calls nest and must balance, but for
+/// those around the end of a transaction, which ends every scope.
+///
+/// # Safety
+/// No pointers; always safe.
+#[no_mangle]
+pub extern "C" fn pg_datalake_core_read_scope_command(begin: bool) {
+    contained("read scope command", (), || {
+        crate::reuse::scope::set_command(begin);
+    });
+}
+
+/// Begin (`true`) or end the write state a transaction has of managed
 /// tables: until it ends no table answer kept from an earlier statement is
 /// used (spec 23 §4). Calls nest and must balance.
 ///

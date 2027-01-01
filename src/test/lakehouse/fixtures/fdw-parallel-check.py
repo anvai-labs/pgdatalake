@@ -238,7 +238,8 @@ def exercise(db, directory):
         # of the same remote in one statement are two parallel foreign scans
         # under one Gather.  With the statement scope, the default (spec 23 §4,
         # §9), the leader's two scans share one observation and load the
-        # catalog once; with the scope off each scan loads it once.
+        # catalog once. With the scope off they still take one answer, so that
+        # they read one snapshot, and each reads the metadata itself.
         no_leader = PARALLEL + "SET parallel_leader_participation = off; "
         assert sql(db, no_leader + "SELECT count(*), sum(score), count(DISTINCT label) FROM events") == serial
         sql(db, f"""
@@ -271,11 +272,11 @@ def exercise(db, directory):
         one_load = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
         assert len(one_load) == 1, ("one leader loadTable for two scans of one table"
                                     " under the defaults", one_load)
-        # With the scope off each scan asks for its table, whatever
-        # lakehouse.catalog_table_ttl_sec says: a statement that shares nothing keeps
-        # no table answer either (spec 23 §4).
+        # With the scope off the statement asks once too, whatever
+        # lakehouse.catalog_table_ttl_sec says: it takes no answer an earlier
+        # statement kept (spec 23 §4).
         scope_off = PARALLEL + hash_only + "SET lakehouse.reuse_scope = off; "
-        for age, loads in (("0", 2), ("'5min'", 2)):
+        for age, loads in (("0", 1), ("'5min'", 1)):
             n_before = len(calls)
             assert sql(db, scope_off + f"SET lakehouse.catalog_table_ttl_sec = {age}; " + two) == str(total)
             got = [p for (m, p) in calls[n_before:] if m == "GET" and p == route]
@@ -567,7 +568,7 @@ def exercise(db, directory):
                           "result_matches_serial": actual == serial,
                           "leader_opt_out_exact": True,
                           "two_scans_one_load_under_defaults": True,
-                          "two_scans_two_loads_scope_off": True,
+                          "two_scans_one_load_scope_off": True,
                           "rescan_exact": True, "non_aware_scan_never_in_worker": True,
                           "small_dim_star_join_parallel": True,
                           "small_standalone_stays_serial": True,

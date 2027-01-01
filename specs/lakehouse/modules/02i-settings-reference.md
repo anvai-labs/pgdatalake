@@ -127,7 +127,7 @@ good, which `pg_settings` shows as `internal`: `file_open_server_limit`,
 | `reader_shadow` | off | on, off | superuser | Explicit session only. [Observe Arrow scans and grouped membership costs](../../../src/backend/access/lakehouse/README.md#observe-reader-candidates). |
 | `reuse_max_bytes` | 64 MB | 0 to 2147483647 B | user | Per-backend byte cap for retained metadata in enabled modes. Evicts least recently used entries first. |
 | `reuse_metadata` | auto | off, validate, auto, auto_prefix | user | Choose automatic S3 metadata validation, explicit conditional validation, or off. |
-| `reuse_scope` | statement | off, statement | user | What a statement's scans may share when reading: "off" reuses nothing; "statement" lets scans inside one statement share the catalog's answer, the metadata and one storage handle. |
+| `reuse_scope` | statement | off, statement | user | What a statement's scans may share when reading: "off" shares only where the catalog says each table is, so that every scan of a table reads one snapshot; "statement" also shares the metadata and one storage handle. |
 | `rowgroup_pruning` | on | on, off | user | Enable predicate-based file and row-group pruning and eligible projection paths on certified managed cuts. Rows are rechecked locally. |
 | `scan_helper_server_limit` | twice detected CPUs | 1 to 2147483647 | postmaster | Maximum simultaneous lakehouse CPU helpers across this instance. |
 | `scan_helpers` | 0 | 0 to 1024 | user | Requested CPU helpers per experimental lakehouse scan. |

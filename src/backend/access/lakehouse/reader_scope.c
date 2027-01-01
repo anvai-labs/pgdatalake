@@ -654,8 +654,12 @@ reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
 		: standard_ProcessUtility;
 	bool		asks = utility_asks(pstmt->utilityStmt, context);
 
+	/*
+	 * A function may run the command: it is no part of the caller's
+	 * statement.
+	 */
 	if (asks)
-		pg_datalake_core_table_answers_ask(true);
+		pg_datalake_core_read_scope_command(true);
 	PG_TRY();
 	{
 		run(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
@@ -663,7 +667,7 @@ reader_scope_utility(PlannedStmt *pstmt, const char *queryString,
 	PG_FINALLY();
 	{
 		if (asks)
-			pg_datalake_core_table_answers_ask(false);
+			pg_datalake_core_read_scope_command(false);
 	}
 	PG_END_TRY();
 }
@@ -874,7 +878,7 @@ void
 lakehouse_reader_scope_init(void)
 {
 	DefineCustomEnumVariable("lakehouse.reuse_scope",
-							 "What a statement's scans may share when reading: \"off\" reuses nothing; \"statement\" lets scans inside one statement share the catalog's answer, the metadata and one storage handle.",
+							 "What a statement's scans may share when reading: \"off\" shares only where the catalog says each table is, so that every scan of a table reads one snapshot; \"statement\" also shares the metadata and one storage handle.",
 							 NULL,
 							 &lakehouse_reuse_scope,
 							 PG_DATALAKE_REUSE_SCOPE_STATEMENT,

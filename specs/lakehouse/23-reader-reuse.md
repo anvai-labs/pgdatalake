@@ -360,8 +360,8 @@ Three rules make the reuse tiers satisfy them:
 
 GUC `lakehouse.reuse_scope`: `off` or `statement`, `statement` by default
 since 2026-12-06 (§9). It is read when a statement starts; a statement that
-started with it off never shares, whatever a function does to the setting
-meanwhile.
+started with it off shares only its table answers (below), whatever a function
+does to the setting meanwhile.
 
 **What a statement shares.** With the setting on, all scans of one table
 inside one statement share one observation: one `loadTable`, one metadata and
@@ -375,8 +375,45 @@ of one backend: [below](#the-catalogs-configuration-across-planning-and-statemen
 always asks the catalog afresh. A selector (`FOR … AS OF`) resolves inside
 the observation.
 
-With the setting off nothing is shared: every scan walks, and every object
-opens a handle of its own, as before.
+**One snapshot for each table, in both modes (2027-01-01).** With the setting
+off a statement keeps one thing for each table a scan of it has read: the
+catalog's answer, that is the metadata pointer and the storage options merged
+for it. A later scan of the table in that statement asks the catalog nothing
+and reads the metadata again at that pointer. So it reads the snapshot the
+first scan did, though another session commits in between. Nothing else is
+shared: every scan reads the metadata and the manifests itself, and every object
+opens a handle of its own. Before, every scan asked the catalog, and two scans
+of one table in one statement could read two snapshots.
+
+* The answer is bound like an observation ("What is bound"), and it ends with
+  the statement. The next statement asks again. So does a statement that runs
+  inside this one, as in a function, and one that runs between two fetches of a
+  cursor: with the setting on they ask for themselves too. A scan of the cursor
+  itself that opens at a later fetch takes the cursor's answer.
+* A command that a function runs, such as `COPY`, `ANALYZE` or `ALTER TABLE ...
+  ADD CHECK`, is no part of the statement that called the function, in both
+  modes. It reads the table as it is then, as it would outside a function.
+  (Before, with the setting on, a second `COPY` in one function wrote the rows of
+  the first.) `ANALYZE` of a foreign table asks twice, for the size and for the
+  sample, and may see two snapshots, as it does outside a function. A function
+  that reads a table without a query, called in an expression, is part of the
+  statement around it.
+* It is kept once the metadata at its pointer has been read. A refusal, or a
+  pointer that cannot be read, leaves nothing. If the metadata is removed after
+  that, a later scan of the statement fails. It does not take another
+  snapshot. A kept observation holds the metadata and is not affected.
+* Two principals are two reads: a table, and a view of it whose owner has
+  another user mapping, may still show two snapshots in one statement, in both
+  modes.
+* Planning is not part of it. With the setting off the planner's own walk and
+  the statement may see two answers. The plan reads at execution what the
+  statement finds, as a cached plan does.
+* With the setting on, a statement keeps at most 256 observations. For a table
+  beyond them it keeps the answer alone, in the same way.
+* The answers have no limit of their own, because the reads would be wrong past
+  it. One is the pointer and the storage options, some hundred bytes for each
+  table and principal the statement has read.
+* Parallel workers ask nothing. They read the plan the leader made.
 
 **How long, and who may use it.** The host enters the scope before the
 executor starts, marks it running while it runs the executor (its start and
@@ -573,9 +610,12 @@ vends credentials ends their life on its own schedule, and the client does
 not read `s3.expiration`. The key is the client's statement key, so another
 token, warehouse or endpoint never finds an entry. A client made with a
 token provider shares nothing, here as everywhere. With the setting off
-every walk that finds no configuration in a scope asks, as before; the baseline
-formula of §2 (S configuration and S load-table requests per statement) is
-that shape, and the smoke pins it (`SETTINGS`).
+every walk that finds no configuration in a scope asks, as before. The baseline
+formula of §2 (S configuration and S load-table requests per statement) was that
+shape until 2027-01-01. Since then a statement with `reuse_scope` off asks once
+for each table, and each of its S scans still makes the other requests of the
+formula ([above](#4-slice-1--statement-scope-implemented)). The smoke pins it
+(`SETTINGS`).
 
 **Measured** (2026-12-17, [receipt](modules/fixtures/catalog-request-budget-2026-12-17.json), `scripts/perf/catalog_request_budget.py`). 7 TPC-DS queries (q4, q14, q72 and q96 at SF10; q4, q68 and q73 at SF1, every one returning rows), one backend per scale, default settings, EXPLAIN and then three executions each, tip `19aab52b86e` against this change, the change's arm first. Planning alone: 44 configuration and 44 load-table requests before, 2 and 44 after (the first plan of each backend asks once). The 21 executions, their own planning included: 153 configuration and 264 load-table requests before, 0 and 264 after. A statement over T tables went from T + 1 configuration and 2T load-table requests to none and 2T. The times, three samples per arm, were not tested for a change; the medians lie within or next to the other arm's range: this catalog answers in milliseconds, so the change is in requests, which a remote or metered catalog charges for. No cost is claimed (RULES §10.1): the run was local, with no billed or modeled launch, so the launch shape, rates and running interval are missing inputs.
 
@@ -894,7 +934,7 @@ manifests are read at the kept pointer as at an answered one, through the
 same handles and the same validation (§6).
 
 **When answers are kept at all.** Only in a statement that shares
-(`lakehouse.reuse_scope = statement`; with `off` every scan asks, as before)
+(`lakehouse.reuse_scope = statement`; with `off` every statement asks, once for each table)
 and only while the backend keeps the catalog's configuration
 (`lakehouse.catalog_config_ttl_sec`
 above zero). An answer carries the storage options merged from that
@@ -2660,7 +2700,8 @@ What changes for a session that sets neither:
   scans, and fails the same way.
 - **The way back:** `SET lakehouse.skip_file_head = off` reads the table
   after a HEAD again; `SET lakehouse.reuse_scope = off` gives each scan its
-  own walk again.
+  own walk again, from the one catalog answer its statement keeps
+  ([§4](#4-slice-1--statement-scope-implemented)).
 
 Tests whose subject is not the reuse settings set them off where they
 assert the earlier request sequence, so that each keeps testing what it was
@@ -2670,7 +2711,8 @@ for the workloads of every arm but `default`; on the way back it sets the
 two of this section off only to return to the defaults. #172's parallel
 fixtures set neither where they check the defaults: a parallel statement's
 leader loads the table once and no process sends a HEAD, on both faces;
-with the scope off each scan loads; and with `skip_file_head` off in a
+with the scope off it loads once too, and each scan reads the metadata (since
+2027-01-01; before, each scan loaded); and with `skip_file_head` off in a
 leader that opted out of reading, the workers send one HEAD per file, on
 the leader's setting.
 
@@ -2708,6 +2750,9 @@ it. On the two-scan statement they remove 287 of 462, 62%: the 112 HEADs
 by the manifest-length open, and the second scan's walk of seven requests,
 112 footer ranges and 56 data ranges by the scope. The time saved is the
 emulated latency of the requests removed and is not a provider claim.
+*(2027-01-01: two scans with the settings off now send 460 requests. The second
+scan takes the statement's catalog answer, which saves one configuration and one
+load-table request. The receipt was not taken again.)*
 
 ## Cache lifetime, denial and reclamation checks
 

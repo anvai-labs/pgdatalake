@@ -1935,12 +1935,118 @@ def b16_policy_rollback(c, stock):
     c.report(case="b16-policy-rollback", paths=cases)
 
 
+def one_snapshot(c, stock):
+    """A statement reads one snapshot of a table, whether its scans share or
+    not. Another session commits a row before the second answer of the catalog,
+    or else before the first data file is read."""
+    c.sql("CREATE FOREIGN TABLE one_far (score bigint, label text) SERVER fdwcat "
+          f"OPTIONS (table '{c.db}.one_answer', writable 'true'); "
+          "INSERT INTO one_far SELECT g, 'x' FROM generate_series(1, 10) g")
+    faces = ["one_far"]
+    if not stock:
+        c.sql("CREATE TABLE one_cow (score bigint, label text) USING lakehouse WITH (write_mode = 'cow'); "
+              f"SELECT lakehouse.attach_table('one_cow', '{c.db}.one_answer', 'fdwcat')")
+        faces.append("one_cow")
+    hooks, rows, found = c.origin["hooks"], 10, {}
+    for face in faces:
+        c.sql(f"CREATE FUNCTION {face}_rows() RETURNS bigint LANGUAGE plpgsql VOLATILE AS "
+              f"$$ BEGIN RETURN (SELECT count(score) FROM {face}); END $$")
+        first = f"(SELECT count(score) FROM {face})"
+        again = f"(SELECT count(score) FROM {face} WHERE label <> 'none')"
+        serial = "SET max_parallel_workers_per_gather = 0; "
+        workers = ("SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; "
+                   "SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; ")
+        unmatched = (f"SELECT count(*) FROM {face} a FULL JOIN {face} b ON a.score = b.score "
+                     "WHERE a.score IS NULL OR b.score IS NULL")
+        # name: (statement, its counts beyond the rows before the commit)
+        cases = {
+            "two scans": (serial + f"SELECT {first}, {again}", (0, 0)),
+            "two scans, workers": (workers + f"SELECT {first}, {again}", (0, 0)),
+            "self-join": (serial + unmatched, None),
+            "self-join, workers": (workers + unmatched, None),
+            "cursor": (serial + f"BEGIN; DECLARE two CURSOR FOR SELECT {first} UNION ALL SELECT {again}; "
+                       "FETCH 1 FROM two; FETCH 1 FROM two; COMMIT", (0, 0)),
+            # a statement inside the function asks for itself
+            "function": (serial + f"SELECT {first}, {face}_rows()", (0, 1)),
+            "next statement": (serial + f"SELECT {first}; SELECT {again}", (0, 1)),
+            # what a statement kept ends with it when it fails in a subtransaction
+            "after an error": (serial + f"BEGIN; DO $$ BEGIN PERFORM count(score) / 0 FROM {face}; "
+                               "EXCEPTION WHEN division_by_zero THEN NULL; END $$; "
+                               f"SELECT {first}; COMMIT", (1,)),
+        }
+        for name in ("two scans, workers", "self-join, workers"):
+            plan = c.sql(workers + "EXPLAIN (COSTS OFF) " + cases[name][0].removeprefix(workers))
+            assert "Gather" in plan, (face, name, plan)
+        for name, (statement, beyond) in cases.items():
+            for scope in ("statement", "off"):
+                def commit():
+                    hooks.pop("before_load", None)
+                    hooks.pop("before_data", None)
+                    c.sql(f"INSERT INTO one_far VALUES ({1000 + rows}, 'late')")
+
+                hooks["before_load"] = lambda: hooks.update(before_load=commit)
+                hooks["before_data"] = commit
+                got = c.sql(f"SET lakehouse.reuse_scope = {scope}; SET lakehouse.catalog_table_ttl_sec = 0; "
+                            "SET lakehouse.stats_source = recorded; " + statement).replace("|", "\n").split()
+                assert not hooks.keys() & {"before_load", "before_data"}, ("no commit came between", face, name, scope)
+                want = ["0"] if beyond is None else [str(rows + more) for more in beyond]
+                if got != want:
+                    found[f"{face}, {name}, {scope}"] = (got, want)
+                rows += 1
+    assert not found, found
+    if not stock:
+        # Commands that a function runs are no part of the statement that
+        # called it: each reads the table as it is then.
+        c.sql("CREATE FUNCTION two_copies(a text, b text) RETURNS bigint LANGUAGE plpgsql VOLATILE AS "
+              "$$ BEGIN EXECUTE format('COPY one_cow TO %L', a); EXECUTE format('COPY one_cow TO %L', b); "
+              "RETURN (SELECT count(score) FROM one_cow); END $$; "
+              "CREATE FUNCTION late_check(a text, late bigint) RETURNS text LANGUAGE plpgsql VOLATILE AS "
+              "$$ BEGIN EXECUTE format('COPY one_cow TO %L', a); "
+              "EXECUTE format('ALTER TABLE one_cow ADD CONSTRAINT no_late CHECK (score <> %s)', late); "
+              "RETURN 'accepted'; EXCEPTION WHEN check_violation THEN RETURN 'refused'; END $$")
+        with TemporaryDirectory() as tmp:
+            Path(tmp).chmod(0o777)
+            for scope in ("statement", "off"):
+                a, b = Path(tmp) / f"{scope}-a", Path(tmp) / f"{scope}-b"
+                # while the first COPY reads its data
+                hooks["before_data"] = lambda: c.sql(f"INSERT INTO one_far VALUES ({1000 + rows}, 'late')")
+                late = c.sql(f"SET lakehouse.reuse_scope = {scope}; "
+                             "SET lakehouse.catalog_table_ttl_sec = 0; "
+                             f"SELECT two_copies('{a}', '{b}')")
+                copied = [len(path.read_text().splitlines()) for path in (a, b)]
+                assert copied == [rows, rows + 1] and late == str(rows + 1), (scope, rows, copied, late)
+                rows += 1
+                # A check sees the row that was committed after the COPY read.
+                hooks["before_data"] = lambda: c.sql(f"INSERT INTO one_far VALUES ({1000 + rows}, 'late')")
+                assert c.sql(f"SET lakehouse.reuse_scope = {scope}; SET lakehouse.catalog_table_ttl_sec = 0; "
+                             f"SELECT late_check('{a}', {1000 + rows})") == "refused", scope
+                rows += 1
+        for scope in ("statement", "off"):
+            out = c.sql(f"SET lakehouse.reuse_scope = {scope}; BEGIN; DECLARE held CURSOR FOR TABLE one_far; "
+                         "FETCH 1 FROM held; SAVEPOINT s; DECLARE lost CURSOR FOR TABLE one_far; "
+                         "FETCH 1 FROM lost; ROLLBACK TO s; "
+                         "SELECT 'open ' || (lakehouse.request_stats() ->> 'read_scopes'); CLOSE held; "
+                         "SELECT 'open ' || (lakehouse.request_stats() ->> 'read_scopes'); "
+                         "COMMIT")
+            live = [line for line in out.splitlines() if line.startswith("open ")]
+            assert live == ["open 1", "open 0"], (scope, out)
+        # The statement sees what its own transaction wrote.
+        for scope in ("statement", "off"):
+            assert c.sql(f"SET lakehouse.reuse_scope = {scope}; BEGIN; "
+                         "INSERT INTO one_cow VALUES (100, 'own'); "
+                         "SELECT (SELECT count(score) FROM one_cow), "
+                         "(SELECT count(score) FROM one_cow WHERE label <> 'none'); "
+                         "ROLLBACK") == f"{rows + 1}|{rows + 1}", scope
+    c.report(case="one-snapshot", faces=faces)
+
+
 def exercise(db, directory, stock, latin=False, only=None):
     """Run every case, or `only` this one, against a fresh origin."""
     ns_uuid = {"cow_repeat": uuid4(), "repair_binary": uuid4(), "repair": uuid4(), "events": uuid4(), "eventsb": uuid4(), "events_dates": uuid4(),
                "events_nan": uuid4(), "events_wide": uuid4(), "events_many": uuid4(), "events_keys": uuid4(),
                "events_part": uuid4()}
     ns_uuid["restored"] = uuid4()
+    ns_uuid["one_answer"] = uuid4()
     ns_uuid["float_bits"] = uuid4()
     ns_uuid.update({name: uuid4() for name in EVOLVED})
     locations = {name: f"s3://warehouse/{db}{name}" for name in ns_uuid}
@@ -2051,6 +2157,7 @@ def exercise(db, directory, stock, latin=False, only=None):
             cow_restored_sibling(c)
             nonfinite_staged(c)
             float_roundtrip(c)
+        one_snapshot(c, stock)
         ambiguous_write_head(c)
         repair_commit_fences(c, stock)
         repair_binary(c)

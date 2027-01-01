@@ -46,6 +46,54 @@ The [stock README](stock/README.md) describes the packages.
     copied right before. Values of a fixed length of 16 bytes were stored as
     the text of a UUID, which the search above does not find.
   [Rules](../../../../specs/lakehouse/05-types.md#2-precision-rules).
+- **Fixed, and it concerns the default settings: a command that a function or
+  a trigger runs on a managed table could read an old snapshot.** It concerns
+  functions called in a statement, such as `SELECT f()`. If one ran `COPY table
+  TO` twice, it wrote the same rows both times, though another session had
+  committed in between. `ALTER TABLE` with `ADD CHECK`, `VALIDATE CONSTRAINT` or
+  `SET NOT NULL` could accept what a newly committed row violated. `ANALYZE` could
+  count old rows, also of a foreign table, until the next one. Each command now
+  reads the table as it is then.
+  - What was accepted wrongly stays so after the upgrade. Check it again if a
+    function or trigger may have added or validated a constraint. PostgreSQL does
+    not record that. Work outside a function, in this order:
+    1. For a NOT NULL column, run `ALTER COLUMN c DROP NOT NULL`. While it is set,
+       no query finds a NULL, because the planner relies on it.
+    2. Run this in `psql`. It counts the rows that violate each checked constraint
+       of every managed table in the database, and reads a table once for each:
+
+       ```sql
+       SET constraint_exclusion = off;
+       SELECT format('SELECT %L AS table_name, %L AS constraint_name, count(*) AS violations FROM ONLY %s WHERE (%s) IS FALSE',
+                     c.conrelid::regclass, c.conname, c.conrelid::regclass,
+                     pg_get_expr(c.conbin, c.conrelid))
+         FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+              JOIN pg_am a ON a.oid = t.relam
+        WHERE a.amname = 'lakehouse' AND c.contype = 'c' AND c.convalidated
+       \gexec
+       ```
+
+    3. If it finds rows, correct them, then drop the constraint and add it again.
+    4. Run `ALTER COLUMN c SET NOT NULL`. It fails if it finds a NULL.
+    5. Domains and partitions had the same fault, and the statement above covers
+       neither. For a domain that a managed table uses, drop each check and add
+       it again, and run `ALTER DOMAIN d DROP NOT NULL` and then `SET NOT NULL`.
+       For a managed table attached as a partition, detach it and attach it
+       again. These commands fail if a row does not fit.
+  [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
+- **Fixed, and it concerns the default settings: a statement that reads more
+  than 256 tables could see two snapshots of one.** It kept what it learned of
+  the first 256 tables only. Two scans of any further table each asked the
+  catalog, and a commit between them showed. Now they read one snapshot.
+- **Fixed: with `lakehouse.reuse_scope = off`, a statement that reads a table
+  twice could see two snapshots of it.** It happened when another session or
+  engine committed between the two scans, so a self-join or two counts could
+  disagree. It concerned foreign tables without a pinned snapshot and
+  copy-on-write managed tables. Now the statement asks the catalog once for each
+  table and each user mapping it reads it with, and those scans read one
+  snapshot. If that snapshot's metadata is removed meanwhile, the statement
+  fails. `off` still makes every scan read the metadata itself.
+  [Rules](../../../../specs/lakehouse/23-reader-reuse.md#4-slice-1--statement-scope-implemented).
 - **Managed tables now take the grouped membership rewrite, by default.**
   `lakehouse.grouped_membership` is `auto`, and it covered foreign tables
   alone. It concerns a `WITH` query that joins a table to itself on one integer

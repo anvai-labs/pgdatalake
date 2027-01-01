@@ -32,6 +32,185 @@ fn without_a_scope_every_scan_walks_the_table_again() {
     assert_eq!(origin.since(mark).len(), 2 * WALK);
 }
 
+/// Sharing is for speed. Whether a statement shares or not, it reads one
+/// snapshot of a table, though another engine commits between its scans. One
+/// that does not share keeps the catalog's answer alone: it reads the metadata
+/// and the manifests again, through handles of its own.
+#[test]
+fn a_statement_reads_one_snapshot_of_a_table_whether_it_shares_or_not() {
+    for (mode, objects) in [(ReuseScope::Statement, 0), (ReuseScope::Off, WALK - 2)] {
+        let origin = Origin::start(table_objects(), METADATA);
+        let scan = |secret| origin.scan("", secret, None);
+        scope::set_mode(mode);
+        scope::enter(1);
+        assert_eq!(scan("secret-a"), (42, 1, catalog(1, 1)));
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        let mark = origin.mark();
+        assert_eq!(scan("secret-a"), (42, 1, catalog(0, 0)), "{mode:?}");
+        assert_eq!(origin.since(mark).len(), objects, "{mode:?}");
+        let pinned = origin.scan("", "secret-a", Some(&SnapshotSelector::Id { value: 41 }));
+        assert_eq!((pinned.0, pinned.2), (41, catalog(0, 0)), "{mode:?}");
+        // Another principal takes nothing from the first.
+        assert_eq!(scan("secret-b").0, 43, "{mode:?}");
+
+        // A statement inside this one, as a function runs it, asks for itself.
+        // So does a scan between two fetches of a cursor.
+        scope::enter(2);
+        assert_eq!(scan("secret-a").0, 43, "{mode:?}");
+        scope::leave(2);
+        assert_eq!(scan("secret-a").0, 42, "{mode:?}");
+        scope::set_running(1, false);
+        assert_eq!(scan("secret-a").0, 43, "{mode:?}");
+        scope::set_running(1, true);
+        assert_eq!(scan("secret-a").0, 42, "{mode:?}");
+        scope::leave(1);
+
+        scope::enter(3);
+        assert_eq!(scan("secret-a").0, 43, "the next statement asks: {mode:?}");
+        scope::leave(3);
+    }
+}
+
+/// A command that a function runs, such as COPY, is no part of the statement
+/// that called the function: each one asks, and leaves nothing behind.
+#[test]
+fn a_command_inside_a_statement_takes_nothing_from_it() {
+    for mode in [ReuseScope::Statement, ReuseScope::Off] {
+        let origin = Origin::start(table_objects(), METADATA);
+        let scan = || {
+            let _scope = scope::implicit();
+            origin.scan("", "secret-a", None).0
+        };
+        let command = |run: &dyn Fn() -> i64| {
+            scope::set_command(true);
+            let read = run();
+            scope::set_command(false);
+            read
+        };
+        scope::set_mode(mode);
+        scope::enter(1);
+        let commands = (command(&scan), {
+            origin.point(DEFAULT_ROUTE, METADATA_V2);
+            command(&scan)
+        });
+        origin.point(DEFAULT_ROUTE, METADATA);
+        let first = scan();
+        origin.point(DEFAULT_ROUTE, METADATA_V2);
+        let inside = command(&|| scope::as_statement(2, scan));
+        let second = scan();
+        // Its statement waits for the command, and no cursor is open.
+        let paused = command(&|| i64::try_from(scope::paused()).unwrap());
+        // The transaction ends inside a command.
+        command(&|| {
+            scope::clear();
+            0
+        });
+        let after = (scan(), scope::paused());
+        // Nothing of the dead statement runs: a scope of its own holds.
+        let own = {
+            let _scope = scope::implicit();
+            let read = scan();
+            origin.point(DEFAULT_ROUTE, METADATA);
+            (read, scan())
+        };
+        assert_eq!(commands, (42, 43), "{mode:?}");
+        assert_eq!((first, inside, second), (42, 43, 42), "{mode:?}");
+        assert_eq!((paused, after, own), (0, (43, 0), (43, 43)), "{mode:?}");
+    }
+}
+
+/// A planning cycle in a command that a function runs: its walks share the
+/// configuration, and it takes over no answer, as inside any statement.
+#[test]
+fn planning_in_a_command_inside_a_statement_shares_the_configuration_alone() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    scope::set_command(true);
+    scope::enter_plan();
+    let first = origin.scan("", "secret-a", None).2;
+    let second = origin.scan("", "secret-a", None).2;
+    let batch = scope::batch_open();
+    scope::leave_plan();
+    scope::set_command(false);
+    scope::leave(1);
+    assert_eq!((first, second), (catalog(1, 1), catalog(0, 1)));
+    assert!(!batch);
+}
+
+/// A statement that does not share keeps no metadata: once the object is gone,
+/// its next scan fails and does not read another snapshot instead.
+#[test]
+fn a_statement_fails_when_the_metadata_it_read_is_gone() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Off);
+    scope::enter(1);
+    let first = origin.scan("", "secret-a", None).0;
+    origin.remove(&object_path(METADATA));
+    origin.point(DEFAULT_ROUTE, METADATA_V2);
+    let second = origin.scan_named("", "secret-a", "events");
+    scope::leave(1);
+    assert_eq!(first, 42);
+    assert!(second.is_none(), "{second:?}");
+}
+
+/// A reload replaces the observation of a full statement too.
+#[test]
+fn a_full_statement_replaces_an_observation_it_keeps() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    let client = |n| origin.client_in("smoke", "fixture", "", &format!("secret-{n}"));
+    let mut last = None;
+    for n in 0..scope::CAPACITY {
+        last = client(n).observe(&["analytics"], "events").ok();
+    }
+    let key = client(0).observation_key(&["analytics"], "events").unwrap();
+    let renewed = last.unwrap();
+    scope::remember_observation(key, METADATA, std::sync::Arc::clone(&renewed));
+    let kept = scope::observation(&key);
+    scope::leave(1);
+    assert!(std::sync::Arc::ptr_eq(&kept.unwrap(), &renewed));
+}
+
+/// A statement that is full still reads one snapshot of each table.
+#[test]
+fn a_statement_past_its_capacity_reads_one_snapshot_of_a_table() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Statement);
+    scope::enter(1);
+    for n in 0..scope::CAPACITY {
+        let observed = origin
+            .client_in("smoke", "fixture", "", &format!("secret-{n}"))
+            .observe(&["analytics"], "events");
+        assert!(observed.is_ok());
+    }
+    let first = origin.scan("", "secret-a", None).0;
+    origin.point(DEFAULT_ROUTE, METADATA_V2);
+    let second = origin.scan("", "secret-a", None).0;
+    scope::leave(1);
+    assert_eq!((first, second), (42, 42));
+}
+
+/// An answer that failed, or whose metadata cannot be read, is not kept.
+#[test]
+fn a_statement_that_does_not_share_keeps_no_failed_answer() {
+    let origin = Origin::start(table_objects(), METADATA);
+    scope::set_mode(ReuseScope::Off);
+    let try_scan = || origin.scan_named("", "secret-a", "events");
+    scope::enter(1);
+    origin.refuse(DEFAULT_ROUTE);
+    assert!(try_scan().is_none());
+    origin.admit(DEFAULT_ROUTE);
+    let metadata = origin.object(&object_path(METADATA)).unwrap();
+    origin.remove(&object_path(METADATA));
+    assert!(try_scan().is_none());
+    origin.replace(&object_path(METADATA), metadata);
+    origin.point(DEFAULT_ROUTE, METADATA_V2);
+    assert_eq!(try_scan().unwrap().0, 43);
+    scope::leave(1);
+}
+
 /// R2: scans of one table inside one statement share one observation.
 #[test]
 fn statement_scope_shares_one_catalog_observation_across_scans_of_one_table() {
@@ -225,8 +404,8 @@ fn a_paused_scope_on_top_gives_nothing_to_the_statement_below_it() {
     scope::leave(1);
 }
 
-/// A statement that started with the setting off shares nothing, not even
-/// what a statement around it observed: it joins the nearest running scope,
+/// A statement that started with the setting off takes nothing from another,
+/// not even what a statement around it observed: it joins the nearest running scope,
 /// which is its own, and never reaches below it.
 #[test]
 fn a_statement_started_with_sharing_off_reaches_no_scope_below_it() {
