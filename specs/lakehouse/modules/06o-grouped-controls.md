@@ -34,6 +34,74 @@ external sort. Retain the ordinary cost when either estimate lacks
 evidence. No planner feedback, serving switch or public interface
 is enabled by these tests.
 
+### Proposed host contract
+
+2026-12-31 · Proposal for an owner decision. Nothing here is enabled.
+
+**Two proofs, kept apart.** The [planner rewrite](../19-query-shape-taxonomy-and-cost-model.md#entry-4-positive-membership-in-a-self-join)
+proves that consumers need only the keys. It edits the query tree before
+planning and leaves no record on the scan. Reduction needs a narrower
+proof, and the finished plan holds it: one aggregate that
+
+* groups by one int4 or int8 column `k` that the plan proves non-NULL, by
+  `k IS NOT NULL` on the scan or by a NOT NULL column,
+* has `count(DISTINCT v) > 1` as its only qualification, with `v` another
+  int4 or int8 column and no FILTER or ORDER BY inside the aggregate,
+* returns `k` and constants, and computes no other aggregate, and
+* reads one scan, directly or through one sort on `k` and `v`.
+
+Two different non-NULL values of `v` decide such a group, wherever they
+came from. The proof about `k` is a condition for a correct answer:
+GROUP BY puts NULL keys in one group, which can pass the test, while the
+reduction skips them. PostgreSQL does not enforce NOT NULL on a foreign
+table, so the Reader must also pass on unchanged any batch that holds a
+NULL key. The rewrite is one way to reach this shape. A statement that
+spells it out qualifies equally, so the scan needs no trace of the
+consumers. Key the mark to the plan node. A table name or relation ID
+would also match the outer scan, which must return every duplicate.
+
+**Check at planning and again at executor start.** The finished plan can
+differ from the one that was costed. Recheck the node, both columns, the
+role and the relation, and treat a mismatch as an ordinary scan.
+
+| State | Outcome |
+| --- | --- |
+| The scan keeps a qualification other than `k IS NOT NULL` for PostgreSQL to evaluate | Ordinary scan. A witness could fail that check after its duplicates were dropped |
+| Row security, or a security barrier above the scan | Ordinary scan |
+| Staged rows, tombstones, a truncate intent or other changes of this transaction | Ordinary scan |
+| A system column, a whole-row reference or a third projected column | Ordinary scan |
+| Parallel workers or scan helpers | Ordinary scan until their own tests exist. The reduction composes across workers, but the mark does not travel with the exported plan |
+| Rescan | Ordinary scan when the plan can rescan. An unforeseen rescan after a reduced pass starts again from the first row with the same mark, which answers the same aggregate |
+| The scan captures join counts or other facts from its batches | Ordinary scan. A reduced batch would publish false counts |
+| `k` may be NULL by the plan | Ordinary scan |
+| The plan is cached and a grant, role or relation changed | Replan through the normal dependencies, then check again |
+| Columns of another width, or a projection the session did not confirm | Ordinary scan |
+| A batch with a NULL key | The full visible batch. Required for a correct answer |
+| Sparse or short batches, NULL values, unordered keys, no scratch credit | The full visible batch. Later batches may still reduce |
+| No credit for the row indexes, cancellation, a read error | The statement fails as it does today |
+
+Every row above the batch rows is decided before the first pull, except
+the unforeseen rescan. No row in this table permits a retry with the
+other mode once a batch was returned.
+
+**Cost.** Estimate three quantities separately: live rows that reach the
+sort, distinct keys, and keys that pass the final test. None follows from
+another. Reduction depends on equal keys standing together within a
+batch, and column statistics do not describe that. Until evidence for it
+exists, cost the plan as if nothing were reduced. Reduction then never
+selects a plan and can only make a chosen one cheaper. A smaller sort
+can still spill, so a saving in rows is not a promise of memory.
+
+**Evidence.** Report for each scan the live rows, emitted rows, reduced
+and declined batches, the first reason for declining, and peak scratch
+bytes. Report the sort from PostgreSQL's own counters.
+
+**Before serving.** Add the shape check and the table above as regression
+cases on both adapters. Keep a switch that is off by default. Compare
+full and reduced arms in balanced, repeated runs with equal cache states.
+A restart needs the owner to name it under the
+[planning stop](../12-roadmap.md#frozen-tracks).
+
 ## Producer selection before conversion
 
 The [test cursor](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/membership_batch.rs)
