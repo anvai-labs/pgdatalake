@@ -1,18 +1,29 @@
-//! Test-only dispatch over visible Arrow arrays. A prefix can decline work
+//! Dispatch over visible Arrow arrays. The vector arm is for tests alone,
+//! so that no library of its own ships. A prefix can decline work
 //! or choose a candidate. It cannot certify the rest of a batch.
 
+#[cfg(test)]
+use super::ReadCancellation;
 use super::{
-    credit, storage, validate, Column, ReadBudget, ReadCancellation, RecordBatch, Selection,
-    StorageError, Witness, STRIDE,
+    credit, storage, validate, Column, ReadBudget, RecordBatch, Selection, StorageError, Witness,
+    STRIDE,
 };
 use arrow::array::Array;
+#[cfg(test)]
 use fearless_simd::{dispatch, i32x8, i64x8, Level, Simd, SimdBase, SimdMask};
 use std::sync::Arc;
 
-// Trial limits for the offline comparison, not a host cost model.
-const PROBE: usize = 128;
+// Trial limits of the offline comparison, not a host cost model.
+pub(crate) const PROBE: usize = 128;
 const MAX_SLOTS: usize = 4096;
 
+/// What `reduce_checked` can claim at once for so many rows: the positions and
+/// one table.
+pub(crate) fn scratch_bytes(rows: usize) -> u64 {
+    (rows * size_of::<u32>() + MAX_SLOTS.min(rows / 4) * size_of::<Option<Witness>>()) as u64
+}
+
+#[cfg(test)]
 pub(crate) fn reduce(
     batch: &RecordBatch,
     key: usize,
@@ -24,6 +35,7 @@ pub(crate) fn reduce(
     reduce_checked::<false>(batch, key, value, live, budget, || cancel.check())
 }
 
+#[cfg(test)]
 pub(crate) fn reduce_simd(
     batch: &RecordBatch,
     key: usize,
@@ -109,12 +121,13 @@ fn typed<const SIMD: bool, K: Lane, V: Lane>(
         let Some(mut selected) = positions(budget, keys.len()) else {
             return Ok(None);
         };
-        // Detect the CPU once per admitted batch, never per block.
-        let accepted = if SIMD {
-            dispatch!(Level::new(), simd => ordered(Packed(simd), keys, values, base, &mut selected.indices, poll))
-        } else {
-            ordered(ByteFlags, keys, values, base, &mut selected.indices, poll)
-        }?;
+        #[cfg(test)]
+        if SIMD {
+            // Detect the CPU once per admitted batch, never per block.
+            let accepted = dispatch!(Level::new(), simd => ordered(Packed(simd), keys, values, base, &mut selected.indices, poll))?;
+            return Ok((accepted && selected.indices.len() < keys.len()).then_some(selected));
+        }
+        let accepted = ordered(ByteFlags, keys, values, base, &mut selected.indices, poll)?;
         return Ok((accepted && selected.indices.len() < keys.len()).then_some(selected));
     }
 
@@ -213,10 +226,12 @@ impl Changes for ByteFlags {
 }
 
 trait Lane: Ord + Copy + Into<i64> {
+    #[cfg(test)]
     fn packed<S: Simd>(simd: S, window: &[Self]) -> u64;
 }
 
 impl Lane for i32 {
+    #[cfg(test)]
     #[inline]
     fn packed<S: Simd>(simd: S, window: &[Self]) -> u64 {
         let left = i32x8::from_slice(simd, &window[..8]);
@@ -226,6 +241,7 @@ impl Lane for i32 {
 }
 
 impl Lane for i64 {
+    #[cfg(test)]
     #[inline]
     fn packed<S: Simd>(simd: S, window: &[Self]) -> u64 {
         let left = i64x8::from_slice(simd, &window[..8]);
@@ -234,9 +250,11 @@ impl Lane for i64 {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct Packed<S>(S);
 
+#[cfg(test)]
 impl<S: Simd> Changes for Packed<S> {
     const LANE_BITS: usize = 1;
 

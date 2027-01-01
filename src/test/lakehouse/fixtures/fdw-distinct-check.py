@@ -242,6 +242,16 @@ def check_join_counts(sql, calls):
     assert scan["Iceberg rows skipped by top N"] > 0 == scan["Iceberg files skipped by top N"] == scan["Iceberg row groups pruned"], scan
     assert plans(capture + dates + best + ";", [query]) == [actual]
     assert plans(cut + dates + best + ";", [query]) == baseline
+    # Nor is a reduced scan complete. No statement with GROUP BY is captured.
+    sql("ALTER FOREIGN TABLE sale_keys ALTER sensor SET NOT NULL")
+    groups = "SELECT sensor FROM sale_keys GROUP BY sensor HAVING count(DISTINCT bucket) > 1"
+    strict = plans(plain, [query])
+    for settings in (plain, capture):
+        settings += "SET LOCAL lakehouse.membership_reduction=on;"
+        text = sql(settings + "SELECT 'plan-start'; EXPLAIN (ANALYZE, FORMAT JSON) " + groups)
+        assert "Iceberg membership rows read" in text, text
+        assert plans(settings + dates + groups + ";", [query]) == strict, settings
+    sql("ALTER FOREIGN TABLE sale_keys ALTER sensor DROP NOT NULL")
     start = len(calls)
     plans(plain + sales + dates, [])
     reads = len(calls) - start

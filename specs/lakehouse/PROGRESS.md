@@ -1,5 +1,13 @@
 # Lakehouse progress and release gates
 
+## Rows a distinct-value test needs
+
+2027-01-01 · `lakehouse.membership_reduction`, off by default, drops rows that
+`GROUP BY k HAVING count(DISTINCT v) > 1` does not need before PostgreSQL
+converts them. Managed and foreign tables share
+[one path](modules/06r-scan-predicates.md#rows-a-distinct-value-test-needs).
+No latency was measured. The automatic rewrite for managed tables is open.
+
 ## Support record for scan units
 
 2027-01-01 · A build and a release now use one
@@ -20,8 +28,9 @@ list their evidence by clause. Runs on real hosts remain open.
 2026-12-31 · [F2 evidence](modules/06h-lake-io-frame.md#f2-evidence-by-clause)
 is listed by clause. PostgreSQL workers keep the leader's snapshot when
 the catalog moves during a statement. Two synthetic hosts read the same
-units. Real executors and the [Arrow host contract](modules/06o-grouped-controls.md#proposed-host-contract)
-remain open.
+units. Real executors remain open. *(2027-01-01: the [Arrow host
+contract](modules/06o-grouped-controls.md#host-contract) was open too. It is
+built, see above.)*
 
 ## Portable Reader cases and producer credit
 

@@ -84,6 +84,7 @@ typedef struct LakehouseJoinFilterShared
 
 typedef struct LakehouseJoinFilter LakehouseJoinFilter;
 typedef struct LakehouseTopFilter LakehouseTopFilter;	/* top_filter.c */
+typedef struct LakehouseMembershipFilter LakehouseMembershipFilter; /* membership_filter.c */
 typedef struct LakehouseJoinBuild LakehouseJoinBuild;	/* one join's build,
 														 * observed for a probe */
 
@@ -158,6 +159,7 @@ struct LakehouseJoinFilter
 
 	LakehouseTopFilter *top;	/* the cutoff of a Sort above, never with
 								 * join_deps */
+	LakehouseMembershipFilter *membership;	/* an Agg above needs few rows */
 	LakehouseJoinBuild *build_hook;
 	List	   *join_deps;		/* LakehouseJoinBuild *, in es_query_cxt */
 	int			n_join_filters;
@@ -203,6 +205,10 @@ extern bool lakehouse_join_filter_key_type(Oid typid);
 extern bool lakehouse_join_filter_key(Datum value, Oid typid, int64 *out);
 extern LakehouseJoinFilter *lakehouse_join_filter_direct_scan(PlanState *node, AttrNumber att,
 															  AttrNumber *column);
+
+/* For membership_filter.c: a scan that may take part, without parameters. */
+extern LakehouseJoinFilter *lakehouse_join_filter_plain_scan(PlanState *node,
+															 const LakehouseJoinFilterFace **face);
 
 extern void lakehouse_join_filter_init(void);
 extern void lakehouse_join_filter_register(const LakehouseJoinFilterFace *face);

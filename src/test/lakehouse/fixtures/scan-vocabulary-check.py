@@ -121,7 +121,7 @@ def check_record_facts(db, serial):
     """6.: facts both faces take from one place, so comparing them hides a loss."""
     # Every setting away from its default, one by one and then all.
     policy = {"read_window": "off", "parallel_small_ranges": True, "cache": False,
-              "join_key_pruning": False, "top_n_pruning": True, "rowgroup_pruning": False, "read_coalescing": False}
+              "join_key_pruning": False, "top_n_pruning": True, "membership_reduction": True, "rowgroup_pruning": False, "read_coalescing": False}
     settings = {"read_window": "read_window_growth", "cache": "cache_max_bytes_kb"}
     for face, table in (("managed", "fact"), ("foreign", "f_fact")):
         total = f"SELECT sum(amt) FROM {table}"
@@ -201,6 +201,14 @@ def check_record_facts(db, serial):
                              "FETCH ALL FROM c; CLOSE c; COMMIT")
             record = event["scans"][0]
             assert record["policy"]["top_n_pruning"] == (first == "on") == (record["files"]["top_n_skipped"] > 0), (face, record)
+
+    # And the reduction for an aggregate that needs few rows.
+    for first, then in (("on", "off"), ("off", "on")):
+        for face in ("fact", "f_fact"):
+            event = recorded(db, serial + f"SET lakehouse.membership_reduction = {first}; BEGIN; DECLARE c CURSOR FOR "
+                             f"SELECT d_date_sk FROM {face}; SET lakehouse.membership_reduction = {then}; "
+                             "FETCH ALL FROM c; CLOSE c; COMMIT")
+            assert event["scans"][0]["policy"]["membership_reduction"] == (first == "on"), (face, event)
 
     # A scan that opened no published files has no record: a staged table with
     # nothing published yet, and a managed scan that was never read. A foreign

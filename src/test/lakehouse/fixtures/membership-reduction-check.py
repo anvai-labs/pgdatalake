@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""GROUP BY k HAVING count(DISTINCT v) > 1 converts only the rows that decide it.
+
+Self-contained: Iceberg v2 tables behind the fake catalog and object origin of
+fdw-join-pruning-check.py. Python forms the groups for each answer.
+
+Pins:
+  1. Answers are Python's own with the setting on and off, over int and bigint
+     columns both ways round: runs over batches and files, one file of each key's
+     values, shuffled keys, NULL keys and values, and values that differ only
+     above bit 31. Rows deleted by position are no witnesses.
+  2. Runs are reduced, and other batches pass whole with the reason.
+  3. Other shapes read every row: another test, aggregate, output, filter,
+     join, expression or column type, a parallel scan, scan helpers, and a role
+     that row security holds.
+  4. The outer side of a semijoin over the same table keeps its duplicates.
+  5. LIMIT above the aggregate, with the cutoff of a top N on as well, a rescan,
+     a cursor and a cached plan.
+  6. Managed tables, of the fork and of the PostgreSQL 19 package: the same answers and the same reduction, and
+     none with rows this transaction staged, deleted or truncated, also once a
+     cursor was declared. Reduced again after the rollback.
+  7. Off by default.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import random
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import pyarrow as pa
+
+sys.path.insert(0, os.path.dirname(__file__))
+from publication_fixture import sql_recorded as sql  # noqa: E402
+from pushdown_fixture import pruning  # noqa: E402
+
+pages = import_module("page-skipping-check")
+write = import_module("date-pushdown-check").write
+
+COLUMNS = {"k": (pa.int32(), "int", "integer"), "v": (pa.int64(), "long", "bigint"),
+           "f": (pa.float64(), "double", "double precision")}
+NAMES = list(COLUMNS)
+FIELDS = [pruning.fid(c, COLUMNS[c][0], n) for n, c in enumerate(NAMES, 1)]
+ICE = [{"id": n, "name": c, "required": False, "type": COLUMNS[c][1]} for n, c in enumerate(NAMES, 1)]
+SERIAL = "SET max_parallel_workers_per_gather = 0; "
+ON = SERIAL + "SET lakehouse.membership_reduction = on; "
+OFF = SERIAL
+PARALLEL = ("SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; "
+            "SET max_parallel_workers_per_gather = 2; SET lakehouse.membership_reduction = on; ")
+# A serial plan by its cost, since a limit of no workers also leaves no helper.
+HELPERS = ("SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; "
+           "SET lakehouse.membership_reduction = on; ")
+READ, KEPT = "Iceberg membership rows read", "Iceberg membership rows kept"
+REDUCED, DECLINED = "Iceberg membership batches reduced", "Iceberg membership batches declined"
+WHY = "Iceberg membership first decline"
+FAR = 1 << 32
+
+
+def runs(files, rows, length, second):
+    """Runs of one key that go on over batches and files."""
+    out = []
+    for part in range(files):
+        out.append([(n // length, second(n), 0.5) for n in range(part * rows, (part + 1) * rows)])
+    return out
+
+
+TABLES = {
+    # Every fourth key has a second value, somewhere in its run.
+    "runs": runs(3, 2500, 9, lambda n: 7 + (FAR if n // 9 % 4 == 0 and n % 9 == 5 else 0)),
+    # Only the two files together give a key two values.
+    "split": [[(n // 8, part, 0.5) for n in range(1200)] for part in range(2)],
+    "nulls": [[(None if n % 50 == 0 else n // 9, None if n % 31 == 0 else n % 3, 0.5) for n in range(2000)]],
+    # The NULL group passes the test, and nothing else does.
+    "null_key": [[(None if n < 20 else n // 9, n if n < 20 else 1, 0.5) for n in range(1500)]],
+    "deleted": [[(n // 300, 2 if n in (4, 1000) else 1, 0.5) for n in range(1500)]],
+}
+mixed = [row for rows in TABLES["runs"] for row in rows]
+random.Random(3).shuffle(mixed)
+TABLES["shuffled"] = [mixed[:4000], mixed[4000:]]
+GONE = {"deleted": {4}}
+REDUCES = ("runs", "split")
+
+
+def groups(name, key="k", value="v"):
+    at, by = NAMES.index(value), NAMES.index(key)
+    seen = {}
+    for part, rows in enumerate(TABLES[name]):
+        for n, row in enumerate(rows):
+            if part == 0 and n in GONE.get(name, ()):
+                continue
+            seen.setdefault(row[by], set()).update([row[at]] if row[at] is not None else [])
+    return sorted("NULL" if k is None else str(k) for k, values in seen.items() if len(values) > 1)
+
+
+def ask(table, key="k", value="v", where=None):
+    where = f"{key} IS NOT NULL" if where is None else where
+    return f"SELECT {key} FROM {table} {'WHERE ' + where if where else ''} GROUP BY {key} HAVING count(DISTINCT {value}) > 1"
+
+
+def main(db, root):
+    objects = {"/v1/config?warehouse=smoke": b'{"defaults": {}, "overrides": {"prefix": "enrolled"}}'}
+    for name, files in TABLES.items():
+        write(root, db, objects, name, FIELDS, ICE, [
+            (f"part-{part}.parquet", [pa.array([row[n] for row in rows], field.type) for n, field in enumerate(FIELDS)], None)
+            for part, rows in enumerate(files)])
+    location = f"s3://warehouse/{db}/deleted"
+    found = Path.glob
+    with patch.object(Path, "glob", lambda self, pattern: iter(sorted(found(self, pattern)))):
+        pages.delete_rows(root / "deleted", location, sorted(GONE["deleted"]), len(TABLES["deleted"][0]))
+    for path in (root / "deleted").iterdir():
+        objects[f"/warehouse/{db}/deleted/{path.name}"] = path.read_bytes()
+    objects[f"/v1/enrolled/namespaces/{db}/tables/deleted"] = json.dumps({
+        "metadata-location": f"{location}/metadata.json",
+        "metadata": json.loads((root / "deleted" / "metadata.json").read_bytes())}).encode()
+
+    with pruning.delayed_origins(objects, {}) as (endpoint, _):
+        declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in NAMES)
+        sql(db, f"""
+            CREATE EXTENSION lakehouse;
+            CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+                (endpoint '{endpoint}', warehouse 'smoke', s3_endpoint '{endpoint}');
+            CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
+                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
+            {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in TABLES)}
+            CREATE TABLE loc AS SELECT * FROM generate_series(1, 3) id""")
+        # Managed tables: in the fork, and in the second extension of the PostgreSQL 19 package.
+        stock = sql(db, "SELECT count(*) FROM pg_available_extensions WHERE name = 'lakehouse_managed'") == "1"
+        options = "" if stock else "WITH (write_mode='cow')"
+        if stock:
+            sql(db, "CREATE EXTENSION lakehouse_managed")
+        managed = sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
+        helpers = sql(db, "SELECT count(*) FROM runs; SELECT count(*) FROM pg_settings "
+                          "WHERE name = 'lakehouse.scan_helpers'").splitlines()[-1] == "1"
+        faces = [""]
+        if managed:
+            for name in TABLES:
+                sql(db, f"CREATE TABLE m_{name} ({declared}) USING lakehouse {options}; "
+                        f"SELECT lakehouse.attach_table('m_{name}', '{db}.{name}', 'catalog')")
+            faces.append("m_")
+
+        def report(settings, query, before=""):
+            """What each scan of the statement says of its rows."""
+            text = sql(db, settings + before + "SELECT 'plan'; EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) " + query)
+            out, nodes = [], [json.loads(text.split("plan\n")[-1].split("\nROLLBACK")[0])[0]["Plan"]]
+            while nodes:
+                node = nodes.pop()
+                nodes += node.get("Plans", [])
+                if "Relation Name" in node and node["Relation Name"] != "loc":
+                    out.append(node)
+            return out
+
+        def whole(settings, query, before="", count=1):
+            nodes = report(settings, query, before)
+            assert len(nodes) >= count and not any(READ in node for node in nodes), (query, nodes)
+
+        # Pins 1, 2, 6 and 7.
+        def answers(name):
+            checked = 0
+            for face in faces:
+                table = face + name
+                for key, value in (("k", "v"), ("v", "k")):
+                    want = groups(name, key, value)
+                    for where in (None, f"{key} IS NOT NULL AND {value} IS NOT NULL", ""):
+                        query = ask(table, key, value, where)
+                        kept = want if where == "" else [one for one in want if one != "NULL"]
+                        for settings in (ON, OFF, PARALLEL):
+                            # A trailing empty line would be lost.
+                            got = sorted(sql(db, settings + f"SELECT coalesce({key}::text, 'NULL') FROM ({query}) q").split("\n"))
+                            assert got == (kept or [""]), (query, settings, got[:5], kept[:5])
+                            checked += 1
+                node, = report(ON, ask(table))
+                if name in REDUCES:
+                    rows = sum(map(len, TABLES[name]))
+                    assert node[READ] == rows and node["Actual Rows"] == node[KEPT] < rows / 2, node
+                    assert node[REDUCED] > 0 == node[DECLINED] and node[WHY] == "none", node
+                    assert node["Iceberg membership peak scratch"] >= 4096, node
+                elif name == "deleted":
+                    # The batch with the deleted row has a gap. The second batch is reduced.
+                    assert node[WHY] == "gaps" and node[REDUCED] == node[DECLINED] == 1, node
+                else:
+                    assert node[DECLINED] > 0, node
+                    assert name != "shuffled" or (node[WHY], node[READ]) == ("no saving", node[KEPT]), node
+                whole(OFF, ask(table))
+            return checked
+
+        with ThreadPoolExecutor(4) as pool:
+            checked = sum(pool.map(answers, TABLES))
+
+        # Pin 3.
+        def other(face):
+            t = face + "runs"
+            for query in (
+                f"SELECT k FROM {t} WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 2",
+                f"SELECT k FROM {t} WHERE k IS NOT NULL GROUP BY k HAVING count(v) > 1",
+                f"SELECT k, count(*) FROM {t} WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k, count(DISTINCT v) FROM {t} WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1 AND min(v) < 8",
+                f"SELECT k FROM {t} WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) FILTER (WHERE v > 7) > 1",
+                # Nothing proves that the key is not NULL.
+                f"SELECT k FROM {t} GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} WHERE v IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} WHERE k > 3 GROUP BY k HAVING count(DISTINCT v) > 1",
+                # The key is proved, and only the other condition is in the way.
+                f"SELECT k FROM {t} WHERE k IS NOT NULL AND k > 3 GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} WHERE k IS NOT NULL AND v <> 7 GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} WHERE k IS NOT NULL GROUP BY k, v HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} WHERE k IS NOT NULL AND tableoid <> 0 GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} x WHERE k IS NOT NULL AND x IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} WHERE f > 0 GROUP BY k HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} GROUP BY k, f HAVING count(DISTINCT v) > 1",
+                f"SELECT k + 1 FROM {t} GROUP BY k + 1 HAVING count(DISTINCT v) > 1",
+                f"SELECT k FROM {t} GROUP BY k HAVING count(DISTINCT v % 5) > 1",
+                f"SELECT k FROM {t} GROUP BY k HAVING count(DISTINCT f) > 1",
+                f"SELECT k FROM {t} GROUP BY GROUPING SETS ((k), ()) HAVING count(DISTINCT v) > 1",
+                f"SELECT a.k FROM {t} a JOIN loc ON id = a.k GROUP BY a.k HAVING count(DISTINCT v) > 1",
+            ):
+                whole(ON, query)
+                assert sql(db, ON + query) == sql(db, OFF + query), query
+            # Workers read in full.
+            whole(PARALLEL, ask(t))
+            # One sort on the key alone, if PostgreSQL does not sort for the DISTINCT.
+            node, = report(ON + "SET enable_presorted_aggregate = off; ", ask(t))
+            assert node[REDUCED] > 0, node
+            # Constants beside the key are fine, and so is the other spelling.
+            node, = report(ON, f"SELECT 5, k FROM {t} WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) >= 2")
+            assert node[REDUCED] > 0, node
+            if face == "":
+                # A declared NOT NULL proves it, and the reader checks what nobody enforces.
+                sql(db, f"CREATE FOREIGN TABLE strict ({declared}) SERVER catalog OPTIONS (table '{db}.nulls'); "
+                        "ALTER FOREIGN TABLE strict ALTER k SET NOT NULL")
+                node, = report(ON, ask("strict", where=""))
+                assert node[DECLINED] > 0 and node[WHY] == "NULL key", node
+                got = sql(db, ON + f"SELECT coalesce(k::text, 'NULL') FROM ({ask('strict', where='')}) q").split("\n")
+                assert sorted(got) == groups("nulls"), got[:5]
+            # Pin 4. Each side is its own scan.
+            query = f"SELECT count(*), sum(o.v) FROM {t} o WHERE o.k IN ({ask(t)})"
+            rows = [row for part in TABLES["runs"] for row in part if str(row[0]) in set(groups("runs"))]
+            for settings in (ON, OFF, ON + "SET enable_hashjoin = off; ", ON + "SET enable_mergejoin = off; "):
+                assert sql(db, settings + query) == f"{len(rows)}|{sum(row[1] for row in rows)}", settings
+            nodes = report(ON + "SET lakehouse.join_key_pruning = off; ", query)
+            assert sorted(READ in node for node in nodes) == [False, True], nodes
+            assert next(node for node in nodes if READ not in node)["Actual Rows"] == 7500, nodes
+
+            # Pin 5.
+            want = sorted(map(int, groups("runs")))
+            best = ON + "SET lakehouse.top_n_pruning = on; "
+            for settings in (best, ON, OFF):
+                for way in ("ASC", "DESC"):
+                    got = sql(db, settings + f"{ask(t)} ORDER BY k {way} LIMIT 5").split("\n")
+                    assert got == [str(k) for k in (want if way == "ASC" else want[::-1])[:5]], (settings, got)
+            got = sql(db, ON + f"SELECT id, q.k FROM loc, LATERAL (SELECT k FROM ({ask(t)} OFFSET 0) s "
+                               f"WHERE k > id * 4 ORDER BY k LIMIT 2) q ORDER BY id, k").split("\n")
+            assert got == [f"{i}|{k}" for i in (1, 2, 3) for k in [k for k in want if k > i * 4][:2]], got
+            got = sql(db, ON + f"BEGIN; DECLARE c SCROLL CURSOR FOR {ask(t)} ORDER BY k; FETCH 2 c; MOVE ABSOLUTE 0 IN c; "
+                               "FETCH 1 c; COMMIT").split("\n")
+            assert got == [str(k) for k in want[:2] + want[:1]], got
+            got = sql(db, ON + f"SET plan_cache_mode = force_generic_plan; PREPARE q AS {ask(t)} ORDER BY k; EXECUTE q; "
+                               "SET lakehouse.membership_reduction = off; EXECUTE q").split("\n")
+            assert got == [str(k) for k in want] * 2, len(got)
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(other, faces))
+        # One at a time: a server may allow no more helpers than one scan asks for.
+        for face in faces if helpers else ():
+            query = ask(face + "runs")
+            assert sorted(sql(db, HELPERS + query).split("\n")) == groups("runs")
+            node, = report(HELPERS, query)
+            assert node["Lakehouse Helpers Started"] > 0 and READ not in node, node
+
+        # Pin 6. Key 2 has one value, and key 9000 no row.
+        if managed:
+            t, base = "m_runs", groups("runs")
+            own = f"INSERT INTO {t} VALUES (2, 99, 0), (9000, 1, 0), (9000, 2, 0); "
+            got = sorted(sql(db, ON + f"BEGIN; {own}{ask(t)}; ROLLBACK").split("\n"))
+            assert got == sorted(base + ["2", "9000"]), got[:5]
+            whole(ON, ask(t), before=f"BEGIN; {own}")
+            # Without the row that gives key 0 its second value, the group goes.
+            gone = f"DELETE FROM {t} WHERE k = 0 AND v > 7; "
+            got = sorted(sql(db, ON + f"BEGIN; {gone}{ask(t)}; ROLLBACK").split("\n"))
+            assert got == [k for k in base if k != "0"], got[:5]
+            whole(ON, ask(t), before=f"BEGIN; {gone}")
+            assert sql(db, ON + f"BEGIN; TRUNCATE {t}; {ask(t)}; ROLLBACK") == ""
+            # The cursor was declared first and does not see them.
+            for change in (own, gone):
+                got = sql(db, ON + f"BEGIN; DECLARE c CURSOR FOR {ask(t)} ORDER BY k; {change}FETCH ALL FROM c; ROLLBACK").split("\n")
+                assert sorted(got) == base, (change, got[:5])
+            node, = report(ON, ask(t), before=f"BEGIN; {own}ROLLBACK; ")
+            assert node[REDUCED] > 0, node
+
+        # A view that holds its own filter back, and row security.
+        for face in faces:
+            sql(db, f"CREATE VIEW {face}barrier WITH (security_barrier) AS SELECT k, v FROM {face}runs WHERE k < 100")
+            whole(ON, ask(f"{face}barrier"))
+        if managed:
+            role = f"held_{os.getpid()}"
+            assert report(ON, ask("m_split"))[0][REDUCED] > 0
+            sql(db, f"CREATE ROLE {role}; GRANT SELECT ON m_split TO {role}; GRANT USAGE ON FOREIGN SERVER catalog TO {role}; "
+                    f"CREATE USER MAPPING FOR {role} SERVER catalog OPTIONS (s3_access_key 'fixture', s3_secret_key 'fixture-secret'); "
+                    f"ALTER TABLE m_split ENABLE ROW LEVEL SECURITY; "
+                    f"CREATE POLICY p ON m_split USING (k IS NOT NULL)")
+            try:
+                whole(ON, ask("m_split"))
+                whole(ON + f"SET ROLE {role}; ", ask("m_split"))
+                assert sorted(sql(db, ON + f"SET ROLE {role}; " + ask("m_split")).split("\n")) == groups("split")
+            finally:
+                sql(db, f"DROP POLICY p ON m_split; DROP OWNED BY {role}; DROP ROLE {role}")
+        assert sql(db, "SELECT count(*) FROM runs; SHOW lakehouse.membership_reduction").splitlines()[-1] == "off"
+    print(json.dumps({"membership_reduction": "ok", "answers": checked, "faces": len(faces)}), flush=True)
+
+
+if __name__ == "__main__":
+    name = f"membership_reduction_{os.getpid()}"
+    sql("postgres", f"CREATE DATABASE {name} TEMPLATE template0")
+    try:
+        with TemporaryDirectory() as directory:
+            main(name, Path(directory))
+    finally:
+        sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")

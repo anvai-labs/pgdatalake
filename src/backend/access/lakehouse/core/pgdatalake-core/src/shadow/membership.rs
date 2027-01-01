@@ -1,11 +1,15 @@
-//! Test-only reduction of an authorized, visible Arrow producer. The host
+//! Reduction of an authorized, visible Arrow producer. Production uses the
+//! adaptive kernel; the hash table here is its control in tests. The host
 //! proves that only the presence of two distinct non-null values per key
 //! matters and combines the witnesses across every batch before deciding.
 
-use super::Column;
+pub(crate) use super::Column;
 use crate::memory::read::{BufferPermit, ReadBudget};
-use crate::storage::{ReadCancellation, StorageError};
+#[cfg(test)]
+use crate::storage::ReadCancellation;
+use crate::storage::StorageError;
 use arrow::record_batch::RecordBatch;
+#[cfg(test)]
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
@@ -40,6 +44,7 @@ const _: () = assert!(size_of::<Option<Witness>>() <= 8);
 // A collision can only increase the probe count. Compare both full values
 // before suppressing a duplicate. Abandon the whole reduction on a long
 // chain to bound the work even for adversarially distributed keys.
+#[cfg(test)]
 fn retain(
     slots: &mut [Option<Witness>],
     hash: &RandomState,
@@ -84,8 +89,10 @@ fn storage<T>(len: usize) -> Option<Vec<T>> {
     (v.capacity() == len).then_some(v)
 }
 
+#[cfg(test)]
 type Table = Vec<Option<Witness>>;
 
+#[cfg(test)]
 fn reserve(budget: &Arc<ReadBudget>, count: usize) -> Option<(Selection, BufferPermit, Table)> {
     let slots = count.checked_mul(2)?.checked_next_power_of_two()?;
     let output = credit::<u32>(budget, count)?;
@@ -153,6 +160,7 @@ fn validate<'a>(
 /// The host binds two distinct column ordinals and supplies the exact live
 /// positions after deletes and filters. Absent positions mean all rows.
 /// A successful `None` preserves the entire *visible* input unchanged.
+#[cfg(test)]
 pub(crate) fn reduce(
     batch: &RecordBatch,
     key: usize,
@@ -166,6 +174,7 @@ pub(crate) fn reduce(
 
 // Poll both sides of allocation and during validation, initialization and
 // reduction. Never expose a partial selection on interruption.
+#[cfg(test)]
 fn reduce_checked(
     batch: &RecordBatch,
     key: usize,
@@ -206,10 +215,17 @@ fn reduce_checked(
 }
 
 pub(crate) mod adaptive;
+#[cfg(test)]
 mod adaptive_cases;
+#[cfg(test)]
 mod cases;
+#[cfg(test)]
 mod direct;
+#[cfg(test)]
 mod manual;
+#[cfg(test)]
 mod parity;
+#[cfg(test)]
 mod q99_direct;
+#[cfg(test)]
 mod simd_cases;

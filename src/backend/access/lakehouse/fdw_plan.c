@@ -64,6 +64,7 @@
 #include "cte_pred_pushdown.h"
 #include "pg_datalake_core.h"
 #include "read_planning.h"
+#include "membership_filter.h"
 #include "top_filter.h"
 
 /*
@@ -348,6 +349,7 @@ lakehouse_read_policy_capture(LakehouseReadPolicy *policy)
 	policy->cache_enabled = lakehouse_cache_enabled();
 	policy->join_pruning = lakehouse_join_key_pruning;
 	policy->top_n_pruning = lakehouse_top_n_pruning;
+	policy->membership_reduction = lakehouse_membership_reduction;
 	policy->rowgroup_pruning = lakehouse_rowgroup_pruning;
 	policy->read_coalescing = lakehouse_read_coalescing;
 }

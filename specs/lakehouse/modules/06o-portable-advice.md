@@ -18,9 +18,10 @@ and files on both table faces. F2 now lists its evidence by clause.
 reads both tiles on two synthetic hosts from the same units. No executor
 accepts a unit.
 
-2026-12-31 · A [host contract](06o-grouped-controls.md#proposed-host-contract)
+2026-12-31 · A [host contract](06o-grouped-controls.md#host-contract)
 for Arrow membership is proposed. It takes its proof from the finished
-aggregate and keeps the full cost estimate. It awaits an owner decision.
+aggregate and keeps the full cost estimate. *(2027-01-01: approved, and built
+behind a switch as SP13.)*
 
 2026-12-31 · The [test producer](06o-grouped-controls.md#producer-selection-before-conversion)
 funds physical indexes through the last host borrow. Scratch refusal
@@ -432,6 +433,7 @@ retain an enabled and disabled control.
 | SP10c | SP10a, 03c | Protected reads. Prove policy, error order and disclosure safety before any row elimination | Open, metadata hints only |
 | SP11 | SP2 | [Integer min and max and count(column) from manifests](06r-scan-predicates.md#aggregates-from-file-statistics), with the scan's own plan as the fallback. Damaged, partial and deleted controls, zero data requests when proved | Fork and stock 17, 18 and 19 controls passed. Off by default. [Iceberg Java and PyIceberg](06r-scan-predicates.md#aggregates-from-file-statistics) record exact integers for values they write, and copy the footers of files they import or join by row groups. Dates, timestamps and decimals open |
 | SP12 | SP2, 02d | [Files beyond a top N cutoff](06r-scan-predicates.md#files-beyond-a-top-n-cutoff). The host offers the keys of rows it kept. The shared planner crate keeps the n best and the core turns them into a range, both tested without PostgreSQL. The core checks field identity before applying the range a join build uses. Cover reused names and worker-only row-group pruning | Both faces: fork controls passed. Off by default. NULLS FIRST uses null counts too. A host without PostgreSQL can give the same conditions to a planned stream. None does yet. The files with the best keys are read first, in an order that the core forms and the leader of a parallel scan shares. [Rows beyond the cutoff](06r-scan-predicates.md#rows-beyond-the-cutoff) are left out of each batch before conversion, in the shared reader, so streams have it too. On an unmodified PostgreSQL a parallel scan below a `LIMIT` that can change between passes [has no cutoff](06r-scan-predicates.md#a-new-limit-on-an-unmodified-postgresql): a rule of that host, kept in its adapter. No timing claim. A shared cutoff and a row mask for join ranges are open |
+| SP13 | SP8, 06o | [Rows a distinct-value test needs](06r-scan-predicates.md#rows-a-distinct-value-test-needs). The host proves that an aggregate needs two rows of a key. The reader chooses them per batch after the keep mask, tested without PostgreSQL. Foreign and managed tables take one path | Off by default. No latency receipt |
 | SP10d | SP8, 06q | Aggregate execution requires profiling, permission, hook and error parity | Open, shadow only |
 
 ### Adapter checks
