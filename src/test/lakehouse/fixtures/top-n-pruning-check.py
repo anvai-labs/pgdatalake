@@ -795,8 +795,10 @@ def main(db, root):
                     got, read = requests(setting + f"BEGIN; DECLARE c CURSOR FOR {top}; {change}FETCH ALL FROM c; ROLLBACK")
                     assert got == best and len(read - own) == parts, (setting, change, got, own, read)
             # A staged table takes no cutoff at all: rows that are not published have no bounds.
-            sql(db, f"CREATE TABLE s_down ({declared}) USING lakehouse WITH (write_mode='staged'); "
-                    f"SELECT lakehouse.attach_table('s_down', '{db}.down', 'catalog'); SELECT lakehouse.adopt_base('s_down')")
+            sql(db, f"CREATE TABLE s_down ({declared}) USING lakehouse; "
+                    f"SELECT lakehouse.attach_table('s_down', '{db}.down', 'catalog'); "
+                    "SELECT lakehouse.set_table_option('s_down', 'write_mode', 'staged'); "
+                    "SELECT lakehouse.adopt_base('s_down')")
             for change in ("", insert, f"SAVEPOINT s; {insert}ROLLBACK TO s; "):
                 got, read = run(MODES["serial"] + ON, f"BEGIN; DECLARE c CURSOR FOR {top}; {change}FETCH ALL FROM c; ROLLBACK"
                                 .replace("m_down", "s_down"), "down")
