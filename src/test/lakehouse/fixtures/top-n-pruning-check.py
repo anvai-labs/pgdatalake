@@ -677,8 +677,9 @@ def main(db, root):
         for settings in MODES.values():
             query = ("SELECT id, q.* FROM loc, LATERAL (SELECT i, u FROM up WHERE u >= loc.id * 60 ORDER BY i, u LIMIT 4) q "
                      "ORDER BY id, i, u")
-            # Workers share the local table, and each scans the other one for its rows.
-            got, want_all = (run(how, query, "up", "scan below a worker")[0] for how in (settings + ON, settings))
+            # Workers can scan loc alone. This compares answers and gives no credit
+            # for a parallel scan of the lateral input.
+            got, want_all = (run(how, query, "up", "parallel local input")[0] for how in (settings + ON, settings))
             assert got == want_all, query
 
         # Ninety rows reach the third file. Keys kept from an earlier pass would count twice.

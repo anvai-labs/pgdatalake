@@ -73,8 +73,9 @@ def happened(plan, mode, declines=()):
     `plan` is what EXPLAIN (ANALYZE, FORMAT JSON) gives. Equal answers prove nothing of a
     mode that did not happen. Where it rightly does not, the caller names each reason in
     `declines`: one that EXPLAIN gives for helpers, or "no scan" if PostgreSQL decides the
-    statement without one. "scan below a worker" is for a scan that each worker runs by
-    itself. Returns whether the mode happened.
+    statement without one. A lateral join can use workers only for its local outer
+    input. Check that separately and give no credit for a parallel lakehouse scan.
+    Returns whether the requested lakehouse mode happened.
 
     That workers were launched does not say that they read: with few files the leader can be
     first. `answer` and `answers_at_once` therefore read once more with ALONE.
@@ -82,13 +83,27 @@ def happened(plan, mode, declines=()):
     A statement that ends in an error has no such plan. Its check needs another proof, such
     as a planted fault that fails it.
     """
-    nodes, left = [], [(json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"]]
+    root = (json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"]
+    scans, left = [], [(root, 0)]
+    workers = planned = 0
+    parallel_local = False
     while left:
-        nodes.append(left.pop())
-        left += nodes[-1].get("Plans", [])
-    scans = [node for node in nodes if node["Node Type"] in ("Foreign Scan", "Custom Scan")]
-    workers = sum(node.get("Workers Launched", 0) for node in nodes)
-    started = [node.get("Lakehouse Helpers Started", 0) for node in scans]
+        node, launched = left.pop()
+        kind = node["Node Type"]
+        if kind in ("Gather", "Gather Merge"):
+            launched = node.get("Workers Launched", 0)
+            workers += launched
+            planned += node.get("Workers Planned", 0)
+        if ((kind == "Foreign Scan" and "Lakehouse table" in node)
+                or (kind == "Custom Scan" and node.get("Custom Plan Provider") == "LakehouseManagedScan")):
+            scans.append((node, launched))
+        if launched and kind == "Seq Scan" and node.get("Parallel Aware") and node["Actual Loops"] > 0:
+            parallel_local = True
+        for child in node.get("Plans", []):
+            # A separate subplan is no proof that the Gather's workers read it.
+            separate = child.get("Parent Relationship") in ("InitPlan", "SubPlan")
+            left.append((child, 0 if separate else launched))
+    started = [node.get("Lakehouse Helpers Started", 0) for node, _ in scans]
     if mode == "neither":
         assert not workers and not any(started), ("workers or helpers that nobody claims", plan)
         return True
@@ -96,15 +111,20 @@ def happened(plan, mode, declines=()):
         assert "no scan" in declines, ("no scan of a lakehouse table", mode, plan)
         return False
     if mode == "workers":
-        assert workers > 0, ("no worker was launched", plan)
-        assert any(node.get("Parallel Aware") for node in scans) or "scan below a worker" in declines, ("no scan is shared by workers", plan)
+        assert planned, ("no worker planned. Check that PostgreSQL sees at least 3 CPUs, 4 for the full suite", plan)
+        assert workers, ("no worker was launched. Check available parallel worker slots", plan)
         assert not any(started), ("helpers in a parallel plan", plan)
+        if "parallel local input" in declines:
+            assert parallel_local and any(node["Actual Loops"] > 0 for node, _ in scans), plan
+            return False
+        assert any(launched and node["Actual Loops"] > 0 and node.get("Parallel Aware")
+                   for node, launched in scans), ("no worker launched above an executed lakehouse scan", plan)
         return True
     assert not workers, ("helpers have no part in a parallel plan", plan)
     assert mode == "helpers", mode
-    for node, number in zip(scans, started):
+    for (node, _), number in zip(scans, started):
         why = node.get("Lakehouse Helpers Declined")
-        assert number > 0 or why in declines, ("no helper started", declines, plan)
+        assert number > 0 or why in declines, ("no helper started. Check that PostgreSQL sees at least 3 CPUs and has helper slots", declines, plan)
     return all(started)
 
 
