@@ -16,6 +16,8 @@ mod parquet_retention;
 mod peer_exit;
 #[path = "instance_tests/registration.rs"]
 mod registration;
+#[path = "instance_tests/scheduling.rs"]
+mod scheduling;
 #[path = "instance_tests/staged_prefix.rs"]
 mod staged_prefix;
 
@@ -25,7 +27,7 @@ use crate::memory::admission::Limits;
 use crate::memory::host::table_bytes;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 const SLOTS: usize = 16;
@@ -63,12 +65,20 @@ fn counting_store(word: &mut [u8; 8], value: u64) {
     *word = value.to_le_bytes();
 }
 
+enum BetweenTicks {
+    Count(mpsc::Sender<usize>),
+    Pause {
+        ready: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    },
+}
+
 /// The owner lives in a thread-local: `start` and every `tick` run on the
 /// thread that created it.
 pub(crate) struct Server {
     pub(in crate::reuse::ranges) path: String,
     stop: Arc<AtomicBool>,
-    counts: std::sync::mpsc::Sender<std::sync::mpsc::Sender<usize>>,
+    control: mpsc::Sender<BetweenTicks>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -102,7 +112,7 @@ impl Server {
         let _ = std::fs::remove_file(&path);
         let stop = Arc::new(AtomicBool::new(false));
         let (started, ready) = std::sync::mpsc::channel();
-        let (counts, queries) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<usize>>();
+        let (control, queries) = mpsc::channel();
         let thread = {
             let path = path.clone();
             let stop = Arc::clone(&stop);
@@ -116,8 +126,17 @@ impl Server {
                 let _ = started.send(());
                 let mut accepted = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    if let Ok(reply) = queries.try_recv() {
-                        let _ = reply.send(accepted);
+                    if let Ok(command) = queries.try_recv() {
+                        match command {
+                            BetweenTicks::Count(reply) => {
+                                let _ = reply.send(accepted);
+                            }
+                            BetweenTicks::Pause { ready, resume } => {
+                                let _ = ready.send(());
+                                // A panic in the caller also drops its sender.
+                                let _ = resume.recv();
+                            }
+                        }
                     }
                     if super::local::tick() {
                         accepted += 1;
@@ -133,7 +152,7 @@ impl Server {
         let server = Server {
             path,
             stop,
-            counts,
+            control,
             thread: Some(thread),
         };
         ready
@@ -150,6 +169,18 @@ impl Server {
         }
     }
 
+    fn while_paused<T>(&self, run: impl FnOnce() -> T) -> T {
+        let (ready, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        self.control
+            .send(BetweenTicks::Pause { ready, resume })
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(4)).unwrap();
+        let result = run();
+        drop(release);
+        result
+    }
+
     fn status(&self) -> serde_json::Value {
         let doc = super::local::status(&self.path).unwrap();
         serde_json::from_slice(&doc).unwrap()
@@ -161,7 +192,7 @@ impl Server {
     fn memory_trace(&self) -> (serde_json::Value, usize) {
         let memory = self.memory();
         let (reply, count) = std::sync::mpsc::channel();
-        self.counts.send(reply).unwrap();
+        self.control.send(BetweenTicks::Count(reply)).unwrap();
         (memory, count.recv_timeout(Duration::from_secs(4)).unwrap())
     }
 
