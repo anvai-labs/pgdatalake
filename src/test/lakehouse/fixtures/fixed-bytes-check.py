@@ -368,6 +368,8 @@ def keys_apart(db, left, url, managed):
             tables.append(f"managed_{name}")
         want = [f"{n}|{'' if v is None else UUID(bytes=v) if kind == 'uuid' else chr(92) + 'x' + v.hex()}" for n, _, v in rest]
         for table in tables:
+            plan = json.loads(ask(db, HELPERS + f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, v FROM {table}"))[0]["Plan"]
+            assert plan.get("Lakehouse Helpers Started", 0) > 0, (table, plan)
             for plan in (strings.SERIAL, strings.PARALLEL, HELPERS):
                 rows_ = ask(db, f"{plan} SELECT id, v FROM {table} ORDER BY id").splitlines()
                 count = ask(db, f"{plan} SELECT count(*), sum(id) FROM {table}")
