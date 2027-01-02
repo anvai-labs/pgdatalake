@@ -45,6 +45,7 @@ impl ColumnViews {
                 ColumnData::Int32(values) | ColumnData::Date32Days(values) => own(values.inner()),
                 ColumnData::Float32(values) => own(values.inner()),
                 ColumnData::Bytes16(values) => own(values),
+                ColumnData::Decimal128 { unscaled, .. } => own(unscaled.inner()),
                 ColumnData::Text(held) | ColumnData::Bytes(held) => spans(held)?,
                 ColumnData::Rendered { spans: held, text } => {
                     let mut own = spans(held)?
@@ -70,6 +71,7 @@ mod tests {
         FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
         Time32SecondArray, Time64MicrosecondArray, TimestampMicrosecondArray, UInt32Array,
     };
+    use arrow::datatypes::DataType;
     use std::sync::Arc;
 
     const ROWS: usize = 100;
@@ -98,18 +100,20 @@ mod tests {
                 .any(|held| held.data_ptr().as_ptr().cast_const() == buffer)
         };
         let beside_array = views.charge(of_array).unwrap();
-        let reserved = column_budget::required(std::slice::from_ref(array), 0..1).expect("a bound");
-        assert!(
-            beside_array <= reserved,
-            "{}: holds {beside_array}, reserved {reserved}",
-            array.data_type()
-        );
+        match column_budget::required(std::slice::from_ref(array), 0..1) {
+            Some(reserved) => assert!(
+                beside_array <= reserved,
+                "{}: holds {beside_array}, reserved {reserved}",
+                array.data_type()
+            ),
+            None => assert!(matches!(array.data_type(), DataType::Decimal128(_, ..0))),
+        }
         (beside_array - slot, views.charge(|_| false).unwrap() - slot)
     }
 
-    fn decimal(values: Vec<Option<i128>>) -> ArrayRef {
+    fn decimal(values: Vec<Option<i128>>, scale: i8) -> ArrayRef {
         let values = Decimal128Array::from(values);
-        Arc::new(values.with_precision_and_scale(38, 2).unwrap())
+        Arc::new(values.with_precision_and_scale(38, scale).unwrap())
     }
 
     fn uuids(rows: usize) -> ArrayRef {
@@ -118,7 +122,7 @@ mod tests {
     }
 
     /// An array of each type that crosses as stored, and its bytes a row.
-    fn as_stored() -> [(&'static str, ArrayRef, usize); 9] {
+    fn as_stored() -> [(&'static str, ArrayRef, usize); 10] {
         let ints: Vec<i64> = (0..i64::try_from(ROWS).unwrap()).collect();
         let narrow: Vec<i32> = (0..i32::try_from(ROWS).unwrap()).collect();
         let (wide, small) = (vec![1.5; ROWS], vec![1.5; ROWS]);
@@ -131,6 +135,7 @@ mod tests {
             ("date32", Arc::new(Date32Array::from(narrow)), 4),
             ("time", Arc::new(Time64MicrosecondArray::from(ints)), 8),
             ("uuid", uuids(ROWS), 16),
+            ("wide", decimal(vec![Some(1 << 64); ROWS], 2), 16),
             // The view holds the whole allocation alive, not its slice.
             (
                 "a slice of int64",
@@ -152,7 +157,8 @@ mod tests {
         let span = size_of::<BatchSpan>();
         let text = size_of::<String>();
         let stamps: Vec<i64> = (0..i64::try_from(ROWS).unwrap()).collect();
-        // A NULL row of a decimal that renders owns no text.
+        // A decimal of a negative scale is text. Its NULL row owns the text of
+        // the zero that the array has there.
         let mut beyond = vec![Some(10_i128.pow(30)); ROWS];
         beyond[ROWS / 2] = None;
         // (array, bytes a row beyond the flag, bytes of rendered text in all)
@@ -172,7 +178,7 @@ mod tests {
             ),
             (
                 "decimal in 64 bits",
-                decimal(vec![Some(12_345); ROWS]),
+                decimal(vec![Some(12_345); ROWS], 2),
                 8,
                 0,
             ),
@@ -189,10 +195,10 @@ mod tests {
                 0,
             ),
             (
-                "decimal beyond 64 bits",
-                decimal(beyond),
+                "decimal as text",
+                decimal(beyond, -2),
                 span + text,
-                RENDERED_DECIMAL * (ROWS - 1),
+                RENDERED_DECIMAL * (ROWS - 1) + 1,
             ),
         ];
         for (name, array, own, rendered) in cases {
@@ -203,8 +209,8 @@ mod tests {
     }
 
     /// The capacity the renderer gave one text of the test above: 32 bytes
-    /// for the 32 characters of the decimal.
-    const RENDERED_DECIMAL: usize = 32;
+    /// for the 31 characters of the decimal.
+    const RENDERED_DECIMAL: usize = 31;
 
     /// A column without a row holds no buffer, so it costs its slot alone, in
     /// the charge and in the reservation.

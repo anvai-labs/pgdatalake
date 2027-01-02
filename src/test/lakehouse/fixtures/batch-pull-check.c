@@ -194,10 +194,77 @@ InputFunctionCall(FmgrInfo *flinfo, INPUT_TEXT * str, Oid typioparam, int32 typm
 	abort();
 }
 
+/* The decimal that the reader asked PostgreSQL to make, and how. */
+static struct
+{
+	enum
+	{
+		MADE_BY_NONE,
+		MADE_BY_INT64,
+		MADE_BY_RECV
+	}			by;
+	int128		value;
+	int			scale;
+	int32		typmod;
+}			made;
+
 Numeric
 int64_div_fast_to_numeric(int64 val1, int log10val2)
 {
+	/* PostgreSQL's function is not linked: note the number it was given */
+	made.by = MADE_BY_INT64;
+	made.value = val1;
+	made.scale = log10val2;
+	return (Numeric) &made;
+}
+
+Datum
+numeric_recv(PG_FUNCTION_ARGS)
+{
 	abort();
+}
+
+/* numeric_recv again: read its message by the rules of its format. */
+Datum
+DirectFunctionCall3Coll(PGFunction func, Oid collation, Datum arg1, Datum arg2, Datum arg3)
+{
+	StringInfo	buf = (StringInfo) DatumGetPointer(arg1);
+	const uint8 *data = (const uint8 *) buf->data;
+	int			field[4 + 12];
+	int			ndigits = (buf->len - 8) / 2;
+	uint128		value = 0;
+	int			places;
+
+	assert(func == numeric_recv && DatumGetObjectId(arg2) == InvalidOid);
+	assert(buf->len >= 8 && buf->len % 2 == 0 && buf->len <= 2 * lengthof(field));
+	for (int i = 0; i < buf->len / 2; i++)
+		field[i] = (data[2 * i] << 8) | data[2 * i + 1];
+	assert(field[0] == ndigits && ndigits > 0);
+	assert(field[2] == 0 || field[2] == 0x4000);
+	/* the decimal places of the scale that lie after the last digit */
+	places = field[3] - 4 * (ndigits - 1 - (int16) field[1]);
+	assert(places > -4);
+	for (int i = 0; i < ndigits; i++)
+	{
+		int			shift = 10000;
+
+		assert(field[4 + i] < 10000);
+		/* the last one may reach beyond the scale, with zeros there */
+		for (; i == ndigits - 1 && places < 0; places++)
+		{
+			assert(field[4 + i] % 10 == 0);
+			field[4 + i] /= 10;
+			shift /= 10;
+		}
+		value = value * shift + field[4 + i];
+	}
+	for (; places > 0; places--)
+		value *= 10;
+	made.by = MADE_BY_RECV;
+	made.value = (int128) (field[2] ? -value : value);
+	made.scale = field[3];
+	made.typmod = DatumGetInt32(arg3);
+	return PointerGetDatum(&made);
 }
 
 /* --- numbers by kind and by the type of the attribute --- */
@@ -480,6 +547,109 @@ check_times(void)
 		}
 }
 
+#define NUMERIC_TYPMOD(precision, scale) ((((precision) << 16) | (scale)) + VARHDRSZ)
+
+static int128
+power_of_ten(int exponent)
+{
+	int128		value = 1;
+
+	while (exponent-- > 0)
+		value *= 10;
+	return value;
+}
+
+static void
+check_decimal(const LakehouseBatchMap *map, const PgDatalakeBatchColumn *col, uint32 row, int128 value)
+{
+	bool		narrow = value >= PG_INT64_MIN && value <= PG_INT64_MAX;
+
+	made.by = MADE_BY_NONE;
+	assert(lakehouse_batch_col_datum(map, col, row, "d") == PointerGetDatum(&made));
+	assert(made.by == (narrow ? MADE_BY_INT64 : MADE_BY_RECV));
+	assert(made.value == value && made.scale == col->decimal_scale);
+	assert(narrow || made.typmod == map->typmod);
+}
+
+/* Both widths, every scale, and the typmods that leave the value as it is. */
+static void
+check_decimals(void)
+{
+	static const Oid others[] = {TEXTOID, FLOAT8OID, INT8OID, UUIDOID};
+	static const uint8 nulls[64] = {0};
+	int64		narrow[] = {0, PG_INT64_MIN, PG_INT64_MAX, -1};
+	PgDatalakeBatchColumn small = {.kind = PG_DATALAKE_BATCH_KIND_DECIMAL64, .values = narrow, .nulls = nulls};
+	int128		wide[64];
+	PgDatalakeBatchColumn large = {.kind = PG_DATALAKE_BATCH_KIND_DECIMAL128, .values = wide, .nulls = nulls};
+	int			rows = 0;
+
+	wide[rows++] = 0;
+	wide[rows++] = -1;
+	wide[rows++] = PG_INT64_MAX;
+	wide[rows++] = PG_INT64_MIN;
+	wide[rows++] = (int128) PG_INT64_MAX + 1;
+	wide[rows++] = (int128) PG_INT64_MIN - 1;
+	wide[rows++] = (int128) PG_UINT64_MAX;
+	wide[rows++] = (int128) PG_UINT64_MAX + 1;
+	/* zeros at the end and within, all nines, and the ends of 128 bits */
+	for (int digits = 19; digits <= 38; digits++)
+	{
+		wide[rows++] = power_of_ten(digits);
+		wide[rows++] = 1 - power_of_ten(digits);
+	}
+	wide[rows++] = power_of_ten(37) + power_of_ten(16) + 1;
+	wide[rows++] = (int128) (((uint128) 1 << 127) - 1);
+	wide[rows++] = (int128) ((uint128) 1 << 127);
+	assert(rows <= lengthof(wide));
+
+	check_fallback(&small, others, lengthof(others));
+	check_fallback(&large, others, lengthof(others));
+	for (int scale = 0; scale <= 38; scale++)
+	{
+		const int32 keep[] = {-1, NUMERIC_TYPMOD(38, scale), NUMERIC_TYPMOD(19, scale), NUMERIC_TYPMOD(1000, scale)};
+
+		small.decimal_scale = large.decimal_scale = scale;
+		for (int i = 0; i < lengthof(keep); i++)
+		{
+			LakehouseBatchMap map = mapped(&small, lengthof(narrow), NUMERICOID, keep[i]);
+
+			assert(map.target == LAKE_FAST_DECIMAL64);
+			for (uint32 r = 0; r < lengthof(narrow); r++)
+				check_decimal(&map, &small, r, narrow[r]);
+			map = mapped(&large, rows, NUMERICOID, keep[i]);
+			assert(map.target == LAKE_FAST_DECIMAL128);
+			for (uint32 r = 0; r < rows; r++)
+				check_decimal(&map, &large, r, wide[r]);
+		}
+		/* another scale rounds, and 18 digits do not hold a wide value */
+		assert(mapped(&small, 1, NUMERICOID, NUMERIC_TYPMOD(38, scale + 1)).target == LAKE_FAST_NONE);
+		assert(mapped(&large, 1, NUMERICOID, NUMERIC_TYPMOD(38, scale + 1)).target == LAKE_FAST_NONE);
+		assert(mapped(&large, 1, NUMERICOID, NUMERIC_TYPMOD(18, scale)).target == LAKE_FAST_NONE);
+	}
+	/* a value of more digits than the precision, unless it is NULL */
+	for (int precision = 1; precision <= 18; precision++)
+	{
+		int32		typmod = NUMERIC_TYPMOD(precision, small.decimal_scale);
+		uint8		null[] = {0, 1, 1, 0};
+
+		for (int sign = -1; sign <= 1; sign += 2)
+		{
+			narrow[0] = narrow[3] = sign * (int64) (power_of_ten(precision) - 1);
+			small.nulls = null;
+			assert(mapped(&small, 4, NUMERICOID, typmod).target == LAKE_FAST_DECIMAL64);
+			small.nulls = nulls;
+			assert(mapped(&small, 4, NUMERICOID, typmod).target == LAKE_FAST_NONE);
+			narrow[3] += sign;
+			assert(mapped(&small, 1, NUMERICOID, typmod).target == LAKE_FAST_DECIMAL64);
+			small.nulls = null;
+			assert(mapped(&small, 4, NUMERICOID, typmod).target == LAKE_FAST_NONE);
+		}
+	}
+	small.decimal_scale = large.decimal_scale = -1;
+	assert(mapped(&small, 1, NUMERICOID, -1).target == LAKE_FAST_NONE);
+	assert(mapped(&large, 1, NUMERICOID, -1).target == LAKE_FAST_NONE);
+}
+
 int
 main(void)
 {
@@ -589,5 +759,6 @@ main(void)
 	check_dates();
 	check_uuids();
 	check_times();
+	check_decimals();
 	return 0;
 }

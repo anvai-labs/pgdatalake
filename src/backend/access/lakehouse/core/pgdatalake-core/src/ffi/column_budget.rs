@@ -104,6 +104,9 @@ mod tests {
                 ColumnData::Text(spans) | ColumnData::Bytes(spans) => {
                     spans.capacity() * size_of::<BatchSpan>()
                 }
+                // The bound is for either form of a decimal. This one is the
+                // array's own buffer, and would have room for the other.
+                ColumnData::Decimal128 { .. } => 2 * size_of::<i64>(),
                 ColumnData::Rendered { spans, text } => {
                     spans.capacity() * size_of::<BatchSpan>()
                         + text.capacity() * size_of::<String>()
@@ -393,8 +396,8 @@ mod tests {
         let (fast, _batch) = convert(decimal(ends), &[0, 1]).unwrap();
         assert_eq!(fast.i64s(), [i64::MIN, i64::MAX]);
         let beyond = [ends[0] - 1, ends[1] + 1];
-        let (text, _batch) = convert(decimal(beyond), &[0, 1]).unwrap();
-        assert_eq!(text.rendered(), beyond.map(|value| value.to_string()));
+        let (wide, _batch) = convert(decimal(beyond), &[0, 1]).unwrap();
+        assert_eq!(wide.i128s(), beyond);
 
         // A text longer than two length bytes, and a NUL wherever it stands.
         let long = "é".repeat(40_000);

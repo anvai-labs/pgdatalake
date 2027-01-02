@@ -3,8 +3,8 @@
 #[cfg(any(test, feature = "host-integration"))]
 use super::BatchKind;
 use super::{
-    cell_from_arrow, column_micros, format_decimal128, per_row, rendered_spans, text_spans,
-    BatchColumnView, BatchSpan, CellValue, MILLISECONDS, SECONDS,
+    cell_from_arrow, column_micros, per_row, rendered_spans, text_spans, BatchColumnView,
+    BatchSpan, CellValue, MILLISECONDS, SECONDS,
 };
 use crate::storage::StorageError;
 use arrow::array::{Array as _, ArrayRef};
@@ -57,6 +57,13 @@ pub enum ColumnData {
     Bytes16(Buffer),
     /// A time of day in microseconds, from any unit a file stores.
     Time64Us(ScalarBuffer<i64>),
+    /// A decimal with a live value beyond 64 bits: Arrow's Decimal128 as
+    /// stored. The value of a row is `unscaled * 10^(-scale)`, and the scale
+    /// is zero or more.
+    Decimal128 {
+        unscaled: ScalarBuffer<i128>,
+        scale: i32,
+    },
 }
 
 /// One column as the C structure states it. Each is read from the same
@@ -121,6 +128,9 @@ impl ColumnData {
             Self::Date32Days(values) => by_value(BatchKind::Date32Days, values.as_ptr().cast(), 0),
             Self::Bytes16(values) => by_value(BatchKind::Bytes16, values.as_ptr().cast(), 0),
             Self::Time64Us(values) => by_value(BatchKind::Time64Us, values.as_ptr().cast(), 0),
+            Self::Decimal128 { unscaled, scale } => {
+                by_value(BatchKind::Decimal128, unscaled.as_ptr().cast(), *scale)
+            }
         }
     }
 }
@@ -160,7 +170,8 @@ impl BatchColumnView {
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
             | ColumnData::Bytes16(_)
-            | ColumnData::Time64Us(_) => &[],
+            | ColumnData::Time64Us(_)
+            | ColumnData::Decimal128 { .. } => &[],
         }
     }
 
@@ -184,7 +195,31 @@ impl BatchColumnView {
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
-            | ColumnData::Bytes16(_) => &[],
+            | ColumnData::Bytes16(_)
+            | ColumnData::Decimal128 { .. } => &[],
+        }
+    }
+
+    /// The 128-bit integer a row of a 128-bit decimal column. Empty for any
+    /// other.
+    #[must_use]
+    pub fn i128s(&self) -> &[i128] {
+        match &self.data {
+            ColumnData::Decimal128 { unscaled, .. } => unscaled,
+            ColumnData::Bool(_)
+            | ColumnData::Int64(_)
+            | ColumnData::Float64(_)
+            | ColumnData::TimestampUs(_)
+            | ColumnData::Text(_)
+            | ColumnData::Bytes(_)
+            | ColumnData::Date32(_)
+            | ColumnData::Rendered { .. }
+            | ColumnData::Decimal64 { .. }
+            | ColumnData::Int32(_)
+            | ColumnData::Float32(_)
+            | ColumnData::Date32Days(_)
+            | ColumnData::Bytes16(_)
+            | ColumnData::Time64Us(_) => &[],
         }
     }
 
@@ -205,7 +240,8 @@ impl BatchColumnView {
             | ColumnData::Decimal64 { .. }
             | ColumnData::Float32(_)
             | ColumnData::Bytes16(_)
-            | ColumnData::Time64Us(_) => &[],
+            | ColumnData::Time64Us(_)
+            | ColumnData::Decimal128 { .. } => &[],
         }
     }
 
@@ -226,7 +262,8 @@ impl BatchColumnView {
             | ColumnData::Int32(_)
             | ColumnData::Date32Days(_)
             | ColumnData::Bytes16(_)
-            | ColumnData::Time64Us(_) => &[],
+            | ColumnData::Time64Us(_)
+            | ColumnData::Decimal128 { .. } => &[],
         }
     }
 
@@ -247,7 +284,8 @@ impl BatchColumnView {
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
             | ColumnData::Bytes16(_)
-            | ColumnData::Time64Us(_) => &[],
+            | ColumnData::Time64Us(_)
+            | ColumnData::Decimal128 { .. } => &[],
         }
     }
 
@@ -268,7 +306,8 @@ impl BatchColumnView {
             | ColumnData::Int32(_)
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
-            | ColumnData::Time64Us(_) => &[],
+            | ColumnData::Time64Us(_)
+            | ColumnData::Decimal128 { .. } => &[],
         }
     }
 
@@ -290,7 +329,8 @@ impl BatchColumnView {
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
             | ColumnData::Bytes16(_)
-            | ColumnData::Time64Us(_) => &[],
+            | ColumnData::Time64Us(_)
+            | ColumnData::Decimal128 { .. } => &[],
         }
     }
 
@@ -311,7 +351,8 @@ impl BatchColumnView {
             | ColumnData::Float32(_)
             | ColumnData::Date32Days(_)
             | ColumnData::Bytes16(_)
-            | ColumnData::Time64Us(_) => &[],
+            | ColumnData::Time64Us(_)
+            | ColumnData::Decimal128 { .. } => &[],
         }
     }
 }
@@ -378,36 +419,25 @@ fn shared<T: arrow::datatypes::ArrowPrimitiveType>(array: &ArrayRef) -> ScalarBu
     primitive::<T>(array).clone()
 }
 
-/// Decimals of a non-negative scale: 64-bit when every live value fits,
-/// rendered otherwise.
+/// Decimals of a non-negative scale: 64 bits of their own when every live
+/// value fits, and the values of the array as stored otherwise.
 fn decimal(array: &ArrayRef, scale: i8, nulls: &[u8], live: &[u32]) -> ColumnData {
     let vals = primitive::<arrow::datatypes::Decimal128Type>(array);
-    let rows = array.len();
-    let mut unscaled = vec![0i64; rows];
-    let mut all_fit = true;
-    for r in live.iter().map(|&r| r as usize) {
-        if nulls[r] == 0 {
-            let Ok(v) = i64::try_from(vals[r]) else {
-                all_fit = false;
-                break;
+    let scale = i32::from(scale);
+    let mut unscaled = vec![0i64; array.len()];
+    for r in live.iter().map(|&r| r as usize).filter(|&r| nulls[r] == 0) {
+        let Ok(value) = i64::try_from(vals[r]) else {
+            return ColumnData::Decimal128 {
+                unscaled: vals.clone(),
+                scale,
             };
-            unscaled[r] = v;
-        }
-    }
-    if all_fit {
-        return ColumnData::Decimal64 {
-            unscaled: unscaled.into(),
-            scale: i32::from(scale),
         };
+        unscaled[r] = value;
     }
-    drop(unscaled);
-    let mut text = vec![String::new(); rows];
-    for r in live.iter().map(|&r| r as usize) {
-        if nulls[r] == 0 {
-            text[r] = format_decimal128(vals[r], scale);
-        }
+    ColumnData::Decimal64 {
+        unscaled: unscaled.into(),
+        scale,
     }
-    ColumnData::rendered(text)
 }
 
 /// Timestamps in microseconds: exactly `cell_from_arrow`'s rules for each
@@ -536,8 +566,8 @@ mod tests {
     use super::*;
 
     /// The lengths of a view by bools, i64s, f64s, spans, rendered, i32s,
-    /// f32s and bytes16.
-    fn held(view: &BatchColumnView) -> [usize; 8] {
+    /// f32s, bytes16 and i128s.
+    fn held(view: &BatchColumnView) -> [usize; 9] {
         [
             view.bools().len(),
             view.i64s().len(),
@@ -547,6 +577,7 @@ mod tests {
             view.i32s().len(),
             view.f32s().len(),
             view.bytes16().len(),
+            view.i128s().len(),
         ]
     }
 
@@ -563,9 +594,13 @@ mod tests {
             unscaled: ints(),
             scale: 2,
         };
+        let wide = ColumnData::Decimal128 {
+            unscaled: vec![7_i128].into(),
+            scale: 3,
+        };
         let sixteen = Buffer::from(vec![7_u8; 16]);
         // (data, kind, the places in `held` of the buffers it fills)
-        let cases: [(ColumnData, Kind, &[usize]); 14] = [
+        let cases: [(ColumnData, Kind, &[usize]); 15] = [
             (ColumnData::Bool(vec![1]), Kind::Bool, &[0]),
             (ColumnData::Int64(ints()), Kind::Int64, &[1]),
             (ColumnData::Float64(vec![7.0].into()), Kind::Float64, &[2]),
@@ -578,6 +613,7 @@ mod tests {
             (ColumnData::Int32(days()), Kind::Int32, &[5]),
             (ColumnData::Float32(vec![7.0].into()), Kind::Float32, &[6]),
             (ColumnData::Date32Days(days()), Kind::Date32Days, &[5]),
+            (wide, Kind::Decimal128, &[8]),
             (ColumnData::Time64Us(ints()), Kind::Time64Us, &[1]),
             (ColumnData::Bytes16(sixteen), Kind::Bytes16, &[7]),
         ];
@@ -588,7 +624,11 @@ mod tests {
             };
             let c = view.data.for_c();
             assert_eq!(c.kind, kind);
-            let scale = if kind == Kind::Decimal64 { 2 } else { 0 };
+            let scale = match kind {
+                Kind::Decimal64 => 2,
+                Kind::Decimal128 => 3,
+                _ => 0,
+            };
             assert_eq!(c.decimal_scale, scale, "{kind:?}");
             let by_span = filled.contains(&3);
             assert_eq!(c.spans.is_null(), !by_span, "{kind:?}");

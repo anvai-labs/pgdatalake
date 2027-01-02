@@ -118,6 +118,7 @@ typedef enum LakehouseFastTarget
 	LAKE_FAST_DATE32_DAYS,
 	LAKE_FAST_UUID,
 	LAKE_FAST_TIME,				/* any precision */
+	LAKE_FAST_DECIMAL128,		/* any precision the scale of the file fits */
 } LakehouseFastTarget;
 
 typedef struct LakehouseBatchMap

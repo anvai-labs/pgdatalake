@@ -2574,6 +2574,9 @@ pub enum BatchKind {
     Float32 = 11,
     /// i32 days-since-1970 per row (Arrow Date32 as stored)
     Date32Days = 12,
+    /// i128 unscaled decimal value per row with `decimal_scale >= 0`, for a
+    /// batch with a live value that does not fit `Decimal64`
+    Decimal128 = 13,
     /// i64 microseconds since midnight per row (any time unit)
     Time64Us = 14,
     /// 16 bytes per row (`FixedSizeBinary(16)` as stored, which is a uuid)
@@ -7540,7 +7543,7 @@ fn timestamp_cell(
 }
 
 /// Exact UTF-8 length, including sign, leading zero and decimal point.
-pub(crate) fn decimal128_len(v: i128, scale: i8) -> usize {
+fn decimal128_len(v: i128, scale: i8) -> usize {
     let digits = v.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
     let scale = usize::from(scale.max(0).unsigned_abs());
     digits.max(scale + 1) + usize::from(scale > 0) + usize::from(v < 0)
@@ -8299,9 +8302,9 @@ mod tests {
         let fast = convert(&[0, 2]);
         assert_eq!((fast.kind(), fast.i64s()[0]), (BatchKind::Decimal64, 125));
         assert_eq!(fast.nulls, [0, 0, 1]);
-        let rendered = convert(&[0, 1]);
-        assert_eq!(rendered.kind(), BatchKind::Rendered);
-        assert_eq!(rendered.rendered()[1], "92233720368547758.08");
+        let stored = convert(&[0, 1]);
+        assert_eq!(stored.kind(), BatchKind::Decimal128);
+        assert_eq!((stored.decimal_scale(), stored.i128s()[1]), (2, wide));
     }
 
     #[test]
@@ -18469,10 +18472,10 @@ mod pos_delete_applicability_tests {
 
     /// Gap 2c: `Decimal128` columns whose values fit in `i64` with `scale >= 0`
     /// emit `BatchKind::Decimal64` directly (zero `format_decimal128` `String`
-    /// allocations), while wide >18-digit values exceeding `i64` fall back to
-    /// `BatchKind::Rendered` cleanly.
+    /// allocations), and a batch with a value beyond `i64` emits
+    /// `BatchKind::Decimal128`, without a `String` either.
     #[test]
-    fn decimal128_batch_emits_decimal64_fast_path_and_falls_back_on_wide_values() {
+    fn decimal128_batch_emits_decimal64_and_keeps_wide_values_as_stored() {
         use arrow::array::{ArrayRef, Decimal128Array};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
@@ -18523,12 +18526,11 @@ mod pos_delete_applicability_tests {
         assert_eq!(view.cols[0].i64s(), vec![0, -1, 12_345, 0, -9_999_999]);
         assert_eq!(view.cols[0].nulls, vec![0, 0, 0, 1, 0]);
 
-        assert_eq!(view.cols[1].kind(), BatchKind::Rendered);
-        assert_eq!(
-            view.cols[1].rendered()[0],
-            "12345678901234567890123456.7890"
-        );
-        assert_eq!(view.cols[1].rendered()[1], "-0.0001");
+        assert_eq!(view.cols[1].kind(), BatchKind::Decimal128);
+        assert_eq!(view.cols[1].decimal_scale(), 4);
+        assert_eq!(view.cols[1].rendered().len(), 0);
+        let big = view.cols[1].i128s();
+        assert_eq!(big[..3], [123_456_789_012_345_678_901_234_567_890, -1, 0]);
         assert_eq!(view.cols[1].nulls[3], 1);
     }
 }

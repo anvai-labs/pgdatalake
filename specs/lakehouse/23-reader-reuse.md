@@ -3061,8 +3061,9 @@ Larger pulls increase work between demand checks and can exhaust retained
 byte budgets. Authorization, cancellation and release still apply per pull.
 
 The FDW batch view shares the Arrow value buffers for Int64, Date64 and
-Float64, and since 2027-01-01 for Int32, Float32 and Date32, through the
-lifetime of the view. Rust consumers of `BatchColumnView`
+Float64, and since 2027-01-01 for Int32, Float32, Date32, Time64 in
+microseconds, FixedSizeBinary(16) and a Decimal128 with a value beyond 64
+bits, through the lifetime of the view. Rust consumers of `BatchColumnView`
 now see `ScalarBuffer` for these value arrays. The C view layout is unchanged.
 Validity mapping and unsupported conversions still require work.
 PostgreSQL consumes projected values as Datums in tuple slots. Embedded
@@ -3075,7 +3076,8 @@ one `ColumnData`. A variant of `ColumnData` is a kind of the C interface
 together with the one buffer that kind reads: `Bool`, `Int64`, `Float64`,
 `TimestampUs`, `Text`, `Bytes`, `Date32`, `Rendered` (the spans and the
 text they lead into), `Decimal64` (the unscaled values and the scale),
-`Int32`, `Float32` and `Date32Days`.
+`Int32`, `Float32`, `Date32Days`, `Decimal128` (as `Decimal64`, in 128
+bits), `Time64Us` and `Bytes16`.
 The view stores no kind, so a kind cannot disagree with its buffer.
 
 Follow these rules when adding a kind:
@@ -3091,7 +3093,7 @@ Follow these rules when adding a kind:
   [`column_data.rs`](../../src/backend/access/lakehouse/core/pgdatalake-core/src/parquet/column_data.rs).
   `array_columns` only walks the projection, makes the NULL bytes and
   names the column in an error.
-- The numbers of the kinds, 1 through 12, and the layouts of `BatchSpan`,
+- The numbers of the kinds, 1 through 15, and the layouts of `BatchSpan`,
   `PgDatalakeBatchColumn` and `PgDatalakeRowBatch` are fixed. Rust asserts
   each number, size, alignment and field offset at compile time beside the
   structures in `ffi.rs`. `batch_fill.c` asserts the same numbers, sizes
@@ -3190,6 +3192,88 @@ reads the three types as every type above, on the fork and on stock
 PostgreSQL 17, 18 and 19. `batch-pull-check.c` checks each pair of kind and
 type, and `fdw-distinct-check.py` compares the statistics and join counts of
 int keys with those of equal bigint ones.
+
+#### Uuid, time and wide decimals as values
+
+Before, these columns became text in Rust, one allocation for each value,
+and the input function of the type read the text back. Three kinds carry the
+value itself:
+
+| Arrow type | Kind | C reads | PostgreSQL type read without text |
+|---|---|---|---|
+| `Decimal128` of a scale of zero or more, with a live value beyond 64 bits | `Decimal128` = 13 | `int128`, and `decimal_scale` | `numeric` |
+| `Time64`, `Time32` | `Time64Us` = 14 | `int64` microseconds of the day | `time` |
+| `FixedSizeBinary(16)` | `Bytes16` = 15 | 16 bytes, the first byte of a uuid first | `uuid` |
+
+The structure of a column has no field for a width, so the width of 16 is in
+the name of the kind. A fixed column of any other width is refused as before.
+A time in microseconds, which is what a file holds, a uuid and a wide decimal
+are read in the buffer of the array. The other time units are converted into
+a buffer of the column.
+
+The values, errors and SQLSTATEs of a query are the same as before:
+
+- `time` takes the values directly if every row of the batch lies within 0
+  and 24:00:00, deleted and NULL rows included. `AdjustTimeForTypmod`, which
+  `time_in` calls too, rounds them to the precision of the column. If one
+  row does not, the whole batch goes through the text, and `time_in` decides
+  on each live value. It refuses most of them, and reads -1 microsecond as
+  midnight because of how the text spells it. That is as before.
+- `numeric` takes the values directly if it has no typmod, or the scale of
+  the file and more than 18 digits. Any other scale goes through the text,
+  where PostgreSQL rounds. A batch whose live values all fit 64 bits stays
+  `Decimal64`. With more than 18 digits declared it no longer goes through
+  the text either, because any 64-bit value fits them.
+- A decimal value that fits 64 bits becomes a `numeric` through
+  `int64_div_fast_to_numeric` in either kind. PostgreSQL exports no function
+  for 128 bits. So C makes the digits of base 10000 of any other value and
+  hands them to `numeric_recv` in the form that `numeric_send` writes. That
+  function is public, checks its input, and applies the typmod by the same
+  code and with the same error as `numeric_in`. The reader has no copy of
+  PostgreSQL's private structure of a `numeric`.
+- Any other target type gets the same text as before.
+
+The text exports stay: `pg_datalake_rows_batch_cell_text`,
+`pg_datalake_scan_helpers_batch_cell_text` and `pg_datalake_delta_cell_text`.
+Each has callers, for other target types, a typmod that rounds, times outside
+the day, decimals of a negative scale, text in a database that is not in
+UTF-8, and the dates and times of a staged batch.
+
+The conversion of one value was counted in instructions with callgrind, in a
+program of its own that runs the functions of both ways on 8,192 values, on
+stock PostgreSQL 19. Stock 17 and 18 differ by about one percent. This is not
+the time of a query.
+
+| Column | Through text | As a value |
+|---|---|---|
+| `uuid` | 9,429 | 153 |
+| `time` | 5,111 | 57 |
+| `time(3)` | 5,125 | 71 |
+| `numeric`, scale 18, prices with 2 places | 2,875 | 1,157 |
+| `numeric`, scale 18, 22 digits | 2,829 | 1,466 |
+| `numeric`, scale 2, 1 value in 100 beyond 64 bits | 2,466 | 488 |
+| `numeric`, scale 2, 20 digits | 2,753 | 1,432 |
+| `numeric`, scale 10, 24 digits | 2,940 | 1,567 |
+| `numeric`, scale 0, 38 digits | 3,221 | 1,829 |
+
+Two halves of 64 bits, joined with the arithmetic of `numeric`, took 1,742
+to 4,910 for the same columns, more than the text in three of six.
+
+Two numbers of memory change:
+
+- A waiting batch with converted columns has no text of these types any more.
+  `Lakehouse Helper Queue Peak Bytes` in `EXPLAIN (ANALYZE)` is lower for the
+  same batches, and the byte limit of the queue has more room.
+- `column_budget::required` has a bound for a uuid and a time, which it did
+  not know before. A helper or a view under a memory budget refused such a
+  column. PostgreSQL starts no helper under a budget today, so no scan shows
+  it. For a decimal the bound is 8 bytes a row in every case.
+
+[`wide-kinds-check.py`](../../src/test/lakehouse/fixtures/wide-kinds-check.py)
+reads the three types as every type above and compares the stored form of each
+`numeric` with that of `numeric_in`, on the fork and on stock PostgreSQL 17,
+18 and 19. `batch-pull-check.c` checks each pair of kind and type and the
+digits for every scale.
 
 ## REST configuration lifetime (2026-12-20)
 

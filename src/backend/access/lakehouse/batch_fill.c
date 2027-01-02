@@ -10,8 +10,10 @@
 #include "postgres.h"
 
 #include "catalog/pg_type_d.h"
+#include "lib/stringinfo.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "port/pg_bswap.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/float.h"
@@ -102,6 +104,7 @@ StaticAssertDecl(PG_DATALAKE_BATCH_KIND_BOOL == 1 &&
 				 PG_DATALAKE_BATCH_KIND_INT32 == 10 &&
 				 PG_DATALAKE_BATCH_KIND_FLOAT32 == 11 &&
 				 PG_DATALAKE_BATCH_KIND_DATE32_DAYS == 12 &&
+				 PG_DATALAKE_BATCH_KIND_DECIMAL128 == 13 &&
 				 PG_DATALAKE_BATCH_KIND_TIME64_US == 14 &&
 				 PG_DATALAKE_BATCH_KIND_BYTES16 == 15 &&
 				 LAKE_BATCH_INT64 == 2 && LAKE_BATCH_INT32 == 10,
@@ -165,6 +168,120 @@ lakehouse_next_nonempty_batch(RowsHandle *rows, PgDatalakeRowBatch *batch,
 	}
 }
 
+/* Any decimal of this many digits fits 64 bits, and 64 bits fit one more. */
+enum
+{
+	LAKE_INT64_DIGITS = 18
+};
+
+/*
+ * Is this a numeric column that rounds no value of the decimal column `col`:
+ * without a typmod, or with the scale of the file? Any other typmod goes to
+ * numeric_in. Sets the precision, which no value exceeds without a typmod.
+ */
+static bool
+lakehouse_numeric_keeps_scale(Form_pg_attribute attr,
+							  const PgDatalakeBatchColumn *col, int *precision)
+{
+	int32		typmod = attr->atttypmod;
+
+	if (attr->atttypid != NUMERICOID ||
+		col->decimal_scale < 0 ||
+		col->decimal_scale > NUMERIC_MAX_DISPLAY_SCALE)
+		return false;
+	*precision = PG_INT32_MAX;
+	if (typmod == -1)
+		return true;
+	if (typmod < VARHDRSZ)
+		return false;
+	typmod -= VARHDRSZ;
+	*precision = (typmod >> 16) & 0xffff;
+	return *precision >= 1 && (int16) (typmod & 0xffff) == col->decimal_scale;
+}
+
+/*
+ * Has every value of a 64-bit decimal column at most `precision` digits, of 1
+ * to LAKE_INT64_DIGITS? If not, numeric_in raises the error.
+ */
+static bool
+lakehouse_decimal64_within(const PgDatalakeBatchColumn *col, uint64 nrows,
+						   int precision)
+{
+	const int64 *v = (const int64 *) col->values;
+	int64		limit = 1;
+
+	while (precision-- > 0)
+		limit *= 10;
+	for (uint64 i = 0; i < nrows; i++)
+	{
+		if (!col->nulls[i] && (v[i] <= -limit || v[i] >= limit))
+			return false;
+	}
+	return true;
+}
+
+#ifdef HAVE_INT128
+/*
+ * The numeric of value * 10^-scale, with the scale as its display scale.
+ * PostgreSQL has no function for 128 bits, so this hands numeric_recv the
+ * digits in the form that numeric_send writes: the number of digits, the
+ * weight of the first, the sign, the display scale, and the digits of base
+ * 10000, aligned at the decimal point. numeric_recv drops the zeros at both
+ * ends, applies the typmod as numeric_in does, and builds the value.
+ */
+static Datum
+lakehouse_decimal128_numeric(int128 value, int scale, int32 typmod)
+{
+	static const int pow10[] = {1, 10, 100, 1000};
+	const uint64 four_digits = UINT64CONST(10000000000000000);	/* of 10000 */
+	uint128		rest = value < 0 ? -(uint128) value : (uint128) value;
+	uint16		digits[12];		/* the last first: 39 decimal digits need 11 */
+	uint16		message[4 + lengthof(digits)];
+	int			ndigits = 0;
+	int			nskip = 0;
+	int			nsend = 4;
+	StringInfoData buf;
+
+	/* the last digit, if the scale ends within its four places */
+	if (scale % 4 != 0)
+	{
+		int			unit = pow10[scale % 4];
+
+		digits[ndigits++] = (uint16) ((int) (rest % unit) * pow10[4 - scale % 4]);
+		rest /= unit;
+	}
+	/* four digits for each division of 128 bits, then 64 bits are enough */
+	while (rest > PG_UINT64_MAX)
+	{
+		uint64		part = (uint64) (rest % four_digits);
+
+		rest /= four_digits;
+		for (int i = 0; i < 4; i++)
+		{
+			digits[ndigits++] = part % 10000;
+			part /= 10000;
+		}
+	}
+	for (uint64 part = (uint64) rest; part != 0; part /= 10000)
+		digits[ndigits++] = part % 10000;
+	Assert(ndigits <= lengthof(digits));
+
+	while (nskip < ndigits && digits[nskip] == 0)
+		nskip++;
+	message[0] = pg_hton16(ndigits - nskip);
+	message[1] = pg_hton16((uint16) (ndigits - 1 - (scale + 3) / 4));
+	message[2] = pg_hton16(value < 0 ? 0x4000 : 0); /* NUMERIC_NEG */
+	message[3] = pg_hton16(scale);
+	for (int i = ndigits - 1; i >= nskip; i--)
+		message[nsend++] = pg_hton16(digits[i]);
+
+	initReadOnlyStringInfo(&buf, (char *) message, nsend * sizeof(uint16));
+	return DirectFunctionCall3(numeric_recv, PointerGetDatum(&buf),
+							   ObjectIdGetDatum(InvalidOid),
+							   Int32GetDatum(typmod));
+}
+#endif
+
 void
 lakehouse_batch_map_column(Form_pg_attribute attr,
 						   const PgDatalakeBatchColumn *col,
@@ -172,6 +289,8 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 						   FmgrInfo *in_func, Oid typioparam,
 						   LakehouseBatchMap *map)
 {
+	int			precision;
+
 	map->target = LAKE_FAST_NONE;
 	map->input_overwidth = false;
 	map->in_func = in_func;
@@ -338,76 +457,36 @@ lakehouse_batch_map_column(Form_pg_attribute attr,
 			break;
 
 		case PG_DATALAKE_BATCH_KIND_DECIMAL64:	/* i64 * 10^-decimal_scale */
-			if (attr->atttypid == NUMERICOID &&
-				col->decimal_scale >= 0 &&
-				col->decimal_scale <= NUMERIC_MAX_DISPLAY_SCALE)
+			if (lakehouse_numeric_keeps_scale(attr, col, &precision) &&
+				(precision > LAKE_INT64_DIGITS ||
+				 lakehouse_decimal64_within(col, nrows, precision)))
 			{
-				if (attr->atttypmod == -1)
-				{
-					map->target = LAKE_FAST_DECIMAL64;
-					map->decimal_scale = col->decimal_scale;
-				}
-				else if (attr->atttypmod >= VARHDRSZ)
-				{
-					int32		tmp = attr->atttypmod - VARHDRSZ;
-					int32		prec = (tmp >> 16) & 0xffff;
-					int32		scale = (int16) (tmp & 0xffff);
-
-					/*
-					 * Exact scale match + precision <= 18: pre-check that
-					 * every non-null value has |v| < 10^prec; any overflow or
-					 * scale mismatch falls back to numeric_in so rounding and
-					 * SQLSTATE 22003 messages stay byte-identical.
-					 */
-					if (scale == col->decimal_scale && prec >= 1 && prec <= 18)
-					{
-						static const int64 pow10_limit[19] = {
-							INT64CONST(1),
-							INT64CONST(10),
-							INT64CONST(100),
-							INT64CONST(1000),
-							INT64CONST(10000),
-							INT64CONST(100000),
-							INT64CONST(1000000),
-							INT64CONST(10000000),
-							INT64CONST(100000000),
-							INT64CONST(1000000000),
-							INT64CONST(10000000000),
-							INT64CONST(100000000000),
-							INT64CONST(1000000000000),
-							INT64CONST(10000000000000),
-							INT64CONST(100000000000000),
-							INT64CONST(1000000000000000),
-							INT64CONST(10000000000000000),
-							INT64CONST(100000000000000000),
-							INT64CONST(1000000000000000000)
-						};
-						const int64 *v = (const int64 *) col->values;
-						int64		limit = pow10_limit[prec];
-						bool		ok = true;
-						uint64		i;
-
-						for (i = 0; i < nrows; i++)
-						{
-							if (!col->nulls[i] && (v[i] <= -limit || v[i] >= limit))
-							{
-								ok = false;
-								break;
-							}
-						}
-						if (ok)
-						{
-							map->target = LAKE_FAST_DECIMAL64;
-							map->decimal_scale = scale;
-						}
-					}
-				}
-				if (map->target == LAKE_FAST_DECIMAL64)
-					elog(DEBUG1,
-						 "lakehouse batch_fill: decimal64 fast path for %s (scale=%d)",
-						 NameStr(attr->attname), map->decimal_scale);
+				map->target = LAKE_FAST_DECIMAL64;
+				map->decimal_scale = col->decimal_scale;
+				elog(DEBUG1,
+					 "lakehouse batch_fill: decimal64 fast path for %s (scale=%d)",
+					 NameStr(attr->attname), map->decimal_scale);
 			}
 			break;
+
+#ifdef HAVE_INT128
+		case PG_DATALAKE_BATCH_KIND_DECIMAL128: /* int128 * 10^-decimal_scale */
+
+			/*
+			 * A live value of such a batch does not fit 64 bits, so a column
+			 * of no more than 18 digits leaves the error to its text.
+			 */
+			if (lakehouse_numeric_keeps_scale(attr, col, &precision) &&
+				precision > LAKE_INT64_DIGITS)
+			{
+				map->target = LAKE_FAST_DECIMAL128;
+				map->decimal_scale = col->decimal_scale;
+				elog(DEBUG1,
+					 "lakehouse batch_fill: decimal128 fast path for %s (scale=%d)",
+					 NameStr(attr->attname), map->decimal_scale);
+			}
+			break;
+#endif
 
 		default:				/* Rendered + unknown kinds: fallback */
 			break;
@@ -498,6 +577,19 @@ lakehouse_batch_col_datum(const LakehouseBatchMap *map,
 		case LAKE_FAST_DECIMAL64:
 			return NumericGetDatum(int64_div_fast_to_numeric(((const int64 *) col->values)[r],
 															 map->decimal_scale));
+
+#ifdef HAVE_INT128
+		case LAKE_FAST_DECIMAL128:
+			{
+				int128		v = ((const int128 *) col->values)[r];
+
+				/* the map saw to it that the precision has room for any int64 */
+				if (v >= PG_INT64_MIN && v <= PG_INT64_MAX)
+					return NumericGetDatum(int64_div_fast_to_numeric((int64) v,
+																	 map->decimal_scale));
+				return lakehouse_decimal128_numeric(v, map->decimal_scale, map->typmod);
+			}
+#endif
 
 		case LAKE_FAST_TIMESTAMP:
 			{

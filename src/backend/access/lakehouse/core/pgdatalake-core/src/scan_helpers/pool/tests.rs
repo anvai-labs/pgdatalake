@@ -113,8 +113,8 @@ fn a_converted_batch_is_charged_for_its_columns_once() {
     // Every other buffer of a view's own: flags, rescaled timestamps, spans,
     // and rendered text with its headers. `least` counts what 1,000 rows need.
     let rendered = 30;
-    let wide = Decimal128Array::from(vec![10_i128.pow(29); 1000])
-        .with_precision_and_scale(38, 0)
+    let text = Decimal128Array::from(vec![10_i128.pow(29); 1000])
+        .with_precision_and_scale(38, -1)
         .unwrap();
     let span = size_of::<crate::parquet::BatchSpan>();
     for (array, least) in [
@@ -124,7 +124,7 @@ fn a_converted_batch_is_charged_for_its_columns_once() {
         ),
         (Arc::new(TimestampMillisecondArray::from(vec![1; 1000])), 8),
         (Arc::new(StringArray::from(vec!["text"; 1000])), span),
-        (Arc::new(wide), span + size_of::<String>() + rendered),
+        (Arc::new(text), span + size_of::<String>() + rendered),
     ] {
         let kind = array.data_type().clone();
         b.view = None;

@@ -627,6 +627,7 @@ sh() {
             "managed-membership-check.py",
             "role-dependent-filters-check.py",
             "narrow-kinds-check.py",
+            "wide-kinds-check.py",
             "start-value-pushdown-check.py",
             "in-list-join-pruning-check.py",
             "bloom-pushdown-check.py",

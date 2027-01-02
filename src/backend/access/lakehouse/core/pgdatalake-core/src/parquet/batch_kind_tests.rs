@@ -145,6 +145,7 @@ fn describe(live: &[u32]) -> Vec<String> {
             view.i32s().len(),
             view.f32s().len(),
             view.bytes16().len(),
+            view.i128s().len(),
         ];
         out.push(format!(
             "{name}: {:?} scale {} filled {filled:?}",
@@ -165,6 +166,7 @@ fn describe(live: &[u32]) -> Vec<String> {
                     BatchKind::Float64 => view.f64s()[row].to_string(),
                     BatchKind::Int32 | BatchKind::Date32Days => view.i32s()[row].to_string(),
                     BatchKind::Float32 => view.f32s()[row].to_string(),
+                    BatchKind::Decimal128 => view.i128s()[row].to_string(),
                     BatchKind::Bytes16 => format!("{:02x?}", view.bytes16()[row]),
                     BatchKind::Rendered => {
                         spanned(view, row, view.rendered()[row].as_bytes());
@@ -186,25 +188,25 @@ fn describe(live: &[u32]) -> Vec<String> {
 }
 
 const KINDS: [&str; 19] = [
-    "bool: Bool scale 0 filled [8, 0, 0, 0, 0, 0, 0, 0]",
-    "int32: Int32 scale 0 filled [0, 0, 0, 0, 0, 8, 0, 0]",
-    "int64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0]",
-    "date64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0]",
-    "float32: Float32 scale 0 filled [0, 0, 0, 0, 0, 0, 8, 0]",
-    "float64: Float64 scale 0 filled [0, 0, 8, 0, 0, 0, 0, 0]",
-    "decimal: Decimal64 scale 2 filled [0, 8, 0, 0, 0, 0, 0, 0]",
-    "wide_decimal: Rendered scale 0 filled [0, 0, 0, 8, 8, 0, 0, 0]",
-    "ts_s: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0]",
-    "ts_ms: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0]",
-    "ts_us: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0]",
-    "ts_ns: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0]",
-    "date32: Date32Days scale 0 filled [0, 0, 0, 0, 0, 8, 0, 0]",
-    "utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0]",
-    "large_utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0]",
-    "binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0]",
-    "large_binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0]",
-    "time: Time64Us scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0]",
-    "uuid: Bytes16 scale 0 filled [0, 0, 0, 0, 0, 0, 0, 8]",
+    "bool: Bool scale 0 filled [8, 0, 0, 0, 0, 0, 0, 0, 0]",
+    "int32: Int32 scale 0 filled [0, 0, 0, 0, 0, 8, 0, 0, 0]",
+    "int64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "date64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "float32: Float32 scale 0 filled [0, 0, 0, 0, 0, 0, 8, 0, 0]",
+    "float64: Float64 scale 0 filled [0, 0, 8, 0, 0, 0, 0, 0, 0]",
+    "decimal: Decimal64 scale 2 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "wide_decimal: Decimal128 scale 2 filled [0, 0, 0, 0, 0, 0, 0, 0, 8]",
+    "ts_s: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "ts_ms: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "ts_us: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "ts_ns: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "date32: Date32Days scale 0 filled [0, 0, 0, 0, 0, 8, 0, 0, 0]",
+    "utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0, 0]",
+    "large_utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0, 0]",
+    "binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0, 0]",
+    "large_binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0, 0]",
+    "time: Time64Us scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "uuid: Bytes16 scale 0 filled [0, 0, 0, 0, 0, 0, 0, 8, 0]",
 ];
 
 /// Row 5 of every column, in column order: `small(5)` is 10.
@@ -216,7 +218,7 @@ const ROW_FIVE: [&str; 19] = [
     "2.5",
     "1.25",
     "10000030",
-    "118059516249227345565791027.20",
+    "11805951624922734556579102720",
     "10000030000000",
     "10000030000",
     "10000030",
@@ -252,7 +254,7 @@ fn every_arrow_type_converts_to_its_kind_for_dense_and_sparse_live_rows() {
     assert_eq!(dense[6 * 9 + 8], "decimal[7] = 16000048");
     assert_eq!(
         dense[7 * 9 + 1],
-        "wide_decimal[0] = -59029758124613672782895513.60"
+        "wide_decimal[0] = -5902975812461367278289551360"
     );
     assert_eq!(dense[8 * 9 + 1], "ts_s[0] = -5000015000000");
     assert_eq!(dense[9 * 9 + 1], "ts_ms[0] = -5000015000");

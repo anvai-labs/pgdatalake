@@ -90,6 +90,10 @@ unsafe fn decode(column: &PgDatalakeBatchColumn, row: usize) -> Cell {
             7 => Cell::DateDays(value(column, row)),
             8 => Cell::Rendered(text()),
             9 => Cell::Decimal {
+                unscaled: value::<i64>(column, row).into(),
+                scale: column.decimal_scale,
+            },
+            13 => Cell::Decimal {
                 unscaled: value(column, row),
                 scale: column.decimal_scale,
             },
@@ -179,7 +183,7 @@ fn fallback_text(cell: &Cell) -> String {
             (date, true) => format!("{date} BC"),
             (date, false) => date,
         },
-        Cell::Decimal { unscaled, scale } => decimal_text(i128::from(*unscaled), *scale),
+        Cell::Decimal { unscaled, scale } => decimal_text(*unscaled, *scale),
         Cell::Bytes16(bytes) => uuid_text(bytes),
         Cell::TimeUs(micros) => time_text(*micros),
     }
