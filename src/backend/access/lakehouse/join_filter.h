@@ -81,7 +81,7 @@ typedef struct LakehouseJoinFilterShared
 	/*
 	 * What the leader proved for membership_filter.c: the relation's columns,
 	 * or zero. A worker does not see the Agg, so it takes them from here
-	 * only. The counters are those of every process.
+	 * only. Workers add their counters, and the leader adds its own to them.
 	 */
 	AttrNumber	membership_key;
 	AttrNumber	membership_value;

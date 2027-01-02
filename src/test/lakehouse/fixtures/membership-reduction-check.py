@@ -37,9 +37,9 @@ import os
 from pathlib import Path
 import random
 import subprocess
-import threading
 import sys
 from tempfile import TemporaryDirectory
+import time
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -473,14 +473,25 @@ def main(db, root):
                         objects.update(kept)
                     ends(f"SELECT 1 / (k - k) FROM ({query}) q", "division by zero")
                     delays.update(dict.fromkeys(paths, 2))
+
+                    def cancel_read():
+                        """Cancel once the read has begun: its files are asked for, and its session is found."""
+                        for _ in range(600):
+                            if delays.seen and "t" in sql(db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() "
+                                                              "AND query LIKE 'EXECUTE q%' AND state = 'active' AND backend_type = 'client backend'"):
+                                return
+                            time.sleep(0.1)
+
                     for failing, reason in (("SET statement_timeout = '400ms'; EXECUTE q", "statement timeout"), ("EXECUTE q", "user request")):
                         delays.seen.clear()
                         delays.spare = 1
-                        cancel = threading.Timer(0.5, sql, (db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE query LIKE 'EXECUTE q%' AND backend_type = 'client backend'"))
                         if reason == "user request":
-                            cancel.start()
-                        ends(failing, reason)
-                        cancel.cancel()
+                            with ThreadPoolExecutor(1) as other_session:
+                                cancelled = other_session.submit(cancel_read)
+                                ends(failing, reason)
+                                cancelled.result()
+                        else:
+                            ends(failing, reason)
                     delays.clear()
                     delays.spare = 0
                 assert sorted(sql(db, cold + query).split("\n")) == sorted(want.split("\n")), query
