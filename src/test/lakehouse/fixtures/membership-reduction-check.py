@@ -344,8 +344,9 @@ def main(db, root):
                                "SET lakehouse.membership_reduction = off; EXECUTE q").split("\n")
             assert got == [str(k) for k in want] * 2, len(got)
 
-        with ThreadPoolExecutor(2) as pool:
-            list(pool.map(other, faces))
+        # A proof on one face may need both parallel worker slots.
+        for face in faces:
+            other(face)
         # One at a time: a server may allow no more helpers than one scan asks for.
         for face in faces if helpers else ():
             query = ask(face + "runs")

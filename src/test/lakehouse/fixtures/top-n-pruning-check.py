@@ -341,8 +341,8 @@ def main(db, root):
         def run(settings, query, table, *declines):
             """The rows, and the files of the table read. No two threads share a table."""
             before, mode = len(calls), claimed(settings)
-            # A server may allow no more helpers than one scan asks for.
-            with one_at_a_time if mode == "helpers" else nullcontext():
+            # Each scan can need both worker slots or the full helper allowance.
+            with one_at_a_time if mode in ("helpers", "workers") else nullcontext():
                 got = sql(db, COLD + settings + query).splitlines()
                 read = sorted({int(path.split("part-")[1].split(".")[0]) for _, path in calls[before:]
                                if f"/{table}/part-" in path})
