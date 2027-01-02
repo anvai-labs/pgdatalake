@@ -21,17 +21,17 @@ The first guard refuses the whole source snapshot when the scan plan contains de
 
 The routing contract, error-code table and the operations/fragmentation
 caveat live in [spec 18 §3a–§3c](../18-anvai-lake-dml.md#3a-direct-cow-routing-contract-qualified-profile--implemented-boundary-tested).
-The boundary fixture pins them through SQL against an independent Trino
-oracle: [cow-boundary-check.py](../../../src/test/lakehouse/fixtures/cow-boundary-check.py)
+The boundary fixture pins them through SQL, with PyIceberg as the independent
+reference (2027-01-02; before that it was Trino): [cow-boundary-check.py](../../../src/test/lakehouse/fixtures/cow-boundary-check.py)
 
 | # | Case | Asserts |
 |---|---|---|
-| T1 | managed DELETE/UPDATE of published rows, no concurrency | exact read-back; Trino agrees at the new snapshot; a pinned older snapshot still returns the original rows |
+| T1 | managed DELETE/UPDATE of published rows, no concurrency | exact read-back; one overwrite; PyIceberg agrees at the new and at the older snapshot; a foreign table pinned to the older one still returns the original rows |
 | T3 | mixed transaction: staged INSERTs + tombstoned published row | one overwrite at commit; every row exactly once; control: mutating a same-transaction row → `55000` |
-| T5 | zero-row DELETE/UPDATE | no new snapshot, rows unchanged |
-| T6 | FDW write-refusal control | INSERT/UPDATE/DELETE on an external foreign table → core `0A000`, no new snapshot |
-| T7 | savepoint rollback of a COW mutation | row restored, no tombstone residue, no new snapshot |
-| T8 | delete-bearing snapshot refusal | `0A000` before any rewrite request |
+| T5 | zero-row DELETE/UPDATE | nothing committed, rows unchanged |
+| T6 | FDW write-refusal control | INSERT/UPDATE/DELETE on an external foreign table → core `0A000`, nothing committed |
+| T7 | savepoint rollback of a COW mutation | row restored, no tombstone residue, nothing committed; a change made before the savepoint is committed alone |
+| T8 | delete-bearing snapshot refusal | `0A000` before any rewrite request, nothing committed |
 | T9 | committed-unpublished rows (staged append) | direct UPDATE/DELETE refuses `55000` ("cannot modify a row that is not published yet") until the publisher drains |
 | T10 | a file that stores a string column without marking it as text | the rows that stay keep their text. If the bytes are no text, or the column is stored as numbers, each change fails ([spec 05 §2](../05-types.md#2-precision-rules)); same snapshot, files and rows; the session, a savepoint and the other files go on. [cow-stored-type-check.py](../../../src/test/lakehouse/fixtures/cow-stored-type-check.py), on the fork and on stock 19 |
 | T11 | a file from before a column was dropped and another added under its name, before an added column, or before a rename | the rows that stay have the values that a read gives: `NULL`, not those of the dropped column. What the read refuses changes nothing. [cow-field-id-check.py](../../../src/test/lakehouse/fixtures/cow-field-id-check.py), on the fork and on stock 19 |
