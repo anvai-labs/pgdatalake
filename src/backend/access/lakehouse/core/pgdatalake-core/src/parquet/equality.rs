@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 pub(crate) enum ByteKey {
     /// `binary` or `fixed[L]`.
     Bytes,
-    /// A file may also store a uuid as its text.
+    /// A file may also store a uuid as text, marked so or not.
     Uuid,
 }
 
@@ -37,27 +37,46 @@ pub(super) fn cell(
     let Some(key) = key else {
         return stored_cell(column, row);
     };
-    let bytes = match column.data_type() {
-        DataType::Binary => column.as_binary::<i32>().value(row),
-        DataType::LargeBinary => column.as_binary::<i64>().value(row),
-        DataType::FixedSizeBinary(_) => column.as_fixed_size_binary().value(row),
-        DataType::Utf8 if key == ByteKey::Uuid => {
-            let text = column.as_string::<i32>().value(row);
-            return Ok(uuid(text).unwrap_or_else(|| CellValue::Str(text.into())));
-        }
+    let (bytes, text) = match column.data_type() {
+        DataType::Binary => (column.as_binary::<i32>().value(row), false),
+        DataType::LargeBinary => (column.as_binary::<i64>().value(row), false),
+        DataType::FixedSizeBinary(_) => (column.as_fixed_size_binary().value(row), false),
+        DataType::Utf8 => (column.as_string::<i32>().value(row).as_bytes(), true),
         _ => return stored_cell(column, row),
     };
-    Ok(CellValue::Bytes(bytes.into()))
+    Ok(match key {
+        ByteKey::Bytes => CellValue::Bytes(bytes.into()),
+        ByteKey::Uuid => uuid(bytes, text),
+    })
 }
 
-/// The bytes of a uuid in any spelling that the host reads.
-fn uuid(text: &str) -> Option<CellValue> {
-    let braced = text
-        .strip_prefix('{')
-        .and_then(|text| text.strip_suffix('}'));
-    let digits = braced.unwrap_or(text).replace('-', "");
-    let uuid = uuid::Uuid::try_parse(&digits).ok()?;
-    Some(CellValue::Bytes(uuid.as_bytes().to_vec()))
+/// A uuid as its text in the usual spelling, whatever the file stores. Anything
+/// that is no uuid stays as it is and equals none, since this text is one.
+/// `text` says that the file marks the value as text. Without the mark 16 bytes
+/// are the value itself, which no spelling is short enough to be.
+fn uuid(stored: &[u8], text: bool) -> CellValue {
+    let value = <[u8; 16]>::try_from(stored).ok().filter(|_| !text);
+    match value.or_else(|| parsed(stored)) {
+        Some(value) => CellValue::Str(uuid::Uuid::from_bytes(value).to_string()),
+        None => CellValue::Bytes(stored.into()),
+    }
+}
+
+/// The spellings that the host reads: digits of either case, perhaps in braces,
+/// and a hyphen after any group of four of them but the last.
+fn parsed(text: &[u8]) -> Option<[u8; 16]> {
+    let braced = text.strip_prefix(b"{").map(|text| text.strip_suffix(b"}"));
+    let mut rest = braced.unwrap_or(Some(text))?;
+    let mut value = [0; 16];
+    for (at, byte) in value.iter_mut().enumerate() {
+        let digit = |place: usize| char::from(*rest.get(place)?).to_digit(16);
+        *byte = u8::try_from(digit(0)? * 16 + digit(1)?).ok()?;
+        rest = &rest[2..];
+        if at % 2 == 1 && at < 15 {
+            rest = rest.strip_prefix(b"-").unwrap_or(rest);
+        }
+    }
+    rest.is_empty().then_some(value)
 }
 
 pub(super) struct Layout {
@@ -146,55 +165,70 @@ pub(super) fn matches(
 mod tests {
     use super::*;
 
-    /// One value, in each way that a file may store it, is one key. Another
-    /// value is not, nor is the text of the value in a field of bytes.
+    /// One value, in each way that a file may store it, is one key.
     #[test]
     fn a_key_of_bytes_is_one_value_however_it_is_stored() {
         use arrow::array::{BinaryArray, FixedSizeBinaryArray, LargeBinaryArray, StringArray};
-        let stored = |bytes: &[u8]| -> Vec<Box<dyn Array>> {
-            let fixed = FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).unwrap();
-            vec![
-                Box::new(fixed),
-                Box::new(BinaryArray::from(vec![bytes])),
-                Box::new(LargeBinaryArray::from(vec![bytes])),
-            ]
-        };
-        let texts = |bytes: &[u8]| {
-            let text = crate::parquet::format_uuid16(bytes);
-            let (upper, plain) = (text.to_uppercase(), text.replace('-', ""));
-            let braced = format!("{{{text}}}");
-            [text, upper, plain, braced].map(|text| StringArray::from(vec![text]))
-        };
         let key = |column: &dyn Array, kind| cell(column, 0, Some(kind)).unwrap();
         for width in [1, 5, 15, 16, 17, 36] {
             let value: Vec<u8> = (0..width).map(|at| 0xf0_u8.wrapping_add(at)).collect();
-            let want = CellValue::Bytes(value.clone());
-            for column in stored(&value) {
-                for kind in [ByteKey::Bytes, ByteKey::Uuid] {
-                    assert_eq!(
-                        key(&*column, kind),
-                        want,
-                        "{width} {:?}",
-                        column.data_type()
-                    );
+            let fixed = FixedSizeBinaryArray::try_from_iter([&value].into_iter()).unwrap();
+            let stored: [&dyn Array; 3] = [
+                &fixed,
+                &BinaryArray::from(vec![&value[..]]),
+                &LargeBinaryArray::from(vec![&value[..]]),
+            ];
+            for column in stored {
+                let (bytes, uuid) = (key(column, ByteKey::Bytes), key(column, ByteKey::Uuid));
+                assert_eq!(bytes, CellValue::Bytes(value.clone()), "{width}");
+                if width == 16 {
+                    let text = crate::parquet::format_uuid16(&value);
+                    assert_eq!(uuid, CellValue::Str(text));
+                } else {
+                    assert_eq!(uuid, bytes, "{width}");
                 }
-            }
-            if width == 16 {
-                for text in texts(&value) {
-                    assert_eq!(key(&text, ByteKey::Uuid), want);
-                    assert_ne!(key(&text, ByteKey::Bytes), want);
-                }
-                let mut other = value.clone();
-                other[15] ^= 1;
-                assert!(texts(&other)
-                    .iter()
-                    .all(|text| key(text, ByteKey::Uuid) != want));
             }
         }
-        // Text that is no uuid is compared as it stands.
-        for text in ["", "{}", "f0f1", "no uuid, of 32 characters in all"] {
-            let column = StringArray::from(vec![text]);
-            assert_eq!(key(&column, ByteKey::Uuid), CellValue::Str(text.into()));
+        // Text of a field of bytes is its bytes, also where it spells a uuid.
+        let text = "f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff";
+        let column = StringArray::from(vec![text]);
+        assert_eq!(key(&column, ByteKey::Bytes), CellValue::Bytes(text.into()));
+    }
+
+    #[test]
+    fn only_a_spelling_that_the_host_reads_is_a_uuid() {
+        let value = "f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff";
+        let same = CellValue::Str(value.into());
+        for text in [
+            value,
+            "F0F1F2F3-F4F5-F6F7-F8F9-FAFBFCFDFEFF",
+            "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+            "{f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff}",
+            "f0f1-f2f3-f4f5-f6f7-f8f9-fafb-fcfd-feff",
+            "{F0f1f2f3f4f5-F6f7f8f9-Fafbfcfdfeff}",
+        ] {
+            assert_eq!(uuid(text.as_bytes(), true), same, "{text}");
+            assert_eq!(uuid(text.as_bytes(), false), same, "{text}");
+        }
+        for text in [
+            "",
+            "{}",
+            "f0f1",
+            "ABCDEFGHIJKLMNOP",
+            "no uuid, of 32 characters in all",
+            "{f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff",
+            "f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff}",
+            "f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff-",
+            "-f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff",
+            "f0f1f2f3--f4f5-f6f7-f8f9-fafbfcfdfeff",
+            "f0-f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff",
+            "f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfef",
+            "f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeffa",
+            "f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfe+f",
+            " f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfeff",
+        ] {
+            let kept = CellValue::Bytes(text.into());
+            assert_eq!(uuid(text.as_bytes(), true), kept, "{text}");
         }
     }
 

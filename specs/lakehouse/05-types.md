@@ -168,7 +168,9 @@ known upstream quirk, not a reader bug.
     key. The type of the field decides, and not how the two files store it,
     which may differ. Before this rule the values were compared as rendered, so
     that 16 bytes of a fixed length equalled no byte array, and deleted rows
-    stayed. A uuid that a file stores as text is compared by its value too.
+    stayed. A uuid that a file stores as text, marked so or not, is compared by
+    its value too, in every spelling that PostgreSQL reads. Text that is no uuid
+    equals the same text only, and not the uuid that has the same 16 bytes.
     Bound reads and tables enrolled for capture refuse a file that stores such
     a field in another way than the format says.
   - Bound reads take `fixed[L]` too. A file from before the field was added

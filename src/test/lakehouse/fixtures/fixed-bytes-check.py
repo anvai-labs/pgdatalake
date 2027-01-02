@@ -67,7 +67,9 @@ LATE = ("id", "f4", "f16", "u")
 # An Iceberg type with the length of its values, and the ways to store them.
 STORED = {"binary16": ("binary", 16, (pa.binary(16), pa.binary())), "binary5": ("binary", 5, (pa.binary(5), pa.binary())),
           "fixed16": ("fixed[16]", 16, (pa.binary(16), pa.binary())), "fixed5": ("fixed[5]", 5, (pa.binary(5), pa.binary())),
-          "uuid": ("uuid", 16, (pa.binary(16), str.lower, str.upper))}
+          "uuid": ("uuid", 16, (pa.binary(16), str.lower, str.upper)),
+          # A `uuid` column cannot be read from byte arrays, but the other columns can.
+          "unread_uuid": ("uuid", 16, (pa.binary(16), pa.binary(), str.upper, str.encode, lambda text: text.upper().encode()))}
 # The keys of a delete file: numbers of values, or NULL, each with its `k`.
 KEYS = {"one": [(0, 7)], "null": [(0, None)], "many": [(0, n) for n in (*range(3, 90, 7), None)],
         "pairs": [(1, 4), (2, 11), (0, None), (1, 200), (2, 7)]}
@@ -301,7 +303,8 @@ def column_of(way, values):
     """These values as one file stores them."""
     if isinstance(way, pa.DataType):
         return pa.array(values, way)
-    return pa.array([value and way(str(UUID(bytes=value))) for value in values], pa.string())
+    kind = pa.string() if isinstance(way(""), str) else pa.binary()
+    return pa.array([value and way(str(UUID(bytes=value))) for value in values], kind)
 
 
 def apart(root, db, origin):
@@ -371,8 +374,11 @@ def keys_apart(db, left, url, managed):
             attach(db, f"managed_{name}", name, columns)
             tables.append(f"managed_{name}")
         want = [f"{n}|{'' if v is None else UUID(bytes=v) if kind == 'uuid' else chr(92) + 'x' + v.hex()}" for n, _, v in rest]
+        read = "k" if "unread" in name else "v"
+        if read == "k":
+            want = [f"{n}|{k}" for n, k, _ in rest]
         for table in tables:
-            whole, counted = f"SELECT id, v FROM {table} ORDER BY id", f"SELECT count(*), sum(id) FROM {table}"
+            whole, counted = f"SELECT id, {read} FROM {table} ORDER BY id", f"SELECT count(*), sum(id) FROM {table}"
             for plan, proof in modes.items():
                 for query in (whole, counted):
                     shown = ask(db, f"{plan} EXPLAIN (ANALYZE, COSTS OFF) {query}")
