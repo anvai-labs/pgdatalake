@@ -51,8 +51,8 @@ value, which no Iceberg type maps to.
 primitive types decode to their PG input-function-compatible TEXT on the
 read path, verified live against PyIceberg-written fixtures
 (`scripts/gen_conformance_fixtures.py`): decimal → canonical unscaled/scale
-text, uuid → canonical lowercase hyphenated text (parquet FLBA(16); other
-sizes render as raw bytes for `fixed[L]`), date → ISO `YYYY-MM-DD`, time →
+text, uuid → canonical lowercase hyphenated text (parquet FLBA(16); for
+`fixed[L]` see the amendment of 2027-01-01 in §2), date → ISO `YYYY-MM-DD`, time →
 `HH:MM:SS.ffffff`, binary → `\x`-prefixed bytea hex. Interop caveat:
 PyIceberg 0.12 writes Iceberg `fixed[L]` values as ASCII hex STRINGS (2L
 bytes) rather than spec-compliant FLBA(L); Trino/Spark write FLBA, so
@@ -146,6 +146,35 @@ known upstream quirk, not a reader bug.
     example, is outside the format. A read bound to no schema still shows such
     a value as text. Bound reads and both rewrites refuse it.
 
+- **2027-01-01.** A `bytea` column gets the bytes of a value of fixed length
+  as the file stores them, whatever the length. The type of the PostgreSQL
+  column decides, and not the file: a `FIXED_LEN_BYTE_ARRAY` of 16 bytes is an
+  Iceberg `uuid` or a `fixed[16]`, and writers leave out the annotation that
+  tells them apart. Before this rule 16 bytes became the text of a uuid for
+  every column. A `bytea` column held the 36 characters of that text, without
+  an error, and any other length stopped the query, also in a NULL.
+  - It covers `fixed[L]`, and a `uuid` or `binary` field that the table declares
+    as `bytea`. The host names the columns it has bytes for, as it does for a
+    string. Once the deletes and the row filter have decided the rows of a
+    batch, the reader hands such a column over as plain binary, which shares
+    the decoded values.
+  - A `uuid` column, and a text column over 16 bytes, get the text of a uuid as
+    before. Any other column over another length is an error that names the
+    column and the type of the file.
+  - Of the conditions on such a column the reader uses `IS NULL` and
+    `IS NOT NULL` alone to leave rows out. PostgreSQL decides every other
+    condition, join and order, and compares the bytes without a sign.
+  - An equality delete still compares the values as the two files store them.
+  - Bound reads refuse `fixed[L]`, and managed tables refuse every write on it.
+    The copy-on-write rewrite copies a `binary` field that a file stores at a
+    fixed length, since it gets the bytes now, and stores them as plain binary.
+    The rewrite of data files still refuses such a file.
+
+- No negative decimal scale reaches the reader. Parquet requires a scale of zero
+  or more ([logical types](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#decimal)),
+  the Parquet library refuses a footer with another one, and the type
+  strings of Iceberg metadata are parsed as digits only.
+
 - The copy-on-write rewrite takes the rows it keeps as text, so it copies a
   column only from a stored type whose values the table's type holds. This is
   the whole list. `check_copied_type` in `parquet.rs` has it in the code.
@@ -163,7 +192,7 @@ known upstream quirk, not a reader bug.
   | `timestamptz` | timestamp in any unit |
   | `string` | text (`STRING`, `UTF8` or `JSON` in the Parquet schema), or a byte array read as text, as above |
   | `uuid` | 16 bytes of a fixed length, text |
-  | `binary` | byte array without one of those three marks |
+  | `binary` | byte array without one of those three marks, bytes of a fixed length |
 
   The rewrite refuses any other pair with SQLSTATE `0A000` when it opens the
   file, before it reads a row of it. The type decides, not the values: a column

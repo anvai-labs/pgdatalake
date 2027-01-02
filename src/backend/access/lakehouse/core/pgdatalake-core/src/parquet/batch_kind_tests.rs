@@ -274,13 +274,15 @@ fn a_cell_that_does_not_render_as_text_stops_the_batch() {
     let error = ParquetRows::batch_columns(&batch, 0..1, &["fixed".into()], &[1]).unwrap_err();
     assert!(
         matches!(&error, StorageError::Decode(text)
-            if text == "batch render: unexpected cell Bytes([4, 5, 6]) for column \"fixed\""),
+            if text == "column \"fixed\" is stored as FixedSizeBinary(3), which is read into a \
+                        column of type bytea only"),
         "{error:?}"
     );
     let unnamed = ParquetRows::batch_columns(&batch, 0..1, &[], &[0]).unwrap_err();
     assert!(
         matches!(&unnamed, StorageError::Decode(text)
-            if text == "batch render: unexpected cell Bytes([1, 2, 3]) for column \"\""),
+            if text == "column \"\" is stored as FixedSizeBinary(3), which is read into a column \
+                        of type bytea only"),
         "{unnamed:?}"
     );
 }

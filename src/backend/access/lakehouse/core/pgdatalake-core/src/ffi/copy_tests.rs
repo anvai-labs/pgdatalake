@@ -380,12 +380,6 @@ fn a_rewrite_refuses_a_column_it_could_change() {
         ("binary", "binary at (STRING)", b"\\x62", "Utf8"),
         ("binary", "binary at (UTF8)", b"\\142", "Utf8"),
         ("binary", "binary at (JSON)", b"\\142", "Utf8"),
-        (
-            "binary",
-            "fixed_len_byte_array(16) at",
-            known,
-            "FixedSizeBinary(16)",
-        ),
     ] {
         let what = format!("{held} from {column}");
         let error = copied(held, file(column, bytes)).expect_err(&what);
@@ -439,6 +433,7 @@ const STORED: [&str; 31] = [
 
 const INTEGERS: &[(&str, &str)] = &[("int32 at", "2"), ("int64 at", "2")];
 const UUID: &str = "62626262-6262-6262-6262-626262626262";
+const SIXTEEN: &str = "\\x62626262626262626262626262626262";
 
 /// Each type of a table, the stored types that it takes, and the text that the
 /// rewrite copies from each. The module doc 05 of the specs has the same list.
@@ -542,7 +537,13 @@ const COPIED: [(&str, &[(&str, &str)]); 13] = [
     ),
     (
         "binary",
-        &[("binary at", "\\x62"), ("binary at (ENUM)", "\\x62")],
+        &[
+            ("binary at", "\\x62"),
+            ("binary at (ENUM)", "\\x62"),
+            ("fixed_len_byte_array(4) at", "\\x62626262"),
+            ("fixed_len_byte_array(16) at", SIXTEEN),
+            ("fixed_len_byte_array(16) at (UUID)", SIXTEEN),
+        ],
     ),
 ];
 

@@ -58,6 +58,7 @@ mod decoded_tests;
 mod delete_mask_tests;
 mod direct;
 mod filter_first;
+mod fixed_bytes;
 #[cfg(all(test, feature = "host-integration"))]
 mod helper_view_tests;
 pub mod publication;
@@ -3849,7 +3850,7 @@ fn validate_iceberg_type(
 /// text or the writer refuses the value (integers and decimals past the range
 /// or the digits of the column, a text that is no UUID). Timestamps and times are the exception: they
 /// are stored in microseconds, whatever the file has. [`unmarked_text`] reads
-/// plain bytes as a string.
+/// plain bytes as a string, and [`fixed_bytes`] a value of fixed length as bytes.
 #[cfg(feature = "host-integration")]
 fn check_copied_type(
     column: &crate::writer::WriteColumn,
@@ -3868,7 +3869,7 @@ fn check_copied_type(
         | (Table::Timestamptz, File::Timestamp(..))
         | (Table::String | Table::Uuid, File::Utf8)
         | (Table::Uuid, File::FixedSizeBinary(16))
-        | (Table::Binary, File::Binary) => true,
+        | (Table::Binary, File::Binary | File::FixedSizeBinary(_)) => true,
         (Table::Decimal { scale, .. }, File::Decimal128(_, held)) => {
             i64::from(*held) <= i64::from(*scale)
         }
@@ -4133,6 +4134,8 @@ pub struct ParquetRows {
     null_schema: Option<SchemaRef>,
     /// The columns of a decoded batch that hold text as plain bytes.
     unmarked: Option<unmarked_text::Columns>,
+    /// The projected columns whose stored bytes the host wants.
+    bytes: fixed_bytes::Columns,
     // Drop current, names, indices, defaults, private fields and the
     // schema's reference slice before refunding the cursor's credit.
     #[cfg(feature = "host-integration")]
@@ -4370,6 +4373,7 @@ impl ParquetRows {
             null_schema: None,
             absent_as: Vec::new(),
             unmarked: None,
+            bytes: fixed_bytes::Columns::default(),
         }
     }
 
@@ -4489,7 +4493,14 @@ impl ParquetRows {
             guarded: None,
             text: Some(&text),
         };
-        Self::open_projected(ranged, builder, read)
+        let bytes = |column: &&crate::writer::WriteColumn| {
+            column.ty == crate::catalog::metadata::IcebergType::Binary
+        };
+        let bytes = columns.iter().filter(bytes).map(|c| c.name.clone());
+        let bytes: Vec<String> = bytes.collect();
+        let mut rows = Self::open_projected(ranged, builder, read)?;
+        rows.take_as_bytes(&bytes)?;
+        Ok(rows)
     }
 
     /// Decode physical types as in an ordinary scan. For a rewrite, also
@@ -5211,6 +5222,7 @@ impl ParquetRows {
             null_schema: None,
             absent_as: Vec::new(),
             unmarked: None,
+            bytes: fixed_bytes::Columns::default(),
         })
     }
 
@@ -5413,6 +5425,13 @@ impl ParquetRows {
         let batch = self.current.as_ref().expect("just set");
         let filter = self.row_filter.as_ref()?;
         filter.keeps(batch, &self.column_indices[..self.projection_len])
+    }
+
+    /// Hand over these columns as the file stores them, where it stores values
+    /// of a fixed width. Call it before the first row is read.
+    pub(crate) fn take_as_bytes(&mut self, names: &[String]) -> Result<(), StorageError> {
+        self.bytes = fixed_bytes::Columns::named(names, &self.column_names)?;
+        Ok(())
     }
 
     /// Leave out the rows that the newest cutoff rules out, from the next
@@ -5753,6 +5772,10 @@ impl ParquetRows {
             // Every row above was decided. Nothing below asks which are left.
             self.reduce_live(&mut live_idx)
                 .map_err(|error| self.stop_after_error(error))?;
+            // A delete compares the values as the two files store them.
+            let batch = self.current.take().expect("just set");
+            let batch = self.bytes.read(batch, &self.column_indices);
+            self.current = Some(batch.map_err(|error| self.stop_after_error(error))?);
             return Ok(Some(LiveIndices {
                 rows: live_idx,
                 credit,
@@ -5949,6 +5972,9 @@ impl ParquetRows {
         };
         if row >= self.num_rows_in_current || col.is_null(row) {
             return Ok(CellValue::Null);
+        }
+        if let Some(bytes) = self.bytes.cell(col_idx, col, row) {
+            return Ok(bytes);
         }
         cell_from_arrow(col, row).map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))
     }
@@ -6740,6 +6766,7 @@ impl RowsLayout {
             null_schema,
             absent_as,
             unmarked: None,
+            bytes: fixed_bytes::Columns::default(),
         }
     }
 }

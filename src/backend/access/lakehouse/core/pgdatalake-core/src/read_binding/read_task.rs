@@ -174,7 +174,8 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) cutoff: Option<&'a Arc<RowCutoff>>,
     /// The manifest entry holds none of the key pairs of a join.
     pub(crate) paired_out: bool,
-    /// Strings of the table that the host takes as the file stores them.
+    /// Columns that the host takes as the file stores them: it has bytes for a
+    /// string, or for values of a fixed width.
     pub(crate) as_stored: &'a [String],
 }
 
@@ -905,6 +906,7 @@ impl PreparedReadPlan {
     ) -> Result<ParquetRows, TaskOpenError> {
         let mut rows = self.open_file(task_index, projection, options, lookahead)?;
         rows.follow_cutoff(options.cutoff);
+        rows.take_as_bytes(options.as_stored)?;
         Ok(rows)
     }
 

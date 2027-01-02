@@ -2218,21 +2218,25 @@ fn a_decimal_past_either_end_of_64_bits_decides_in_any_row_that_is_live_and_not_
     }
 }
 
+/// How a host without bytes is refused a column of this width.
+fn only_bytea(column: &str, width: usize) -> String {
+    format!(
+        "column \"{column}\" is stored as FixedSizeBinary({width}), which is read into a column \
+         of type bytea only"
+    )
+}
+
 /// The refusal of a fixed-width value at each of its boundaries: a width
 /// of one byte, and of one byte less and one more than the 16 that cross;
 /// the first, the middle and the last row live. Every row of such a column
 /// is refused, so the only list that passes is the empty one, and a dead
-/// row is never what stops the batch: the error carries the bytes of the
-/// first live row. A NULL in another row changes nothing.
+/// row is never what stops the batch. A NULL in another row changes nothing.
 #[test]
 fn a_fixed_width_value_of_any_width_but_16_stops_the_batch_at_its_first_live_row() {
-    let refusal = |bytes: &[u8]| {
-        format!("batch render: unexpected cell Bytes({bytes:?}) for column \"fixed\"")
-    };
-    let refused = |array: &ArrayRef, live: &[u32], bytes: &[u8], context: &str| {
+    let refused = |array: &ArrayRef, live: &[u32], width: usize, context: &str| {
         let error = view_of(array, "fixed", live).expect_err(context);
         assert!(
-            matches!(&error, StorageError::Decode(text) if *text == refusal(bytes)),
+            matches!(&error, StorageError::Decode(text) if *text == only_bytea("fixed", width)),
             "{context}: {error:?}"
         );
     };
@@ -2251,21 +2255,19 @@ fn a_fixed_width_value_of_any_width_but_16_stops_the_batch_at_its_first_live_row
         }
         let view = view_of(&array, "fixed", &[]).expect(&context);
         assert_eq!(view.kind(), BatchKind::Rendered, "{context}");
-        refused(&array, &[0, 1, 2], &values[0], &context);
-        refused(&array, &[1, 2], &values[1], &context);
+        refused(&array, &[0, 1, 2], width, &context);
+        refused(&array, &[1, 2], width, &context);
         for place in 0..3 {
             let live = [row_of(place)];
-            refused(&array, &live, &values[place], &context);
-            // A DEFECT, pinned only so that its fix is seen: the NULL of
-            // the row is not consulted, in any row. The bytes under it are
-            // what the error shows.
+            refused(&array, &live, width, &context);
+            // The type decides, not the value: a NULL is refused as well.
             let mut valid = vec![true; 3];
             valid[place] = false;
-            refused(&masked(&array, valid), &live, &values[place], &context);
+            refused(&masked(&array, valid), &live, width, &context);
             // A NULL in another row changes nothing either.
             let mut valid = vec![true; 3];
             valid[(place + 1) % 3] = false;
-            refused(&masked(&array, valid), &live, &values[place], &context);
+            refused(&masked(&array, valid), &live, width, &context);
         }
     }
 }
@@ -2299,9 +2301,8 @@ fn every_byte_but_nul_crosses_at_either_end_of_a_text_and_every_byte_of_binary()
 
 #[test]
 fn a_fixed_width_value_that_is_not_text_stops_the_batch_even_when_null() {
-    // A DEFECT, pinned only so that its fix is seen: three bytes a value do
-    // not render, and the renderer does not consult the NULL of the row
-    // first, so a NULL of this type is an error and not a NULL.
+    // Three bytes a value have no text. A host that holds bytes gets them
+    // (`fixed_bytes`), and any other is refused by the type, NULL or not.
     let fixed = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
         [None, Some([1_u8, 2, 3]), None].into_iter(),
         3,
@@ -2310,7 +2311,7 @@ fn a_fixed_width_value_that_is_not_text_stops_the_batch_even_when_null() {
     let error = view_of(&fixed, "fixed", &[0]).expect_err("a NULL fixed value");
     assert!(
         matches!(&error, StorageError::Decode(text)
-            if text == "batch render: unexpected cell Bytes([0, 0, 0]) for column \"fixed\""),
+            if *text == only_bytea("fixed", 3)),
         "{error:?}"
     );
     // Without a live row there is nothing to render.
@@ -2324,7 +2325,7 @@ fn a_fixed_width_value_that_is_not_text_stops_the_batch_even_when_null() {
         .expect_err("a fixed value of three bytes");
     assert!(
         matches!(&error, StorageError::Decode(text)
-            if text == "batch render: unexpected cell Bytes([1, 2, 3]) for column \"second\""),
+            if *text == only_bytea("second", 3)),
         "{error:?}"
     );
 

@@ -547,6 +547,14 @@ fn rendered(
         let s = match cell_from_arrow(array, r).map_err(|beyond| beyond.refusal(name))? {
             CellValue::Str(s) => s,
             CellValue::Null => String::new(),
+            CellValue::Bytes(_) => {
+                let error = StorageError::Decode(format!(
+                    "column {:?} is stored as {}, which is read into a column of type bytea only",
+                    name.map_or("", String::as_str),
+                    array.data_type()
+                ));
+                return Err(error);
+            }
             other => {
                 let error = StorageError::Decode(format!(
                     "batch render: unexpected cell {:?} for column {:?}",

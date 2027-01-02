@@ -3206,7 +3206,10 @@ value itself:
 | `FixedSizeBinary(16)` | `Bytes16` = 15 | 16 bytes, the first byte of a uuid first | `uuid` |
 
 The structure of a column has no field for a width, so the width of 16 is in
-the name of the kind. A fixed column of any other width is refused as before.
+the name of the kind. A `bytea` column is never of this kind: over a fixed
+column of any width, 16 included, the reader gives it
+[the stored bytes](05-types.md#2-precision-rules) as `Bytes`. Any other target
+type over a width other than 16 is refused as before.
 A time in microseconds, which is what a file holds, a uuid and a wide decimal
 are read in the buffer of the array. The other time units are converted into
 a buffer of the column.
