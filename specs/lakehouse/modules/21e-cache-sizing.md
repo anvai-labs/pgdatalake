@@ -359,6 +359,14 @@ live resize or production protocol change. See the
 [delivery tracker](06o-portable-advice.md#cache-delivery-tracker)
 for the timing hold and open exit audit.
 
+**Status across domains.** A free-byte snapshot cannot explain a
+record shortage or hide past activity. In the [A9 socket control](21d-payload-tests.md#a9-independent-reader-controls)
+one occupied record cuts fresh one-byte retention admissions from
+14 to 13 with bytes to spare. Eviction restores that slot while
+the release counter retains the full 2,052-byte charge. Check both
+current limits and cumulative deltas per domain. Restrict aggregate
+and holder views to authorized operators. Verify SQL visibility in C3.
+
 ### Compute targets without stranding memory
 
 Apply the following target and borrowing rules within one pressure

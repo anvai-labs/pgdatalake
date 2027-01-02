@@ -1625,6 +1625,57 @@ loss of both tables, host scheduling, parallel SQL or timing privacy.
 See the [exit checks](06o-portable-advice.md#c2-exit-checks) before
 requesting C2ae.
 
+### A9 independent reader controls
+
+**2027-01-02 UTC · C2ae preflight, untimed.** Build on the
+[interruption tests](#domain-interruptions-and-queue-progress) from
+[#962](https://github.com/anvai-labs/pgdatalake/pull/962). Hold the
+private reader's demand and limits fixed. Exercise the same four
+[peer states](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/mod.rs) in three separate fixtures.
+Absent means no peer payload. Evicted means a matching payload was
+retained and then fully removed. For the two resident cases, match
+charge and reclaimability within each fixture.
+
+```text
+ group payload      absent   matching   unrelated   evicted
+                         \       |         |        /
+                         fixed private demand
+                             /     |      \
+                  model trace    HTTP     Linux sockets
+                  probes, swaps  GETs     grants, status
+                             \     |      /
+                       review each result
+                              |
+                  timing still requires approval
+```
+
+| Fixture | Expected and observed locally | Sensitive control |
+|---|---|---|
+| [Issued model](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/isolation.rs) | Four states x two group fanout limits x cold, warm and revoked private demand. Each private lease runs twice. Cold makes one data call, warm one validation and revoked none. No private candidate probe, byte comparison or backing swap | With a different path and identical bytes the group still compares its own two fills. Both group members pay for a first transfer. The second fill swaps a backing only at limit two. A deliberate zero-fanout policy on the private path still produced a probe |
+| [Loopback HTTP](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/origin/isolation.rs) | A stale private registration causes zero requests. A private handle used on the group also causes none even when scope and generation coincide. Valid private requests have the same six conditional GETs in all four states | An early speculative fetch failed the zero-request check. Real Reader HTTP uses synthetic grants and RAM hosts. The unrelated object differs in path and content |
+| [Linux status](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/domains/status.rs) | Compare the complete internal private owner document before demand, at peak and after refunds. All four states match on separate sockets. One-byte retention attempts admit 14 of 15, then execution and drain each get one slot | One common ledger with a resident admits 13 of 15. Eviction restores admission but leaves 2,052 released bytes visible. Matching and unrelated residents at equal charge yield identical documents |
+
+In the HTTP case use a four-byte demand and then a one-byte validation.
+For each, require a 403 denial, a 412 after same-length replacement
+and a 206 after restoration. Keep the prior private candidate state
+through both failures and verify the returned bytes after success.
+Exclude group setup from the private trace. Each resident group holds
+two logical four-byte ranges and one physical copy plus metadata.
+
+From the core workspace the Linux default profile runs four tests.
+The standalone profile runs the issued model only.
+
+```sh
+cargo test --locked -p pgdatalake-core --lib a9_
+cargo test --locked -p pgdatalake-core --lib --no-default-features a9_
+```
+
+The [status boundary](21e-cache-sizing.md#fixed-domain-budgets) matters
+even at equal free capacity. Internal socket documents include holder
+information. These tests compare them in process. They do not test SQL
+privileges, collect latency or establish privacy on a shared scheduler.
+Keep [the decision](#c2ae-decision-before-measurement) open.
+
 ### C2ae decision before measurement
 
 **Held for review.** Limit the proposed comparison to the independent
