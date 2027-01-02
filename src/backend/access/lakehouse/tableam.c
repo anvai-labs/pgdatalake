@@ -3143,10 +3143,10 @@ typedef LakehouseTableScanDescData *LakehouseTableScanDesc;
 /*
  * This transaction's writes to the table of the scan, or NULL.
  *
- * A cursor begins its scan at its first FETCH.  That can be after a savepoint,
- * with an entry that a write since then created.  A rollback to the savepoint
- * frees the entry, and the cursor lives on.  Whatever that entry held is newer
- * than the snapshot of the cursor, and so is all in a later entry.
+ * A cursor begins to scan a table when a FETCH first reads it.  That can be
+ * after a savepoint, with an entry that a write since then created.  A rollback
+ * to the savepoint frees the entry, and the cursor lives on.  What that entry
+ * held is newer than the cursor's snapshot, and so is all in a later entry.
  */
 static inline LakehouseWriteEntry *
 scan_write_entry(LakehouseTableScanDesc scan)

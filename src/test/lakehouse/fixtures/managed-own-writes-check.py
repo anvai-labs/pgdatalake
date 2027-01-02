@@ -57,8 +57,9 @@ CHANGES = {
     "a DELETE that meets a row twice": "DELETE FROM {0} a USING (VALUES (2), (2), (3)) v(k) WHERE a.score = v.k",
 }
 # Cursors over an undone change. {1} is a row of one file, {2} one of the other.
-# The change comes before the first FETCH, as the table refuses one under a scan
-# that has started, and the FETCH starts the scan below the savepoint.
+# The change comes before the scan of the table starts, as the table refuses one
+# under a scan that has started. The scan starts when a FETCH first reads the
+# table, which is below the savepoint.
 OTHER = "DELETE FROM {0} WHERE score = {2}; "
 SAVED = "SAVEPOINT s; DELETE FROM {0} WHERE score = {1}; "
 UNDO = ("ROLLBACK TO s; SELECT count(*) FROM (SELECT repeat(md5(g::text), 20) FROM generate_series(1, 5000) g ORDER BY 1) x; "
@@ -108,10 +109,15 @@ CURSORS = {
         "LATERAL (SELECT score FROM {0} WHERE score % 3 = k - 1 OFFSET 0) a; " + SAVED + "FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
     # The queries beside the cursor have workers. A cursor never has (see cursor_plans).
     "a cursor beside parallel plans": PARALLEL + COUNT + CURSOR + COUNT + SAVED + "FETCH 5 FROM c; " + COUNT + UNDO + COUNT + "FETCH ALL c",
+    "a cursor that has given rows of something else": "DECLARE c CURSOR FOR SELECT -g FROM generate_series(1, 100) g UNION ALL "
+                                                      "SELECT score FROM {0}; FETCH 1 FROM c; " + SAVED + "FETCH 105 FROM c; "
+                                                      + UNDO + "FETCH ALL c",
     "an exception handler": BLOCK + "OPEN c FOR SELECT score FROM {0}; BEGIN DELETE FROM {0} WHERE score = {1}; "
                             "FETCH c INTO x; PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; " + REST,
-    # The table refuses this DELETE, and a heap undoes it. Each round asks the
-    # catalog, so the loop takes only some rows of each file.
+    # The table refuses this DELETE, and a heap undoes it. No write state is made,
+    # so nothing is freed under the scan: this is for a scan that goes on across
+    # blocks that were undone. Each round asks the catalog, so the loop takes
+    # only some rows of each file.
     "an exception handler in a loop": "DO $$DECLARE x bigint; rows bigint := 0; BEGIN FOR x IN SELECT score FROM {0} WHERE score % 20 = 0 LOOP "
                                       "BEGIN DELETE FROM {0} WHERE score = {1}; RAISE EXCEPTION 'undone'; "
                                       "EXCEPTION WHEN OTHERS THEN rows := rows + 1; END; END LOOP; "
@@ -186,9 +192,10 @@ def compare(db, table, cases, failing=False):
 def cursor_plans(db):
     """What the scans of a cursor run with.
 
-    DECLARE asks for no parallel plan, so a cursor has no workers. Helpers do
-    not read a table with uncommitted changes, so a cursor over such a table has
-    none, until a rollback takes the changes away and the scan starts again.
+    DECLARE asks for no parallel plan, so a cursor has no workers. A scan has no
+    helpers while it holds write state with changes. After a rollback has freed
+    that, the next pass of the scan may have them, also beside a later change,
+    which the cursor does not see.
     """
     query = "SELECT score FROM direct WHERE score > 2"
     assert "Workers Launched: 0" not in (plan := sql(db, PARALLEL.replace("LOCAL ", "") + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + query)), plan
@@ -203,7 +210,8 @@ def cursor_plans(db):
               "DECLARE c CURSOR FOR SELECT k, score FROM generate_series(1, 3) k, LATERAL (SELECT score FROM direct WHERE k > 0 OFFSET 0) a; "
               "SAVEPOINT s; DELETE FROM direct WHERE score = 20; FETCH 5 FROM c; {} FETCH ALL c; CLOSE c; ROLLBACK")
     wanted = sql(db, "SELECT k, score FROM generate_series(1, 3) k, direct").splitlines()
-    for end, started in (("ROLLBACK TO s;", True), ("", False)):
+    for end, started in (("ROLLBACK TO s;", True), ("", False),
+                         ("ROLLBACK TO s; INSERT INTO direct VALUES (-1, 'later');", True)):
         result = subprocess.run(PSQL + ["-d", db], input=passes.format(end), capture_output=True, text=True, timeout=35)
         assert result.returncode == 0 and sorted(result.stdout.splitlines()) == sorted(wanted), (end, result)
         plan = result.stderr[result.stderr.index("DECLARE c CURSOR"):]

@@ -111,13 +111,14 @@ fetched from it, which a heap allows. Two parts of one statement that change the
 table (`WITH d AS (DELETE …) DELETE …`) are refused with `55000` too, because
 two scans could have found the row. Since this change that includes a second
 part whose every row the first had already deleted; before, it skipped those
-rows (`managed-own-writes-check.py`). A cursor starts its scan at its first
-`FETCH`, and that can be after a savepoint. If the transaction's first write to
-the table came after the savepoint too, `ROLLBACK TO` frees the whole write state
-under the cursor. The scan notices it by a counter of freed states, and gives the
-rows of its snapshot as before. Scan helpers do not read a table with uncommitted
-changes. If the rollback took the last of them away, a cursor that scans the table
-again may have helpers for that pass. At PRE-COMMIT, before the staged-row push:
+rows (`managed-own-writes-check.py`). A cursor starts the scan of a table when a
+`FETCH` first reads that table, and that can be after a savepoint. If the
+transaction's first write to the table came after the savepoint too, `ROLLBACK TO`
+frees the whole write state under the cursor. The scan notices it by a counter of
+freed states, and gives the rows of its snapshot as before. A scan has no helpers
+while it holds write state of its transaction that has changes. A scan that started
+before the first change, or whose write state was freed by a rollback, may have
+them: it sees none of the later changes. At PRE-COMMIT, before the staged-row push:
 
 1. **Rewrite pass** — each tombstoned file is re-read FROM THE BASE SNAPSHOT
    (never the catalog's current snapshot: that would race a concurrent
