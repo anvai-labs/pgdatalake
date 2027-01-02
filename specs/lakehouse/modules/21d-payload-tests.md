@@ -1662,12 +1662,12 @@ through both failures and verify the returned bytes after success.
 Exclude group setup from the private trace. Each resident group holds
 two logical four-byte ranges and one physical copy plus metadata.
 
-From the core workspace the Linux default profile runs four tests.
+These filters select the four original preflight tests on Linux with default features.
 The standalone profile runs the issued model only.
 
 ```sh
-cargo test --locked -p pgdatalake-core --lib a9_
-cargo test --locked -p pgdatalake-core --lib --no-default-features a9_
+cargo test --locked -p pgdatalake-core --lib -- a9_independent_requests_ a9_private_ a9_common_
+cargo test --locked -p pgdatalake-core --lib --no-default-features -- a9_independent_requests_ a9_private_ a9_common_
 ```
 
 The [status boundary](21e-cache-sizing.md#fixed-domain-budgets) matters
