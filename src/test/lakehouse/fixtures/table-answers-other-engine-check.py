@@ -1451,7 +1451,8 @@ def main():
     ns = "taoe_" + uuid4().hex[:12]
     name = "taoe_" + uuid4().hex[:8]
     cases = STOCK if stock else STOCK + FORK
-    if int(sql("postgres", "SHOW server_version_num")) < 190000:
+    can_keep = int(sql("postgres", "SHOW server_version_num")) >= 190000
+    if not can_keep:
         cases = [nothing_is_kept, parquet_commit]
     # a run that breaks one rule may name the cases that pin it (CASES=a,b)
     picked = [case for case in cases if case.__name__ in os.getenv("CASES", "").split(",")]
@@ -1472,7 +1473,8 @@ def main():
                 CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS
                     (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
             """)
-            if nothing_is_kept not in cases:
+            # Selecting only parquet_commit needs no answer kept across statements.
+            if can_keep and any(case is not parquet_commit for case in cases):
                 with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
                     if stock:
                         run("LOAD 'anvai_lake_fdw'")
