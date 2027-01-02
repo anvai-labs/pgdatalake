@@ -822,8 +822,9 @@ static HTAB *write_entries = NULL;
 
 /*
  * Goes up whenever a scan that is open must look at the writes of its
- * transaction anew (scan_write_entry): an entry was made or freed, or a
- * rollback took rows or deletions from one.
+ * transaction anew (scan_write_entry): an entry was made or freed, or got the
+ * record of the deletions in one more file, or a rollback took rows or such
+ * records from one.
  */
 static uint64 own_writes_changed = 0;
 
@@ -2892,6 +2893,7 @@ tomb_file_get(LakehouseWriteEntry *entry, const char *path, bool create)
 	lookup = hash_search(entry->tomb_index, &path, HASH_ENTER, NULL);
 	lookup->file = tf;
 	entry->tomb_files[entry->n_tomb_files++] = tf;
+	own_writes_changed++;
 	MemoryContextSwitchTo(old);
 	return tf;
 }
@@ -3063,6 +3065,13 @@ typedef struct LakehouseTableScanDescData
 
 	/* The next live row of source.batch (typed: no per-row renderer here). */
 	uint64		batch_cursor;
+
+	/*
+	 * This transaction's deletions in the file of source.batch, or NULL. Only
+	 * own_delete_cid reads it.
+	 */
+	LakehouseTombFile *tomb_file;
+	bool		tomb_file_known;
 	LakehouseSlotProfile slot_profile;
 
 	/*
@@ -3175,6 +3184,7 @@ renew_write_entry(LakehouseTableScanDesc scan)
 			hi = mid;
 	}
 	scan->staged_pos = lo;
+	scan->tomb_file_known = false;
 	scan->own_writes_seen = own_writes_changed;
 }
 
@@ -3931,6 +3941,24 @@ lakehouse_table_needs_serial_read(Oid relid)
 }
 
 /*
+ * lakehouse_scan_parallel_capable for a caller that has the entry of the scan
+ * from scan_write_entry, asked in the same call: nothing that runs inside one
+ * call can free it.  The scan function decides this for every row.
+ */
+static inline bool
+scan_is_shareable(LakehouseTableScanDesc scan, LakehouseWriteEntry *entry)
+{
+	if ((scan->session == NULL && !scan->staged_lazy) || scan->capture_bound)
+		return false;
+	if (entry != NULL &&
+		(entry->truncate_pending ||
+		 ((entry->staged_rows > 0 || entry->n_tomb_files > 0) &&
+		  own_write_visible(scan, entry->oldest_change))))
+		return false;
+	return true;
+}
+
+/*
  * Can this scan be served by several processes right now (spec 22 follow-up
  * Slice 2)?  Every process claims whole tasks of the leader's exported plan,
  * and whole segments of a staged table's ledger.  A capture-bound read plans
@@ -3946,16 +3974,8 @@ bool
 lakehouse_scan_parallel_capable(TableScanDesc bscan)
 {
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
-	LakehouseWriteEntry *entry = scan_write_entry(scan);
 
-	if ((scan->session == NULL && !scan->staged_lazy) || scan->capture_bound)
-		return false;
-	if (entry != NULL &&
-		(entry->truncate_pending ||
-		 ((entry->staged_rows > 0 || entry->n_tomb_files > 0) &&
-		  own_write_visible(scan, entry->oldest_change))))
-		return false;
-	return true;
+	return scan_is_shareable(scan, scan_write_entry(scan));
 }
 
 /*
@@ -4226,6 +4246,23 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 }
 
 /*
+ * The command of this transaction that deleted row "rowidx" of the current
+ * file, or InvalidCommandId.  The path is looked up once per batch, and again
+ * if scan_write_entry, which the caller has asked, looked the entry up again.
+ */
+static inline CommandId
+own_delete_cid(LakehouseTableScanDesc scan, LakehouseWriteEntry *entry, uint64 rowidx)
+{
+	if (!scan->tomb_file_known)
+	{
+		scan->tomb_file = tomb_file_get(entry, scan->source.file, false);
+		scan->tomb_file_known = true;
+	}
+	return scan->tomb_file != NULL ?
+		tomb_file_row_cid(scan->tomb_file, rowidx) : InvalidCommandId;
+}
+
+/*
  * The tid of an overlay row: one of the transaction's own staged writes or of
  * an unpublished segment.  No change can address it, so all of them share the
  * marker of a row that is not published.  ANALYZE needs more: it sorts a full
@@ -4322,7 +4359,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 		 * DELETE and MERGE refuse a table that another scan reads
 		 * (lookup_scan_for_dml), and TRUNCATE one that is open.
 		 */
-		if (scan->staged_lazy || !lakehouse_scan_parallel_capable(bscan))
+		if (scan->staged_lazy || !scan_is_shareable(scan, entry))
 			lakehouse_join_filter_retire(scan->join);
 		else
 			lakehouse_join_filter_pull(scan->join, tupdesc);
@@ -4413,6 +4450,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			}
 
 			scan->batch_cursor = 0;
+			scan->tomb_file_known = false;
 			lakehouse_row_builder_set_source(&scan->row, tupdesc, &scan->source);
 		}
 
@@ -4443,11 +4481,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			if (entry != NULL && entry->n_tomb_files > 0 &&
 				scan->source.file != NULL)
 			{
-				LakehouseTombFile *tf = tomb_file_get(entry,
-													  scan->source.file,
-													  false);
-
-				CommandId	cid = tf != NULL ? tomb_file_row_cid(tf, r) : InvalidCommandId;
+				CommandId	cid = own_delete_cid(scan, entry, r);
 
 				if (cid != InvalidCommandId && own_write_visible(scan, cid))
 				{

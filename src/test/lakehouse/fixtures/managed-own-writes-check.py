@@ -79,6 +79,9 @@ PARALLEL = ("SET LOCAL max_parallel_workers_per_gather = 4; SET LOCAL parallel_s
             "SET LOCAL parallel_tuple_cost = 0; SET LOCAL min_parallel_table_scan_size = 0; ")
 HELPERS = ("SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; "
            "SET lakehouse.scan_parallelism = 32; SET lakehouse.instance_cache = off; ")
+# It sends the plan of a statement to the client.
+AUTO_EXPLAIN = ("LOAD 'auto_explain'; SET auto_explain.log_min_duration = 0; SET auto_explain.log_analyze = on; "
+                "SET auto_explain.log_level = 'notice'; ")
 SECOND = CURSOR.replace(" c ", " d ")
 # The rows of cursor c as a setting, with the row x that came before.
 BLOCK = "DO $$DECLARE c refcursor := 'c'; x bigint; rows bigint := 1; seen numeric; BEGIN "
@@ -275,16 +278,16 @@ def cursor_plans(db):
     if STOCK:
         return
     # auto_explain sends the plan of the cursor to the client as it closes.
-    passes = ("LOAD 'auto_explain'; SET auto_explain.log_min_duration = 0; SET auto_explain.log_analyze = on; "
-              "SET auto_explain.log_level = 'notice'; " + HELPERS + "BEGIN; {} "
+    passes = (AUTO_EXPLAIN + HELPERS + "BEGIN; {} "
               "DECLARE c CURSOR FOR SELECT k, score FROM generate_series(1, 3) k, LATERAL (SELECT score FROM direct WHERE k > 0 OFFSET 0) a; "
               "SAVEPOINT s; DELETE FROM direct WHERE score = 20; FETCH 5 FROM c; {} FETCH ALL c; CLOSE c; ROLLBACK")
     wanted = sql(db, "SELECT k, score FROM generate_series(1, 3) k, direct").splitlines()
     for first, end in (("", ""), ("", "ROLLBACK TO s;"), ("", "ROLLBACK TO s; INSERT INTO direct VALUES (-1, 'later');"),
-                       ("DELETE FROM direct WHERE score = 30;", "")):
+                       ("DELETE FROM direct WHERE score = 30;", ""), ("INSERT INTO direct VALUES (-2, 'own');", "")):
         result = subprocess.run(PSQL + ["-d", db], input=passes.format(first, end), capture_output=True, text=True, timeout=35)
         assert result.returncode == 0 and sorted(result.stdout.splitlines()) == sorted(
-            row for row in wanted if not first or not row.endswith("|30")), (first, end, result)
+            [row for row in wanted if not first.startswith("DELETE") or not row.endswith("|30")]
+            + ["1|-2", "2|-2", "3|-2"] * first.startswith("INSERT")), (first, end, result)
         plan = result.stderr[result.stderr.index("DECLARE c CURSOR"):]
         assert (helpers(plan)[1] == 0) == bool(first), (first, end, helpers(plan), plan)
     explain = HELPERS + "BEGIN; EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "
@@ -341,6 +344,13 @@ def lazy_functions(db):
                             want = given(before, after if lazy else before, n, *how)
                             assert got == want, (table, command, first, query, n, len(got), len(want),
                                                  next(((i, *pair) for i, pair in enumerate(zip(got, want)) if pair[0] != pair[1]), None))
+                    if not STOCK and table == "direct" and name == "passes" and not first:
+                        # The pass after the rollback has helpers, which give the files in any order.
+                        result = subprocess.run(PSQL + ["-d", db], input=AUTO_EXPLAIN + "SET auto_explain.log_nested_statements = on; " + HELPERS
+                                                + begin + f"DECLARE c CURSOR FOR SELECT {name}_{table}(); SAVEPOINT s; " + change.format(table)
+                                                + "; FETCH 1 FROM c; ROLLBACK TO s; FETCH ALL c; CLOSE c; ROLLBACK", capture_output=True, text=True, timeout=35)
+                        assert result.returncode == 0 and sorted(result.stdout.splitlines()) == sorted(given(before, after, 1, *how)), (command, result)
+                        assert re.search("Lakehouse Helpers Started: [1-9]", result.stderr), (command, result.stderr)
 
 
 def running_statements(c):
