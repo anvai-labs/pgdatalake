@@ -105,6 +105,7 @@ impl RowDeleteLoad<'_> {
                 mode: ScopedFieldMode::Stable,
                 absent: &crate::parquet::NO_ABSENT_FIELDS,
             }),
+            false,
         )?;
         let names = rows.column_names().to_vec();
         let fp_i = names.iter().position(|n| n == "file_path").ok_or_else(|| {

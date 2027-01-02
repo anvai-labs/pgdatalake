@@ -5027,13 +5027,16 @@ impl ParquetRows {
     /// decodes. Its pages are decoded as the rows are read, so damage in one
     /// of them is an error of [`Self::advance`].
     pub fn open_all(io: &StorageIo, key: &str) -> Result<Self, StorageError> {
-        Self::open_eager_with_field_ids(io, key, None)
+        Self::open_eager_with_field_ids(io, key, None, false)
     }
 
+    /// With a `binding`, only its columns are read. They must have a type that
+    /// fits the table's, unless `any_type` is set.
     pub(crate) fn open_eager_with_field_ids(
         io: &StorageIo,
         key: &str,
         binding: Option<ScopedFields<'_>>,
+        any_type: bool,
     ) -> Result<Self, StorageError> {
         let raw = if crate::memory::front::enabled() {
             if let Some(interrupt) = io.read_interrupt() {
@@ -5068,7 +5071,7 @@ impl ParquetRows {
                     "delete key {name:?} has unsupported type {ty}"
                 )));
             }
-            if let Some(binding) = binding {
+            if let Some(binding) = binding.filter(|_| !any_type) {
                 validate_iceberg_type(name, ty, binding.fields)?;
             }
             names.push(name.to_owned());
@@ -8239,7 +8242,7 @@ mod tests {
             absent: &crate::parquet::NO_ABSENT_FIELDS,
         });
         let mut rows =
-            ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding).unwrap();
+            ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding, false).unwrap();
         assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-02".into()));
         // The writer stored Date64 as plain INT64. Both APIs return that integer.
@@ -8265,7 +8268,8 @@ mod tests {
                 .unwrap();
         assert!(filtered.next_batch().unwrap().is_none());
 
-        let Err(error) = ParquetRows::open_eager_with_field_ids(&io, "hint.parquet", binding)
+        let Err(error) =
+            ParquetRows::open_eager_with_field_ids(&io, "hint.parquet", binding, false)
         else {
             panic!("an Arrow Date64 hint reinterpreted an unannotated Parquet INT64");
         };
@@ -12923,6 +12927,7 @@ mod pos_delete_applicability_tests {
                     mode: ScopedFieldMode::Stable,
                     absent: &crate::parquet::NO_ABSENT_FIELDS,
                 }),
+                false,
             )
             .unwrap();
             for row in 0..rows.min(1024) {

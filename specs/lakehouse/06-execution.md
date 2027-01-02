@@ -282,7 +282,11 @@ load at scan planning (eager; small relative to data) into
 - **Equality deletes** use strict data sequence inequality. The supported
   delete spec is unpartitioned. Scoped reads can apply these global keys
   to partitioned data. The ordinary path rejects partitioned data with
-  equality deletes.
+  equality deletes. The manifest's `equality_ids` name the key, and a file
+  without them is an error. Every read finds the key in the delete file by
+  these field IDs, or by the table's present names if the file has no field
+  IDs. Tests: `an_equality_delete_finds_its_columns_by_id` and
+  [`equality-delete-binding-check.py`](../../src/test/lakehouse/fixtures/equality-delete-binding-check.py).
 - **v3 deletion vectors** use the manifest selection and visibility rules
   in [v3 conformance](14-v3-conformance.md). An applicable vector already
   includes inherited position deletes. A contradictory manifest reference
