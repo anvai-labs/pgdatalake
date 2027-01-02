@@ -350,6 +350,14 @@ the read gives: `NULL` in a column whose name a dropped one had before. What
 the read refuses, the copy refuses. The check of the stored type (§2) looks at
 the field that was found, and not at one that only has its name.
 
+**Columns that the definition lacks (2027-01-01).** A new file has the declared
+columns only. So a copy is refused (`0A000`) while the lake table's current
+schema has a column that is not declared; before, the values of such a column
+were lost in every row of the file. A column that only the file still has is left
+out, as the current schema says. Types are no way around: a struct, list or map
+cannot be read by a managed table, and a `fixed[L]` cannot be written by one, so a
+table that has such a column takes no copy.
+
 **Dropped and restored columns (2026-12-12).** A catalog can reuse an older
 schema ID after a drop. Bound reads consider both lower-ID schemas and
 schemas recorded by the pin’s retained ancestors. An optional column

@@ -121,6 +121,7 @@ extern RowsHandle *lakehouse_open_admitted_file(ScanSession *session, uint64 tas
 												const char *projection, LakehouseFileOpen *cursor,
 												char *errbuf, size_t errlen);
 #ifndef LAKEHOUSE_STOCK_FDW
+extern void lakehouse_refuse_partial_rewrite(WriteSession *session);
 extern RowsHandle *lakehouse_open_rewrite_file(WriteSession *session, const char *path,
 											   const char *projection, char *errbuf, size_t errlen);
 #endif

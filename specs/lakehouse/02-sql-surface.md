@@ -224,7 +224,9 @@ SELECT lakehouse.write_to_branch('public.sessions', 'etl-2026-11-19', from => 'm
 "Column layout of staged rows".) A managed table's column layout is fixed
 once it has an identity or staged rows: `ADD COLUMN` and `RENAME COLUMN`
 are refused (`0A000`); `DROP COLUMN` is refused while the table has
-unpublished staged rows (publish first: `lakehouse.publish_staged`); a
+unpublished staged rows (publish first: `lakehouse.publish_staged`), and
+changes this table only, so `UPDATE`, `DELETE` and `MERGE` are refused
+until the lake table drops the column too; a
 rebuild — any `ALTER TABLE` action core rebuilds the table for — and
 `SET ACCESS METHOD` are refused as `CLUSTER` is, since managed rows do not
 live in a heap to be swapped. `ALTER COLUMN ... SET DEFAULT` and

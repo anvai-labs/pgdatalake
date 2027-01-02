@@ -69,6 +69,15 @@ fn copied(held: &str, file: Vec<u8>) -> Result<String, String> {
 /// The cells of the first row that the rewrite reads of a file, for a table
 /// of these fields. `None` is NULL.
 fn copied_row(fields: &serde_json::Value, file: Vec<u8>) -> Result<Vec<Option<String>>, String> {
+    declared_row(fields, fields, file)
+}
+
+/// The same for a definition that has these fields of `fields` only.
+fn declared_row(
+    fields: &serde_json::Value,
+    declared: &serde_json::Value,
+    file: Vec<u8>,
+) -> Result<Vec<Option<String>>, String> {
     let dir = tempfile::tempdir().unwrap();
     let catalog = table(dir.path(), TimeUnit::Microsecond, 7);
     let data = dir.path().join("table").join("data");
@@ -79,7 +88,7 @@ fn copied_row(fields: &serde_json::Value, file: Vec<u8>) -> Result<Vec<Option<St
     metadata["schemas"][0]["fields"] = fields.clone();
     std::fs::write(&pointer, metadata.to_string()).unwrap();
     let endpoint = CString::new(format!("http://{}", catalog.address)).unwrap();
-    let fields = fields.as_array().unwrap();
+    let fields = declared.as_array().unwrap();
     let names: Vec<_> = fields.iter().map(|field| &field["name"]).collect();
     let names = CString::new(serde_json::json!(names).to_string()).unwrap();
     let columns: Vec<_> = fields
@@ -194,6 +203,56 @@ fn a_rewrite_does_not_copy_a_dropped_column_into_one_of_its_name() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The file written anew would lack a column that the definition lacks, so no
+/// row is copied while the table has one. By the ID: a column that the table
+/// dropped and added again is another one, and what only the file has is left
+/// out.
+#[test]
+fn a_rewrite_is_refused_if_the_definition_lacks_a_column() {
+    let file = || {
+        evolved(&[
+            ("id", Some(1), long(7)),
+            ("a", Some(2), text("one")),
+            ("gone", Some(5), text("old")),
+        ])
+    };
+    let id = || field(1, "id", "long");
+    let kept = serde_json::json!([id(), field(2, "a", "string")]);
+    let row = copied_row(&kept, file()).unwrap();
+    assert_eq!(row, [Some("7".into()), Some("one".into())]);
+    for (fields, lost) in [
+        (vec![id(), field(2, "a", "string")], "a"),
+        (vec![field(3, "a", "string"), id()], "a"),
+        (
+            vec![id(), field(2, "a", "string"), field(4, "b", "long")],
+            "a, b",
+        ),
+    ] {
+        let error = declared_row(&fields.into(), &serde_json::json!([id()]), file()).unwrap_err();
+        let want = format!(
+            "unsupported table: the definition lacks these columns of table events: {lost}"
+        );
+        assert_eq!(error, want);
+    }
+}
+
+/// The names stand as SQL writes them, and whole ones only.
+#[test]
+fn undeclared_columns_are_named_as_far_as_they_fit() {
+    let names = ["w", "a \"b\"", "Zoë"].map(str::to_owned);
+    let all = "\"w\", \"a \"\"b\"\"\", \"Zoë\"";
+    assert_eq!(quoted_names(&names, 1024), all);
+    assert_eq!(quoted_names(&names, all.len() + 6), all);
+    for (room, want) in [
+        (20, "\"w\", \"a \"\"b\"\"\", ..."),
+        (9, "\"w\", ..."),
+        (3, "..."),
+    ] {
+        assert_eq!(quoted_names(&names, room), want, "{room}");
+    }
+    assert_eq!(quoted_names(&[], 1024), "");
 }
 
 /// The type that counts is that of the column, and not of the name.

@@ -333,7 +333,10 @@ against that:
   one cell too many, and a middle column would shift every cell after it.
   Once the rows are published the reader ignores the column the files still
   carry, later inserts publish with it NULL, and the column can go (probed
-  end to end). `DROP COLUMN IF EXISTS` on a column the table does not have
+  end to end). It goes from this table only. A NOTICE says so, in a session
+  that has loaded the library, because
+  [changes need every column](#changes-need-every-column) of the lake table.
+  `DROP COLUMN IF EXISTS` on a column the table does not have
   is core's NOTICE. The hook descends to inheritance children and
   partitions only when the statement recurses, and only the relation's
   owner sees its refusals (core refuses everyone else first, as without the
@@ -376,6 +379,57 @@ Receipts: regress `managed_ddl` (RED on the base: `0 rows` after each of
 `ALTER COLUMN TYPE`, `ADD COLUMN` and `DROP COLUMN`; GREEN as the rules
 above, refusals through an inheritance parent included); a heap table in
 the same database keeps its ordinary `ALTER TABLE`.
+
+### Changes need every column
+
+*(2027-01-01)* `UPDATE`, `DELETE` and `MERGE` write each file with a changed row
+anew, with the columns that the managed table declares. Before this rule the
+values of every other column were lost in all rows of such a file, without a
+message. That took a table attached with fewer columns than the lake table, a
+local `DROP COLUMN`, or another engine that added a column later.
+
+- **The statement is refused** (`0A000`) at its first row of the lake, in both
+  write modes. The writer opens there, and its columns are compared with the
+  lake table's schema, which the catalog commit then asserts. It costs no
+  request. The error names the columns; a character that the database encoding
+  lacks is shown as its number (`\6570`). By then no table of the transaction,
+  managed or foreign, is committed, and the refused one has stored nothing.
+  After `ROLLBACK TO` a savepoint the transaction goes on. The commit checks
+  again before it reads a file to write it anew.
+- **It does not depend on which rows go.** A change that takes all rows of a
+  file is refused as well, since whether it does is an accident of the layout.
+  `INSERT`, `TRUNCATE`, `publish_staged` and a change that meets no row of the
+  lake are allowed: they copy nothing. A new row reads `NULL` in the column.
+- **Two ways out**, in the error's hint. Attach the lake table to another
+  managed table that declares every column, and for a staged one call
+  `lakehouse.adopt_base`. Or drop the column from the lake table: the files may
+  keep it, and a copy leaves it out. `ALTER TABLE ... ADD COLUMN` is no way
+  out, by the rules above. Neither is a declaration of a struct, list or map,
+  which a managed table cannot read, or of a `fixed[L]`, which it cannot write.
+- **`DROP COLUMN` gives a NOTICE** of this on a table with an identity. It is
+  not refused: dropping the column here and then in the lake is the way to
+  retire one. The NOTICE needs a session that has loaded the library. Without
+  `shared_preload_libraries` a session loads it with its first use of a table or
+  function of the extension. If `DROP COLUMN` is that first use, no NOTICE comes.
+
+Two limits of the writer's open belong here. It also refuses a lake table with a
+required column that the definition lacks
+([module 05b](05b-fdw-direct-writes.md), §7 item 8).
+
+- **`TRUNCATE` opens the writer at the commit only**, so that refusal comes
+  there. Foreign tables commit before managed ones: rows that the same
+  transaction inserted into a foreign table are in the lake by then and stay.
+  The error names these tables. This holds for every error at that point
+  ([spec 07 §2](../07-transactions.md)).
+- **A publish whose reply was lost** is settled by the next one, which must open
+  the writer first. If another engine makes an undeclared column required, or
+  sets `encryption.key-id`, in between, the next publish is refused and the rows
+  stay unpublished until that is undone. None is lost or written twice. Format
+  version 3 and partitioning have the same effect.
+
+`rewrite_data_files` had its own check and refuses an incomplete definition with
+every strategy. Fixture `undeclared-columns-check.py` runs each statement in
+both write modes.
 
 ### Identity, write mode and lifetime (2026-12-08, extension 1.35)
 

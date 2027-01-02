@@ -33,6 +33,9 @@ pub struct TableWriteState {
     pub s3: S3Options,
     pub field_ids: std::collections::BTreeMap<String, i64>,
     pub required_ids: std::collections::BTreeSet<i64>,
+    /// The columns of the table that the definition lacks. A file written anew
+    /// from the definition would lose their values.
+    pub(crate) undeclared: Vec<String>,
     /// How a read finds the table's columns in its files. A statement that
     /// copies rows of such a file finds them in the same way.
     pub(crate) read_columns: std::collections::BTreeMap<String, crate::parquet::SchemaColumn>,
@@ -181,7 +184,8 @@ impl CatalogClient {
     /// table cannot be loaded, when the table has no current schema, or when a
     /// column of `columns` is absent from that schema or has another type in
     /// it. Returns `StorageError::UnsupportedTable` when the table is format
-    /// version 3 or partitioned. Returns the storage error unchanged when the
+    /// version 3, partitioned or to be encrypted, or when `columns` lacks a
+    /// column that it requires. Returns the storage error unchanged when the
     /// metadata file cannot be opened, read or decoded.
     pub fn write_table_open(
         &self,
@@ -229,6 +233,12 @@ impl CatalogClient {
                 )));
             }
         }
+        if crate::catalog::commit::wants_encryption(&md) {
+            return Err(crate::storage::StorageError::UnsupportedTable(format!(
+                "write path: table {table} sets {}; this writer does not encrypt files",
+                crate::catalog::commit::ENCRYPTION_KEY
+            )));
+        }
         let schema = md.current_schema().ok_or_else(|| {
             crate::storage::StorageError::Config(format!(
                 "write path: table {table} has no current schema"
@@ -258,6 +268,18 @@ impl CatalogClient {
             }
             field_ids.insert(name.clone(), field.id);
         }
+        // By name: a column that was dropped and added again under its name
+        // counts as declared. Its old values are not in the table any more.
+        let declared: std::collections::BTreeSet<i64> = field_ids.values().copied().collect();
+        let undeclared = || schema.fields.iter().filter(|f| !declared.contains(&f.id));
+        // Every file has to hold a required column. One without it makes each
+        // later read of the column fail.
+        if let Some(field) = undeclared().find(|f| f.required) {
+            return Err(crate::storage::StorageError::UnsupportedTable(format!(
+                "write path: table {table} has the required column {}, which the definition lacks",
+                field.name
+            )));
+        }
         let base_snapshot_id = md
             .write_head()
             .map_err(|e| crate::storage::StorageError::Config(e.into()))?;
@@ -279,6 +301,7 @@ impl CatalogClient {
                 .filter(|f| f.required)
                 .map(|f| f.id)
                 .collect(),
+            undeclared: undeclared().map(|f| f.name.clone()).collect(),
             read_columns: crate::read_binding::column_schema_map(schema),
         })
     }
@@ -885,6 +908,12 @@ impl CatalogClient {
         if let Some(marker) = marker {
             Self::check_marked_base(md, marker)?;
         }
+        // Set since the writer opened the table, which refuses it.
+        if crate::catalog::commit::wants_encryption(md) {
+            return Err(RestError::Conflict(
+                "the table is to be encrypted since this write began".into(),
+            ));
+        }
         if copy_on_write
             && (parent != st.base_snapshot_id
                 || md.format_version != crate::catalog::metadata::FormatVersion::V2
@@ -1254,6 +1283,7 @@ mod tests {
             table_uuid: metadata.table_uuid,
             base_snapshot_id: Some(100),
             last_sequence_number: Some(1),
+            undeclared: Vec::new(),
             base_manifest_list: Some(base.manifest_list.clone()),
             location: location.clone(),
             schema_id: Some(0),
@@ -1757,7 +1787,14 @@ mod tests {
         )
         .unwrap();
         let st = client
-            .write_table_open(&["analytics"], "events", &[])
+            .write_table_open(
+                &["analytics"],
+                "events",
+                &[(
+                    "id".to_string(),
+                    crate::catalog::metadata::IcebergType::Long,
+                )],
+            )
             .expect("write_table_open");
         // one new file beside the fixture's: an empty commit is a no-op the
         // writer refuses before any request
@@ -1995,7 +2032,16 @@ mod tests {
             posts
         });
         let client = CatalogClient::new(&endpoint, "wh", "", &S3ClientOptions::default()).unwrap();
-        let mut state = client.write_table_open(&["ns"], "t", &[]).unwrap();
+        let mut state = client
+            .write_table_open(
+                &["ns"],
+                "t",
+                &[(
+                    "id".to_string(),
+                    crate::catalog::metadata::IcebergType::Long,
+                )],
+            )
+            .unwrap();
         state.base_snapshot_id = Some(source_snapshot);
         let deleted = [crate::snapshot_write::DeletedDataFile {
             file_path: data_path,
@@ -2059,9 +2105,37 @@ mod tests {
         );
     }
 
-    /// A table of format version 3 and a partitioned one are not errors of the
-    /// definition or the transport: the refusal has its own variant, also when
-    /// a column is wrong too, and an unpartitioned v2 table opens.
+    /// A catalog that answers every load with this pointer, and a client of it.
+    fn pointer_catalog(
+        metadata: String,
+    ) -> (
+        std::sync::Arc<tiny_http::Server>,
+        std::thread::JoinHandle<()>,
+        CatalogClient,
+    ) {
+        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let endpoint = format!("http://{}", server.server_addr());
+        let listener = server.clone();
+        let worker = std::thread::spawn(move || {
+            for req in listener.incoming_requests() {
+                let response = if req.url().contains("/v1/config") {
+                    r#"{"defaults":{},"overrides":{}}"#.to_string()
+                } else {
+                    serde_json::json!({"metadata-location": metadata}).to_string()
+                };
+                req.respond(tiny_http::Response::from_string(response))
+                    .unwrap();
+            }
+        });
+        let client = CatalogClient::new(&endpoint, "wh", "", &S3ClientOptions::default()).unwrap();
+        (server, worker, client)
+    }
+
+    /// A table of format version 3, a partitioned one, one to be encrypted and
+    /// one with a required column that the definition lacks are not errors of
+    /// the transport: the refusal has its own variant, also when a column is
+    /// wrong too. An unpartitioned v2 table opens, and so does one whose other
+    /// columns may be NULL.
     #[test]
     fn write_table_open_types_the_refusal_of_an_unsupported_table() {
         use crate::catalog::metadata::IcebergType;
@@ -2085,22 +2159,23 @@ mod tests {
         // partitioned once, and no longer: the default spec decides
         let mut reverted = partitioned.clone();
         reverted["default-spec-id"] = 0.into();
-        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
-        let endpoint = format!("http://{}", server.server_addr());
-        let listener = server.clone();
-        let location = metadata.clone();
-        let worker = std::thread::spawn(move || {
-            for req in listener.incoming_requests() {
-                let response = if req.url().contains("/v1/config") {
-                    r#"{"defaults":{},"overrides":{}}"#.to_string()
-                } else {
-                    serde_json::json!({"metadata-location": location}).to_string()
-                };
-                req.respond(tiny_http::Response::from_string(response))
-                    .unwrap();
-            }
-        });
-        let client = CatalogClient::new(&endpoint, "wh", "", &S3ClientOptions::default()).unwrap();
+        let mut encrypted = plain.clone();
+        encrypted["properties"] = serde_json::json!({"encryption.key-id": "key"});
+        let with = |field: serde_json::Value| {
+            let mut wider = plain.clone();
+            let fields = wider["schemas"][0]["fields"].as_array_mut().unwrap();
+            fields.push(field);
+            wider
+        };
+        let added = |required: bool| {
+            with(serde_json::json!({"id": 7, "name": "w", "required": required, "type": "long"}))
+        };
+        // no file without the struct has to hold the field in it
+        let inside = with(
+            serde_json::json!({"id": 7, "name": "s", "required": false, "type":
+            {"type": "struct", "fields": [{"id": 8, "name": "a", "required": true, "type": "long"}]}}),
+        );
+        let (server, worker, client) = pointer_catalog(metadata.clone());
         let open = |document: &serde_json::Value, ty: IcebergType| {
             std::fs::write(path, document.to_string()).unwrap();
             client
@@ -2111,10 +2186,20 @@ mod tests {
             (open(&v3, IcebergType::Long), "is format-version V3"),
             (open(&v3, IcebergType::Int), "is format-version V3"),
             (open(&partitioned, IcebergType::Long), "is partitioned"),
+            (
+                open(&encrypted, IcebergType::Long),
+                "table t sets encryption.key-id",
+            ),
+            (
+                open(&added(true), IcebergType::Long),
+                "table t has the required column w, which the definition lacks",
+            ),
         ];
         let supported = [
             open(&plain, IcebergType::Long),
             open(&reverted, IcebergType::Long),
+            open(&added(false), IcebergType::Long),
+            open(&inside, IcebergType::Long),
         ];
         server.unblock();
         worker.join().unwrap();
@@ -2127,6 +2212,39 @@ mod tests {
         for outcome in supported {
             outcome.expect("an unpartitioned v2 table opens");
         }
+    }
+
+    /// The commit refuses a table that another engine set to be encrypted since
+    /// the open.
+    #[test]
+    fn a_commit_refuses_a_table_to_be_encrypted_since_its_open() {
+        use crate::catalog::metadata::IcebergType;
+        use crate::storage::StorageError;
+        let dir = tempfile::tempdir().unwrap();
+        let (location, data_path) = overwrite_fixture(dir.path(), true);
+        let metadata = overwrite_metadata_file(dir.path(), &location);
+        let path = metadata.strip_prefix("file://").unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let (server, worker, client) = pointer_catalog(metadata.clone());
+        let state = client
+            .write_table_open(&["ns"], "t", &[("id".to_string(), IcebergType::Long)])
+            .unwrap();
+        document["properties"] = serde_json::json!({"encryption.key-id": "key"});
+        std::fs::write(path, document.to_string()).unwrap();
+        let file = crate::snapshot_write::NewDataFile {
+            file_path: data_path.replace("000-0", "001-1"),
+            record_count: 3,
+            file_size_in_bytes: 4096,
+            ..Default::default()
+        };
+        let late = client.commit_append(&state, &["ns"], "t", &[file], &[], 0);
+        server.unblock();
+        worker.join().unwrap();
+        assert!(
+            matches!(&late, Err(StorageError::Conflict(m)) if m.contains("encrypted since")),
+            "{late:?}"
+        );
     }
 
     /// `IMPORT FOREIGN SCHEMA` maps a `fixed(n)` field to `bytea`, whose local
@@ -2230,7 +2348,16 @@ mod tests {
             posts
         });
         let client = CatalogClient::new(&endpoint, "wh", "", &S3ClientOptions::default()).unwrap();
-        let state = client.write_table_open(&["ns"], "t", &[]).unwrap();
+        let state = client
+            .write_table_open(
+                &["ns"],
+                "t",
+                &[(
+                    "id".to_string(),
+                    crate::catalog::metadata::IcebergType::Long,
+                )],
+            )
+            .unwrap();
         let source = |path: &str| crate::snapshot_write::DeletedDataFile {
             file_path: path.into(),
             record_count: 3,
