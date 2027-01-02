@@ -13,19 +13,28 @@
  * proof is read from the finished plan, node by node: a plain sorted Agg that
  * groups by one int4 or int8 column, has that test as its only qualification
  * and returns nothing but the key and constants, over one Sort, over one
- * lakehouse scan that hands up just the two columns.  Another scan of the same
+ * lakehouse scan that hands up just the two columns.  A Gather may stand below
+ * the Sort, or a Gather Merge above it.  Another scan of the same
  * table in the statement, such as the outer side of a semijoin, has no such
  * Agg above it and keeps every row.
  *
- * A Sort reads its whole input before it returns a row.  So nothing the
- * statement or a cursor does can come between two rows of the scan.  A scan
+ * A Sort reads its whole input before it returns a row, and a Gather Merge
+ * waits for the first row of every Sort below it.  So nothing the statement or
+ * a cursor does can come between two rows of the scan.  A scan
  * that runs again, as below a nested loop that passes parameters, starts from
  * the first row and decides every key anew.  What the face adds or hides itself
  * after the reader, rows of this transaction above all, keeps the scan out at
  * ExecutorStart, and the face retires the filter at the first pull if they
  * came since.
  *
- * Parallel scans and scan helpers read in full.  Costs do not change.  Join
+ * The rule holds for any split of the rows, so each process of a parallel scan
+ * reduces its own batches.  A worker's plan starts below the Gather and shows no
+ * Agg: the leader publishes the two columns, and a worker follows only that.
+ * After an error PostgreSQL releases the shared memory before the scan closes
+ * its file, so a close counts in this process only.  A worker adds its counters
+ * to the shared ones when its scan runs dry, which the Sort above makes certain.
+ *
+ * Scan helpers read in full.  Costs do not change.  Join
  * counts are captured from statements over one relation without GROUP BY, so
  * never from a scan that is reduced.
  *
@@ -115,31 +124,70 @@ plain_equality(Oid eqop, Oid type)
 		(type == INT8OID && get_opcode(eqop) == F_INT8EQ);
 }
 
-/* The relation's column that a Sort passes up as its output "att". */
+/* The relation's column that the nodes from "top" to the scan pass up as "att". */
 static AttrNumber
-sorted_column(const Sort *sort, const Plan *scan, Index relid, AttrNumber att)
+passed_column(const Plan *top, const Plan *scan, Index relid, AttrNumber att)
 {
-	TargetEntry *te = get_tle_by_resno(sort->plan.targetlist, att);
-	AttrNumber	below;
+	TargetEntry *te;
 
-	if (te == NULL || !AttributeNumberIsValid(below = outer_column(te->expr)))
-		return InvalidAttrNumber;
-	te = get_tle_by_resno(scan->targetlist, below);
+	for (const Plan *plan = top; plan != scan; plan = outerPlan(plan))
+	{
+		te = get_tle_by_resno(plan->targetlist, att);
+		if (te == NULL || !AttributeNumberIsValid(att = outer_column(te->expr)))
+			return InvalidAttrNumber;
+	}
+	te = get_tle_by_resno(scan->targetlist, att);
 	if (te == NULL || !IsA(te->expr, Var) || ((Var *) te->expr)->varno != (int) relid)
 		return InvalidAttrNumber;
 	return ((Var *) te->expr)->varattno;
+}
+
+/*
+ * The scan below the Agg's input: Sort, Gather Merge over Sort, or Sort over
+ * Gather.  NULL for anything else.
+ */
+static PlanState *
+sorted_scan(PlanState *node)
+{
+	bool		sorted = false;
+	bool		gathered = false;
+
+	for (; node != NULL; node = outerPlanState(node))
+	{
+		if (IsA(node, SortState) && !sorted)
+			sorted = true;
+		else if (!gathered &&
+				 (sorted ? IsA(node, GatherState) : IsA(node, GatherMergeState)))
+			gathered = true;
+		else
+			break;
+		if (node->plan->qual != NIL)
+			return NULL;
+	}
+	/* Only a scan that the processes share hands each of its rows up once. */
+	return sorted && node != NULL && node->plan->parallel_aware == gathered ? node : NULL;
+}
+
+static LakehouseMembershipFilter *
+make_filter(PlanState *scan, Relation rel, AttrNumber key, AttrNumber value)
+{
+	LakehouseMembershipFilter *membership =
+		MemoryContextAllocZero(scan->state->es_query_cxt, sizeof(*membership));
+
+	membership->key = NameStr(TupleDescAttr(RelationGetDescr(rel), key - 1)->attname);
+	membership->value = NameStr(TupleDescAttr(RelationGetDescr(rel), value - 1)->attname);
+	membership->key_att = key;
+	membership->value_att = value;
+	return membership;
 }
 
 static void
 attach_agg(AggState *node)
 {
 	const Agg  *agg = (Agg *) node->ss.ps.plan;
-	PlanState  *sort_state = outerPlanState(node);
 	PlanState  *scan;
-	const Sort *sort;
 	const LakehouseJoinFilterFace *face;
 	LakehouseJoinFilter *filter;
-	LakehouseMembershipFilter *membership;
 	TupleDesc	desc;
 	Form_pg_attribute key_attr,
 				value_attr;
@@ -154,7 +202,7 @@ attach_agg(AggState *node)
 		agg->numCols != 1 || agg->groupingSets != NIL || agg->chain != NIL ||
 		list_length(agg->plan.qual) != 1 ||
 		(counted = lakehouse_multiple_values(linitial(agg->plan.qual))) == NULL ||
-		sort_state == NULL || !IsA(sort_state, SortState))
+		IsParallelWorker())
 		return;
 	foreach_node(TargetEntry, te, agg->plan.targetlist)
 	{
@@ -162,17 +210,14 @@ attach_agg(AggState *node)
 			return;
 	}
 
-	sort = (Sort *) sort_state->plan;
-	scan = outerPlanState(sort_state);
-	if (sort->plan.qual != NIL ||
+	if ((scan = sorted_scan(outerPlanState(node))) == NULL ||
 		(filter = lakehouse_join_filter_plain_scan(scan, &face)) == NULL ||
-		filter->membership != NULL ||
-		scan->plan->parallel_aware || IsParallelWorker())
+		filter->membership != NULL)
 		return;
 
 	relid = face->scanrelid_of(scan);
-	key = sorted_column(sort, scan->plan, relid, agg->grpColIdx[0]);
-	value = sorted_column(sort, scan->plan, relid, outer_column((Expr *) counted));
+	key = passed_column(outerPlan(agg), scan->plan, relid, agg->grpColIdx[0]);
+	value = passed_column(outerPlan(agg), scan->plan, relid, outer_column((Expr *) counted));
 	if (key <= 0 || value <= 0 || key == value)
 		return;
 	desc = RelationGetDescr(face->relation_of(scan));
@@ -211,10 +256,7 @@ attach_agg(AggState *node)
 	if (!key_proved)
 		return;
 
-	membership = MemoryContextAllocZero(scan->state->es_query_cxt, sizeof(*membership));
-	membership->key = NameStr(key_attr->attname);
-	membership->value = NameStr(value_attr->attname);
-	filter->membership = membership;
+	filter->membership = make_filter(scan, face->relation_of(scan), key, value);
 }
 
 static bool
@@ -242,23 +284,99 @@ lakehouse_membership_filter_open(LakehouseJoinFilter *filter, RowsHandle *rows)
 		membership->used = true;
 }
 
+static void
+add_reduction(PgDatalakeReduction *total, const PgDatalakeReduction *more)
+{
+	total->live += more->live;
+	total->emitted += more->emitted;
+	total->batches_reduced += more->batches_reduced;
+	total->batches_declined += more->batches_declined;
+	total->peak_scratch_bytes = Max(total->peak_scratch_bytes, more->peak_scratch_bytes);
+	if (total->first_decline == PgDatalakeReductionDecline_None)
+		total->first_decline = more->first_decline;
+}
+
 void
 lakehouse_membership_filter_close(LakehouseJoinFilter *filter, const RowsHandle *rows)
 {
-	PgDatalakeReduction *total;
 	PgDatalakeReduction file;
 
 	if (filter->membership == NULL || !filter->membership->used)
 		return;
-	total = &filter->membership->total;
 	file = pg_datalake_rows_reduction(rows);
-	total->live += file.live;
-	total->emitted += file.emitted;
-	total->batches_reduced += file.batches_reduced;
-	total->batches_declined += file.batches_declined;
-	total->peak_scratch_bytes = Max(total->peak_scratch_bytes, file.peak_scratch_bytes);
-	if (total->first_decline == PgDatalakeReductionDecline_None)
-		total->first_decline = file.first_decline;
+	add_reduction(&filter->membership->total, &file);
+}
+
+void
+lakehouse_membership_filter_share(LakehouseJoinFilter *filter)
+{
+	LakehouseJoinFilterShared *shared;
+	PgDatalakeReduction *own;
+	uint32		none = PgDatalakeReductionDecline_None;
+
+	if (!IsParallelWorker() || filter->membership == NULL || !filter->membership->used ||
+		(shared = filter->face->shared_of(filter->node)) == NULL)
+		return;
+	own = &filter->membership->total;
+	pg_atomic_fetch_add_u64(&shared->membership_live, own->live);
+	pg_atomic_fetch_add_u64(&shared->membership_emitted, own->emitted);
+	pg_atomic_fetch_add_u64(&shared->membership_reduced, own->batches_reduced);
+	pg_atomic_fetch_add_u64(&shared->membership_declined, own->batches_declined);
+	pg_atomic_monotonic_advance_u64(&shared->membership_peak_scratch, own->peak_scratch_bytes);
+	(void) pg_atomic_compare_exchange_u32(&shared->membership_first_decline, &none,
+										  (uint32) own->first_decline);
+	/* Asked again at its end, the scan has nothing more to add. */
+	*own = (PgDatalakeReduction)
+	{
+		.first_decline = PgDatalakeReductionDecline_None
+	};
+}
+
+void
+lakehouse_membership_filter_publish(const LakehouseJoinFilter *filter,
+									LakehouseJoinFilterShared *shared)
+{
+	const		LakehouseMembershipFilter *membership = filter->membership;
+	bool		proved = membership != NULL && !membership->retired;
+
+	shared->membership_key = proved ? membership->key_att : InvalidAttrNumber;
+	shared->membership_value = proved ? membership->value_att : InvalidAttrNumber;
+	pg_atomic_init_u32(&shared->membership_first_decline, PgDatalakeReductionDecline_None);
+	pg_atomic_init_u64(&shared->membership_live, 0);
+	pg_atomic_init_u64(&shared->membership_emitted, 0);
+	pg_atomic_init_u64(&shared->membership_reduced, 0);
+	pg_atomic_init_u64(&shared->membership_declined, 0);
+	pg_atomic_init_u64(&shared->membership_peak_scratch, 0);
+}
+
+void
+lakehouse_membership_filter_follow(LakehouseJoinFilter *filter,
+								   const LakehouseJoinFilterShared *shared)
+{
+	filter->membership = NULL;
+	if (AttributeNumberIsValid(shared->membership_key))
+		filter->membership = make_filter(filter->node, filter->face->relation_of(filter->node),
+										 shared->membership_key, shared->membership_value);
+}
+
+void
+lakehouse_membership_filter_collect(LakehouseJoinFilter *filter,
+									LakehouseJoinFilterShared *shared)
+{
+	PgDatalakeReduction pass = {
+		.live = pg_atomic_read_u64(&shared->membership_live),
+		.emitted = pg_atomic_read_u64(&shared->membership_emitted),
+		.batches_reduced = pg_atomic_read_u64(&shared->membership_reduced),
+		.batches_declined = pg_atomic_read_u64(&shared->membership_declined),
+		.peak_scratch_bytes = pg_atomic_read_u64(&shared->membership_peak_scratch),
+		.first_decline = pg_atomic_read_u32(&shared->membership_first_decline),
+	};
+
+	if (filter->membership == NULL || pass.batches_reduced + pass.batches_declined == 0)
+		return;
+	/* The leader may have read no file itself. */
+	filter->membership->used = true;
+	add_reduction(&filter->membership->total, &pass);
 }
 
 void

@@ -810,6 +810,7 @@ lakehouse_join_filter_dsm_init(LakehouseJoinFilter *filter,
 	shared->n_join_filters = (uint32) filter->n_join_filters;
 	shared->top_n = lakehouse_top_filter_usable(filter);
 	lakehouse_top_filter_publish_order(filter, shared);
+	lakehouse_membership_filter_publish(filter, shared);
 	pg_atomic_init_u32(&shared->top_cutoff_installed, 0);
 	pg_atomic_init_u64(&shared->join_disagreed, 0);
 	pg_atomic_init_u64(&shared->join_files_skipped, 0);
@@ -894,6 +895,7 @@ lakehouse_join_filter_dsm_worker(LakehouseJoinFilter *filter,
 	}
 	if (!shared->top_n)
 		lakehouse_top_filter_retire(filter);
+	lakehouse_membership_filter_follow(filter, shared);
 	filter->join_bound_done = false;
 	filter->consumed_epoch = 0;
 }
@@ -913,6 +915,7 @@ lakehouse_join_filter_dsm_shutdown(LakehouseJoinFilter *filter)
 	filter->top_rows_skipped += pg_atomic_read_u64(&shared->top_rows_skipped);
 	if (pg_atomic_read_u32(&shared->top_cutoff_installed) != 0)
 		filter->top_cutoff_installed = true;
+	lakehouse_membership_filter_collect(filter, shared);
 	active = pg_atomic_read_u64(&shared->join_bound_mask);
 	if (active != 0)
 	{

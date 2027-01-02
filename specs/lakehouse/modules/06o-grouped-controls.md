@@ -77,7 +77,8 @@ role and the relation, and treat a mismatch as an ordinary scan.
 | Row security, or a security barrier above the scan | Ordinary scan |
 | Staged rows, tombstones, a truncate intent or other changes of this transaction | Ordinary scan |
 | A system column, a whole-row reference or a third projected column | Ordinary scan |
-| Parallel workers or scan helpers | Ordinary scan until their own tests exist. The reduction composes across workers, but the mark does not travel with the exported plan |
+| Parallel workers | The leader proves the plan and publishes the two columns, and each worker follows [only that](06r-scan-predicates.md#leaving-out-rows-in-workers). *(2027-01-01: before, an ordinary scan)* |
+| Scan helpers | Ordinary scan until their own tests exist |
 | Rescan | Starts again from the first row with the same mark, which answers the same aggregate. The Sort may keep its rows or read the scan again, and each pass decides every key anew. A parameter of the scan itself would be a qualification. *(2027-01-01: before, a plan that can rescan was to keep an ordinary scan)* |
 | The scan captures join counts or other facts from its batches | Cannot meet: a capture takes no statement with GROUP BY. Its end also refuses a marked scan, since a reduced batch would publish false counts |
 | `k` may be NULL by the plan | Ordinary scan |

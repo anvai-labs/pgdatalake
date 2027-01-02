@@ -47,7 +47,10 @@ lakehouse_batch_source_mask(const LakehouseBatchSource *source)
 	return counts;
 }
 
-/* Close this process's file. */
+/*
+ * Close this process's file.  Also runs after an error, when the memory that
+ * the processes of a scan share is gone: nothing here may use it.
+ */
 static void
 close_file(LakehouseBatchSource *source)
 {
@@ -292,7 +295,10 @@ lakehouse_batch_source_next(LakehouseBatchSource *source)
 	if (next_batch(source))
 		return true;
 	if (source->join != NULL)
+	{
 		lakehouse_top_filter_count_rows(source->join);
+		lakehouse_membership_filter_share(source->join);
+	}
 	return false;
 }
 

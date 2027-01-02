@@ -11,8 +11,8 @@ Pins:
      above bit 31. Rows deleted by position are no witnesses.
   2. Runs are reduced, and other batches pass whole with the reason.
   3. Other shapes read every row: another test, aggregate, output, filter,
-     join, expression or column type, a parallel scan, scan helpers, and a role
-     that row security holds.
+     join, expression or column type, scan helpers, and a role that row security
+     holds, in a serial scan and in one that workers share.
   4. The outer side of a semijoin over the same table keeps its duplicates.
   5. LIMIT above the aggregate, with the cutoff of a top N on as well, a rescan,
      a cursor and a cached plan.
@@ -22,6 +22,11 @@ Pins:
   7. On by default.
   8. A cached plan is decided anew after the relation, its row security or the
      role changed. A cancelled or failed read leaves the session able to ask again.
+ 11. A parallel read that fails with files open in its processes leaves the
+     server and the session alive, also within an exception block.
+ 10. In a parallel scan every process reduces its rows, below a Gather Merge or a
+     Gather: with or without the leader, without a worker, in a Gather that runs
+     again, and with a plan from the cache.
   9. A stored value that its column cannot take raises an error in a row that is
      kept, and none in one that is left out.
 """
@@ -34,6 +39,7 @@ import random
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -55,6 +61,7 @@ ON = SERIAL    # by default
 OFF = SERIAL + "SET lakehouse.membership_reduction = off; "
 PARALLEL = ("SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; "
             "SET max_parallel_workers_per_gather = 2; ")
+GATHER_MERGE, GATHER = PARALLEL, PARALLEL + "SET enable_gathermerge = off; "
 # A serial plan by its cost, since a limit of no workers also leaves no helper.
 HELPERS = ("SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; ")
 READ, KEPT = "Iceberg membership rows read", "Iceberg membership rows kept"
@@ -129,7 +136,15 @@ def main(db, root):
         done = subprocess.run(["psql", "-XqAt", "-d", db], input=statements, text=True, capture_output=True, timeout=120)
         return done.stdout.strip(), done.stderr.strip()
 
-    delays = {}
+    class LaterReads(dict):
+        """Delays that spare the first `spare` reads of a path, so that a file opens and then waits."""
+        spare, seen = 0, {}
+
+        def get(self, path, default=None):
+            self.seen[path] = self.seen.get(path, 0) + 1
+            return super().get(path, default) if self.seen[path] > self.spare else default
+
+    delays = LaterReads()
     with pruning.delayed_origins(objects, delays) as (endpoint, _):
         declared = ", ".join(f"{c} {COLUMNS[c][2]}" for c in NAMES)
         sql(db, f"""
@@ -203,6 +218,24 @@ def main(db, root):
         with ThreadPoolExecutor(4) as pool:
             checked = sum(pool.map(answers, TABLES))
 
+        def parallel_reduced(settings, more, table, merges, launched):
+            """A scan that workers share returns few rows, and the answer stays. The plan is older than "more"."""
+            kind = "Gather Merge" if merges else "Gather"
+            settings += f"SET plan_cache_mode = force_generic_plan; PREPARE q AS {ask(table)}; EXPLAIN EXECUTE q; {more}SELECT 'plan'; "
+            text = sql(db, settings + "EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) EXECUTE q").split("plan\n")[-1]
+            nodes, seen = [json.loads(text)[0]["Plan"]], []
+            while nodes:
+                seen.append(nodes.pop())
+                nodes += seen[-1].get("Plans", [])
+            gather, = (node for node in seen if node["Node Type"].startswith("Gather"))
+            scan, = (node for node in seen if "Relation Name" in node)
+            assert gather["Node Type"] == kind and scan["Parallel Aware"], text
+            assert (gather["Workers Launched"] > 0) == launched, text
+            assert scan.get(READ) == 7500 and scan[KEPT] < 3750 and scan[REDUCED] > 0 == scan[DECLINED], (settings, scan)
+            assert gather["Actual Rows"] == scan[KEPT] or not merges, text
+            assert scan[WHY] == "none" and scan["Iceberg membership peak scratch"] >= 4096, scan
+            assert sorted(sql(db, settings + "EXECUTE q").split("plan\n")[-1].split("\n")) == groups(table.removeprefix("m_")), settings
+
         # Pin 3.
         def other(face):
             t = face + "runs"
@@ -231,10 +264,28 @@ def main(db, root):
                 f"SELECT k FROM {t} GROUP BY GROUPING SETS ((k), ()) HAVING count(DISTINCT v) > 1",
                 f"SELECT a.k FROM {t} a JOIN loc ON id = a.k GROUP BY a.k HAVING count(DISTINCT v) > 1",
             ):
+                want = sql(db, OFF + query)
                 whole(ON, query)
-                assert sql(db, ON + query) == sql(db, OFF + query), query
-            # Workers read in full.
-            whole(PARALLEL, ask(t))
+                assert sql(db, ON + query) == want, query
+                # Nor does a worker leave out a row that the leader has not proved useless.
+                whole(PARALLEL, query)
+                assert sorted(sql(db, PARALLEL + query).split("\n")) == sorted(want.split("\n")), query
+            # Every process reduces what it reads, also if the leader only waits, or reads alone.
+            for more in ("", "SET parallel_leader_participation = off; ", "SET max_parallel_workers = 0; "):
+                for shape in (GATHER_MERGE, GATHER):
+                    parallel_reduced(shape, more, t, shape == GATHER_MERGE, "workers = 0" not in more)
+            # Workers alone say why a batch passed whole.
+            text = sql(db, f"{GATHER_MERGE}SET plan_cache_mode = force_generic_plan; PREPARE q AS {ask(face + 'nulls')}; EXPLAIN EXECUTE q; "
+                           "SET parallel_leader_participation = off; EXPLAIN (ANALYZE, VERBOSE) EXECUTE q")
+            assert f"{WHY}: NULL" in text and f"{READ}: 1960" in text, text
+            # A Gather that runs again, read by workers alone: every key counts in every pass.
+            want = [int(k) for k in groups("split")]
+            again = (f"SELECT id, q.* FROM loc, LATERAL (SELECT count(*), sum(k) FROM ({ask(face + 'split')} OFFSET 0) s WHERE k > id * 4) q")
+            text = sql(db, GATHER_MERGE + "SET enable_material = off; SET plan_cache_mode = force_generic_plan; "
+                       f"PREPARE q AS {again}; EXPLAIN EXECUTE q; SET parallel_leader_participation = off; SELECT 'plan'; EXECUTE q; "
+                       "SELECT 'plan'; EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF) EXECUTE q").split("plan\n")
+            assert sorted(text[1].split()) == [f"{i}|{len(past)}|{sum(past)}" for i in (1, 2, 3) for past in [[k for k in want if k > i * 4]]], text[1]
+            assert any("Gather Merge" in line and "loops=3" in line for line in text[2].split("\n")) and f"{READ}: {3 * 2400}" in text[2], text[2]
             # One sort on the key alone, if PostgreSQL does not sort for the DISTINCT.
             node, = report(ON + "SET enable_presorted_aggregate = off; ", ask(t))
             assert node[REDUCED] > 0, node
@@ -249,14 +300,28 @@ def main(db, root):
                 assert node[DECLINED] > 0 and node[WHY] == "NULL key", node
                 got = sql(db, ON + f"SELECT coalesce(k::text, 'NULL') FROM ({ask('strict', where='')}) q").split("\n")
                 assert sorted(got) == groups("nulls"), got[:5]
+            # A plan whose scan has no such aggregate, read by workers alone: a sort, and rows that are only counted.
+            rows = sorted(row[:2] for part in TABLES["runs"] for row in part)
+            for query, want in ((f"SELECT k, v FROM {t} WHERE k IS NOT NULL ORDER BY k, v", "\n".join(f"{k}|{v}" for k, v in rows)),
+                                (f"SELECT count(*), sum(v) FROM (SELECT k, v FROM {t} WHERE k IS NOT NULL OFFSET 0) q",
+                                 f"{len(rows)}|{sum(v for _, v in rows)}")):
+                assert sql(db, f"{GATHER_MERGE}SET plan_cache_mode = force_generic_plan; PREPARE q AS {query}; EXPLAIN EXECUTE q; "
+                               "SET parallel_leader_participation = off; SELECT 'plan'; EXECUTE q").split("plan\n")[-1] == want, query
             # Pin 4. Each side is its own scan.
             query = f"SELECT count(*), sum(o.v) FROM {t} o WHERE o.k IN ({ask(t)})"
             rows = [row for part in TABLES["runs"] for row in part if str(row[0]) in set(groups("runs"))]
-            for settings in (ON, OFF, ON + "SET enable_hashjoin = off; ", ON + "SET enable_mergejoin = off; "):
+            for settings in (ON, OFF, ON + "SET enable_hashjoin = off; ", ON + "SET enable_mergejoin = off; ", PARALLEL,
+                             PARALLEL + "SET enable_hashjoin = off; "):
                 assert sql(db, settings + query) == f"{len(rows)}|{sum(row[1] for row in rows)}", settings
-            nodes = report(ON + "SET lakehouse.join_key_pruning = off; ", query)
-            assert sorted(READ in node for node in nodes) == [False, True], nodes
-            assert next(node for node in nodes if READ not in node)["Actual Rows"] == 7500, nodes
+            for settings in (ON, PARALLEL):
+                nodes = report(settings + "SET lakehouse.join_key_pruning = off; ", query)
+                assert sorted(READ in node for node in nodes) == [False, True], nodes
+                node = next(node for node in nodes if READ not in node)
+                assert round(node["Actual Rows"] * node["Actual Loops"]) == 7500, nodes
+            # Two scans below one Gather: no aggregate can prove either.
+            both = f"SELECT k FROM (SELECT k, v FROM {t} UNION ALL SELECT k, v + 1 FROM {t}) q WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1"
+            whole(PARALLEL, both, count=2)
+            assert sorted(sql(db, PARALLEL + both).split("\n")) == sorted({str(row[0]) for part in TABLES["runs"] for row in part}), both
 
             # Pin 5.
             want = sorted(map(int, groups("runs")))
@@ -288,15 +353,17 @@ def main(db, root):
         if managed:
             t, base = "m_runs", groups("runs")
             own = f"INSERT INTO {t} VALUES (2, 99, 0), (9000, 1, 0), (9000, 2, 0); "
-            got = sorted(sql(db, ON + f"BEGIN; {own}{ask(t)}; ROLLBACK").split("\n"))
-            assert got == sorted(base + ["2", "9000"]), got[:5]
-            whole(ON, ask(t), before=f"BEGIN; {own}")
+            for settings in (ON, PARALLEL):
+                got = sorted(sql(db, settings + f"BEGIN; {own}{ask(t)}; ROLLBACK").split("\n"))
+                assert got == sorted(base + ["2", "9000"]), got[:5]
+                whole(settings, ask(t), before=f"BEGIN; {own}")
             # Without the row that gives key 0 its second value, the group goes.
             gone = f"DELETE FROM {t} WHERE k = 0 AND v > 7; "
-            got = sorted(sql(db, ON + f"BEGIN; {gone}{ask(t)}; ROLLBACK").split("\n"))
-            assert got == [k for k in base if k != "0"], got[:5]
-            whole(ON, ask(t), before=f"BEGIN; {gone}")
-            assert sql(db, ON + f"BEGIN; TRUNCATE {t}; {ask(t)}; ROLLBACK") == ""
+            for settings in (ON, PARALLEL):
+                got = sorted(sql(db, settings + f"BEGIN; {gone}{ask(t)}; ROLLBACK").split("\n"))
+                assert got == [k for k in base if k != "0"], got[:5]
+                whole(settings, ask(t), before=f"BEGIN; {gone}")
+                assert sql(db, settings + f"BEGIN; TRUNCATE {t}; {ask(t)}; ROLLBACK") == ""
             # The cursor was declared first and does not see them.
             for change in (own, gone):
                 got = sql(db, ON + f"BEGIN; DECLARE c CURSOR FOR {ask(t)} ORDER BY k; {change}FETCH ALL FROM c; ROLLBACK").split("\n")
@@ -307,7 +374,8 @@ def main(db, root):
         # A view that holds its own filter back, and row security.
         for face in faces:
             sql(db, f"CREATE VIEW {face}barrier WITH (security_barrier) AS SELECT k, v FROM {face}runs WHERE k < 100")
-            whole(ON, ask(f"{face}barrier"))
+            for settings in (ON, PARALLEL):
+                whole(settings, ask(f"{face}barrier"))
         if managed:
             role = f"held_{os.getpid()}"
             assert report(ON, ask("m_split"))[0][REDUCED] > 0
@@ -317,8 +385,9 @@ def main(db, root):
                     f"CREATE POLICY p ON m_split USING (k IS NOT NULL)")
             try:
                 whole(ON, ask("m_split"))
-                whole(ON + f"SET ROLE {role}; ", ask("m_split"))
-                assert sorted(sql(db, ON + f"SET ROLE {role}; " + ask("m_split")).split("\n")) == groups("split")
+                for settings in (ON, PARALLEL):
+                    whole(settings + f"SET ROLE {role}; ", ask("m_split"))
+                    assert sorted(sql(db, settings + f"SET ROLE {role}; " + ask("m_split")).split("\n")) == groups("split")
             finally:
                 sql(db, f"DROP POLICY p ON m_split; DROP OWNED BY {role}; DROP ROLE {role}")
         assert sql(db, "SELECT count(*) FROM runs; SHOW lakehouse.membership_reduction").splitlines()[-1] == "on"
@@ -377,6 +446,55 @@ def main(db, root):
             finally:
                 objects[last] = kept
             assert sorted(sql(db, cold + ask(face + "runs")).split("\n")) == groups("runs"), face
+
+        # Pin 11. PostgreSQL releases the memory that processes share before the scan closes its
+        # file, so no close may use it. The footers are whole: a file opens, then its pages fail or wait.
+        # The top N filter shares that memory as well.
+        cold = GATHER_MERGE + "SET lakehouse.instance_cache = off; SET lakehouse.range_cache_memory_kb = 0; "
+        paths = [f"/warehouse/{db}/runs/part-{part}.parquet" for part in range(3)]
+        for face in faces:
+            t = face + "runs"
+            for query in (ask(t), f"SELECT k, v FROM {t} ORDER BY k, v LIMIT 3"):
+                want = sql(db, OFF + query)
+                for more in ("", "SET parallel_leader_participation = off; ", "SET max_parallel_workers = 0; "):
+                    start = f"{cold}SET plan_cache_mode = force_generic_plan; PREPARE q AS {query}; EXPLAIN EXECUTE q; {more}"
+
+                    def ends(failing, *reasons):
+                        seen, failed = session(f"{start}{failing}; SET statement_timeout = 0; SELECT 'alive', count(*) FROM loc;")
+                        assert "Gather Merge" in seen and "Parallel" in seen, (query, seen)
+                        assert seen.endswith("alive|3") and any(reason in failed for reason in reasons), (query, more, failing, seen[-200:], failed)
+
+                    kept = {path: objects[path] for path in paths}
+                    try:
+                        objects.update({path: data[:4] + bytes(300) + data[304:] for path, data in kept.items()})
+                        ends("EXECUTE q", "row read failed")
+                        ends("DO $$ BEGIN EXECUTE 'EXECUTE q'; EXCEPTION WHEN OTHERS THEN RAISE WARNING 'caught %', SQLERRM; END $$", "caught lakehouse: row read failed")
+                    finally:
+                        objects.update(kept)
+                    ends(f"SELECT 1 / (k - k) FROM ({query}) q", "division by zero")
+                    delays.update(dict.fromkeys(paths, 2))
+
+                    def cancel_read():
+                        """Cancel once a page is asked for: a file is open then, and its session is found."""
+                        for _ in range(600):
+                            if any(delays.seen.get(path, 0) > delays.spare for path in paths) and "t" in sql(db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() "
+                                                              "AND query LIKE 'EXECUTE q%' AND state = 'active' AND backend_type = 'client backend'"):
+                                return
+                            time.sleep(0.1)
+
+                    for failing, reason in (("SET statement_timeout = '400ms'; EXECUTE q", "statement timeout"), ("EXECUTE q", "user request")):
+                        delays.seen.clear()
+                        delays.spare = 2    # both belong to the open
+                        if reason == "user request":
+                            with ThreadPoolExecutor(1) as other_session:
+                                cancelled = other_session.submit(cancel_read)
+                                ends(failing, reason)
+                                cancelled.result()
+                        else:
+                            ends(failing, reason)
+                    delays.clear()
+                    delays.spare = 0
+                assert sorted(sql(db, cold + query).split("\n")) == sorted(want.split("\n")), query
     print(json.dumps({"membership_reduction": "ok", "answers": checked, "faces": len(faces)}), flush=True)
 
 
