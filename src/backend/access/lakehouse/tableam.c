@@ -820,6 +820,13 @@ pg_noreturn static void published_base_behind(Oid relid);
 
 static HTAB *write_entries = NULL;
 
+/*
+ * The serial of the newest entry, and how often an entry was freed.  A scan
+ * keeps a pointer to an entry and checks it with them (scan_write_entry).
+ */
+static uint64 write_entry_serial = 0;
+static uint64 write_entries_freed = 0;
+
 /* This transaction's remote commits have begun: it takes no cancel. */
 static bool cancels_held = false;
 
@@ -1484,6 +1491,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 		}
 		hash_destroy(write_entries);
 		write_entries = NULL;
+		write_entries_freed++;
 		pg_datalake_core_table_answers_ask(false);
 	}
 }
@@ -2706,6 +2714,7 @@ get_write_entry(Relation rel)
 		 */
 		entry->ws = NULL;
 		entry->created_subid = GetCurrentSubTransactionId();
+		entry->serial = ++write_entry_serial;
 		entry->mcxt = AllocSetContextCreate(TopTransactionContext,
 											"lakehouse managed write",
 
@@ -3037,9 +3046,12 @@ typedef struct LakehouseTableScanDescData
 
 	/*
 	 * own-writes overlay: staged rows of THIS txn (entry == NULL when the
-	 * relation has no open write state)
+	 * relation has no open write state).  Only scan_write_entry reads entry:
+	 * a rollback to a savepoint can free it under an open cursor.
 	 */
 	LakehouseWriteEntry *entry;
+	uint64		entry_serial;
+	uint64		entry_checked;	/* write_entries_freed when entry was valid */
 	uint64		staged_pos;
 
 	/* The next live row of source.batch (typed: no per-row renderer here). */
@@ -3127,6 +3139,28 @@ typedef struct LakehouseTableScanDescData
 	ItemPointerData captured_delete_tid;
 } LakehouseTableScanDescData;
 typedef LakehouseTableScanDescData *LakehouseTableScanDesc;
+
+/*
+ * This transaction's writes to the table of the scan, or NULL.
+ *
+ * A cursor begins its scan at its first FETCH.  That can be after a savepoint,
+ * with an entry that a write since then created.  A rollback to the savepoint
+ * frees the entry, and the cursor lives on.  Whatever that entry held is newer
+ * than the snapshot of the cursor, and so is all in a later entry.
+ */
+static inline LakehouseWriteEntry *
+scan_write_entry(LakehouseTableScanDesc scan)
+{
+	if (scan->entry != NULL && scan->entry_checked != write_entries_freed)
+	{
+		LakehouseWriteEntry *entry = lakehouse_find_write_entry(RelationGetRelid(scan->rs_base.rs_rd));
+
+		if (entry == NULL || entry->serial != scan->entry_serial)
+			scan->entry = NULL;
+		scan->entry_checked = write_entries_freed;
+	}
+	return scan->entry;
+}
 
 /* SPI commands can share a portal while using independent EStates. */
 static MemoryContext
@@ -3722,6 +3756,11 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 	/* A bound cursor must never acquire rows staged after its admission. */
 	if (!scan->capture_bound)
 		scan->entry = lakehouse_find_write_entry(RelationGetRelid(rel));
+	if (scan->entry != NULL)
+	{
+		scan->entry_serial = scan->entry->serial;
+		scan->entry_checked = write_entries_freed;
+	}
 	register_scan_for_dml(RelationGetRelid(rel), scan);
 	return (TableScanDesc) scan;
 }
@@ -3872,7 +3911,7 @@ bool
 lakehouse_scan_parallel_capable(TableScanDesc bscan)
 {
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
-	LakehouseWriteEntry *entry = scan->entry;
+	LakehouseWriteEntry *entry = scan_write_entry(scan);
 
 	if ((scan->session == NULL && !scan->staged_lazy) || scan->capture_bound)
 		return false;
@@ -4201,6 +4240,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
 	Relation	rel = scan->rs_base.rs_rd;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
+	LakehouseWriteEntry *entry = scan_write_entry(scan);
 	instr_time	slot_start;
 
 	/*
@@ -4228,7 +4268,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 	 * is installed, the ledger is not read, and only rows written AFTER the
 	 * truncate (none: refused) could appear.
 	 */
-	if (scan->entry != NULL && scan->entry->truncate_pending)
+	if (entry != NULL && entry->truncate_pending)
 	{
 		scan->source.tasks = 0;
 		scan->source.task = 0;
@@ -4276,8 +4316,6 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			 */
 			if (!lakehouse_batch_source_next(&scan->source))
 			{
-				LakehouseWriteEntry *entry = scan->entry;
-
 				while (entry != NULL && !entry->truncate_pending &&
 					   scan->staged_pos < entry->staged_rows)
 				{
@@ -4373,10 +4411,10 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 			 * filters them at PRE-COMMIT. r is the file-absolute row index
 			 * (the tombstone/TID identity, slice 28).
 			 */
-			if (scan->entry != NULL && scan->entry->n_tomb_files > 0 &&
+			if (entry != NULL && entry->n_tomb_files > 0 &&
 				scan->source.file != NULL)
 			{
-				LakehouseTombFile *tf = tomb_file_get(scan->entry,
+				LakehouseTombFile *tf = tomb_file_get(entry,
 													  scan->source.file,
 													  false);
 
@@ -4748,6 +4786,7 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc,
 	int64		base = 0;
 	bool		present;
 	bool		pinned = scan->opts.snapshot_id != NULL;
+	LakehouseWriteEntry *entry;
 
 	scan->staged_installed = true;
 	if (list != NULL)
@@ -4807,8 +4846,9 @@ install_staged_read(LakehouseTableScanDesc scan, TupleDesc tupdesc,
 		SPI_finish();
 
 		/* this transaction's deletions name files of the base it read */
-		if (scan->entry != NULL && scan->entry->n_tomb_files > 0 &&
-			scan->entry->tombstone_base != 0 && scan->entry->tombstone_base != base)
+		entry = scan_write_entry(scan);
+		if (entry != NULL && entry->n_tomb_files > 0 &&
+			entry->tombstone_base != 0 && entry->tombstone_base != base)
 			published_base_moved();
 
 		if (base == 0)
@@ -7891,6 +7931,7 @@ static int64
 lakehouse_scan_row_count(LakehouseTableScanDesc lscan, TupleDesc tupdesc)
 {
 	int64		rows = 0;
+	LakehouseWriteEntry *entry;
 
 	if (lscan->capture_bound && !lscan->cut_installed)
 		install_managed_cut(lscan, tupdesc);
@@ -7933,11 +7974,12 @@ lakehouse_scan_row_count(LakehouseTableScanDesc lscan, TupleDesc tupdesc)
 		}
 	}
 
-	if (lscan->entry != NULL)
+	entry = scan_write_entry(lscan);
+	if (entry != NULL)
 	{
-		if ((uint64) lscan->entry->staged_rows > (uint64) (PG_INT64_MAX - rows))
+		if ((uint64) entry->staged_rows > (uint64) (PG_INT64_MAX - rows))
 			return -1;
-		rows += (int64) lscan->entry->staged_rows;
+		rows += (int64) entry->staged_rows;
 	}
 
 	return rows;
@@ -8046,6 +8088,7 @@ lakehouse_scan_analyze_next_tuple(TableScanDesc scan, double *liverows,
 								  double *deadrows, TupleTableSlot *slot)
 {
 	LakehouseTableScanDesc lscan = (LakehouseTableScanDesc) scan;
+	LakehouseWriteEntry *entry = scan_write_entry(lscan);
 
 	/*
 	 * Drain inter-window rows.  Inside a batch this advances the cursor
@@ -8057,7 +8100,7 @@ lakehouse_scan_analyze_next_tuple(TableScanDesc scan, double *liverows,
 	while (lscan->analyze_rows_to_skip > 0)
 	{
 		if (lscan->source.valid && !lscan->v3_has_tombstone &&
-			(lscan->entry == NULL || lscan->entry->n_tomb_files == 0))
+			(entry == NULL || entry->n_tomb_files == 0))
 		{
 			uint64		avail = lscan->source.batch.live_count - lscan->batch_cursor;
 
@@ -8260,6 +8303,7 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 				pg_datalake_write_free(entry->ws);
 			MemoryContextDelete(entry->mcxt);
 			hash_search(write_entries, &relid, HASH_REMOVE, NULL);
+			write_entries_freed++;
 			continue;
 		}
 

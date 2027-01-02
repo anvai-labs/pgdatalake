@@ -122,6 +122,7 @@ typedef struct LakehouseWriteEntry
 	 */
 	Oid			relid;
 	SubTransactionId created_subid; /* owns cached destination and layout */
+	uint64		serial;			/* no other entry of this backend has it */
 
 	/*
 	 * The relation's name as it was in the statement that created this entry,

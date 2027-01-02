@@ -6,14 +6,22 @@ and nothing of its own; an open cursor stays as it was when it was declared.
 Each case runs in one transaction on a managed table and on a heap table with
 the same rows, and the output and the rows at its end must be the same. The
 TWO_PARTS statements run on the managed table only, which refuses them.
+
+CURSORS read on after a rollback to a savepoint, which can free all that the
+transaction knew of its writes to the table. A server with assertions overwrites
+freed memory. Other work after the rollback does so in any server.
+
+Runs on a fork build, or with --stock where lakehouse_managed is installed.
 """
 
 from importlib import import_module
 import json
+import sys
 
 from publication_fixture import sql
 
 writes = import_module("fdw-direct-write-check")
+STOCK = "--stock" in sys.argv[1:]
 
 ROWS = "INSERT INTO {0} SELECT g, 'l' || g / 2 FROM generate_series(1, 300) g; "
 OWN = "INSERT INTO {0} VALUES (100, 'own'); "
@@ -46,6 +54,76 @@ CHANGES = {
     "an UPDATE that meets a row twice": "UPDATE {0} a SET score = 700 + v.x FROM (VALUES (2, 1), (2, 1), (3, 2)) v(k, x) WHERE a.score = v.k",
     "a DELETE that meets a row twice": "DELETE FROM {0} a USING (VALUES (2), (2), (3)) v(k) WHERE a.score = v.k",
 }
+# Cursors over an undone change. {1} is a row of one file, {2} one of the other.
+# The change comes before the first FETCH, as the table refuses one under a scan
+# that has started, and the FETCH starts the scan below the savepoint.
+OTHER = "DELETE FROM {0} WHERE score = {2}; "
+SAVED = "SAVEPOINT s; DELETE FROM {0} WHERE score = {1}; "
+UNDO = ("ROLLBACK TO s; SELECT count(*) FROM (SELECT repeat(md5(g::text), 20) FROM generate_series(1, 5000) g ORDER BY 1) x; "
+        "SELECT count(DISTINCT md5(g::text)) FROM generate_series(1, 5000) g; ")
+COUNT = "SELECT 'rows', count(*), sum(score) FROM {0}; "
+PARALLEL = ("SET LOCAL max_parallel_workers_per_gather = 4; SET LOCAL parallel_setup_cost = 0; "
+            "SET LOCAL parallel_tuple_cost = 0; SET LOCAL min_parallel_table_scan_size = 0; ")
+SECOND = CURSOR.replace(" c ", " d ")
+# The rows of cursor c as a setting, with the row x that came before.
+BLOCK = "DO $$DECLARE c refcursor := 'c'; x bigint; rows bigint := 1; seen numeric; BEGIN "
+REST = ("seen := x; LOOP FETCH c INTO x; EXIT WHEN NOT FOUND; rows := rows + 1; seen := seen + x; END LOOP; "
+        "PERFORM set_config('own.seen', rows || ' rows, sum ' || seen, true), set_config('statement_timeout', '20s', true); "
+        "END$$; SELECT current_setting('own.seen')")
+CURSORS = {
+    **{f"{name} undone": CURSOR + "SAVEPOINT s; " + change + "; FETCH 5 FROM c; " + UNDO + "FETCH 5 FROM c; FETCH ALL c"
+       for name, change in {
+           "a DELETE": "DELETE FROM {0} WHERE score = {1}",
+           "many DELETEs": "DELETE FROM {0} WHERE score > {1} AND score < {1} + 200",
+           "a DELETE of every row": "DELETE FROM {0}",
+           "an UPDATE": "UPDATE {0} SET score = -score WHERE score BETWEEN {1} AND {1} + 20",
+           "an INSERT": "INSERT INTO {0} SELECT 5000 + g, 'undone' FROM generate_series(1, 400) g",
+           "a MERGE": "MERGE INTO {0} a USING (VALUES ({1})) v(k) ON a.score = v.k WHEN MATCHED THEN DELETE",
+           "a DELETE and an INSERT": "DELETE FROM {0} WHERE score = {1}; INSERT INTO {0} VALUES ({1}, 'undone')",
+           "a DELETE of a released savepoint": "SAVEPOINT r; DELETE FROM {0} WHERE score = {1}; RELEASE r",
+       }.items()},
+    "a DELETE undone before any FETCH": CURSOR + SAVED + UNDO + "FETCH ALL c",
+    "a FETCH before the release": CURSOR + "SAVEPOINT s; SAVEPOINT r; DELETE FROM {0} WHERE score = {1}; FETCH 5 FROM c; "
+                                  "RELEASE r; FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
+    "nested savepoints": CURSOR + "SAVEPOINT s; DELETE FROM {0} WHERE score = {1} + 9; SAVEPOINT r; "
+                         "DELETE FROM {0} WHERE score = {1}; FETCH 5 FROM c; ROLLBACK TO r; FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
+    "an INSERT after the rollback": CURSOR + SAVED + "FETCH 5 FROM c; " + UNDO
+                                    + "INSERT INTO {0} SELECT 5000 + g, 'kept' FROM generate_series(1, 400) g; FETCH ALL c",
+    "the cursor between two DELETEs": CURSOR + SAVED + "FETCH 5 FROM c; " + UNDO
+                                      + "FETCH ALL c; CLOSE c; DELETE FROM {0} WHERE score = {1} + 1",
+    "two cursors": CURSOR + SECOND + SAVED + "FETCH 5 FROM c; FETCH 7 FROM d; " + UNDO + "FETCH 9 FROM c; FETCH ALL d; FETCH ALL c",
+    "a second cursor declared under the savepoint": CURSOR + SAVED + SECOND + "FETCH 5 FROM c; FETCH ALL d; " + UNDO + "FETCH ALL c",
+    "a cursor that reads the table again and again":
+        "SET LOCAL enable_seqscan = on; DECLARE c CURSOR FOR SELECT k, score FROM generate_series(1, 3) k, "
+        "LATERAL (SELECT score FROM {0} WHERE score % 3 = k - 1 OFFSET 0) a; " + SAVED + "FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
+    "a cursor of a parallel plan": PARALLEL + COUNT + CURSOR + COUNT + SAVED + "FETCH 5 FROM c; " + COUNT + UNDO + COUNT + "FETCH ALL c",
+    "a cursor of a parallel plan that runs again": PARALLEL + "DECLARE c CURSOR FOR SELECT k, score FROM generate_series(1, 3) k, "
+                                                   "(SELECT score FROM {0} WHERE score > 2 OFFSET 0) a; "
+                                                   + SAVED + "FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
+    "a cursor with scan helpers": "SET LOCAL max_parallel_workers_per_gather = 2; SET LOCAL parallel_setup_cost = 1e12; "
+                                  "SET LOCAL lakehouse.scan_helpers = 2; SET LOCAL lakehouse.scan_parallelism = 32; "
+                                  "SET LOCAL lakehouse.instance_cache = off; " + CURSOR + SAVED + "FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
+    "an exception handler": BLOCK + "OPEN c FOR SELECT score FROM {0}; BEGIN DELETE FROM {0} WHERE score = {1}; "
+                            "FETCH c INTO x; PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; " + REST,
+    # The table refuses this DELETE, and a heap undoes it.
+    "an exception handler in a loop": "DO $$DECLARE x bigint; rows bigint := 0; BEGIN FOR x IN SELECT score FROM {0} LOOP "
+                                      "BEGIN DELETE FROM {0} WHERE score = {1}; RAISE EXCEPTION 'undone'; "
+                                      "EXCEPTION WHEN OTHERS THEN rows := rows + 1; END; END LOOP; "
+                                      "PERFORM set_config('own.seen', rows || ' rows', true); END$$; SELECT current_setting('own.seen')",
+    "a cancel in the middle of a scan": CURSOR + "SET LOCAL statement_timeout = '1500ms'; " + BLOCK
+                                        + "BEGIN DELETE FROM {0} WHERE score = {1}; FETCH c INTO x; "
+                                        "PERFORM pg_sleep(0.05) FROM {0}; RAISE 'not cancelled'; "
+                                        "EXCEPTION WHEN query_canceled THEN NULL; END; " + REST,
+}
+# A commit reads a cursor that is held from its start once more.
+HELD = ("DECLARE c CURSOR WITH HOLD FOR SELECT score FROM {0}; " + SAVED + "FETCH 5 FROM c; " + UNDO
+        + "FETCH 3 FROM c; COMMIT; FETCH ALL c; CLOSE c")
+# A change under a scan that has started, which a heap allows.
+STARTED = [CURSOR + "FETCH 5 FROM c; DELETE FROM {0} WHERE score = 20",
+           CURSOR + SAVED + "FETCH 5 FROM c; ROLLBACK TO s; DELETE FROM {0} WHERE score = 20",
+           CURSOR + "FETCH 5 FROM c; UPDATE {0} SET score = 0 WHERE score = 20"]
+# PostgreSQL refuses these under any open cursor of the table.
+IN_USE = ["TRUNCATE {0}", "DROP TABLE {0}", "ALTER TABLE {0} ENABLE ROW LEVEL SECURITY"]
 # The trigger deletes row 2 ahead of the statement that fired it (see check).
 TRIGGER = "SET LOCAL own.trigger = 'on'; "
 # A row that the statement changed already, where SQL wants an error.
@@ -84,10 +162,13 @@ def compare(db, table, cases, failing=False):
 
 
 def check(c):
+    if STOCK:
+        c.sql("CREATE EXTENSION lakehouse_managed")
     c.sql("CREATE TABLE heap (score bigint, label text); " + ROWS.format("heap"))
     for table, mode in (("direct", "cow"), ("staged", "staged")):
-        c.sql(f"CREATE TABLE {table} (score bigint, label text) USING lakehouse WITH (write_mode = '{mode}'); "
-              f"SELECT lakehouse.attach_table('{table}', '{c.db}.{'eventsb' if mode == 'cow' else 'events_part'}', 'fdwcat')")
+        c.sql(f"CREATE TABLE {table} (score bigint, label text) USING lakehouse; "
+              f"SELECT lakehouse.attach_table('{table}', '{c.db}.{'eventsb' if mode == 'cow' else 'events_part'}', 'fdwcat'); "
+              f"SELECT lakehouse.set_table_option('{table}', 'write_mode', '{mode}')")
         c.sql(ROWS.format(table))
     for table in ("heap", "direct", "staged"):
         c.sql(f"CREATE FUNCTION rows_{table}() RETURNS bigint LANGUAGE plpgsql STABLE AS "
@@ -115,6 +196,27 @@ def check(c):
         for body in TWO_PARTS:
             writes.expect_error(c.db, body.format(table), "55000", "cannot determine which managed scan produced the row")
 
+    # A second file. The cursor stands in either of the two, and the first
+    # write of the transaction comes before the savepoint or after it.
+    for table in ("heap", "direct", "staged"):
+        c.sql(f"INSERT INTO {table} SELECT 1000 + g, 'second' FROM generate_series(1, 300) g")
+    c.sql("SELECT lakehouse.publish_staged('staged')")
+    cursors = {f"{name}, near {row}, {first or 'no write before'}": (first + body).format("{0}", row, other)
+               for name, body in {**CURSORS, "held": HELD}.items()
+               for row, other in ((20, 1003), (1020, 3)) for first in ("", OTHER)}
+    held = {name: body for name, body in cursors.items() if name.startswith("held")}
+    for table in ("direct", "staged"):
+        assert c.sql(f"SELECT count(*) FROM lakehouse.data_files('{table}')") == "2", table
+        compare(c.db, table, {name: body for name, body in cursors.items() if name not in held})
+        for body in STARTED:
+            writes.expect_error(c.db, "BEGIN; " + body.format(table, 20), "55000", "cannot determine which managed scan produced the row")
+        for body in IN_USE:
+            writes.expect_error(c.db, f"BEGIN; {CURSOR.format(table)}SAVEPOINT s; {body.format(table)}", "55006", "being used by active queries")
+    for name, body in held.items():
+        heap, *managed = (outcome(c.db, table, body, "") for table in ("heap", "direct", "staged"))
+        assert isinstance(heap, list) and managed == [heap, heap], (name, managed, heap)
+        c.sql("SELECT lakehouse.publish_staged('staged')")
+
     # What is committed is what the transaction saw.
     for body in (INSERTS["twice"], CHANGES["an UPDATE that meets a row twice"]):
         heap, *managed = (outcome(c.db, table, body, "COMMIT") for table in ("heap", "direct", "staged"))
@@ -123,8 +225,8 @@ def check(c):
         heap, *managed = (c.sql(f"SELECT score, label FROM {table} ORDER BY 1, 2") for table in ("heap", "direct", "staged"))
         assert managed == [heap, heap], (body, managed, heap)
     print(json.dumps({"case": "managed-own-writes", "own rows": list(INSERTS), "changes": list(CHANGES),
-                      "errors": list(ERRORS), "refused": TWO_PARTS}))
+                      "cursors": [*CURSORS, "held over a commit"], "errors": list(ERRORS), "refused": TWO_PARTS}))
 
 
 if __name__ == "__main__":
-    writes.run_database(False, "UTF8", check)
+    writes.run_database(STOCK, "UTF8", check)

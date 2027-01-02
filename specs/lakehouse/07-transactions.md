@@ -106,11 +106,16 @@ twice therefore changes it once, `MERGE` raises `21000`, and all three raise
 `27000` when the row was changed before the statement opened its scan, as by a
 statement trigger. A function that changes the table while the scan is open,
 called for each row or in `score = (SELECT f())`, is refused with `55000`, as
-before. Two parts of one statement that change the same
+before. So is an `UPDATE` or `DELETE` of a table under an open cursor that has
+fetched from it, which a heap allows. Two parts of one statement that change the same
 table (`WITH d AS (DELETE …) DELETE …`) are refused with `55000` too, because
 two scans could have found the row. Since this change that includes a second
 part whose every row the first had already deleted; before, it skipped those
-rows (`managed-own-writes-check.py`). At PRE-COMMIT, before the staged-row push:
+rows (`managed-own-writes-check.py`). A cursor starts its scan at its first
+`FETCH`, and that can be after a savepoint. If the transaction's first write to
+the table came after the savepoint too, `ROLLBACK TO` frees the whole write state
+under the cursor. The scan notices it by a counter of freed states, and gives the
+rows of its snapshot as before. At PRE-COMMIT, before the staged-row push:
 
 1. **Rewrite pass** — each tombstoned file is re-read FROM THE BASE SNAPSHOT
    (never the catalog's current snapshot: that would race a concurrent
