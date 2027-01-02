@@ -1525,7 +1525,8 @@ with default features. Include the preceding controls in the same run.
 
 ```sh
 cargo test --locked -p pgdatalake-core --lib -- \
-  instance_tests::domains:: domain_pressure_preserves private_gets_match_idle \
+  short_common_allowance exhausted_group_slots execution_can_reclaim_only \
+  domain_pressure_preserves private_gets_match_idle \
   socket_prefix_under_partition_pressure staged_prefix_under_retention_pressure \
   peer_reclamation_changes
 ```
@@ -1544,9 +1545,9 @@ The following gates remain in the [tracker](06o-portable-advice.md#cache-deliver
 
 1. **C2 before timing.** Reconcile [authority](#authority-and-equality)
    and [RAM accounting](#retention-pressure-and-recovery) across domains.
-   Check outstanding grants during loss, cancellation, expiry and roster
-   changes. Separate private scheduler effects from admission. An
-   unexplained difference blocks the affected path.
+   Use the [interruption results](#domain-interruptions-and-queue-progress)
+   to separate handoff and queue progress from host recovery and
+   scheduling. An unexplained difference blocks the affected path.
 2. **C2ae held.** Obtain a new owner-approved study design and bounds,
    then reserve quiet time. The [C2x diagnostic](#c2x-diagnostic-result)
    cannot qualify A9. Do not rerun it. Record the paired observations
@@ -1555,6 +1556,94 @@ The following gates remain in the [tracker](06o-portable-advice.md#cache-deliver
    Reader evidence and each host dependency. C3 needs separate
    approval for shadow checks including [H1–H4](#adapter-and-release-gates).
    C4 needs its own RAM decision. Disk R7–R8 and transfer H5 stay separate.
+
+### Domain interruptions and queue progress
+
+**2027-01-02 UTC · C2ad follow-up, untimed.** Extend the
+[pressure controls](#remaining-cache-checks) from
+[#949](https://github.com/anvai-labs/pgdatalake/pull/949) in three
+independent fixtures. The Linux tests use two partitioned sockets in
+one process. Only the offline model exercises a roster and linked RAM.
+
+```text
+ Linux handoff     stop A -> hold refund -> recover table A -> settle
+                                  +-- B takes and returns credit
+
+ Linux queue       pause A -> queue release + refill -------> resume A
+                                  +-- B releases, refills and drains
+
+ Offline model     stop group work -> hold refunds ---------> drain group
+                                         +-- private copy + new extent
+```
+
+1. **[Handoff](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/domains/restart.rs) · R4–R6.**
+   Fill 6,144 private and 3,072 group retention bytes. Stop either
+   owner cleanly. While its refund is pending, the survivor keeps its
+   equal-numbered receipt and can take and return one execution byte.
+   Reattach the original table at epoch two with total credit one byte
+   below the retained charge and one execution byte reserved. Expect
+   one byte of total debt and two of retention debt. Retry a stale
+   release, replay the original grant, reject a changed shape and
+   refuse new work until settlement. A late duplicate refund leaves a
+   fresh grant intact. An empty replacement table lost the record in
+   the negative control. Only the continuous table qualifies here.
+
+2. **[Queue progress](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/instance_tests/scheduling.rs) · A9, R2.**
+   Pause one owner between accepts. Submit a release and a 6,144-byte
+   refill to its listening socket. Require both replies to be absent
+   before and after the other owner releases, refills and drains the
+   same allowance with matching keys. Resume, verify the ordered
+   replies, replay the refill, retry the old release and drain. Reverse
+   roles. Without the pause the first response was already readable
+   after a status request. The checks use message order alone.
+
+3. **[Enrollment](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/enrollment.rs) · A6, A9, R2–R3.**
+   Prepare a group copy and compare a pending peer fill with linking
+   disabled and enabled. Cancel both operations, expire both grants or
+   close the roster. Each of the six cases suppresses delivery and
+   publication. Cancelling only the copy allowed the fill to commit in
+   the negative control. While physical refunds wait, an independent
+   reader finishes a copy and extends its range. Its subsequent eight-byte
+   read needs one validation and no data request. Drain the group and,
+   on replacement, reject the old context and require a fresh cold
+   fill. Replaying messages bound to the old book leaves the new
+   receipts intact.
+
+Run the four tests from the core workspace with Linux default features.
+The enrollment case also runs with `--no-default-features`.
+
+```sh
+cargo test --locked -p pgdatalake-core --lib -- \
+  instance_tests::domains::restart:: instance_tests::scheduling:: \
+  private_work_survives_group_cancellation_expiry_and_roster_replacement
+```
+
+All four passed locally. Each socket has a separate owner thread.
+The restart fixture keeps pending client state on the correct thread.
+These controls do not qualify transparent retargeting of a live client,
+loss of both tables, host scheduling, parallel SQL or timing privacy.
+See the [exit checks](06o-portable-advice.md#c2-exit-checks) before
+requesting C2ae.
+
+### C2ae decision before measurement
+
+**Held for review.** Limit the proposed comparison to the independent
+reader alongside one explicitly enrolled group. Enrollment permits
+mutual occupancy observations only inside that group. Preserve all
+whole-file checks. Keep the build, reader demand and limits fixed.
+
+| Question | Comparison | Stop condition |
+|---|---|---|
+| Does content affect the private path? | Matching versus unrelated group fills with equal charge and reclaimability, for permitted and denied requests | Any foreign lookup on denial or unexplained change in private results, refusals, requests or credit |
+| Does occupancy affect progress? | Repeat with group absent, resident and evicted. Compare queue and completion separately, retaining the equal-load controls | Unapproved contention or failure to distinguish ordinary load from a match |
+| Can the proposed evidence answer the question? | Owner sets tolerances and their rationale before collection. Record order, individual pairs, counts, ranges and uncertainty | No agreed bound, missing evidence or a claim stronger than the observations support |
+
+The [sample cap](../RULES.md#10-cloud-and-runtime-evidence) permits
+at most three timed observations per arm here. They cannot establish
+a disclosure probability or statistical equivalence. If the decision
+requires either, leave A9 open and revisit the design before scheduling
+a run. The [5% diagnostic](#diagnostic-bounds) supplies no acceptance
+threshold. A quiet reservation and separate approval remain necessary.
 
 ### C2a partitioned owner cases
 

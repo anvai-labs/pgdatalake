@@ -1491,6 +1491,20 @@ The [delivery tracker](06o-portable-advice.md#cache-delivery-tracker)
 keeps C2ae timing **HELD** and the C2 exit audit open. No timing run, C3 shadow or
 serving change is approved.
 
+**Handoff and cancellation.** Keep every pending reservation and refund
+bound to its domain, holder and ledger lineage. Two sockets can issue
+the same numeric ID. Never flush one domain's backlog to another.
+Recover against a verified continuous table or fence uncertain debt.
+A new roster requires fresh authority even after the old book drains.
+Cancel each operation in flight. Cancelling a copy alone leaves an
+independent fill eligible to publish.
+
+The [interruption controls](21d-payload-tests.md#domain-interruptions-and-queue-progress)
+separate three properties. One ledger survives a clean handoff, one
+owner progresses while the other is paused, and independent model
+work survives group cancellation. A host still needs to establish
+its own queue bounds, scheduling and safe takeover.
+
 ### Approval before linking
 
 **No serving domain is approved.** Require explicit owner decisions on the

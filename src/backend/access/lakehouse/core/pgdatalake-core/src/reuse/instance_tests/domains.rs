@@ -1,10 +1,15 @@
 //! Two socket ledgers. Both peers have the test process's credentials.
 //! A receipt belongs to its socket even when the numeric IDs coincide.
+#[path = "domains/restart.rs"]
+mod restart;
+
 use super::{table_bytes, Budget, GrantClass, Limits, ReleaseOutcome, Server, Table, SLOTS};
 
 pub(in crate::reuse::ranges) struct Domains {
     pub(in crate::reuse::ranges) private: Server,
     pub(in crate::reuse::ranges) group: Server,
+    private_table: Table,
+    group_table: Table,
 }
 
 impl Domains {
@@ -31,13 +36,14 @@ impl Domains {
         let (bytes, slots) = Self::required(private, group).unwrap();
         Self::checked(bytes, slots, private, group, |limits| {
             let table = Table::new();
-            Server::start(
+            let server = Server::start(
                 1,
                 limits.total(),
                 limits.execution_reserve(),
                 table.bytes(),
                 &table,
-            )
+            );
+            (server, table)
         })
         .unwrap()
     }
@@ -47,15 +53,19 @@ impl Domains {
         slots: usize,
         private: Limits,
         group: Limits,
-        start: impl Fn(Limits) -> Server,
+        start: impl Fn(Limits) -> (Server, Table),
     ) -> Option<Self> {
         let (needed, records) = Self::required(private, group)?;
         if bytes < needed || slots < records {
             return None;
         }
+        let (private, private_table) = start(private);
+        let (group, group_table) = start(group);
         Some(Self {
-            private: start(private),
-            group: start(group),
+            private,
+            group,
+            private_table,
+            group_table,
         })
     }
 }

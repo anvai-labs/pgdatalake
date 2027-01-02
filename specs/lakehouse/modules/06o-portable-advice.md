@@ -179,7 +179,7 @@ ProximaDB behind separate restarts and pins.
 
 ### Cache delivery tracker
 
-**2027-01-01 · C2 open.** Count each milestone equally through the
+**2027-01-02 UTC · C2 open.** Count each milestone equally through the
 RAM decision. C0 and C1 are complete (2/5, 40%), C2 is in progress
 (1/5, 20%) and C3 and C4 are pending (2/5, 40%). **Three of five gates
 remain open (60%).** Engineering effort varies by gate.
@@ -191,8 +191,8 @@ without closing an entire gate.
 |---|---|---|
 | C0 and C1 complete for design and model | [Scope](21c-range-payloads.md) and [synthetic oracle](fixtures/range-payloads/README.md) | Preserve independent provider access and logical charges |
 | C2 through C2ab | [#941](https://github.com/anvai-labs/pgdatalake/pull/941) limits modeled visibility to enrolled peers. [#946](https://github.com/anvai-labs/pgdatalake/pull/946) fixes private demand. [#948](https://github.com/anvai-labs/pgdatalake/pull/948) shows why separate identities still compete | Bound credit and reclaim rights separately |
-| C2ac and C2ad offline | [Fixed allowances](21e-cache-sizing.md#fixed-domain-budgets) and [pressure comparisons](21d-payload-tests.md#remaining-cache-checks) | Review gaps across both paths before proposing a study |
-| C2ae held, C2 exit open | [A9](#c2-exit-checks) lacks an approved qualifying comparison. The [diagnostic](21d-payload-tests.md#c2x-diagnostic-result) flagged controls | Owner decides study scope and bounds. Reserve a quiet window separately. Reconcile the RAM matrix before requesting C3 |
+| C2ac and C2ad offline | [#949](https://github.com/anvai-labs/pgdatalake/pull/949) covered [fixed allowances](21e-cache-sizing.md#fixed-domain-budgets) and [pressure](21d-payload-tests.md#remaining-cache-checks). [Interruption controls](21d-payload-tests.md#domain-interruptions-and-queue-progress) cover clean handoff, queue progress and interrupted group work | Review limits of separate fixtures before timing |
+| C2ae held, C2 exit open | [A9](#c2-exit-checks) lacks an approved qualifying comparison. The [diagnostic](21d-payload-tests.md#c2x-diagnostic-result) flagged controls | Owner decides [study scope and bounds](21d-payload-tests.md#c2ae-decision-before-measurement). Reserve a quiet window separately. Reconcile the RAM matrix before requesting C3 |
 | C3 held | No approved PostgreSQL observation scope | Owner authorizes shadow only after C2. Verify hosts independently |
 | C4 blocked | Requires C3 and measured net benefit | Owner records a decision and separately authorizes any trial |
 
@@ -239,6 +239,7 @@ Track the landed commit and any change in forecast at the next checkpoint.
                         -> C2ab partitioned socket pressure and requests
                         -> C2ac fixed bytes and slots
                         -> C2ad prefix and exact replays in parallel
+                        -> C2ad handoff, queue and enrollment controls
                         -> C2ae privacy qualification, held
                         -> C2 exit checks below
                         -> C3 PostgreSQL shadow -> C4 RAM decision
@@ -286,7 +287,7 @@ backing lifetime. Require **both** C1b and C2a before splitting ownership.
 | C2aa · Isolated | After C2z [hold private policy fixed](21c-range-payloads.md#independent-demand-under-group-pressure) and [replay admissions and HTTP](21d-payload-tests.md#private-pressure-controls) | Separate host fixtures, fixed outer receipts and a loopback Reader check. No evidence of scheduler or timing isolation |
 | C2ab · Isolated | After C2aa compare [prefix and exact grants](21c-range-payloads.md#pressure-across-separate-retention-pools) with [controlled pressure](21d-payload-tests.md#partitioned-pressure-controls) | Common credit changes offers, staged overflow and private GETs. Equal charge and reclaimability produced the same request trace for matching and unrelated data |
 | C2ac · Isolated | After C2ab preflight [both domain budgets](21e-cache-sizing.md#fixed-domain-budgets) | Check bytes, slots, receipts and victims on separate sockets |
-| C2ad · Isolated | After C2ac [compare both paths](21d-payload-tests.md#remaining-cache-checks) at fixed private demand | Replay prefix grants and GETs with group pressure and after release |
+| C2ad · Isolated | After C2ac [compare both paths](21d-payload-tests.md#remaining-cache-checks) at fixed private demand | Replay prefix grants and GETs under pressure, then [interrupt each domain](21d-payload-tests.md#domain-interruptions-and-queue-progress) |
 | C2ae · Held | Review [domain allowances](21c-range-payloads.md#domain-allowances) and remaining privacy risks after C2ad | Require new owner-approved bounds, a quiet reservation and a qualifying comparison before C2 exit |
 | C3 · Held | Shadow only after approval. Compare with observation disabled and verify [each adapter](21c-range-payloads.md#one-implementation-in-anvai-lake-io) separately, including negative controls. Exercise ledger loss, peer authentication, revocation and cancellation | Preserve the current owner protocol for unsupported peers. No serving from shadow results |
 
@@ -335,7 +336,7 @@ repeat applicable owner, privacy and adapter gates even if C4 passes.
 
 ### C2 exit checks
 
-**2027-01-01 · Open after C2ad.** The untimed audit now covers the
+**2027-01-02 UTC · Open after C2ad.** The untimed audit now covers the
 five questions raised after C2s. Scope each result to the controls
 below and the [acceptance matrix](21d-payload-tests.md#authority-and-equality).
 The isolated linked experiment and partitioned Reader are distinct.
@@ -368,7 +369,7 @@ The isolated linked experiment and partitioned Reader are distinct.
                                                         |
                                   C2ad prefix and exact controls
                                                         |
-                                  review remaining isolation requirements
+                                  C2ad handoff, queue and enrollment controls
                                                         |
                                   C2ae held pending approval and quiet time
                                                         |
@@ -421,8 +422,13 @@ C2ac bounds bytes and slots for two independent socket owners before
 starting either. C2ad repeats the private offer, spill and GET checks
 under group pressure and after release. The idle control has the same
 private limits. These tests separate capacity effects in one process.
-They leave shared scheduling, recovery across both domains and timing
-open. No live protocol change is approved.
+The [interruption cases](21d-payload-tests.md#domain-interruptions-and-queue-progress)
+add both directions of clean handoff under debt and deterministic
+progress during a pause. In the model private work finishes with
+group refunds pending. Keep live takeover and scheduler qualification
+in C3. A9 still needs a decision on allowable observations under
+ordinary contention and evidence at equal load. No live protocol
+change is approved.
 
 Keep the [5% screen](21d-payload-tests.md#diagnostic-bounds) diagnostic
 only. Do not repeat the pilot or replace samples. A separate timing
