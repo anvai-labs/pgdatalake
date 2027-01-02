@@ -17,7 +17,12 @@ A kept answer may delay when a read sees another engine's commit. It may not:
 
 Each table-answer case first proves that the kept answer is in play: a plain read after
 Trino's commit still shows the old count. `--stock` runs the cases the stock
-package has: no managed table, no FOR VERSION AS OF and no request ledger.
+reader package has: no FOR VERSION AS OF, and no request ledger. The cases that
+it leaves out are named in the output. Those of managed tables, which the second
+extension for PostgreSQL 19 has as well, run on the fork only.
+Give it a server that has not seen a commit of unknown outcome in the last ten
+minutes, as fdw-direct-write-check.py makes them: until then no backend keeps an
+answer. The run then stops at once and says so.
 On stock PostgreSQL 17 and 18, which keep no answer, one case checks just that.
 The separate parquet_commit case uses a PostgreSQL writer on every version
 and asks the catalog for the current snapshot on new scans.
@@ -596,18 +601,20 @@ def event_trigger(t):
     t.run(f"CREATE FUNCTION {fn}() RETURNS event_trigger LANGUAGE plpgsql AS $$ DECLARE v bigint; BEGIN "
           f"v := {top}(); INSERT INTO {t.name} VALUES (v + 1); END $$")
     t.run(f"CREATE EVENT TRIGGER {fn} ON ddl_command_end EXECUTE FUNCTION {fn}()")
-    # creating the view fires the trigger as well, so the rows are not counted here
-    t.run(f"CREATE MATERIALIZED VIEW {t.name}_mv AS SELECT 1 AS k")
-    t.keep()
-    t.commit("20")
-    t.run(f"CREATE TEMP TABLE {t.name}_copy AS SELECT 1 AS k")
-    assert t.catalog_rows()[-2:] == [20, 21], ("an event trigger of CREATE TABLE AS", t.catalog_rows())
-    t.keep()
-    t.commit("30")
-    t.run(f"REFRESH MATERIALIZED VIEW {t.name}_mv")
-    assert t.catalog_rows()[-2:] == [30, 31], ("an event trigger of REFRESH", t.catalog_rows())
-    # or it would write at every later DDL, and so end what later cases keep
-    t.run(f"DROP EVENT TRIGGER {fn}")
+    try:
+        # creating the view fires the trigger as well, so the rows are not counted here
+        t.run(f"CREATE MATERIALIZED VIEW {t.name}_mv AS SELECT 1 AS k")
+        t.keep()
+        t.commit("20")
+        t.run(f"CREATE TEMP TABLE {t.name}_copy AS SELECT 1 AS k")
+        assert t.catalog_rows()[-2:] == [20, 21], ("an event trigger of CREATE TABLE AS", t.catalog_rows())
+        t.keep()
+        t.commit("30")
+        t.run(f"REFRESH MATERIALIZED VIEW {t.name}_mv")
+        assert t.catalog_rows()[-2:] == [30, 31], ("an event trigger of REFRESH", t.catalog_rows())
+    finally:
+        # or it would write at every later DDL, and so end what later cases keep
+        t.run(f"DROP EVENT TRIGGER {fn}")
 
 
 def rule_actions(t):
@@ -1410,6 +1417,16 @@ def nothing_is_kept(t):
         assert t.run(f"SELECT max(k) FROM {t.name}") == [str(value)], ("a fresh answer", value)
 
 
+def answers_are_kept(t):
+    """One line in place of thirty failed cases, on a server that keeps no answer now."""
+    count = f"SELECT count(k) FROM {t.foreign().name}"
+    before = t.run(count)
+    trino(f"INSERT INTO {t.remote} VALUES 4")
+    if t.run(count) != before:
+        raise SystemExit("this server keeps no answer: has it seen a commit of unknown outcome in the last ten "
+                         "minutes (spec 23 section 4), as fdw-direct-write-check.py makes them? Restart it, or run this first")
+
+
 STOCK = [parquet_commit, new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
          rollback_keeps, execute_select_asks, execute_params, execute_params_cte,
          explain_execute_params, cursor_asks, routine_asks, deferred_trigger_loop, rule_through_utility,
@@ -1434,7 +1451,8 @@ def main():
     ns = "taoe_" + uuid4().hex[:12]
     name = "taoe_" + uuid4().hex[:8]
     cases = STOCK if stock else STOCK + FORK
-    if int(sql("postgres", "SHOW server_version_num")) < 190000:
+    can_keep = int(sql("postgres", "SHOW server_version_num")) >= 190000
+    if not can_keep:
         cases = [nothing_is_kept, parquet_commit]
     # a run that breaks one rule may name the cases that pin it (CASES=a,b)
     picked = [case for case in cases if case.__name__ in os.getenv("CASES", "").split(",")]
@@ -1455,6 +1473,13 @@ def main():
                 CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS
                     (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
             """)
+            # Selecting only parquet_commit needs no answer kept across statements.
+            if can_keep and any(case is not parquet_commit for case in cases):
+                with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
+                    if stock:
+                        run("LOAD 'anvai_lake_fdw'")
+                    run("SET lakehouse.catalog_table_ttl_sec = '5min'")
+                    answers_are_kept(Case(ns, run, "first", stock))
             for n, case in enumerate(cases):
                 with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
                     if stock:
@@ -1464,15 +1489,17 @@ def main():
                         case(Case(ns, run, f"t{n}", stock))
                     except AssertionError as error:
                         failed[case.__name__] = str(error)[:300]
+                        print(f"failed: {case.__name__}: {failed[case.__name__]}", file=sys.stderr, flush=True)
         finally:
             sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
     finally:
-        for n in range(len(cases)):
-            trino(f"DROP TABLE IF EXISTS iceberg.{ns}.t{n}")
+        for table in ("first", *(f"t{n}" for n in range(len(cases)))):
+            trino(f"DROP TABLE IF EXISTS iceberg.{ns}.{table}")
         trino(f"DROP SCHEMA IF EXISTS iceberg.{ns}")
     print(json.dumps({"case": "table-answers-other-engine", "stock": stock,
                       "elapsed_seconds": round(time.monotonic() - start, 3),
-                      "ran": [case.__name__ for case in cases], "failed": failed}), flush=True)
+                      "ran": [case.__name__ for case in cases],
+                      "left_out": [case.__name__ for case in STOCK + FORK if case not in cases], "failed": failed}), flush=True)
     assert not failed, failed
 
 

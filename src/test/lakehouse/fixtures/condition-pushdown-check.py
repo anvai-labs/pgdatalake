@@ -34,6 +34,7 @@ import struct
 import sys
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -42,6 +43,7 @@ import pyarrow as pa
 
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
+from scan_helper_checks import answers_at_once, has_helpers  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "fdw_join_pruning", Path(__file__).with_name("fdw-join-pruning-check.py"))
@@ -183,8 +185,8 @@ def answers(db, table, conditions, plan):
     lines = []
     for first in range(0, len(conditions), 50):
         # One call has a time limit, which a busy host can reach.
-        text = sql(db, plan + " ".join(f"SELECT {listed} FROM {table} WHERE {c};" for c in conditions[first:first + 50]))
-        lines += [line for line in text.splitlines() if line and line != "SET"]
+        part = [f"SELECT {listed} FROM {table} WHERE {c}" for c in conditions[first:first + 50]]
+        lines += answers_at_once(partial(sql, db), plan, part)
     assert len(lines) == len(conditions), (table, len(lines))
     return lines
 
@@ -290,7 +292,7 @@ if __name__ == "__main__":
                 for table in ("spread", "one", "bare", "wide"):
                     sql(name, f"CREATE FOREIGN TABLE {table} ({columns}) SERVER catalog OPTIONS (table '{name}.{table}')")
                 reaches(name, rows)
-                helpers = sql(name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'").strip() == "1"
+                helpers = has_helpers(lambda query: sql(name, query))
                 rng = random.Random(11)
                 conditions = [condition(rng, 3) for _ in range(CONDITIONS)]
                 checked = 0

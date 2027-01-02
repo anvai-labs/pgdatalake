@@ -39,6 +39,7 @@ import pyarrow as pa
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
 from pushdown_fixture import fixture, pruning  # noqa: E402
+from scan_helper_checks import has_helpers  # noqa: E402
 
 EPOCH = datetime(1970, 1, 1)
 MIN_I64 = -(2 ** 63)
@@ -277,7 +278,7 @@ def rounded(db, namespace, table):
 
 def main():
     with fixture("moments", build) as (db, (tables,)):
-        helpers = sql(db.name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'") == "1"
+        helpers = has_helpers(lambda query: db.scalar("", query))
         for unit, table in tables.items():
             create(db.name, db.name, unit, table)
         checked = sum(exercise(db, unit, table, settings, helpers, every)

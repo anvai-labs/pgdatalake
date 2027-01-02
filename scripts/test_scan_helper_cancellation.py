@@ -1,4 +1,4 @@
-"""Exercise the parity fixture's cancellation checks without PostgreSQL."""
+"""Exercise scan mode and cancellation checks without PostgreSQL."""
 from pathlib import Path
 import sys
 import unittest
@@ -14,6 +14,65 @@ EXTRA = IDLE + ["44"]
 QUERY = "EXPLAIN (ANALYZE) SELECT score FROM events"
 TIMEOUT = "SET statement_timeout = '300ms'"
 RESET = "RESET statement_timeout"
+
+
+class ScanMode(unittest.TestCase):
+    @staticmethod
+    def gather(launched, kind="Foreign Scan", shared=True):
+        scan = {"Node Type": kind, "Parallel Aware": shared, "Actual Loops": 1}
+        if kind == "Foreign Scan":
+            scan["Lakehouse table"] = "demo.events"
+        if kind == "Custom Scan":
+            scan["Custom Plan Provider"] = "LakehouseManagedScan"
+        return {"Node Type": "Gather", "Workers Planned": 2, "Workers Launched": launched, "Plans": [scan]}
+
+    def test_unrelated_workers_do_not_count(self):
+        plan = {"Node Type": "Append", "Plans": [self.gather(2, "Seq Scan"), self.gather(0)]}
+        with self.assertRaisesRegex(AssertionError, "no worker.*scan"):
+            checks.happened([{"Plan": plan}], "workers")
+        self.assertTrue(checks.happened([{"Plan": self.gather(1)}], "workers"))
+
+    def test_only_executed_lakehouse_inputs_count(self):
+        for kind, key in (("Foreign Scan", "Lakehouse table"), ("Custom Scan", "Custom Plan Provider")):
+            plan = self.gather(1, kind)
+            scan = plan["Plans"][0]
+            self.assertTrue(checks.happened([{"Plan": plan}], "workers"))
+            for change in ({"Actual Loops": 0}, {"Parent Relationship": "InitPlan"}, {"Parent Relationship": "SubPlan"}):
+                with self.subTest(kind=kind, change=change), self.assertRaises(AssertionError):
+                    checks.happened([{"Plan": {**plan, "Plans": [{**scan, **change}]}}], "workers")
+            del scan[key]
+            with self.subTest(kind=kind), self.assertRaises(AssertionError):
+                checks.happened([{"Plan": plan}], "workers")
+
+    def test_only_an_empty_answer_can_decline_a_scan_below_a_false_guard(self):
+        plan = self.gather(1)
+        scan = plan["Plans"][0]
+        scan["Actual Loops"] = 0
+        gate = {"Node Type": "Result", "One-Time Filter": "($1 <> 0)", "Actual Rows": 0,
+                "Actual Loops": 1, "Plans": [scan]}
+        plan["Plans"] = [gate]
+        with self.assertRaises(AssertionError):
+            checks.happened([{"Plan": plan}], "workers")
+        self.assertFalse(checks.happened([{"Plan": plan}], "workers", checks.NO_ROW))
+        plan["Plans"] = [scan, {**gate, "Plans": []}]
+        with self.assertRaises(AssertionError):
+            checks.happened([{"Plan": plan}], "workers", checks.NO_ROW)
+
+    def test_parallel_outer_does_not_prove_a_parallel_inner(self):
+        outer = self.gather(1, "Seq Scan")
+        inner = self.gather(0, shared=False)["Plans"][0]
+        join = {"Node Type": "Nested Loop", "Plans": [outer, inner]}
+        reason = ("parallel local input",)
+        self.assertFalse(checks.happened([{"Plan": join}], "workers", reason))
+        outer["Plans"][0]["Actual Loops"] = 0
+        with self.assertRaises(AssertionError):
+            checks.happened([{"Plan": join}], "workers", reason)
+
+    def test_no_plan_and_no_launch_have_distinct_diagnostics(self):
+        with self.assertRaisesRegex(AssertionError, "CPUs"):
+            checks.happened([{"Plan": self.gather(0)["Plans"][0]}], "workers")
+        with self.assertRaisesRegex(AssertionError, "worker slots"):
+            checks.happened([{"Plan": self.gather(0)}], "workers")
 
 
 class Cancellation(unittest.TestCase):

@@ -9,6 +9,11 @@ FDW, with pyarrow from the committed data files (the independent oracle),
 and from the metadata the catalog serves.  Run with PG* and psql pointing
 at a disposable cluster (fork build, or the stock PG19 package with
 --stock).
+
+`--stock` runs the foreign tables alone, and says so (LEFT_OUT). The package
+for PostgreSQL 19 has managed tables too, and stock-managed-check.py covers
+what they share with these cases only in part: it writes, changes and
+publishes them, and meets no conflict, no cancelled commit and no lost reply.
 """
 
 import io
@@ -369,23 +374,28 @@ def b12_parent_upload(c):
     c.report(case="b12-parent-upload-refused-and-interruptible")
 
 
-def b13_commit_cancellation(c, stock):
-    """Only a pre-catalog cancellation proves that nothing committed."""
-    hooks = c.origin["hooks"]
-    app = "cancel_" + c.db
+def cancel_at(c, hook):
+    """Arm one cancellation. A previous round's backend may still be exiting."""
+    app = "cancel_" + uuid4().hex
 
-    def cancel():
+    def cancel(_state=None):
         assert c.sql(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
                      f"WHERE datname = current_database() AND application_name = '{app}'") == "t"
 
-    prefix = f"SET application_name = '{app}'; "
+    c.origin["hooks"][hook] = cancel
+    return f"SET application_name = '{app}'; "
+
+
+def b13_commit_cancellation(c, stock):
+    """Only a pre-catalog cancellation proves that nothing committed."""
     if not stock:
         for mode in ("cow", "staged"):
             c.sql(f"CREATE TABLE cancel_{mode}(score bigint, label text) USING lakehouse "
                   f"WITH(write_mode='{mode}'); SELECT lakehouse.attach_table("
                   f"'cancel_{mode}', '{c.db}.eventsb', 'fdwcat')")
         c.resets()
-        hooks.update(stall_data_once=True, cancel_in_put=cancel)
+        c.origin["hooks"]["stall_data_once"] = True
+        prefix = cancel_at(c, "cancel_in_put")
         expect_error(c.db, prefix + "BEGIN; INSERT INTO cancel_cow VALUES (110, 'cow'); COMMIT",
                      "57014", "canceling statement")
         assert not c.snapshot_posts("eventsb")
@@ -396,7 +406,7 @@ def b13_commit_cancellation(c, stock):
         if name == "cancel_staged":
             c.sql(command)
             command = "SELECT lakehouse.publish_staged('cancel_staged')"
-        hooks["cancel_after_post"] = cancel
+        prefix = cancel_at(c, "cancel_after_post")
         expect_error(c.db, prefix + command, "40003")
         assert len(c.snapshot_posts("eventsb")) == 1
         assert f"113:{name}" in committed_rows(c.db, "ev_b")
@@ -1342,12 +1352,7 @@ def repair_field_ids(c):
                 if option.startswith("exact"):
                     assert c.sql(call) == "exact"
                 else:
-                    app = "repair_cancel_" + c.db
-                    def cancel(_):
-                        assert c.sql(f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
-                                     f"WHERE datname=current_database() AND application_name='{app}'") == "t"
-                    c.origin["hooks"]["before_success"] = cancel
-                    expect_error(c.db, f"SET application_name='{app}'; " + call, "40003", "reconcile")
+                    expect_error(c.db, cancel_at(c, "before_success") + call, "40003", "reconcile")
                     [(path, _)] = data_files(c.origin, c.locations[name])
                     schema = pq.read_schema(io.BytesIO(c.origin["objects"][path]))
                     assert schema.field("score").nullable and not schema.field("label").nullable, schema
@@ -2213,12 +2218,18 @@ def exercise(db, directory, stock, latin=False, only=None):
     print("fdw-direct-write: all cases green", flush=True)
 
 
+LEFT_OUT = ("managed tables: conflicts, cancel at commit, lost replies, repair, refusals, savepoint rollback, "
+            "encodings and the one snapshot of a statement run on the fork only")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the fixture requires Python assertions")
     stock = "--stock" in sys.argv[1:]
     for encoding in ("UTF8", "LATIN1"):
         run_database(stock, encoding)
+    if stock:
+        print(json.dumps({"left_out": LEFT_OUT}), flush=True)
 
 
 def run_database(stock, encoding, only=None):

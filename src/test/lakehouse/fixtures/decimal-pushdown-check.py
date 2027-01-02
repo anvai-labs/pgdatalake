@@ -45,6 +45,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
 from pushdown_fixture import fixture, pruning  # noqa: E402
+from scan_helper_checks import has_helpers  # noqa: E402
 
 SERIAL = "SET parallel_setup_cost = 1e12; "
 PARALLEL = ("SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; "
@@ -260,7 +261,7 @@ def exercise(db, name, tag, declared, helpers):
 
 def main():
     with fixture("decimals", build) as (db, _):
-        helpers = sql(db.name, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'") == "1"
+        helpers = has_helpers(lambda query: db.scalar("", query))
         checked = 0
         for column, (precision, scale, _, _) in COLUMNS.items():
             # Without a scale, with the stored one, and with others.

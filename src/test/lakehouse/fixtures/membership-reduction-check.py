@@ -24,6 +24,8 @@ Pins:
      role changed. A cancelled or failed read leaves the session able to ask again.
  11. A parallel read that fails with files open in its processes leaves the
      server and the session alive, also within an exception block.
+     Such a statement has no plan to show that workers took part. A planted fault
+     does: a close that uses the shared state crashes the server here.
  10. In a parallel scan every process reduces its rows, below a Gather Merge or a
      Gather: with or without the leader, without a worker, in a Gather that runs
      again, and with a plan from the cache.
@@ -41,11 +43,13 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from unittest.mock import patch
+from uuid import uuid4
 
 import pyarrow as pa
 
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
+from scan_helper_checks import claimed, happened, has_helpers, managed_tables  # noqa: E402
 from pushdown_fixture import pruning  # noqa: E402
 
 pages = import_module("page-skipping-check")
@@ -67,6 +71,8 @@ HELPERS = ("SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET 
 READ, KEPT = "Iceberg membership rows read", "Iceberg membership rows kept"
 REDUCED, DECLINED = "Iceberg membership batches reduced", "Iceberg membership batches declined"
 WHY = "Iceberg membership first decline"
+# Why no worker starts for a managed table that this transaction has changed.
+OWN = "only the leader sees what its own transaction changed"
 FAR = 1 << 32
 # Reduced before the row security, under it neither for the owner nor for a role, and after it for both.
 CACHED = [True, False, False, True, True]
@@ -155,14 +161,9 @@ def main(db, root):
                 (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
             {"".join(f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS (table '{db}.{name}');" for name in TABLES)}
             CREATE TABLE loc AS SELECT * FROM generate_series(1, 3) id""")
-        # Managed tables: in the fork, and in the second extension of the PostgreSQL 19 package.
-        stock = sql(db, "SELECT count(*) FROM pg_available_extensions WHERE name = 'lakehouse_managed'") == "1"
-        options = "" if stock else "WITH (write_mode='cow')"
-        if stock:
-            sql(db, "CREATE EXTENSION lakehouse_managed")
-        managed = sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
-        helpers = sql(db, "SELECT count(*) FROM runs; SELECT count(*) FROM pg_settings "
-                          "WHERE name = 'lakehouse.scan_helpers'").splitlines()[-1] == "1"
+        options = managed_tables(lambda query: sql(db, query))
+        managed = options is not None
+        helpers = has_helpers(lambda query: sql(db, query))
         faces = [""]
         if managed:
             for name in TABLES:
@@ -170,10 +171,13 @@ def main(db, root):
                         f"SELECT lakehouse.attach_table('m_{name}', '{db}.{name}', 'catalog')")
             faces.append("m_")
 
-        def report(settings, query, before=""):
-            """What each scan of the statement says of its rows."""
+        def report(settings, query, before="", alone=None):
+            """What each scan of the statement says of its rows. What the settings ask for must take
+            part (scan_helper_checks.happened), unless `alone` names why one process reads alone."""
             text = sql(db, settings + before + "SELECT 'plan'; EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) " + query)
-            out, nodes = [], [json.loads(text.split("plan\n")[-1].split("\nROLLBACK")[0])[0]["Plan"]]
+            plan = json.loads(text.split("plan\n")[-1].split("\nROLLBACK")[0])
+            happened(plan, "neither" if alone else claimed(settings))
+            out, nodes = [], [plan[0]["Plan"]]
             while nodes:
                 node = nodes.pop()
                 nodes += node.get("Plans", [])
@@ -181,8 +185,8 @@ def main(db, root):
                     out.append(node)
             return out
 
-        def whole(settings, query, before="", count=1):
-            nodes = report(settings, query, before)
+        def whole(settings, query, before="", count=1, alone=None):
+            nodes = report(settings, query, before, alone)
             assert len(nodes) >= count and not any(READ in node for node in nodes), (query, nodes)
 
         # Pins 1, 2, 6 and 7.
@@ -268,7 +272,7 @@ def main(db, root):
                 whole(ON, query)
                 assert sql(db, ON + query) == want, query
                 # Nor does a worker leave out a row that the leader has not proved useless.
-                whole(PARALLEL, query)
+                whole(PARALLEL, query, alone="PostgreSQL's own scan" if face and ("tableoid" in query or "x IS" in query) else None)
                 assert sorted(sql(db, PARALLEL + query).split("\n")) == sorted(want.split("\n")), query
             # Every process reduces what it reads, also if the leader only waits, or reads alone.
             for more in ("", "SET parallel_leader_participation = off; ", "SET max_parallel_workers = 0; "):
@@ -318,9 +322,9 @@ def main(db, root):
                 assert sorted(READ in node for node in nodes) == [False, True], nodes
                 node = next(node for node in nodes if READ not in node)
                 assert round(node["Actual Rows"] * node["Actual Loops"]) == 7500, nodes
-            # Two scans below one Gather: no aggregate can prove either.
+            # Two scans below one Gather: no aggregate can prove either. Managed tables are not shared there.
             both = f"SELECT k FROM (SELECT k, v FROM {t} UNION ALL SELECT k, v + 1 FROM {t}) q WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1"
-            whole(PARALLEL, both, count=2)
+            whole(PARALLEL, both, count=2, alone="below UNION ALL" if face else None)
             assert sorted(sql(db, PARALLEL + both).split("\n")) == sorted({str(row[0]) for part in TABLES["runs"] for row in part}), both
 
             # Pin 5.
@@ -340,14 +344,22 @@ def main(db, root):
                                "SET lakehouse.membership_reduction = off; EXECUTE q").split("\n")
             assert got == [str(k) for k in want] * 2, len(got)
 
-        with ThreadPoolExecutor(2) as pool:
-            list(pool.map(other, faces))
+        # A proof on one face may need both parallel worker slots.
+        for face in faces:
+            other(face)
         # One at a time: a server may allow no more helpers than one scan asks for.
         for face in faces if helpers else ():
             query = ask(face + "runs")
             assert sorted(sql(db, HELPERS + query).split("\n")) == groups("runs")
             node, = report(HELPERS, query)
             assert node["Lakehouse Helpers Started"] > 0 and READ not in node, node
+            # A group can lose a row and stay. So every row counts too.
+            query = f"SELECT count(*), sum(k), sum(v) FROM (SELECT k, v FROM {face}runs WHERE k IS NOT NULL OFFSET 0) q"
+            rows = [row for part in TABLES["runs"] for row in part]
+            for settings in (HELPERS, PARALLEL):
+                got = sql(db, settings + query)
+                report(settings, query)
+                assert got == f"{len(rows)}|{sum(row[0] for row in rows)}|{sum(row[1] for row in rows)}", (settings, got)
 
         # Pin 6. Key 2 has one value, and key 9000 no row.
         if managed:
@@ -356,13 +368,13 @@ def main(db, root):
             for settings in (ON, PARALLEL):
                 got = sorted(sql(db, settings + f"BEGIN; {own}{ask(t)}; ROLLBACK").split("\n"))
                 assert got == sorted(base + ["2", "9000"]), got[:5]
-                whole(settings, ask(t), before=f"BEGIN; {own}")
+                whole(settings, ask(t), before=f"BEGIN; {own}", alone=OWN)
             # Without the row that gives key 0 its second value, the group goes.
             gone = f"DELETE FROM {t} WHERE k = 0 AND v > 7; "
             for settings in (ON, PARALLEL):
                 got = sorted(sql(db, settings + f"BEGIN; {gone}{ask(t)}; ROLLBACK").split("\n"))
                 assert got == [k for k in base if k != "0"], got[:5]
-                whole(settings, ask(t), before=f"BEGIN; {gone}")
+                whole(settings, ask(t), before=f"BEGIN; {gone}", alone=OWN)
                 assert sql(db, settings + f"BEGIN; TRUNCATE {t}; {ask(t)}; ROLLBACK") == ""
             # The cursor was declared first and does not see them.
             for change in (own, gone):
@@ -474,21 +486,26 @@ def main(db, root):
                     ends(f"SELECT 1 / (k - k) FROM ({query}) q", "division by zero")
                     delays.update(dict.fromkeys(paths, 2))
 
-                    def cancel_read():
-                        """Cancel once a page is asked for: a file is open then, and its session is found."""
+                    def cancel_read(app):
+                        """Cancel this round's session once it has opened the file and requested a page."""
                         for _ in range(600):
-                            if any(delays.seen.get(path, 0) > delays.spare for path in paths) and "t" in sql(db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() "
-                                                              "AND query LIKE 'EXECUTE q%' AND state = 'active' AND backend_type = 'client backend'"):
-                                return
+                            if any(delays.seen.get(path, 0) > delays.spare for path in paths):
+                                sent = sql(db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                                               f"WHERE datname = current_database() AND application_name = '{app}' "
+                                               "AND query LIKE 'EXECUTE q%' AND state = 'active' AND backend_type = 'client backend'")
+                                if sent == "t":
+                                    return
                             time.sleep(0.1)
+                        raise AssertionError(("no active reader to cancel", app))
 
                     for failing, reason in (("SET statement_timeout = '400ms'; EXECUTE q", "statement timeout"), ("EXECUTE q", "user request")):
                         delays.seen.clear()
                         delays.spare = 2    # both belong to the open
                         if reason == "user request":
                             with ThreadPoolExecutor(1) as other_session:
-                                cancelled = other_session.submit(cancel_read)
-                                ends(failing, reason)
+                                app = "reduce_" + uuid4().hex
+                                cancelled = other_session.submit(cancel_read, app)
+                                ends(f"SET application_name = '{app}'; {failing}", reason)
                                 cancelled.result()
                         else:
                             ends(failing, reason)

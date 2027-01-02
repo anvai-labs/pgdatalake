@@ -23,6 +23,7 @@ Pins, over foreign and managed tables, serial and parallel:
 """
 from datetime import date, timedelta
 from decimal import Decimal
+from functools import partial
 from importlib import import_module
 import json
 import os
@@ -35,6 +36,7 @@ import pyarrow as pa
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql  # noqa: E402
 from pushdown_fixture import pruning  # noqa: E402
+from scan_helper_checks import answer  # noqa: E402
 
 write = import_module("date-pushdown-check").write
 FILES, ROWS, KEYS = 4, 2000, (3, 5, 1400)
@@ -95,6 +97,10 @@ def main(db, root):
                 sql(db, f"CREATE TABLE m_{table} ({declared}) USING lakehouse {'' if stock else 'WITH (write_mode=$$cow$$)'}; ".replace("$$", "'")
                         + f"SELECT lakehouse.attach_table('m_{table}', '{db}.{table}', 'catalog')")
 
+        def counted(settings, statement):
+            """A count, which the parallel mode also takes from workers that read alone."""
+            return answer(partial(sql, db), settings, statement, empty=lambda got: got == "0")
+
         def skipped(settings, statement):
             text = sql(db, settings + "EXPLAIN (ANALYZE, FORMAT JSON) " + statement)
             nodes = [node for node in pruning.iter_plans(json.loads(text[text.index("["):])[0]["Plan"]) if "Hash Cond" in node]
@@ -113,7 +119,7 @@ def main(db, root):
                 else:
                     run = query
                 for switch in ("", OFF):
-                    assert sql(db, settings + switch + run) == str(want), (face, mode, condition, switch, want)
+                    assert counted(settings + switch, run) == str(want), (face, mode, condition, switch, want)
                 count = skipped(settings, run)
                 assert count == (FILES - 1 if pruned else 0), (face, mode, condition, prepare, count)
                 assert skipped(settings + OFF, run) == 0, (face, mode, condition)
@@ -162,17 +168,17 @@ def main(db, root):
                 for mode, settings in MODES.items():
                     settings += "SET join_collapse_limit = 1; SET lakehouse.plan_rows_mode = metadata; "
                     for switch in ("", OFF):
-                        assert sql(db, settings + switch + query) == str(want), (face, mode, condition, switch)
+                        assert counted(settings + switch, query) == str(want), (face, mode, condition, switch)
                     count = skipped(settings, query)
                     assert count == (FILES - 1 if pruned else 0), (face, mode, condition, count)
                     plans += 1
             # Pin 4.
-            for condition, counted in (("s.i = 3", False), ("s.i = ANY ('{3, 5}'::int[])", True)):
+            for condition, stays in (("s.i = 3", False), ("s.i = ANY ('{3, 5}'::int[])", True)):
                 query = f"SELECT count(*) FROM {face}few f WHERE (SELECT count(*) FROM {face}few s WHERE s.k = f.k AND {condition}) > 0"
                 # A session that has not loaded the library plans its first statement without the rewrite.
                 load = "DO $$ BEGIN PERFORM lakehouse.version(); END $$; "
-                assert ("SubPlan" in sql(db, load + "EXPLAIN (COSTS OFF) " + query)) == counted, (face, condition)
-                assert sql(db, load + query) == ("2" if counted else "1"), (face, condition)
+                assert ("SubPlan" in sql(db, load + "EXPLAIN (COSTS OFF) " + query)) == stays, (face, condition)
+                assert sql(db, load + query) == ("2" if stays else "1"), (face, condition)
         print(json.dumps({"in_list_join_pruning": "ok", "faces": len(faces), "icu": icu, "plans": plans}))
 
 

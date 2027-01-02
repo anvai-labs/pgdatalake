@@ -37,6 +37,34 @@ The publisher/recovery worker binary must be built first:
 `cargo build --release -p pgdatalake-core --example bound_publication_fixture`
 (pass it to drills as `--worker <path>`).
 
+## Say what a run covers
+
+Give the PostgreSQL server **four available CPUs and two free parallel worker
+slots** for the full predicate suite. The participant limit reserves a CPU.
+Planning a parallel scan also allows for the leader, even when it will leave
+the work to the workers. With two CPUs the scan gets neither a worker nor
+a helper. Three CPUs allow one worker, but the shared top-N cutoff needs two.
+Check the server's CPU affinity and quota. Changing the client's affinity or
+raising a SQL setting cannot raise the server's CPU limit.
+
+Equal answers prove nothing of a part that did not run. Use
+`scan_helper_checks.py` for both questions:
+
+- **Does this build have it?** `has_helpers`, `managed_tables`, `is_fork`. A
+  setting exists only once the library is loaded, and an unmodified server has
+  managed tables only after `CREATE EXTENSION lakehouse_managed`, so a look at
+  `pg_settings` or `pg_am` in a fresh session finds neither and leaves the part
+  out without a word. The first two check what the server version supports.
+  The third checks which extension owns the access method.
+- **Did the mode happen?** `happened`, or `answer` for a query and its proof.
+  Settings that ask for scan helpers or parallel workers claim that they take
+  part. The plan must show it, or the caller names why it cannot. A worker
+  that was launched has not necessarily read a row: the leader may be first.
+  So `answer` and `answers_at_once` also run the query with
+  `parallel_leader_participation = off`, and both answers must agree.
+  `max_parallel_workers_per_gather = 0` allows no helpers either: for a serial
+  plan with helpers, raise `parallel_setup_cost`.
+
 ## Drill index
 
 | Script | Proves |

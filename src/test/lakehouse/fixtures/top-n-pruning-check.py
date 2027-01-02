@@ -18,9 +18,8 @@ Pins:
   4. A rescan begins again: with another bound, another OFFSET or another filter,
      and, in a build with assertions, with no key left over from a parallel pass.
   5. Workers share the tightest cutoff, and take none where the leader has none.
-  6. Managed tables of the fork: a scan that projects or filters takes the
-     cutoff. One that sees a change of its transaction does not, and one beside a
-     change that it does not see does.
+  6. A managed scan that projects or filters takes the cutoff. A change
+     by its own transaction prevents this only when the scan can see it.
   7. A cursor and a cached plan keep their answers; the setting is off by default.
   8. NULLS FIRST: a NULL takes one of the n places, and a file or row group that
      may hold one is read. Once NULLs fill the places, only those are. A file
@@ -28,6 +27,7 @@ Pins:
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import date, timedelta
 from functools import partial
 from importlib import import_module
@@ -40,6 +40,7 @@ import struct
 import sys
 import time
 from tempfile import TemporaryDirectory
+from threading import Lock
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -47,6 +48,7 @@ import pyarrow as pa
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
 from pushdown_fixture import pruning  # noqa: E402
+from scan_helper_checks import NO_ROW, claimed, happened, has_helpers, is_fork, managed_tables  # noqa: E402
 
 pages = import_module("page-skipping-check")
 write = import_module("date-pushdown-check").write
@@ -329,18 +331,24 @@ def main(db, root):
                     (s3_access_key 'fixture', s3_secret_key 'fixture-secret');
                 CREATE FOREIGN TABLE r_{name} ({declared}) SERVER rooted_{name} OPTIONS (table '{db}.{name}', snapshot_id '1')""")
 
-        fork = sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
-        # A build may lack scan helpers.
-        if sql(db, "SELECT count(*) FROM up; SELECT count(*) FROM pg_settings "
-                   "WHERE name = 'lakehouse.scan_helpers'").splitlines()[-1] == "0":
+        cow = managed_tables(lambda query: sql(db, query))
+        fork = is_fork(lambda query: sql(db, query))
+        if not has_helpers(lambda query: sql(db, query)):
             del MODES["helpers"]
 
-        def run(settings, query, table):
+        one_at_a_time = Lock()
+
+        def run(settings, query, table, *declines):
             """The rows, and the files of the table read. No two threads share a table."""
-            before = len(calls)
-            got = sql(db, COLD + settings + query).splitlines()
-            return got, sorted({int(path.split("part-")[1].split(".")[0]) for _, path in calls[before:]
-                                if f"/{table}/part-" in path})
+            before, mode = len(calls), claimed(settings)
+            # Each scan can need both worker slots or the full helper allowance.
+            with one_at_a_time if mode in ("helpers", "workers") else nullcontext():
+                got = sql(db, COLD + settings + query).splitlines()
+                read = sorted({int(path.split("part-")[1].split(".")[0]) for _, path in calls[before:]
+                               if f"/{table}/part-" in path})
+                if mode != "neither" and ";" not in query:
+                    happened(sql(db, COLD + settings + "EXPLAIN (ANALYZE, FORMAT JSON) " + query), mode, declines if got else (*declines, *NO_ROW))
+            return got, read
 
         # Pin 1.
         def answers(table):
@@ -669,7 +677,10 @@ def main(db, root):
         for settings in MODES.values():
             query = ("SELECT id, q.* FROM loc, LATERAL (SELECT i, u FROM up WHERE u >= loc.id * 60 ORDER BY i, u LIMIT 4) q "
                      "ORDER BY id, i, u")
-            assert run(settings + ON, query, "up")[0] == run(settings, query, "up")[0], query
+            # Workers can scan loc alone. This compares answers and gives no credit
+            # for a parallel scan of the lateral input.
+            got, want_all = (run(how, query, "up", "parallel local input")[0] for how in (settings + ON, settings))
+            assert got == want_all, query
 
         # Ninety rows reach the third file. Keys kept from an earlier pass would count twice.
         got, _ = run(MODES["serial"] + ON, "SELECT n, q.* FROM (VALUES (90), (45), (90)) v (n), LATERAL "
@@ -728,12 +739,12 @@ def main(db, root):
             assert got == [f"{row}|1" for row in want[:5]] and read == list(range(PARTS)), (settings, got, read)
 
         # Pin 6.
-        if fork:
+        if cow is not None:
             sql(db, COLD + MODES["serial"] + ON + "SET lakehouse.telemetry = on; SELECT i, u FROM up ORDER BY i, u LIMIT 5")
             scan = json.loads(sql(db, "SELECT reader_event FROM lakehouse.query_stats ORDER BY captured_at DESC LIMIT 1"))["scans"][0]
             assert scan["policy"]["top_n_pruning"] and scan["files"]["top_n_skipped"] == PARTS - 1, scan
             for name in ("up", "down", "nulls", "deleted"):
-                sql(db, f"CREATE TABLE m_{name} ({declared}) USING lakehouse WITH (write_mode='cow'); "
+                sql(db, f"CREATE TABLE m_{name} ({declared}) USING lakehouse {cow}; "
                         f"SELECT lakehouse.attach_table('m_{name}', '{db}.{name}', 'catalog')")
             for name, way, nulls in (("up", "ASC", "LAST"), ("down", "DESC", "LAST"), ("nulls", "ASC", "LAST"), ("nulls", "DESC", "LAST"),
                                      ("deleted", "ASC", "LAST"), ("nulls", "ASC", "FIRST"), ("nulls", "DESC", "FIRST"), ("down", "DESC", "FIRST")):
@@ -755,7 +766,8 @@ def main(db, root):
                 place = "SELECT ctid, i, u FROM m_down"
                 every = set(sql(db, COLD + MODES["serial"] + place).splitlines())
                 for limit in (5, 90):
-                    got, _ = run(settings + ON, f"{place} ORDER BY i, u LIMIT {limit}", "down")
+                    # A system column makes it PostgreSQL's own scan, which neither helpers nor workers join.
+                    got, _ = run(settings + ON, f"{place} ORDER BY i, u LIMIT {limit}", "down", "no scan")
                     assert len(got) == limit and set(got) <= every, (mode, got)
                     found = sql(db, COLD + settings + f"SELECT i, u FROM m_down WHERE ctid = '{got[0].split('|')[0]}'")
                     assert found == got[0].split("|", 1)[1], (mode, found, got[0])
@@ -783,8 +795,10 @@ def main(db, root):
                     got, read = requests(setting + f"BEGIN; DECLARE c CURSOR FOR {top}; {change}FETCH ALL FROM c; ROLLBACK")
                     assert got == best and len(read - own) == parts, (setting, change, got, own, read)
             # A staged table takes no cutoff at all: rows that are not published have no bounds.
-            sql(db, f"CREATE TABLE s_down ({declared}) USING lakehouse WITH (write_mode='staged'); "
-                    f"SELECT lakehouse.attach_table('s_down', '{db}.down', 'catalog'); SELECT lakehouse.adopt_base('s_down')")
+            sql(db, f"CREATE TABLE s_down ({declared}) USING lakehouse; "
+                    f"SELECT lakehouse.attach_table('s_down', '{db}.down', 'catalog'); "
+                    "SELECT lakehouse.set_table_option('s_down', 'write_mode', 'staged'); "
+                    "SELECT lakehouse.adopt_base('s_down')")
             for change in ("", insert, f"SAVEPOINT s; {insert}ROLLBACK TO s; "):
                 got, read = run(MODES["serial"] + ON, f"BEGIN; DECLARE c CURSOR FOR {top}; {change}FETCH ALL FROM c; ROLLBACK"
                                 .replace("m_down", "s_down"), "down")

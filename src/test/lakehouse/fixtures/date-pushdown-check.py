@@ -50,6 +50,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro  # noqa: E402
 from publication_fixture import sql_recorded as sql  # noqa: E402
 from pushdown_fixture import fixture, pruning  # noqa: E402
+from scan_helper_checks import has_helpers  # noqa: E402
 
 EPOCH = date(1970, 1, 1)
 # Days since 1970: around both epochs, a leap day, and the ends PostgreSQL and
@@ -312,7 +313,7 @@ def exercise_hinted(db, namespace, days):
         CREATE FOREIGN TABLE hinted_number (d bigint, i int) SERVER catalog OPTIONS (table '{namespace}.hinted');
     """)
     plans = [SERIAL, PARALLEL]
-    if db.scalar("", "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'"):
+    if has_helpers(lambda query: db.scalar("", query)):
         plans.append(HELPERS)
     kept = " AND ".join(f"d <> {literal(day)}" for day in gone)
     # Ask for d alone. A predicate can use the filter-first decoder and
