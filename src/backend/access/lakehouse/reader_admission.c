@@ -6,6 +6,7 @@
  */
 #include "postgres.h"
 
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "portability/instr_time.h"
 #include "storage/condition_variable.h"
@@ -490,6 +491,28 @@ lakehouse_next_helper_batch(LakehouseHelperGrant *grant, const LakehouseHelperPa
 	return status;
 }
 
+/*
+ * UPDATE, DELETE and MERGE write the files of their rows again, with the
+ * columns of this definition.  Refuse that while the lake table has others:
+ * their values would be lost.
+ */
+static void
+refuse_partial_rewrite(WriteSession *session)
+{
+	char		names[1024];
+	uint32		count = pg_datalake_write_undeclared_columns(session, names, sizeof(names));
+
+	if (count == 0)
+		return;
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("lakehouse: UPDATE, DELETE and MERGE need every column of the lake table"),
+			 errdetail_plural("The managed table does not declare this column, and its values would be lost: %s.",
+							  "The managed table does not declare these columns, and their values would be lost: %s.",
+							  count, pg_any_to_server(names, strlen(names), PG_UTF8)),
+			 errhint("Attach the lake table to a new managed table that declares every column, with lakehouse.adopt_base if it is staged, and run the statement there, or drop the columns from the lake table.")));
+}
+
 /* COW reads the original file under its write-session credentials at commit. */
 RowsHandle *
 lakehouse_open_rewrite_file(WriteSession *session, const char *path, const char *projection,
@@ -497,6 +520,7 @@ lakehouse_open_rewrite_file(WriteSession *session, const char *path, const char 
 {
 	RowsHandle *rows;
 
+	refuse_partial_rewrite(session);
 	lakehouse_memory_configure();
 	CHECK_FOR_INTERRUPTS();
 	attach_admission();

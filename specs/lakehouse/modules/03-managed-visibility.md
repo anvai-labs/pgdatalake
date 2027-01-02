@@ -333,7 +333,9 @@ against that:
   one cell too many, and a middle column would shift every cell after it.
   Once the rows are published the reader ignores the column the files still
   carry, later inserts publish with it NULL, and the column can go (probed
-  end to end). `DROP COLUMN IF EXISTS` on a column the table does not have
+  end to end). It goes from this table only. A NOTICE says so, because
+  [changes need every column](#changes-need-every-column) of the lake table.
+  `DROP COLUMN IF EXISTS` on a column the table does not have
   is core's NOTICE. The hook descends to inheritance children and
   partitions only when the statement recurses, and only the relation's
   owner sees its refusals (core refuses everyone else first, as without the
@@ -376,6 +378,39 @@ Receipts: regress `managed_ddl` (RED on the base: `0 rows` after each of
 `ALTER COLUMN TYPE`, `ADD COLUMN` and `DROP COLUMN`; GREEN as the rules
 above, refusals through an inheritance parent included); a heap table in
 the same database keeps its ordinary `ALTER TABLE`.
+
+### Changes need every column
+
+*(2027-01-01)* `UPDATE`, `DELETE` and `MERGE` write each file with a changed row
+anew, with the columns that the managed table declares. Before this rule the
+values of every other column were lost in all rows of such a file, without a
+message. That took a table attached with fewer columns than the lake table, a
+local `DROP COLUMN`, or another engine that added a column later.
+
+- **The change is refused** (`0A000`) at the commit, in both write modes. The
+  comparison is by field ID against the lake table's schema at the writer's open, which
+  the catalog commit then asserts. It costs no request. The error names the
+  columns. No snapshot of any table in the transaction is committed. The
+  refused table has stored nothing by then; another table of the transaction
+  may have stored data files that no snapshot names, as after any error at
+  that point.
+- **It does not depend on which rows go.** A change that takes all rows of a
+  file is refused as well, since whether it does is an accident of the layout.
+  `INSERT`, `TRUNCATE`, `publish_staged` and a change that meets no row of the
+  lake are allowed: they copy nothing. A new row reads `NULL` in the column.
+- **Two ways out**, in the error's hint. Attach the lake table to another
+  managed table that declares every column, and for a staged one call
+  `lakehouse.adopt_base`. Or drop the column from the lake table: the files may
+  keep it, and a copy leaves it out. `ALTER TABLE ... ADD COLUMN` is no way
+  out, by the rules above. Neither is a declaration of a struct, list or map,
+  which a managed table cannot read.
+- **`DROP COLUMN` gives a NOTICE** of this on a table with an identity. It is
+  not refused: dropping the column here and then in the lake is the way to
+  retire one.
+
+`rewrite_data_files` had its own check and refuses an incomplete definition with
+every strategy. Fixture `undeclared-columns-check.py` runs each statement in
+both write modes.
 
 ### Identity, write mode and lifetime (2026-12-08, extension 1.35)
 

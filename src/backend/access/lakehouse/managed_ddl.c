@@ -670,6 +670,31 @@ lakehouse_ddl_relation_altered(ObjectAccessType access, Oid classId, Oid objectI
 }
 
 /*
+ * DROP COLUMN changes this table only.  UPDATE, DELETE and MERGE are refused
+ * as long as the lake table has the column (lakehouse_open_rewrite_file), so
+ * say so here.
+ */
+static void
+lakehouse_ddl_tell_dropped_columns(Relation rel, List *cmds)
+{
+	ListCell   *lc;
+
+	foreach(lc, cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_DropColumn && cmd->name != NULL &&
+			SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(RelationGetRelid(rel)),
+								  CStringGetDatum(cmd->name)))
+			ereport(NOTICE,
+					(errmsg("lakehouse: DROP COLUMN does not drop \"%s\" from the lake table", cmd->name),
+					 errdetail("UPDATE, DELETE and MERGE on \"%s\" are refused while the lake table has a column that \"%s\" lacks.",
+							   RelationGetRelationName(rel), RelationGetRelationName(rel)),
+					 errhint("Drop the column from the lake table as well.")));
+	}
+}
+
+/*
  * Refuse DROP COLUMN on a managed table that still has legacy staged rows,
  * or that is capture-bound with a pending managed v3 tombstone.  `cmds` are
  * the statement's subcommands; only the columns the relation actually has
@@ -716,6 +741,8 @@ lakehouse_ddl_guard_drop_column(Oid relid, List *cmds, bool recurse)
 		lakehouse_ddl_refuse_pending_v3_tombstone(rel,
 												  lakehouse_rel_is_capture_bound(relid),
 												  "DROP COLUMN");
+		if (!lakehouse_rel_is_capture_bound(relid) && lakehouse_ddl_layout_is_fixed(rel))
+			lakehouse_ddl_tell_dropped_columns(rel, cmds);
 	}
 	lakehouse_ddl_close(rel);
 

@@ -253,6 +253,14 @@ struct ErrorDetail {
     kind: String,
 }
 
+/// The property that asks a writer to encrypt every file of a table.
+pub(crate) const ENCRYPTION_KEY: &str = "encryption.key-id";
+
+/// Is the table to be encrypted? This writer stores plain files only.
+pub(crate) fn wants_encryption(md: &TableMetadata) -> bool {
+    md.properties.contains_key(ENCRYPTION_KEY)
+}
+
 pub(crate) fn validate_staged_base(
     base: &TableMetadata,
     table_uuid: uuid::Uuid,

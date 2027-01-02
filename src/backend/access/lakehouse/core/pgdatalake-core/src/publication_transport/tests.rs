@@ -830,6 +830,11 @@ fn a_write_policy_that_cannot_be_followed_stores_nothing() {
             json!({"write.parquet.row-group-size-bytes": "many"}),
             "write.parquet.row-group-size-bytes",
         ),
+        (
+            Some("{}"),
+            json!({"encryption.key-id": "key"}),
+            "encryption.key-id",
+        ),
     ];
     for (options, properties, named) in cases {
         let remote = FakeProviders::start();

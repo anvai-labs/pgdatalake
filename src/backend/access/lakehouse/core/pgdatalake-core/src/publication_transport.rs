@@ -6,7 +6,9 @@ use std::{collections::HashSet, sync::Arc};
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use uuid::Uuid;
 
-use crate::catalog::commit::{validate_staged_base, CommitCatalog as _};
+use crate::catalog::commit::{
+    validate_staged_base, wants_encryption, CommitCatalog as _, ENCRYPTION_KEY,
+};
 use crate::catalog::metadata::{FormatVersion, IcebergType, Snapshot, TableMetadata};
 use crate::catalog::publication::{
     hex_digest, main_ancestry, scoped_manifest_location, sha256, AuthorizedPublication,
@@ -595,6 +597,17 @@ impl ScopedPublisher {
         }
         Ok(files)
     }
+
+    /// How the files of this table are written, or why they cannot be.
+    fn write_policy(&self, base: &TableMetadata) -> Result<WritePolicy, String> {
+        match &self.write_options {
+            _ if wants_encryption(base) => Err(format!(
+                "the table sets {ENCRYPTION_KEY}, and this writer does not encrypt files"
+            )),
+            Some(options) => WritePolicy::resolve(options, &base.properties),
+            None => Err("the table's writer options cannot be used".into()),
+        }
+    }
 }
 
 impl PublicationCatalog for ScopedPublisher {
@@ -660,11 +673,7 @@ impl PublicationCatalog for ScopedPublisher {
 
         // Resolved only now: a claim that main already holds needs no file
         // (05d), so options that cannot be followed must not stop it.
-        let policy = match &self.write_options {
-            Some(options) => WritePolicy::resolve(options, &base.properties),
-            None => Err("the table's writer options cannot be used".into()),
-        };
-        let policy = match policy {
+        let policy = match self.write_policy(&base) {
             Ok(policy) => policy,
             Err(reason) => return Ok(SendPreparation::Unwritable { reason }),
         };

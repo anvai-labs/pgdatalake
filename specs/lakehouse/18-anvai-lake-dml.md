@@ -227,7 +227,7 @@ correctness comes from the commit assertion, never from the inspection alone:
 
 | Outcome | SQLSTATE | Meaning |
 |---|---|---|
-| Unsupported mutation profile | `0A000` | delete-bearing source snapshot; `SELECT … FOR UPDATE` (M3); two-phase prepare with pending writes |
+| Unsupported mutation profile | `0A000` | delete-bearing source snapshot; `SELECT … FOR UPDATE` (M3); two-phase prepare with pending writes; a lake table with a column that the managed table does not declare ([module 03](modules/03-managed-visibility.md#changes-need-every-column)) |
 | Unaddressable row | `55000` | row produced by this transaction's INSERT (no published identity yet); tid outside the pinned snapshot's tasks |
 | Commit base moved / concurrent external writer won | `40001` | assert-ref conflict before acknowledgment; nothing of the transaction is in a catalog; standard PostgreSQL retry guidance applies |
 | Lake ahead of the table's published base | `55000` | a staged table whose Iceberg table has a commit that the base does not know (another engine's, or one whose local half was lost); a retry does not help, `lakehouse.publish_staged` or `lakehouse.adopt_base` does |

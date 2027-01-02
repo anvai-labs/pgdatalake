@@ -73,6 +73,7 @@ same independent-oracle discipline as the managed COW profile.
 | `PREPARE TRANSACTION` with a pending foreign insert | `0A000` — the catalog commits at `PRE_COMMIT`, which two-phase commit cannot span |
 | Table absent from the catalog, or schema different from the local definition | `08000`-class at first staging; no implicit `CREATE TABLE` |
 | Iceberg table of format version 3, or partitioned *(added 2026-12-27)* | `0A000` at first staging, with the writer's reason; the same on every path that opens a writer (§7 item 8). A table whose metadata this build cannot decode keeps `08000`, as reading it does: another format version, or a version 3 schema with a `geometry` or `geography` column |
+| Iceberg table with a required column that the definition lacks, or with the property `encryption.key-id` *(added 2027-01-01)* | `0A000`, likewise (§7 item 8) |
 | `main` moved by another writer after the retries | `40001`; `40003` once another table of the transaction, managed or foreign, is committed |
 | Catalog commit attempted, outcome unknown | `40003`-class; exactly one snapshot after reconciliation, never two |
 
@@ -187,7 +188,14 @@ the amendment where it changes one.
    table commit locally and are refused at their publish. An absent table, a
    wrong column name or type and metadata that this build cannot decode
    (another format version, a `geometry` or `geography` column) keep
-   `08000`.)* Column *types* are not compared: a hand-written
+   `08000`.)* *(Added 2027-01-01, by the same route: a table with a
+   required column that the definition lacks is refused with `0A000`, since
+   a file without it breaks every later read of the column. Only columns of
+   the table count: a required field inside an optional struct needs no
+   value where the struct is absent. So is a table with the property
+   `encryption.key-id`, which asks for encrypted files; this writer stores
+   plain ones. An optional column that the definition lacks is allowed and
+   reads `NULL` in the new rows. Fixture: `undeclared-columns-check.py`.)* Column *types* are not compared: a hand-written
    definition whose types differ from the Iceberg table's writes a file
    Iceberg may refuse to read. `IMPORT FOREIGN SCHEMA` produces the matching
    definition. Comparing types needs the table's field types through the
@@ -278,6 +286,7 @@ amended text stays in place with its dated note.
 | §7 item 6: the commit bound pinned at 3, no GUC | 2026-12-09 | `lakehouse.commit_retries` (default 3) read at every append commit on both faces and by the publisher. |
 | §7 item 7: `AssertCurrentSchemaId` only on overwrites | 2026-12-09 | Every commit asserts the fresh base's current schema id and the default spec id (§7 item 7's landed note). |
 | §7 item 8: format version and partitioning refused in the `08000` class | 2026-12-27 | `0A000`, on every path that opens a writer (§7 item 8's note). |
+| §7 item 8: a required column that the definition lacks, and `encryption.key-id`, were not checked | 2027-01-01 | `0A000`, on every path that opens a writer (§7 item 8's second note). |
 
 ## Superseded
 

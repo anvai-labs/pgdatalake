@@ -6079,6 +6079,42 @@ pub unsafe extern "C" fn pg_datalake_write_commit_overwrite(
     unsafe { commit_internal(ws, &deleted, retries, err_buf, err_len) }
 }
 
+/// `names` as quoted SQL identifiers with commas between them, in `room`
+/// bytes. `...` stands for those that do not fit.
+fn quoted_names(names: &[String], room: usize) -> String {
+    const REST: &str = "...";
+    let mut text = String::new();
+    for name in names {
+        let comma = if text.is_empty() { "" } else { ", " };
+        let name = format!("{comma}\"{}\"", name.replace('"', "\"\""));
+        if text.len() + name.len() + ", ".len() + REST.len() > room {
+            return text + comma + REST;
+        }
+        text += &name;
+    }
+    text
+}
+
+/// How many columns the lake table of a write session has that its definition
+/// lacks. Their names go to `buf`, as quoted SQL identifiers with commas
+/// between them, and `...` for those that do not fit. A statement that copies
+/// rows of the table would lose their values.
+///
+/// # Safety
+/// `ws` must be NULL or a live handle; `buf` must be writable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pg_datalake_write_undeclared_columns(
+    ws: *const WriteSession,
+    buf: *mut c_char,
+    len: usize,
+) -> u32 {
+    guarded("write undeclared columns", u32::MAX, buf, len, || {
+        let undeclared = unsafe { ws.as_ref() }.map_or(&[][..], |ws| &ws.state.undeclared);
+        unsafe { set_err(buf, len, &quoted_names(undeclared, len.saturating_sub(1))) };
+        u32::try_from(undeclared.len()).unwrap_or(u32::MAX)
+    })
+}
+
 /// Open one data file BY PATH for a COW rewrite pass (slice 28), with a host
 /// cancellation probe: rows are re-read from the BASE snapshot's files (never
 /// the catalog's current snapshot — a concurrent writer may have moved it)
@@ -6087,7 +6123,8 @@ pub unsafe extern "C" fn pg_datalake_write_commit_overwrite(
 /// names, as in `pg_datalake_rows_open_interruptible`. The rows have the
 /// values that a scan of the table reads, also for a column that the file
 /// lacks. A file whose text cells would not be the values it stores is
-/// refused here, before any row.
+/// refused here, before any row, and so is every file of a table that has a
+/// column the definition lacks (`pg_datalake_write_undeclared_columns`).
 ///
 /// # Safety
 /// `ws` must be a live handle; the returned handle is freed exactly once
@@ -6110,6 +6147,14 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
             let file_path = borrow_string(path);
             if file_path.is_empty() {
                 return Err("empty file path".into());
+            }
+            if !w.state.undeclared.is_empty() {
+                return Err(crate::storage::StorageError::UnsupportedTable(format!(
+                    "the definition lacks these columns of table {}: {}",
+                    w.table,
+                    w.state.undeclared.join(", ")
+                ))
+                .to_string());
             }
             // transport policy: every hop stays inside the table root
             crate::scan::ensure_within_table_root(&file_path, &w.state.location)
