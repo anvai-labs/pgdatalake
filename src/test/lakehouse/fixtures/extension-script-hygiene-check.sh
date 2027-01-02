@@ -16,15 +16,19 @@
 # (extension_script_tables.py, which carries its own self-test): each
 # CREATE TABLE names USING heap.
 #
+# The scripts are plain ASCII (scripts/check_extension_ascii.py), and install
+# and update in databases that are not UTF-8: PostgreSQL reads a script in the
+# encoding of the database, where a dash of UTF-8 in a comment can be an error.
+#
 # Environment: PGHOST/PGPORT/PGUSER of a server with the lakehouse library
 # preloaded; the publisher off; createdb and dropdb on PATH. Offline. POSIX
-# sh: CI runs it with sh. Creates one database and drops it by exact name.
+# sh: CI runs it with sh. Creates three databases and drops them by exact name.
 set -eu
 db=hygiene_$(date +%s)_$$
 PSQL=${PSQL:-psql}
 psql() { command "$PSQL" -XqAt -v ON_ERROR_STOP=1 "$@"; }
 createdb -T template0 "$db"
-trap 'dropdb --if-exists "$db"' EXIT
+trap 'for d in "$db" "${db}_euc_jp" "${db}_latin1"; do dropdb --if-exists "$d"; done' EXIT
 
 # the base of the upgrade chain: every later upgrade script runs below
 psql -d "$db" -c "CREATE EXTENSION lakehouse VERSION '0.1';"
@@ -37,6 +41,15 @@ here=$(dirname "$0")
 sharedir=$(pg_config --sharedir)/extension
 python3 -B "$here/extension_script_tables.py" --self-test
 python3 -B "$here/extension_script_tables.py" "$sharedir"/lakehouse--*.sql
+
+# and is ASCII, so that it also loads where the encoding is another one
+python3 -B "$here/../../../../scripts/check_extension_ascii.py"
+for encoding in EUC_JP LATIN1; do
+	other=${db}_$(echo "$encoding" | tr 'A-Z' 'a-z')
+	createdb -T template0 -E "$encoding" --locale=C "$other"
+	psql -d "$other" -c "CREATE EXTENSION lakehouse; DROP EXTENSION lakehouse;
+	     CREATE EXTENSION lakehouse VERSION '0.1'; ALTER EXTENSION lakehouse UPDATE;"
+done
 
 base=$(psql -d "$db" -c "SELECT extversion FROM pg_extension WHERE extname = 'lakehouse';")
 psql -d "$db" -c "SET default_table_access_method = lakehouse; ALTER EXTENSION lakehouse UPDATE;"
@@ -62,4 +75,4 @@ fi
 # the install creates more than fifteen of them: a count below that means
 # the install script lost the parts that create tables
 [ "$tables" -ge 15 ] || { echo "too few extension tables: $tables"; exit 1; }
-echo "extension-script-hygiene: installed at $base; $update; $tables extension tables, none managed; every script's CREATE TABLE names heap"
+echo "extension-script-hygiene: installed at $base; $update; $tables extension tables, none managed; every script's CREATE TABLE names heap; installs and updates in EUC_JP and LATIN1"

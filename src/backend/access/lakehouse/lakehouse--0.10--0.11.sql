@@ -95,4 +95,4 @@ COMMENT ON FUNCTION lakehouse.set_table_option(regclass, text, text) IS
 COMMENT ON FUNCTION lakehouse.table_auto_publish(regclass) IS
     'true when the publisher worker may drain this table on its own cycle: WITH (auto_publish = on), or auto_publish set by lakehouse.set_table_option where the table has no such option; manual publish_staged never consults it';
 COMMENT ON FUNCTION lakehouse.legacy_publish_pending(regclass) IS
-    'true when the publisher worker''s discovery would select the table: unpublished legacy rows, not under bound capture, opted in by its option or its row (spec 15 §4.3.2)';
+    'true when the publisher worker''s discovery would select the table: unpublished legacy rows, not under bound capture, opted in by its option or its row (spec 15 section 4.3.2)';

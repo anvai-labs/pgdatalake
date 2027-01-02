@@ -15,7 +15,7 @@
 -- ===========================================================================
 /* Format-generic lakehouse storage engine support, v1.2 (M0 stub surface).
  *
- * specs/lakehouse/RULES.md §4: lakehouse-visible functions live in the
+ * specs/lakehouse/RULES.md section 4: lakehouse-visible functions live in the
  * `lakehouse` schema. The full SQL surface (catalog management, time travel,
  * maintenance) grows this file / adds versioned scripts from M1 on.
  */
@@ -28,7 +28,7 @@ LANGUAGE C STABLE PARALLEL SAFE;
 
 -- M1 slice 9: scan planning over a REST-catalog table (FFI-backed SRF).
 -- SECURITY (13-review blocker #6): scan_files takes a caller-chosen
--- endpoint and credentials — an arbitrary-egress primitive — so EXECUTE
+-- endpoint and credentials -- an arbitrary-egress primitive -- so EXECUTE
 -- is revoked from PUBLIC; superusers grant it explicitly.
 CREATE FUNCTION lakehouse.scan_files(
     endpoint      text,
@@ -47,7 +47,7 @@ REVOKE EXECUTE ON FUNCTION lakehouse.scan_files(text, text, text, text, text,
                                                 text, text, text) FROM PUBLIC;
 
 -- Option validator (13-review blocker #6, doc 09 authority model): each
--- option has exactly one legal home — transport on SERVERS, secrets on
+-- option has exactly one legal home -- transport on SERVERS, secrets on
 -- USER MAPPINGS, relation identity/pin on FOREIGN TABLES. Unknown and
 -- misplaced options are rejected at DDL (and again on use, so legacy
 -- pre-validator definitions cannot silently use unmapped credentials).
@@ -69,17 +69,17 @@ CREATE FOREIGN DATA WRAPPER lakehouse_fdw
     VALIDATOR lakehouse.lakehouse_fdw_validator;
 
 -- M2 slice 26: the `USING lakehouse` TABLE access method (doc 01 D2,
--- doc 02 §3). Runtime CREATE ACCESS METHOD — no bootstrap-catalog edits.
+-- doc 02 section 3). Runtime CREATE ACCESS METHOD -- no bootstrap-catalog edits.
 CREATE FUNCTION lakehouse.lakehouse_tableam_handler(internal)
 RETURNS table_am_handler
 AS 'MODULE_PATHNAME', 'lakehouse_tableam_handler'
 LANGUAGE C;
 
--- Managed-table identity rows (doc 07 §2's pg_lakehouse_table). One row
+-- Managed-table identity rows (doc 07 section 2's pg_lakehouse_table). One row
 -- per managed relation: relid is the ordinary pg_class oid, so one
 -- catalog, one visibility (00-goals #3).
 -- SECURITY (doc 09, 13-review blocker #6): NO credential values here or
--- in WITH-options — pg_class.reloptions and this table are dumpable.
+-- in WITH-options -- pg_class.reloptions and this table are dumpable.
 -- Endpoint/warehouse/s3-endpoint live on a lakehouse FOREIGN SERVER;
 -- credentials (token, s3 keys) live in USER MAPPINGS for that server
 -- (the postgres_fdw authority model: per-user, ACL-controlled, one
@@ -138,14 +138,14 @@ RETURNS text
 AS 'MODULE_PATHNAME', 'lakehouse_create_remote'
 LANGUAGE C VOLATILE;
 
--- SECURITY (13-review blocker #6): create_remote issues external DDL —
+-- SECURITY (13-review blocker #6): create_remote issues external DDL --
 -- remote creation requires owner or delegated management authority
 -- (checked in the C entry), so EXECUTE is not PUBLIC by default.
 REVOKE EXECUTE ON FUNCTION lakehouse.create_remote(regclass) FROM PUBLIC;
 
 
--- P3 (spec 15 §7.2, D1-rev): the staged-delta store IS a Postgres
--- table — durability, crash recovery, replication and basebackup are
+-- P3 (spec 15 section 7.2, D1-rev): the staged-delta store IS a Postgres
+-- table -- durability, crash recovery, replication and basebackup are
 -- inherited from the heap/WAL machinery; the publish ledger is the
 -- row's own columns (published / published_snapshot_id). Payload is a
 -- typed batch (the accumulator representation, never re-encoded).
@@ -164,7 +164,7 @@ CREATE INDEX lakehouse_delta_unpublished_idx
     WHERE NOT published;
 REVOKE ALL ON lakehouse.lakehouse_delta_segments FROM PUBLIC;
 
--- P4 (spec 15 §4): publisher entry point — emit ALL unpublished delta
+-- P4 (spec 15 section 4): publisher entry point -- emit ALL unpublished delta
 -- segments of a managed table as files in ONE append snapshot, then
 -- flip each segment's ledger columns. Callable by the owner; the
 -- bgworker wraps this (slice P4b).
@@ -2061,7 +2061,7 @@ END $$;
 REVOKE ALL ON FUNCTION lakehouse.get_managed_read_segment_retention(regclass, uuid) FROM PUBLIC;
 
 -- Backend-local evidence of the last demand-time installed managed cut
--- ({"pin": …, "overlay": […]}), for the fixture drill and operator
+-- ({"pin": ..., "overlay": [...]}), for the fixture drill and operator
 -- debugging. NULL before the first bound scan of this backend.
 CREATE FUNCTION lakehouse.managed_read_cut_evidence() RETURNS jsonb
 AS 'MODULE_PATHNAME', 'lakehouse_managed_read_cut_evidence'
@@ -2083,7 +2083,7 @@ LANGUAGE C VOLATILE PARALLEL UNSAFE;
 -- ===========================================================================
 -- from lakehouse--1.20--1.21.sql (version 1.21)
 -- ===========================================================================
--- Foreground flush with a typed receipt (spec 17 §3 publish-and-wait):
+-- Foreground flush with a typed receipt (spec 17 section 3 publish-and-wait):
 -- drains the relation's unpublished staged segments synchronously (same
 -- machinery, same failures as lakehouse.publish_staged) and returns the
 -- verified snapshot id. state: 'no change' | 'published'. Serverless
@@ -2097,7 +2097,7 @@ LANGUAGE C VOLATILE;
 -- from lakehouse--1.21--1.22.sql (version 1.22)
 -- ===========================================================================
 -- ---------------------------------------------------------------------------
--- Spec 19 §4 (L0 telemetry): extension-internal query stats.
+-- Spec 19 section 4 (L0 telemetry): extension-internal query stats.
 --
 -- lakehouse.query_stats is INTERNAL (same posture as the staged-delta
 -- store): created by this script, REVOKE ALL FROM PUBLIC, written by the
@@ -2121,7 +2121,7 @@ CREATE INDEX lakehouse_query_stats_captured_idx
 REVOKE ALL ON lakehouse.query_stats FROM PUBLIC;
 
 -- Explicit, audited operator-share consent: a single-row ledger. Sharing
--- stats with the operator account NEVER happens implicitly —
+-- stats with the operator account NEVER happens implicitly --
 -- share_query_stats_with_operator fails closed (55000) until an admin
 -- grants here. The user trains on their own patterns via query_stats
 -- directly; the operator trains on fleet data only across consented
@@ -2168,7 +2168,7 @@ $$;
 -- Drain latest records into the tenant's managed Iceberg archive and
 -- publish them to object storage. Requires the archive table to exist
 -- (bootstrap: CREATE TABLE lakehouse.query_stats_archive (...) USING
--- lakehouse + lakehouse.attach_table) — without it the flush is a
+-- lakehouse + lakehouse.attach_table) -- without it the flush is a
 -- documented no-op so the heap table keeps buffering under retention.
 CREATE FUNCTION lakehouse.flush_query_stats(
     OUT archived integer, OUT snapshot_id bigint, OUT state text)
@@ -2223,7 +2223,7 @@ $$;
 -- Same drain, gated on the consent ledger. WITHOUT consent: fail closed.
 -- WITH consent: drain + publish + stamp the ledger (the transport of the
 -- published batch into the operator's own warehouse is the follow-up
--- slice per spec 19 §4).
+-- slice per spec 19 section 4).
 CREATE FUNCTION lakehouse.share_query_stats_with_operator(
     OUT shared integer, OUT snapshot_id bigint, OUT state text)
 RETURNS record
@@ -2262,13 +2262,13 @@ REVOKE EXECUTE ON FUNCTION lakehouse.share_query_stats_with_operator() FROM PUBL
 -- from lakehouse--1.22--1.23.sql (version 1.23)
 -- ===========================================================================
 -- ---------------------------------------------------------------------------
--- Spec 19 §4b (L0 physical stats collector): per-scan table statistics.
+-- Spec 19 section 4b (L0 physical stats collector): per-scan table statistics.
 --
 -- lakehouse.table_stats is INTERNAL (same posture as query_stats): created
 -- by this script, REVOKE ALL FROM PUBLIC, written by the collector hooks as
 -- the table owner. One row per completed foreign-scan executor, keyed by
 -- (dbid, relid, endpoint, ns_table, snapshot_id). All values come from
--- structures the scan already parsed — no additional origin requests.
+-- structures the scan already parsed -- no additional origin requests.
 -- Column-level stats (value_counts composition, filterability tiers) are
 -- the follow-up slice (new core FFI).
 -- ---------------------------------------------------------------------------
@@ -2295,12 +2295,12 @@ REVOKE ALL ON lakehouse.table_stats FROM PUBLIC;
 -- from lakehouse--1.23--1.24.sql (version 1.24)
 -- ===========================================================================
 -- ---------------------------------------------------------------------------
--- Spec 19 §4b (L0 physical stats collector, column half): composed
+-- Spec 19 section 4b (L0 physical stats collector, column half): composed
 -- per-column manifest statistics with the derived filterability tier.
 -- Same INTERNAL posture as table_stats (REVOKE ALL FROM PUBLIC,
 -- owner-context writes). value_count_upper is the EXPLICIT upper bound
--- (value_counts summed across files — values repeat across files);
--- tier derivation per the fixed §4b rules (T2 <=100 distinct AND <=5%
+-- (value_counts summed across files -- values repeat across files);
+-- tier derivation per the fixed section 4b rules (T2 <=100 distinct AND <=5%
 -- of rows; T1 >100 with bounds; T3 boolean/temporal; T4 unfilterable;
 -- T0 partition columns deferred until the spec FFI exists).
 -- ---------------------------------------------------------------------------
@@ -2322,7 +2322,7 @@ CREATE TABLE lakehouse.column_stats (
 ) USING heap;
 
 -- NOTE: composition is over the PLANNED (post-pruning) file subset, so
--- tier is scan-dependent — the same (snapshot, field) can legitimately
+-- tier is scan-dependent -- the same (snapshot, field) can legitimately
 -- record different tiers from a pruned vs a full scan.
 CREATE INDEX lakehouse_column_stats_rel_idx
     ON lakehouse.column_stats (relid, snapshot_id);
@@ -2332,12 +2332,12 @@ REVOKE ALL ON lakehouse.column_stats FROM PUBLIC;
 -- from lakehouse--1.24--1.25.sql (version 1.25)
 -- ===========================================================================
 -- ---------------------------------------------------------------------------
--- Spec 15 §6.3a measurement gate: expose the per-backend immutable-path
+-- Spec 15 section 6.3a measurement gate: expose the per-backend immutable-path
 -- block cache's diagnostic counters as lakehouse.cache_stats(). One row
 -- of BIGINTs (hits, misses, fetched_bytes, used_bytes, entries) read
--- from the Rust BlockCache — diagnostics ONLY, never a policy input and
--- never a second store (§6.3a: "the metadata/stats cache the reader
--- needs IS the block cache"). The R6 result-cache layer (§6.4) is gated
+-- from the Rust BlockCache -- diagnostics ONLY, never a policy input and
+-- never a second store (section 6.3a: "the metadata/stats cache the reader
+-- needs IS the block cache"). The R6 result-cache layer (section 6.4) is gated
 -- on these measurements.
 -- ---------------------------------------------------------------------------
 
@@ -2351,12 +2351,12 @@ AS 'MODULE_PATHNAME', 'pg_lakehouse_cache_stats'
 LANGUAGE C VOLATILE PARALLEL UNSAFE;
 
 COMMENT ON FUNCTION lakehouse.cache_stats() IS
-	'per-backend Iceberg block-cache diagnostics (spec 15 §6.3a measurement gate)';
+	'per-backend Iceberg block-cache diagnostics (spec 15 section 6.3a measurement gate)';
 
 -- ===========================================================================
 -- from lakehouse--1.25--1.26.sql (version 1.26)
 -- ===========================================================================
--- 1.26: provider-origin attribution counters (spec 15 §6.3a step 1).
+-- 1.26: provider-origin attribution counters (spec 15 section 6.3a step 1).
 -- Backend-local logical operation and byte counters for StorageIo.
 -- Bounded streams count attempts and consumed bytes. REST catalog calls
 -- bypass StorageIo and need separate measurement.
@@ -2628,7 +2628,7 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 -- worker by default. Manual lakehouse.publish_staged(relclass) and
 -- lakehouse.publish_table(relclass) never consult the option.
 --
--- Operator-visible form of the worker's discovery predicate (spec 15 §4.1):
+-- Operator-visible form of the worker's discovery predicate (spec 15 section 4.1):
 -- true when the worker may drain this table on its own cycle. NULL, a relid
 -- without a lakehouse relation in this database, or a table without the option
 -- reads false. Same predicate the worker applies, so a fixture can pin the
@@ -2643,7 +2643,7 @@ COMMENT ON FUNCTION lakehouse.table_auto_publish(regclass) IS
 -- ===========================================================================
 -- from lakehouse--1.30--1.31.sql (version 1.31)
 -- ===========================================================================
--- 1.31: the reader request ledger (specs/lakehouse/23-reader-reuse.md §2).
+-- 1.31: the reader request ledger (specs/lakehouse/23-reader-reuse.md section 2).
 -- The catalog requests the client sends, by purpose and per backend,
 -- counted once the exchange completes whatever its status; a same-origin
 -- redirect the client follows is one request, and token-endpoint and commit
@@ -2668,7 +2668,7 @@ REVOKE ALL ON FUNCTION lakehouse.request_stats_reset() FROM PUBLIC;
 -- ===========================================================================
 -- from lakehouse--1.31--1.32.sql (version 1.32)
 -- ===========================================================================
--- 1.32: the ledger identity (spec 15 §4.3.1). A legacy publish's operation
+-- 1.32: the ledger identity (spec 15 section 4.3.1). A legacy publish's operation
 -- marker names the ledger it came from, and reconciliation and overlap only
 -- consider carriers of the same ledger, because segment ids are ledger-local
 -- (every database's identity sequence starts at 1). The identity must be
@@ -2700,7 +2700,7 @@ AS $fn$
     SELECT last_value FROM lakehouse.ledger_identity_seq;
 $fn$;
 COMMENT ON FUNCTION lakehouse.ledger_identity() IS
-    'the identity this database stamps on every legacy publish carrier (spec 15 §4.3.1): minted by the extension script, carried by pg_upgrade and dump/restore';
+    'the identity this database stamps on every legacy publish carrier (spec 15 section 4.3.1): minted by the extension script, carried by pg_upgrade and dump/restore';
 
 -- A fork of a database (template copy, restore beside its source) carries
 -- the source's identity: right for a migration, wrong for a fork that will
@@ -2716,13 +2716,13 @@ AS $fn$
         true);
 $fn$;
 COMMENT ON FUNCTION lakehouse.ledger_identity_rotate() IS
-    'mints a new ledger identity for this database (spec 15 §4.3.1): for a FORK of a database that will publish to the same remote table as its source; open publishes must be drained first';
+    'mints a new ledger identity for this database (spec 15 section 4.3.1): for a FORK of a database that will publish to the same remote table as its source; open publishes must be drained first';
 REVOKE ALL ON FUNCTION lakehouse.ledger_identity_rotate() FROM PUBLIC;
 
 -- ===========================================================================
 -- from lakehouse--1.32--1.33.sql (version 1.33)
 -- ===========================================================================
--- 1.33: legacy segments beside bound relations (spec 15 §4.3.2, #201).
+-- 1.33: legacy segments beside bound relations (spec 15 section 4.3.2, #201).
 -- A bound reader certifies what it reads against publication_claims /
 -- publication_attempts; a legacy segment has no row there. Two rules close
 -- the gaps that asymmetry left, and the publisher itself refuses a legacy
@@ -2738,7 +2738,7 @@ RETURNS boolean
 AS 'MODULE_PATHNAME', 'pg_lakehouse_legacy_publish_pending'
 LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION lakehouse.legacy_publish_pending(regclass) IS
-    'true when the publisher worker''s discovery would select the table: unpublished legacy rows, not under bound capture, WITH (auto_publish = on) (spec 15 §4.3.2)';
+    'true when the publisher worker''s discovery would select the table: unpublished legacy rows, not under bound capture, WITH (auto_publish = on) (spec 15 section 4.3.2)';
 
 -- A dump or a physical copy can put legacy rows (authority_id IS NULL) back
 -- into the ledger of a relation that is capture-bound. No reader can see
@@ -2748,7 +2748,7 @@ COMMENT ON FUNCTION lakehouse.legacy_publish_pending(regclass) IS
 -- relation -- and reports each one. Data a published legacy row already put
 -- in a carrier stays in the table's history: the tool removes local
 -- accounting only. An explicit exception to "Published is the only state
--- under which a segment may be deleted" (spec 15 §4.3): it deletes rows that
+-- under which a segment may be deleted" (spec 15 section 4.3): it deletes rows that
 -- are invisible to every reader of a bound relation. Operator-invoked, never
 -- automatic. Returns the number of ledger rows deleted.
 CREATE FUNCTION lakehouse.ledger_drop_legacy_segments(target regclass)
@@ -2789,7 +2789,7 @@ BEGIN
 END
 $fn$;
 COMMENT ON FUNCTION lakehouse.ledger_drop_legacy_segments(regclass) IS
-    'deletes every legacy ledger row (authority_id IS NULL) of a capture-bound relation, published or not -- rows no reader can see (spec 15 §4.3.2, #201); data already published stays in the table''s history. Returns the rows deleted.';
+    'deletes every legacy ledger row (authority_id IS NULL) of a capture-bound relation, published or not -- rows no reader can see (spec 15 section 4.3.2, #201); data already published stays in the table''s history. Returns the rows deleted.';
 REVOKE ALL ON FUNCTION lakehouse.ledger_drop_legacy_segments(regclass) FROM PUBLIC;
 
 -- ===========================================================================
@@ -2892,7 +2892,7 @@ COMMENT ON FUNCTION lakehouse.managed_tables_drop_gc() IS
 -- from lakehouse--1.35--1.36.sql (version 1.36)
 -- ===========================================================================
 -- 1.36: instance-wide DSM provider-origin storage counters across all backends
--- and Gather parallel workers (spec 22 follow-up / spec 23 §2).
+-- and Gather parallel workers (spec 22 follow-up / spec 23 section 2).
 -- Per-backend lakehouse.origin_stats() undercounts parallel workers because
 -- workers run in separate processes; server_origin_stats() sums monotonic
 -- StorageIo lifetime deltas flushed into a named DSM segment on scan end,
@@ -2914,7 +2914,7 @@ REVOKE ALL ON FUNCTION lakehouse.server_origin_stats_reset() FROM PUBLIC;
 -- ===========================================================================
 -- from lakehouse--1.36--1.37.sql (version 1.37)
 -- ===========================================================================
--- 1.37: the dynamic planner statistics provider (spec 19 §6.5, stats
+-- 1.37: the dynamic planner statistics provider (spec 19 section 6.5, stats
 -- tiering). lakehouse.stats_source selects where a lakehouse foreign table's
 -- planner statistics come from: 'recorded' (pg_statistic as ANALYZE wrote it,
 -- no request while planning) or 'dynamic' (the snapshot's manifest metrics,
@@ -2954,7 +2954,7 @@ COMMENT ON FUNCTION lakehouse.column_stats_view(regclass) IS
 -- history carries a snapshot published from this database's ledger
 -- identity -- after a logical restore the ledger's segment ids start
 -- again under the carried identity, and the next publish would reconcile
--- against it: rotate the identity first (spec 15 §4.3.1).
+-- against it: rotate the identity first (spec 15 section 4.3.1).
 CREATE FUNCTION lakehouse.adopt_base(target regclass)
 RETURNS bigint
 AS 'MODULE_PATHNAME', 'pg_lakehouse_adopt_base'
@@ -3534,8 +3534,8 @@ COMMENT ON FUNCTION lakehouse.refresh_distinct(regclass, text[], integer) IS
 -- ===========================================================================
 -- ---------------------------------------------------------------------------
 -- Memory plan M0 (specs/lakehouse/modules/21a-instance-ranges.md): tracked
--- memory of this backend's caches as one jsonb document — the block cache,
--- the metadata store, the private range cache and its private spool — with
+-- memory of this backend's caches as one jsonb document -- the block cache,
+-- the metadata store, the private range cache and its private spool -- with
 -- charged bytes, entries and the cumulative copies, evictions, releases and
 -- rejections. jsonb so a later counter needs no composite-type change.
 -- Diagnostics only, never a policy input.
