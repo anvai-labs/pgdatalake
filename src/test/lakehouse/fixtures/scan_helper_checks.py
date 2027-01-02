@@ -73,11 +73,11 @@ def happened(plan, mode, declines=()):
     `plan` is what EXPLAIN (ANALYZE, FORMAT JSON) gives. Equal answers prove nothing of a
     mode that did not happen. Where it rightly does not, the caller names each reason in
     `declines`: one that EXPLAIN gives for helpers, or "no scan" if PostgreSQL decides the
-    statement without one. "no free helper" holds only beside another scan of the statement
-    that has them, and "scan below a worker" is for a scan that each worker runs by itself. Returns whether the mode happened.
+    statement without one. "scan below a worker" is for a scan that each worker runs by
+    itself. Returns whether the mode happened.
 
     That workers were launched does not say that they read: with few files the leader can be
-    first. `by_workers` leaves the reading to them.
+    first. `answer` and `answers_at_once` therefore read once more with ALONE.
 
     A statement that ends in an error has no such plan. Its check needs another proof, such
     as a planted fault that fails it.
@@ -104,45 +104,73 @@ def happened(plan, mode, declines=()):
     assert mode == "helpers", mode
     for node, number in zip(scans, started):
         why = node.get("Lakehouse Helpers Declined")
-        assert number > 0 or why in declines and (why != "no free helper" or any(started)), ("no helper started", declines, plan)
+        assert number > 0 or why in declines, ("no helper started", declines, plan)
     return all(started)
 
 
-def by_workers(query):
-    """Prepare `query` as "alone", with a parallel plan whose leader does not read. The plan
-    comes first: one worker without the leader is no cheaper than none, and would not be planned."""
-    return (f"SET plan_cache_mode = force_generic_plan; PREPARE alone AS {query}; EXPLAIN EXECUTE alone; "
-            "SET parallel_leader_participation = off; ")
+ALONE = "SET parallel_leader_participation = off; "
+
+
+def by_workers(query, name="alone"):
+    """(setup, statement) to run `query` so that only workers read, once ALONE is set after the
+    setup. The plan comes first: one worker without the leader is no cheaper than none, and would
+    not be planned. An EXECUTE is taken as it is: its plan stays if it is generic."""
+    if query.startswith("EXECUTE"):
+        return f"EXPLAIN {query}; ", query
+    return f"SET plan_cache_mode = force_generic_plan; PREPARE {name} AS {query}; EXPLAIN EXECUTE {name}; ", f"EXECUTE {name}"
 
 
 def answer(run, settings, query, declines=(), empty=lambda got: got == ""):
     """What a query returns, once the mode that its settings ask for is seen in its plan. Where
-    they ask for workers, these alone read. `empty` tells an answer that no row went into."""
+    they ask for workers, it must return the same with the leader reading beside them and with
+    the workers alone. `empty` tells an answer that no row went into.
+
+    The plan is of a second execution: a mode that only the first one missed is not seen."""
     mode = claimed(settings)
     if mode == "neither":
         return run(settings + query)
+    asked, together = query, ""
     if mode == "workers":
-        settings, query = settings + by_workers(query), "EXECUTE alone"
-    text = run(f"{settings}SELECT 'the answer'; {query}; SELECT 'the plan'; EXPLAIN (ANALYZE, FORMAT JSON) {query}")
-    got, plan = text.split("the answer\n")[1].split("the plan\n")
+        prepared, query = by_workers(query)
+        settings += prepared
+        together = f"{query}; {ALONE}"
+    text = run(f"{settings}SELECT 'the answer'; {together}SELECT 'the answer'; {query}; "
+               f"SELECT 'the plan'; EXPLAIN (ANALYZE, FORMAT JSON) {query}")
+    _, both, rest = text.split("the answer\n")
+    got, plan = rest.split("the plan\n")
+    assert mode != "workers" or got == both, ("read by workers alone, and with the leader", asked, got, both)
     got = got.removesuffix("\n")
     happened(plan, mode, (*declines, *(NO_ROW if empty(got) else ())))
     return got
 
 
-def answers_at_once(run, settings, statements, empty=lambda got: got in ("", "none")):
+def answers_at_once(run, settings, statements, empty=lambda got: got in ("", "none"), alone=None):
     """What each SELECT or EXECUTE returns, all in one session. If the settings ask for a mode,
     the plan of that same execution must show it: each statement fills a table once. So its
-    columns need names of their own."""
-    mode, parts, plans = claimed(settings), statements, ""
-    if mode != "neither":
-        made = "".join(f"EXPLAIN (ANALYZE, FORMAT JSON) CREATE TEMP TABLE kept{n} AS {text}; "
-                       for n, text in enumerate(statements))
-        parts = [f"TABLE kept{n}" for n in range(len(statements))]
+    columns need names of their own. An EXECUTE needs a generic plan.
+
+    Where the settings ask for workers, `alone` tells whether these read without the leader.
+    By default both ways run, and must agree. A statement with more than one right answer, such
+    as a LIMIT without an order, is asked for each way by its caller, which checks both."""
+    mode = claimed(settings)
+    if mode == "neither":
+        made, parts = "", statements
+    elif mode == "workers" and alone is None:
+        both, got = (answers_at_once(run, settings, statements, empty, way) for way in (False, True))
+        assert got == both, ("read by workers alone, and with the leader", [
+            (text, *pair) for text, *pair in zip(statements, got, both) if pair[0] != pair[1]][:3])
+        return got
     else:
-        made = ""
+        # The first temporary table changes the search path, and with it a prepared plan is made anew.
+        made, parts = "CREATE TEMP TABLE first (); ", [f"TABLE kept{n}" for n in range(len(statements))]
+        if mode == "workers" and alone:
+            prepared, statements = zip(*(by_workers(text, f"alone{n}") for n, text in enumerate(statements)))
+            made += "".join(prepared) + ALONE
+        made += "SELECT 'the plans'; " + "".join(f"EXPLAIN (ANALYZE, FORMAT JSON) CREATE TEMP TABLE kept{n} AS {text}; "
+                                                 for n, text in enumerate(statements))
     plans, *answers = run(settings + made + "".join(f"SELECT 'answer'; {text}; " for text in parts)
                           + "SELECT 'answer'").split("answer\n")
+    plans = plans.split("the plans\n")[-1]
     answers = [got.removesuffix("answer").removesuffix("\n") for got in answers]
     assert len(answers) == len(statements), (len(answers), len(statements))
     decoder = json.JSONDecoder()

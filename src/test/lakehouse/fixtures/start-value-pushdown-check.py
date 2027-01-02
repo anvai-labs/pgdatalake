@@ -9,7 +9,7 @@ Pins:
   1. Under a generic plan, which knows no parameter's value, every answer
      equals the heap table's for random conditions over parameters, serially,
      in a parallel plan and with scan helpers where the server has them. On
-     the fork that holds for managed tables over the same files as well.
+     PostgreSQL 19 that holds for managed tables over the same files as well.
   2. Such a scan skips what the same condition with constants skips, for a
      parameter, a list of them, an array, and what now() and current_date make.
   3. A value that raises an error raises it only where PostgreSQL comes to it:

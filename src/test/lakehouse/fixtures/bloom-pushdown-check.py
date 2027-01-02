@@ -9,7 +9,7 @@ The bounds of every group hold every constant asked for, so nothing but a
 filter can skip a group.
 
 Pins:
-  1. Every condition returns the rows of the heap table, from each file, as a foreign table and, on a fork build,
+  1. Every condition returns the rows of the heap table, from each file, as a foreign table and, on PostgreSQL 19,
      as a managed one; serial and parallel.
   2. An equality and an IN on a column with filters skip every group that holds
      none of the values. The same condition skips none in the other files.
@@ -25,6 +25,7 @@ import inspect
 import json
 import os
 import sys
+from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,7 +37,7 @@ import pyarrow.parquet as pq
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from publication_fixture import sql_recorded as sql  # noqa: E402
-from scan_helper_checks import managed_tables  # noqa: E402
+from scan_helper_checks import answer, managed_tables  # noqa: E402
 
 spec = spec_from_file_location("pruning", HERE / "fdw-join-pruning-check.py")
 pruning = module_from_spec(spec)
@@ -95,6 +96,10 @@ def scan(db, table, condition):
     raise AssertionError((table, condition, text))
 
 
+def no_row(got):
+    return got.startswith("0|")
+
+
 def text_of(value):
     return f"'k{value + 10:09d}'"
 
@@ -151,7 +156,7 @@ def main(db, directory):
             want = sql(db, f"SELECT count(*), sum(b), min(t) FROM heap WHERE {condition}")
             for table in tables:
                 for plan in (SERIAL, PARALLEL):
-                    got = sql(db, plan + f"SELECT count(*), sum(b), min(t) FROM {table} WHERE {condition}")
+                    got = answer(partial(sql, db), plan, f"SELECT count(*), sum(b), min(t) FROM {table} WHERE {condition}", empty=no_row)
                     assert got == want, (table, condition, got, want)
                     checked += 1
                 found = scan(db, table, condition)
@@ -169,7 +174,7 @@ def main(db, directory):
             want = [r for r in apart if r[1] == value]
             condition = f"t = {text_of(value)}"
             for plan in (SERIAL, PARALLEL):
-                got = sql(db, plan + f"SELECT count(*), coalesce(sum(b), 0) FROM apart WHERE {condition}")
+                got = answer(partial(sql, db), plan, f"SELECT count(*), coalesce(sum(b), 0) FROM apart WHERE {condition}", empty=no_row)
                 assert got == f"{len(want)}|{sum(r[1] for r in want)}", (value, got)
             found = scan(db, "apart", condition)
             assert found == skipped, (value, found, skipped)

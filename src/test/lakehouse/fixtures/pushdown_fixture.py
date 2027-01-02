@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from publication_fixture import RECORDED_STATS
 from publication_fixture import sql_recorded as sql
-from scan_helper_checks import NO_ROW, by_workers, claimed, happened
+from scan_helper_checks import ALONE, NO_ROW, by_workers, claimed, happened
 
 pruning = import_module("fdw-join-pruning-check")
 
@@ -38,7 +38,7 @@ class ReadSession:
         mode = claimed(settings)
         if mode != "neither" and query.startswith("SELECT"):
             if mode == "workers":
-                self.cursor.execute(by_workers(query))
+                self.cursor.execute(by_workers(query)[0] + ALONE)
             proof = "CREATE TEMP TABLE kept AS EXECUTE alone" if mode == "workers" else query
             self.cursor.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + proof)
             (plan,), = self.cursor.fetchall()

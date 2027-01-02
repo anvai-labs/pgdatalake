@@ -2,7 +2,7 @@
 """A table's options and properties decide which Bloom filters our own files carry.
 
 The same rows go into tables with the properties and into one without, as a
-foreign table and, on a fork build, as managed ones, against a catalog and
+foreign table and, on PostgreSQL 19, as managed ones, against a catalog and
 object store in this process. A heap table holds the truth.
 
 Pins:
@@ -336,7 +336,8 @@ def main(db, root):
             check_discarded(db, name)
             check_interrupted(db, origin, name)
         check_refused(db, origin, cow)
-    return {"tables": made, "rows": rows, "column_chunks_checked": sections, "with_bounds_pyarrow_shows": bounded}
+    return {"tables": made, "rows": rows, "column_chunks_checked": sections,
+            "left_out": [name for name in names if name not in made], "with_bounds_pyarrow_shows": bounded}
 
 
 if __name__ == "__main__":

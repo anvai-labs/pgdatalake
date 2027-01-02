@@ -50,7 +50,10 @@ Equal answers prove nothing of a part that did not run. Use
   an older version has one.
 - **Did the mode happen?** `happened`, or `answer` for a query and its proof.
   Settings that ask for scan helpers or parallel workers claim that they take
-  part. The plan must show it, or the caller names why it cannot.
+  part. The plan must show it, or the caller names why it cannot. A worker
+  that was launched has not necessarily read a row: the leader may be first.
+  So `answer` and `answers_at_once` also run the query with
+  `parallel_leader_participation = off`, and both answers must agree.
   `max_parallel_workers_per_gather = 0` allows no helpers either: for a serial
   plan with helpers, raise `parallel_setup_cost`.
 

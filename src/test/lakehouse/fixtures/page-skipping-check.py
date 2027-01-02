@@ -7,7 +7,7 @@ pages: one with page indexes, one without. A fake catalog and object origin
 serve both (no storage stack), a heap table holds the truth.
 
 Pins:
-  1. Every condition returns the rows of the heap table, from each file, as a foreign table and, on a fork build,
+  1. Every condition returns the rows of the heap table, from each file, as a foreign table and, on PostgreSQL 19,
      as a managed one; serial, parallel and with scan helpers.
   2. A condition on a column in order leaves pages out where the file has
      indexes, and none in the other file.
@@ -224,10 +224,13 @@ def check_limits(db, modes, faces):
                 table = face + name
                 for name_of_mode, mode in modes.items():
                     limits = (1, 2, 20, 150, 1000)
-                    found_all = answers_at_once(
-                        partial(sql, db), mode, [f"SELECT n FROM {table} WHERE {condition} LIMIT {limit}" for limit in limits]
-                        + [f"SELECT * FROM {table} {where} LIMIT {limit}" for limit in ordered_limits])
-                    for limit, found in zip(limits, found_all):
+                    asked_once = ([f"SELECT n FROM {table} WHERE {condition} LIMIT {limit}" for limit in limits]
+                                  + [f"SELECT * FROM {table} {where} LIMIT {limit}" for limit in ordered_limits])
+                    # A LIMIT may return other rows when workers read alone: both answers are checked.
+                    found_all = [found for alone in ((False, True) if name_of_mode == "parallel" else (None,))
+                                 for found in answers_at_once(partial(sql, db), mode, asked_once, alone=alone)]
+                    ways = [found_all[at:at + len(asked_once)] for at in range(0, len(found_all), len(asked_once))]
+                    for limit, found in ((limit, found) for way in ways for limit, found in zip(limits, way)):
                         keys = [int(row) for row in found.splitlines()]
                         assert len(keys) == min(limit, len(expected)), (
                             table, name_of_mode, condition, limit, keys, len(expected))
@@ -238,7 +241,7 @@ def check_limits(db, modes, faces):
                             assert allowed.issuperset(keys), (table, name_of_mode, condition, limit, keys)
                         checked += 1
                     # With an order, the rows are the first of it, whole.
-                    for limit, got in zip(ordered_limits, found_all[len(limits):]):
+                    for limit, got in ((limit, got) for way in ways for limit, got in zip(ordered_limits, way[len(limits):])):
                         assert got.splitlines() == ordered[:limit], (table, name_of_mode, condition, limit)
                         checked += 1
     return checked
@@ -333,7 +336,7 @@ def main(db, directory):
                 for build, on in (("wanted", "p.up = b.up"), ("wanted", "p.step = b.step"), ("nothing", "p.step = b.step"),
                                   ("ends", "p.step = b.step"), ("nothing", "p.up = b.up AND p.step = b.step")):
                     query = f"SELECT count(*), min(p.near) FROM {{}} p JOIN {face}{build} b ON {on}"
-                    got = proved(db, mode, query.format(table), ("no free helper",))
+                    got = proved(db, mode, query.format(table))
                     want = sql(db, query.format("heap"))
                     assert got == want, (table, name, build, got, want)
                     checked += 1
