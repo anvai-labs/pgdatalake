@@ -25,9 +25,13 @@ def faults(path, name):
 
 
 def check(lake, out):
+    """How many files, how many generated scripts, and the faults in them."""
     found = [path for directory in (lake, lake / 'stock')
              for pattern in ('*.sql', '*.control') for path in sorted(directory.glob(pattern))]
     bad = [fault for path in found for fault in faults(path, path.relative_to(lake))]
+    # the generated scripts hold the same faults, and a byte that is not UTF-8 stops the generator
+    if bad:
+        return len(found), None, bad
     generate = [sys.executable, '-B', str(lake / 'stock/managed_sql.py'), '--lake-dir', str(lake)]
     written = subprocess.run(generate, check=True, capture_output=True, text=True).stdout.split()
     for name in written:
@@ -45,10 +49,10 @@ def main():
         if faults(probe, 'probe') != ['probe:2: -- a dash \u2014']:
             sys.exit('the check does not find a dash that is not ASCII')
         found, written, bad = check(LAKE, out)
-    if not found or not written:
-        sys.exit(f'nothing to check: {found} files, {written} generated')
     if bad:
         sys.exit('not ASCII, so CREATE EXTENSION can fail in a database that is not UTF-8:\n  ' + '\n  '.join(bad))
+    if not found or not written:
+        sys.exit(f'nothing to check: {found} files, {written} generated')
     print(f'extension scripts: {found} files and {written} generated scripts are ASCII')
 
 
