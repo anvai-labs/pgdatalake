@@ -44,6 +44,20 @@ class ScanMode(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(AssertionError):
                 checks.happened([{"Plan": plan}], "workers")
 
+    def test_only_an_empty_answer_can_decline_a_scan_below_a_false_guard(self):
+        plan = self.gather(1)
+        scan = plan["Plans"][0]
+        scan["Actual Loops"] = 0
+        gate = {"Node Type": "Result", "One-Time Filter": "($1 <> 0)", "Actual Rows": 0,
+                "Actual Loops": 1, "Plans": [scan]}
+        plan["Plans"] = [gate]
+        with self.assertRaises(AssertionError):
+            checks.happened([{"Plan": plan}], "workers")
+        self.assertFalse(checks.happened([{"Plan": plan}], "workers", checks.NO_ROW))
+        plan["Plans"] = [scan, {**gate, "Plans": []}]
+        with self.assertRaises(AssertionError):
+            checks.happened([{"Plan": plan}], "workers", checks.NO_ROW)
+
     def test_parallel_outer_does_not_prove_a_parallel_inner(self):
         outer = self.gather(1, "Seq Scan")
         inner = self.gather(0, shared=False)["Plans"][0]

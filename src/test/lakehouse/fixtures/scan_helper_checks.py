@@ -84,11 +84,11 @@ def happened(plan, mode, declines=()):
     as a planted fault that fails it.
     """
     root = (json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"]
-    scans, left = [], [(root, 0)]
+    scans, left = [], [(root, 0, False)]
     workers = planned = 0
     parallel_local = False
     while left:
-        node, launched = left.pop()
+        node, launched, guarded = left.pop()
         kind = node["Node Type"]
         if kind in ("Gather", "Gather Merge"):
             launched = node.get("Workers Launched", 0)
@@ -96,13 +96,18 @@ def happened(plan, mode, declines=()):
             planned += node.get("Workers Planned", 0)
         if ((kind == "Foreign Scan" and "Lakehouse table" in node)
                 or (kind == "Custom Scan" and node.get("Custom Plan Provider") == "LakehouseManagedScan")):
-            scans.append((node, launched))
+            # A one-time filter can reject a parameter before the scan
+            # runs. Only an empty answer may use the "no scan" decline.
+            if not (guarded and node["Actual Loops"] == 0):
+                scans.append((node, launched))
         if launched and kind == "Seq Scan" and node.get("Parallel Aware") and node["Actual Loops"] > 0:
             parallel_local = True
+        if kind == "Result" and "One-Time Filter" in node and node["Actual Loops"] > 0 and node["Actual Rows"] == 0:
+            guarded = True
         for child in node.get("Plans", []):
             # A separate subplan is no proof that the Gather's workers read it.
             separate = child.get("Parent Relationship") in ("InitPlan", "SubPlan")
-            left.append((child, 0 if separate else launched))
+            left.append((child, 0 if separate else launched, guarded and not separate))
     started = [node.get("Lakehouse Helpers Started", 0) for node, _ in scans]
     if mode == "neither":
         assert not workers and not any(started), ("workers or helpers that nobody claims", plan)
