@@ -6,6 +6,7 @@
  */
 #include "postgres.h"
 
+#include "catalog/namespace.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "portability/instr_time.h"
@@ -492,12 +493,44 @@ lakehouse_next_helper_batch(LakehouseHelperGrant *grant, const LakehouseHelperPa
 }
 
 /*
+ * UTF-8 text in the database's encoding.  A character that it lacks becomes
+ * its number, as in U&"\6570", and not an error that hides the one at hand.
+ */
+static char *
+names_to_server(char *names)
+{
+	int			encoding = GetDatabaseEncoding();
+	Oid			proc;
+	StringInfoData text;
+
+	if (encoding == PG_UTF8 || encoding == PG_SQL_ASCII)
+		return names;
+	proc = FindDefaultConversionProc(PG_UTF8, encoding);
+	initStringInfo(&text);
+	for (unsigned char *c = (unsigned char *) names; *c != '\0';)
+	{
+		unsigned char converted[MAX_CONVERSION_INPUT_LENGTH * MAX_CONVERSION_GROWTH + 1];
+		int			length = pg_utf_mblen(c);
+		pg_wchar	number = utf8_to_unicode(c);
+
+		if (OidIsValid(proc) &&
+			pg_do_encoding_conversion_buf(proc, PG_UTF8, encoding, c, length,
+										  converted, sizeof(converted), true) == length)
+			appendStringInfoString(&text, (char *) converted);
+		else
+			appendStringInfo(&text, number > 0xFFFF ? "\\+%06X" : "\\%04X", number);
+		c += length;
+	}
+	return text.data;
+}
+
+/*
  * UPDATE, DELETE and MERGE write the files of their rows again, with the
  * columns of this definition.  Refuse that while the lake table has others:
  * their values would be lost.
  */
-static void
-refuse_partial_rewrite(WriteSession *session)
+void
+lakehouse_refuse_partial_rewrite(WriteSession *session)
 {
 	char		names[1024];
 	uint32		count = pg_datalake_write_undeclared_columns(session, names, sizeof(names));
@@ -509,7 +542,7 @@ refuse_partial_rewrite(WriteSession *session)
 			 errmsg("lakehouse: UPDATE, DELETE and MERGE need every column of the lake table"),
 			 errdetail_plural("The managed table does not declare this column, and its values would be lost: %s.",
 							  "The managed table does not declare these columns, and their values would be lost: %s.",
-							  count, pg_any_to_server(names, strlen(names), PG_UTF8)),
+							  count, names_to_server(names)),
 			 errhint("Attach the lake table to a new managed table that declares every column, with lakehouse.adopt_base if it is staged, and run the statement there, or drop the columns from the lake table.")));
 }
 
@@ -520,7 +553,8 @@ lakehouse_open_rewrite_file(WriteSession *session, const char *path, const char 
 {
 	RowsHandle *rows;
 
-	refuse_partial_rewrite(session);
+	/* The statement was refused for it. Never lose a value if it was not. */
+	lakehouse_refuse_partial_rewrite(session);
 	lakehouse_memory_configure();
 	CHECK_FOR_INTERRUPTS();
 	attach_admission();

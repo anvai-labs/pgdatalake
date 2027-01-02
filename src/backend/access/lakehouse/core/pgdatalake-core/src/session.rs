@@ -268,8 +268,8 @@ impl CatalogClient {
             }
             field_ids.insert(name.clone(), field.id);
         }
-        // Found by ID: a column that was dropped and added again under its
-        // name is another one.
+        // By name: a column that was dropped and added again under its name
+        // counts as declared. Its old values are not in the table any more.
         let declared: std::collections::BTreeSet<i64> = field_ids.values().copied().collect();
         let undeclared = || schema.fields.iter().filter(|f| !declared.contains(&f.id));
         // Every file has to hold a required column. One without it makes each

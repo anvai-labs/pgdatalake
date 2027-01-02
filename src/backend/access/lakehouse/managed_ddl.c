@@ -671,8 +671,8 @@ lakehouse_ddl_relation_altered(ObjectAccessType access, Oid classId, Oid objectI
 
 /*
  * DROP COLUMN changes this table only.  UPDATE, DELETE and MERGE are refused
- * as long as the lake table has the column (lakehouse_open_rewrite_file), so
- * say so here.
+ * as long as the lake table has the column (lakehouse_refuse_partial_rewrite),
+ * so say so here.
  */
 static void
 lakehouse_ddl_tell_dropped_columns(Relation rel, List *cmds)
@@ -684,8 +684,7 @@ lakehouse_ddl_tell_dropped_columns(Relation rel, List *cmds)
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
 		if (cmd->subtype == AT_DropColumn && cmd->name != NULL &&
-			SearchSysCacheExists2(ATTNAME, ObjectIdGetDatum(RelationGetRelid(rel)),
-								  CStringGetDatum(cmd->name)))
+			get_attnum(RelationGetRelid(rel), cmd->name) > 0)
 			ereport(NOTICE,
 					(errmsg("lakehouse: DROP COLUMN does not drop \"%s\" from the lake table", cmd->name),
 					 errdetail("UPDATE, DELETE and MERGE on \"%s\" are refused while the lake table has a column that \"%s\" lacks.",

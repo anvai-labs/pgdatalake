@@ -194,7 +194,9 @@ feature error (M3).
 - catalog commit fails after retries: transaction aborts; data files orphaned.
   **No table is ever committed in part** — that is Iceberg's core guarantee
   and we rely on it. A transaction that wrote several tables commits them one
-  after another, so the ones before the failure stay committed. The error names
+  after another, so the ones before the failure stay committed. Foreign tables
+  come before managed ones, so any error while a managed table commits leaves
+  the rows inserted into foreign tables in the lake. The error names
   them, managed and foreign alike, and a conflict is then `40003` and not
   `40001`: a client may repeat a transaction on `40001`, and these tables would
   get its changes twice. This covers failures at a catalog. A serialization

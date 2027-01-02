@@ -13,8 +13,10 @@ Pins:
      column that the managed table does not declare: one that it never declared,
      one that it dropped, one that another engine added since, one of a nested
      type, or one dropped and added again under its name. The columns are named,
-     nothing is committed, and no value is lost. This holds for cow and staged
-     tables, and also where whole files go.
+     nothing is stored or committed, and no value is lost. This holds for cow and
+     staged tables, and also where whole files go. The statement is refused, not
+     the commit: no other table of the transaction, managed or foreign, has
+     changed by then, and after ROLLBACK TO a savepoint the transaction goes on.
   2. INSERT, TRUNCATE and a change that copies no row of the lake still work.
   3. Both ways out that the hint gives work: another table that declares every
      column, and dropping the column from the lake table. A column that only the
@@ -22,7 +24,9 @@ Pins:
   4. rewrite_data_files keeps every column or is refused, with each strategy.
   5. Every write is refused (0A000) if the local table lacks a column that the
      lake table requires, and if the lake table is to be encrypted.
-  6. ALTER TABLE ... DROP COLUMN says what it means for later changes.
+  6. ALTER TABLE ... DROP COLUMN says what it means for later changes, in a
+     session that has loaded the library. Run this fixture with and without
+     shared_preload_libraries.
 """
 
 from functools import partial
@@ -127,6 +131,13 @@ class Lake:
     def sql(self, text):
         return sql(self.db, text)
 
+    def session(self, text):
+        """These lines in one session, which goes on after an error."""
+        done = subprocess.run([os.getenv("PSQL", "psql"), "-XqAt", "-v", "VERBOSITY=verbose", "-d", self.db],
+                              input=text, text=True, capture_output=True, timeout=60)
+        assert done.returncode == 0, done
+        return done
+
     def foreign(self, local, name, columns):
         self.sql(f"CREATE FOREIGN TABLE {local} ({declared(columns)}) SERVER catalog"
                  f" OPTIONS (table '{self.db}.{name}', writable 'true')")
@@ -172,6 +183,43 @@ def every_change(lake, table, whole, *columns):
     return len(CHANGES)
 
 
+def among_others(lake, table, whole, other, mode):
+    """The statement is refused before another table of its transaction changes."""
+    foreign = lake.foreign(f"outside_{mode}", f"outside_{mode}", WHOLE)
+    tables = (whole, other, foreign)
+    before = [lake.rows(t) for t in tables]
+    bad = f"DELETE FROM {table} WHERE id = 1"
+    rest = [f"INSERT INTO {foreign} VALUES (9, 9, 9)", f"DELETE FROM {other} WHERE id = 1"]
+    for statements in ([*rest, bad], [*rest[::-1], bad], [bad, *rest], [rest[1], bad, rest[0]],
+                       [f"INSERT INTO {table} VALUES (8, 80)", rest[0], bad]):
+        lake.refused("; ".join(["BEGIN", *statements, "COMMIT"]), REWRITE)
+        assert [lake.rows(t) for t in tables] == before, statements
+
+    # It asks the catalog for the table as often as a statement that is allowed.
+    full = lake.managed(f"asked_{mode}", f"less_{mode}", WHOLE, mode)
+    asked = []
+    for target in (full, table):
+        lake.served["loads"].clear()
+        text = f"BEGIN; DELETE FROM {target} WHERE id = 1; ROLLBACK"
+        lake.refused(text, REWRITE) if target == table else lake.sql(text)
+        asked.append(lake.served["loads"].count(f"less_{mode}"))
+    assert asked[0] == asked[1] > 0, asked
+
+    # Twice in one transaction, and the rest of it is committed.
+    lake.served["posts"].clear()
+    done = lake.session("\n".join([
+        "BEGIN;", *(f"{s};" for s in rest), "SAVEPOINT s;", f"{bad};", "ROLLBACK TO s;",
+        f"UPDATE {table} SET v = 0;", "ROLLBACK TO s;", f"INSERT INTO {table} VALUES (8, 80);", "COMMIT;"]))
+    assert done.stderr.count("ERROR:  0A000") == done.stderr.count("ERROR:") == 2, done.stderr
+    if mode == "staged":
+        assert lake.sql(f"SELECT lakehouse.publish_staged('{table}')") == "1"
+    assert sorted(name for name, _ in lake.served["posts"]) == sorted(
+        (f"less_{mode}", f"beside_{mode}", f"outside_{mode}")), lake.served["posts"]
+    after = [before[0] + ["(8,80,)"], before[1][1:], before[2] + ["(9,9,9)"]]
+    assert [lake.rows(t) for t in tables] == after, [lake.rows(t) for t in tables]
+    return 8
+
+
 def undeclared(lake, mode):
     """A managed table that never declared w."""
     name = f"less_{mode}"
@@ -179,23 +227,16 @@ def undeclared(lake, mode):
     table = lake.managed(name, name, LESS, mode)
     whole = lake.foreign(f"{name}_whole", name, WHOLE)
     checked = every_change(lake, table, whole, "w")
-    # The files of the other table may be stored by then, but no snapshot has them.
-    untouched = lake.rows(other)
-    lake.served["posts"].clear()
-    expect_error(lake.db, f"BEGIN; DELETE FROM {other} WHERE id = 1; DELETE FROM {table} WHERE id = 1; COMMIT",
-                 "0A000", REWRITE)
-    assert lake.served["posts"] == [] and lake.rows(other) == untouched, lake.served["posts"]
-
+    checked += among_others(lake, table, whole, other, mode)
     before = lake.rows(whole)
     insert(lake, table, "(7, 70)", mode)
     for statement in (f"UPDATE {table} SET v = 0 WHERE id = 99",
-                      f"BEGIN; SAVEPOINT s; DELETE FROM {table} WHERE id = 1; ROLLBACK TO s; COMMIT",
                       f"MERGE INTO {table} t USING (VALUES (1), (9)) s(i) ON t.id = s.i"
                       " WHEN NOT MATCHED THEN INSERT VALUES (9, 90)"):
         lake.sql(statement)
     if mode == "staged":
         lake.sql(f"SELECT lakehouse.publish_staged('{table}')")
-    assert lake.rows(whole) == before + ["(7,70,)", "(9,90,)"], lake.rows(whole)
+    assert lake.rows(whole) == sorted(before + ["(7,70,)", "(9,90,)"]), lake.rows(whole)
 
     # The first way out of the hint: a table that declares every column.
     full = lake.managed(f"{name}_full", name, WHOLE, mode)
@@ -211,12 +252,14 @@ def dropped(lake, mode):
     name = f"dropped_{mode}"
     table = lake.managed(name, name, WHOLE, mode)
     whole = lake.foreign(f"{name}_whole", name, WHOLE)
-    done = subprocess.run([os.getenv("PSQL", "psql"), "-XqAt", "-d", lake.db, "-c",
-                           f"ALTER TABLE {table} DROP COLUMN w, DROP COLUMN IF EXISTS nosuch"],
-                          text=True, capture_output=True, timeout=60)
-    assert done.returncode == 0, done
+    # Without preloading, a session has the library once it has used a table of it.
+    done = lake.session(f"SELECT count(*) FROM {table};\n"
+                        f"ALTER TABLE {table} DROP COLUMN w, DROP COLUMN IF EXISTS nosuch;")
+    assert "ERROR" not in done.stderr, done
     assert done.stderr.count('DROP COLUMN does not drop "w" from the lake table') == 1, done.stderr
     assert "UPDATE, DELETE and MERGE" in done.stderr and "HINT:  " in done.stderr, done.stderr
+    done = lake.session(f"SELECT count(*) FROM {table};\nALTER TABLE {table} DROP COLUMN ctid;")
+    assert "ERROR" in done.stderr and "NOTICE" not in done.stderr, done.stderr
     checked = every_change(lake, table, whole, "w")
     was = lake.metadata(name)["current-snapshot-id"]
     lake.evolve(name, lambda fields: fields[:2])
@@ -266,6 +309,23 @@ def nested(lake, mode):
     return checked + len(CHANGES)
 
 
+def encoding(lake):
+    """A database whose encoding lacks a letter of the name gives the same error."""
+    db = f"{lake.db}_latin1"
+    lake.evolve("letters", lambda fields: [
+        *fields, {"id": 7, "name": "\u6570\u00e9", "required": False, "type": "long"}])
+    sql("postgres", f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'")
+    try:
+        connect(db, lake.served["url"])
+        sql(db, f"CREATE TABLE letters ({declared(WHOLE)}) USING lakehouse;"
+                f" SELECT lakehouse.attach_table('letters', '{lake.db}.letters', 'catalog')")
+        expect_error(db, "SET client_encoding = 'UTF8'; DELETE FROM letters WHERE id = 1", "0A000",
+                     REWRITE, '"\\6570\u00e9"', "HINT:  ")
+    finally:
+        sql("postgres", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+    return 1
+
+
 def maintenance(lake):
     """Each strategy keeps every column, or is refused for a table that lacks one."""
     checked = 0
@@ -310,17 +370,31 @@ def closed(lake, name, columns, modes, words, shut, reopen):
     return len(statements)
 
 
+def connect(db, url):
+    """Whether the package has managed tables."""
+    sql(db, f"""
+        CREATE EXTENSION lakehouse;
+        CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+            (endpoint '{url}', warehouse 'smoke', s3_endpoint '{url}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
+            (s3_access_key 'fixture', s3_secret_key 'fixture-secret');""")
+    if sql(db, "SELECT count(*) FROM pg_available_extensions WHERE name = 'lakehouse_managed'") == "1":
+        sql(db, "CREATE EXTENSION lakehouse_managed")
+    return sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
+
+
 def main(db, root):
     lake = Lake(db, Path(root))
     modes = ("cow", "staged")
     for mode in modes:
-        for name in ("less", "beside", "dropped", "added"):
+        for name in ("less", "beside", "outside", "dropped", "added"):
             lake.build(f"{name}_{mode}")
         lake.build(f"nested_{mode}", nested=True)
     for strategy in ("binpack", "sort", "sort_tiered"):
         lake.build(f"pack_{strategy}", **SORTED)
     lake.build("required")
     lake.build("encrypted")
+    lake.build("letters")
 
     def require(required, name):
         lake.evolve(name, lambda fields: [{**field, "required": required and field["name"] == "w"}
@@ -331,15 +405,7 @@ def main(db, root):
 
     with direct.write_origin(lake.objects, lake.tables, {}) as served:
         lake.served = served
-        lake.sql(f"""
-            CREATE EXTENSION lakehouse;
-            CREATE SERVER catalog FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                (endpoint '{served["url"]}', warehouse 'smoke', s3_endpoint '{served["url"]}');
-            CREATE USER MAPPING FOR CURRENT_USER SERVER catalog OPTIONS
-                (s3_access_key 'fixture', s3_secret_key 'fixture-secret');""")
-        if lake.sql("SELECT count(*) FROM pg_available_extensions WHERE name = 'lakehouse_managed'") == "1":
-            lake.sql("CREATE EXTENSION lakehouse_managed")
-        managed = lake.sql("SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
+        managed = connect(db, served["url"])
         modes = modes if managed else ()
         checks = {"maintenance": lambda: maintenance(lake),
                   "required": lambda: closed(lake, "required", LESS, modes, ("the required column w",),
@@ -349,6 +415,8 @@ def main(db, root):
         for mode in modes:
             for check in (undeclared, dropped, added, nested):
                 checks[f"{check.__name__} {mode}"] = partial(check, lake, mode)
+        if managed:
+            checks["encoding"] = partial(encoding, lake)
         checked, failed = {}, []
         for name, check in checks.items():
             try:

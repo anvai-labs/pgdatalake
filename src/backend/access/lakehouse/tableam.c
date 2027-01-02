@@ -6521,6 +6521,10 @@ capture_tombstone(Relation rel, ItemPointer tid, CommandId cid, TM_FailureData *
 				 errhint("Run TRUNCATE in its own transaction before writing new rows.")));
 	open_write_session(entry, entry->tupdesc);
 
+	/* other tables of the transaction can be committed before this one is */
+	if (entry->n_tomb_files == 0)
+		lakehouse_refuse_partial_rewrite(entry->ws);
+
 	/*
 	 * unless the user pinned the table, a staged scan reads the published
 	 * base
