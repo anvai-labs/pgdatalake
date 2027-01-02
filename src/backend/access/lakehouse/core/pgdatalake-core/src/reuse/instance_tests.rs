@@ -1299,6 +1299,32 @@ fn one_connection_settles_sixteen_releases_and_a_lost_reply_is_replayable() {
     }
 }
 
+/// Module 21a's limit, in force against an owner whose socket takes the
+/// connection and the request, but who never looks at them.
+#[test]
+fn a_silent_owner_is_given_up_after_the_products_limit() {
+    use super::local::{exchange_within, PATIENCE};
+    assert_eq!(PATIENCE, Duration::from_millis(200));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("silent");
+    let silent = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let (given_up, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let request =
+            super::Request::ledger(super::Operation::Register, 0, 0, GrantClass::Execution);
+        let since = std::time::Instant::now();
+        let answer = exchange_within(PATIENCE, path.to_str().unwrap(), &request, &[]);
+        let _ = given_up.send((answer.map_err(|error| error.kind()), since.elapsed()));
+    });
+    let (answer, waited) = outcome
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the client still waits");
+    // Closing the connection would have been another kind of error.
+    assert_eq!(answer, Err(std::io::ErrorKind::WouldBlock));
+    assert!(waited >= PATIENCE, "{waited:?}");
+    drop(silent);
+}
+
 /// A released credit is queued from destructors, which must not panic while
 /// a statement is already failing.
 #[test]

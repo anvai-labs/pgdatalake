@@ -8,7 +8,6 @@
 
 #include "fmgr.h"
 #include "miscadmin.h"
-#include "portability/instr_time.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
 
@@ -323,23 +322,21 @@ pg_datalake_scan_helpers_open(uint64_t id, uint32_t count, uint32_t (*more) (uin
 		opened += more(1000, opened);
 	if (open_mode == 5)
 	{
-		instr_time	start;
-		instr_time	now;
 		bool		refused = false;
+		bool		last;
 
 		elog(LOG, "fixture asking for more opens for %d", MyProcPid);
-		INSTR_TIME_SET_CURRENT(start);
+		/* Until it gets one, or once more after the driver removed the file. */
 		do
 		{
+			last = access("hold_asking", F_OK) != 0;
 			opened += more(1, opened);
 			if (more(1, 0) == 0 && !refused)
 			{
 				refused = true;
 				elog(LOG, "fixture refused a permit at hand for %d", MyProcPid);
 			}
-			INSTR_TIME_SET_CURRENT(now);
-			INSTR_TIME_SUBTRACT(now, start);
-		} while (INSTR_TIME_GET_MILLISEC(now) < 1500);
+		} while (!last && opened == count && !lakehouse_read_interrupted());
 	}
 	return open_mode == 3 ? 2 : 0;
 }

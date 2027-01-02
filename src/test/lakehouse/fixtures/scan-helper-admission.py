@@ -2,7 +2,9 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+import os
 from pathlib import Path
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -71,6 +73,9 @@ def check_more_opens(params, a, b, pid, log):
         def holding(who):
             return log.read_text().count(f"fixture holding 1 opens for {who}\n")
 
+        def stopped(who):
+            return Path(f"/proc/{who}/stat").read_text().rpartition(")")[2].split()[0] == "T"
+
         def cancel(who, pending):
             expect(m, True, f"SELECT pg_cancel_backend({who})")
             try:
@@ -79,6 +84,8 @@ def check_more_opens(params, a, b, pid, log):
             except psycopg2.errors.QueryCanceled:
                 pass
 
+        keep_asking = log.parent / "data" / "hold_asking"
+        keep_asking.touch()
         first = threads.submit(value, c, "SELECT probe_opens(2)")
         wait_until(lambda: holding(pids[1]) == 1)
         asking = threads.submit(value, a, "SELECT probe_opens(5)")
@@ -87,12 +94,24 @@ def check_more_opens(params, a, b, pid, log):
         wait_until(lambda: value(m, "SELECT count(*) FROM pg_stat_activity "
                                  f"WHERE pid={pids[0]} "
                                  "AND wait_event='LakehouseFileOpen'") == 1)
+        # While one waits, the first may not use a finished open's permit again.
+        # Wait for that: the queue is gone as soon as a permit is free, and the
+        # first may get no processor time until then.
+        wait_until(lambda: f"fixture refused a permit at hand for {pid}\n" in log.read_text())
         # The freed permit goes to the queue, although the first keeps asking.
-        cancel(pids[1], first)
+        # Stop the waiting backend, or it may take the permit before the first
+        # asks again. The first asks at least once after the file is gone.
+        # If this driver is killed here, its cluster is left with a stopped
+        # backend: send that one SIGCONT, or a fast shutdown never ends.
+        os.kill(pids[0], signal.SIGSTOP)
+        try:
+            wait_until(lambda: stopped(pids[0]))
+            cancel(pids[1], first)
+            keep_asking.unlink()
+            assert asking.result(timeout=5) == 1, "a waiting backend was overtaken"
+        finally:
+            os.kill(pids[0], signal.SIGCONT)
         wait_until(lambda: holding(pids[0]) == 1)
-        assert asking.result(timeout=5) == 1, "a waiting backend was overtaken"
-        # Nor does the first use a finished open's permit again meanwhile.
-        assert f"fixture refused a permit at hand for {pid}\n" in log.read_text()
         cancel(pids[0], waiting)
         third.rollback()
     b.connection.rollback()

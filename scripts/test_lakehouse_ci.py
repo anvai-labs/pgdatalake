@@ -550,13 +550,24 @@ sh() {
         expected = re.findall(pattern, fixtures["run"])
         expected.remove("src/test/lakehouse/fixtures/ci-suites.sh")
         expected.extend("src/test/lakehouse/fixtures/" + name for name in (
-            "publisher-scope-check.sh", "publisher-reload-check.sh", "publisher-deadline-check.sh",
-            "publisher-standby-check.sh", "text-order-pushdown-check.py", "fixture_suite.py",
-            "condition-pushdown-check.py", "metadata-aggregates-check.py", "top-n-pruning-check.py",
-            "membership-reduction-check.py", "managed-membership-check.py", "role-dependent-filters-check.py",
-            "narrow-kinds-check.py", "start-value-pushdown-check.py",
+            "publisher-scope-check.sh",
+            "publisher-reload-check.sh",
+            "publisher-deadline-check.sh",
+            "publisher-standby-check.sh",
+            "text-order-pushdown-check.py",
+            "fixture_suite.py",
+            "condition-pushdown-check.py",
+            "metadata-aggregates-check.py",
+            "top-n-pruning-check.py",
+            "membership-reduction-check.py",
+            "managed-membership-check.py",
+            "role-dependent-filters-check.py",
+            "narrow-kinds-check.py",
+            "start-value-pushdown-check.py",
             "in-list-join-pruning-check.py",
-            "bloom-pushdown-check.py", "bloom-writer-check.py", "page-skipping-check.py",
+            "bloom-pushdown-check.py",
+            "bloom-writer-check.py",
+            "page-skipping-check.py",
         ))
         self.assertCountEqual(re.findall(pattern, "\n".join(observed)), expected)
 

@@ -787,14 +787,32 @@ pub(crate) mod local {
     use std::time::Duration;
 
     const HEADER: usize = 512;
-    const TIMEOUT: Duration = Duration::from_millis(200);
+    /// A peer that stays silent for this long is given up, and the reader goes
+    /// on without the cache.
+    pub(super) const PATIENCE: Duration = Duration::from_millis(200);
+    /// Tests check what an answer says, not how soon a busy machine gives it:
+    /// there, only a peer that hangs is given up.
+    const TIMEOUT: Duration = if cfg!(test) {
+        Duration::from_secs(10)
+    } else {
+        PATIENCE
+    };
 
-    fn configure(stream: &UnixStream) -> io::Result<()> {
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.set_write_timeout(Some(TIMEOUT))
+    fn configure(stream: &UnixStream, limit: Duration) -> io::Result<()> {
+        stream.set_read_timeout(Some(limit))?;
+        stream.set_write_timeout(Some(limit))
     }
 
     pub(super) fn exchange(path: &str, request: &Request, body: &[u8]) -> io::Result<Vec<u8>> {
+        exchange_within(TIMEOUT, path, request, body)
+    }
+
+    pub(super) fn exchange_within(
+        limit: Duration,
+        path: &str,
+        request: &Request,
+        body: &[u8],
+    ) -> io::Result<Vec<u8>> {
         use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
         // Never queue behind a full listen backlog in a query backend.
         let fd = net::socket_with(
@@ -806,7 +824,7 @@ pub(crate) mod local {
         net::connect(&fd, &SocketAddrUnix::new(path)?)?;
         let mut stream = UnixStream::from(fd);
         stream.set_nonblocking(false)?;
-        configure(&stream)?;
+        configure(&stream, limit)?;
         let header = serde_json::to_vec(request)?;
         if header.len() > HEADER {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -1186,7 +1204,7 @@ pub(crate) mod local {
     }
 
     fn serve(mut stream: UnixStream, owner: &mut Owner) -> io::Result<()> {
-        configure(&stream)?;
+        configure(&stream, TIMEOUT)?;
         let request = read_request(&mut stream)?;
         let Request {
             op,

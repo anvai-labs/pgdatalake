@@ -1386,10 +1386,10 @@ fn pull_like_a_backend(workers: usize, permits: u32, full: u64, wanted: usize) -
     let plan = Arc::new(crate::read_task_tests::scan_helpers::four_file_plan());
     let token = plan.token().clone();
     let counts = Arc::new([const { AtomicU64::new(0) }; 3]);
-    let seen = counts.clone();
+    let (seen, sent) = (counts.clone(), AtomicU64::new(0));
     let mut pool = ScanPool::launch_inner(
         FILES,
-        token,
+        token.clone(),
         Limits {
             bytes: FILES * batch(0, 0).charge().unwrap(),
             ..limits(workers)
@@ -1400,10 +1400,17 @@ fn pull_like_a_backend(workers: usize, permits: u32, full: u64, wanted: usize) -
             files.fetch_add(1, Ordering::SeqCst);
             most.fetch_max(opening.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             thread::sleep(Duration::from_micros(500 + 700 * (file % 3)));
+            // A file without rows opens after all rows are out. Otherwise many
+            // of them may open while a busy machine holds back one with rows.
+            while file >= full && sent.load(Ordering::SeqCst) < full {
+                token.check()?;
+                thread::sleep(Duration::from_micros(100));
+            }
             opening.fetch_sub(1, Ordering::SeqCst);
             opened(RowGroupStats::default(), 0, 0);
             if file < full {
                 emit(batch(file, 0))?;
+                sent.fetch_add(1, Ordering::SeqCst);
             }
             Ok(false)
         },
@@ -1713,8 +1720,10 @@ fn one_file_is_open_until_a_row_is_out() {
 #[test]
 fn the_pool_counts_what_each_worker_queued_and_what_waited() {
     // Two workers fill a queue of two; file 0 gives three batches, file 1 one.
+    // File 0 waits until file 1 is taken, or a fast worker could read both.
     let (release, held) = mpsc::channel();
-    let held = Mutex::new(held);
+    let (take, taken) = mpsc::channel();
+    let (held, taken) = (Mutex::new(held), Mutex::new(taken));
     let mut pool = ScanPool::launch(
         2,
         ReadCancellation::default(),
@@ -1724,9 +1733,11 @@ fn the_pool_counts_what_each_worker_queued_and_what_waited() {
         },
         move |file, emit| {
             if file == 1 {
+                take.send(()).unwrap();
                 held.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
                 return emit(batch(1, 0));
             }
+            taken.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
             (0..3).try_for_each(|start| emit(batch(0, start)))
         },
         spawn,
@@ -1748,21 +1759,41 @@ fn the_pool_counts_what_each_worker_queued_and_what_waited() {
     }
     let blocked = pool.work();
     assert!(blocked.full >= held_for, "{blocked:?}");
-    // Now the caller waits: the other worker holds its only batch back.
-    let waker = thread::spawn(move || {
-        thread::sleep(held_for);
-        release.send(()).unwrap();
+    // Now the caller waits: the other worker holds its only batch back. The
+    // probe runs before each wait, and a wait takes ten milliseconds unless
+    // something wakes it. So at the sixth look the caller has waited five times.
+    let (shared, since) = (pool.shared.clone(), Instant::now());
+    let mut looks = Vec::new();
+    let got = pool.next_interruptible(|| {
+        looks.push((Instant::now(), shared.lock().work.empty));
+        if looks.len() == 6 {
+            release.send(()).unwrap();
+        }
+        false
     });
-    let since = Instant::now();
-    assert_eq!(pool.next().unwrap().unwrap().file, 1);
-    waker.join().unwrap();
+    assert!(matches!(got.unwrap(), Pull::Batch(b) if b.file == 1));
+    // What was counted between two looks is never more than the time between
+    // them. Nor is it far less every time: a busy machine may take the
+    // processor between a wait and a look, but not at all five.
+    let waits = looks.windows(2).map(|w| {
+        let count = w[1].1.checked_sub(w[0].1);
+        (count.expect("the count went back"), w[1].0 - w[0].0)
+    });
+    assert!(
+        waits.clone().all(|(count, time)| count <= time),
+        "{looks:?}"
+    );
+    assert!(
+        waits.clone().any(|(count, time)| count > time / 2),
+        "{looks:?}"
+    );
     assert!(pool.next().unwrap().is_none());
     let whole = since.elapsed();
     let after = pool.work();
     assert_eq!(sorted(after.batches.clone()), [1, 3]);
     assert_eq!((after.peak_batches, after.peak_bytes), (2, bytes));
     assert_eq!(after.full, blocked.full);
-    assert!(after.empty >= held_for / 2, "{after:?}");
+    assert!(after.empty >= held_for, "{after:?}");
     assert!(after.empty <= blocked.empty + whole, "{after:?}");
     assert!(after.join > Duration::ZERO);
     // Reading it changes nothing, and an ended pool keeps it.
