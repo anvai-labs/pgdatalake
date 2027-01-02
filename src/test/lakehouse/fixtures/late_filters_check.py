@@ -1,5 +1,6 @@
 """Late filters of the installed Python reader: equal results, files left out, and misuse."""
 from contextlib import contextmanager
+from copy import deepcopy
 from hashlib import sha256
 from importlib.metadata import metadata
 import json
@@ -11,6 +12,7 @@ from unittest import TestCase
 from uuid import uuid4
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from embedded_reader_fixture import VECTOR_PATH, materialize
 from validation_origin import revocable_origins
@@ -340,13 +342,17 @@ def check_lost_keys(root):
     return ["lost_keys"]
 
 
+def printed_example(heading):
+    """The first example below this heading. The installed wheel carries the README as its description."""
+    section = metadata("pgdatalake-embedded").json["description"].split(heading)[1]
+    return re.search(r"```python\n(.*?)```", section, re.DOTALL)[1]
+
+
 def check_readme(root):
     """Run the example of the README as it is printed, also where no batch arrives."""
     import pgdatalake_embedded
 
-    # The installed wheel carries the README as its description.
-    section = metadata("pgdatalake-embedded").json["description"].split("## Leaving out rows during a scan\n")[1]
-    code = re.search(r"```python\n(.*?)```", section, re.DOTALL)[1]
+    code = printed_example("## Leaving out rows during a scan\n")
     files = [[[customer, order] for order in range(first, first + 8)]
              for first, customer in ((0, 1), (8, 2), (16, 3))]
     files[1][0][1] = None
@@ -372,6 +378,221 @@ def check_readme(root):
     finally:
         pgdatalake_embedded.scan_local = original
     return ["readme_example"]
+
+
+def keys_with_two_values(rows, keeps=lambda key, value: True):
+    """SELECT k WHERE keeps GROUP BY k HAVING count(DISTINCT v) > 1, by PyArrow."""
+    rows = [row for row in rows if keeps(*row)]
+    table = pa.table({"k": pa.array([key for key, _ in rows], pa.int64()),
+                      "v": pa.array([value for _, value in rows], pa.int64())})
+    # A NULL value does not count. A NULL key is a group like any other.
+    counts = table.group_by("k").aggregate([("v", "count_distinct", pc.CountOptions(mode="only_valid"))])
+    return set(counts.filter(pc.greater(counts.column("v_count_distinct"), 1)).column("k").to_pylist())
+
+
+def check_reduction(root):
+    """Keys with two values: the same over all rows and over those that a reduction returns."""
+    import pgdatalake_embedded
+    from pgdatalake_embedded import IntegerComparison, LateFilters
+
+    # Runs of five rows with one key and the values 5, 5, 6, 7 and 7. Only every other key has more
+    # than one value. The files share keys, and one key has its values in two files.
+    def rows_of_file(low):
+        return [[low + n // 5, [5, 5, 6, 7, 7][n % 5] if n // 5 % 2 else 5] for n in range(600)]
+    files = [rows_of_file(low) for low in (0, 60, 300)]
+    files[0][-1][0] = files[2][-1][0] = 1000
+    files[2][-1][1] = 8
+    nulls = deepcopy(files)
+    nulls[1][0][0] = nulls[1][1][0] = None
+    nulls[1][1][1] = 9
+    nulls[2][7][1] = None
+
+    def table(name, kind, files, **deletes):
+        fields = [{"id": KEY, "name": "k", "type": kind, "required": False},
+                  {"id": ROW, "name": "v", "type": "long", "required": False}]
+        vector = table_of(fields, files)
+        vector.update(deletes)
+        return local_route(root / name, vector)
+
+    def run(scan, *tell, keeps=lambda key, value: True, reduce=True, fields=(KEY, ROW), **options):
+        """What the host finds, the rows it got, and the report."""
+        late, rows = LateFilters(), []
+        for say in tell:
+            say(late)
+        if reduce:
+            late.reduce_membership(KEY, ROW)
+
+        def consume(batch):
+            rows.extend(zip(*(batch.column(fields.index(field)).to_pylist() for field in (KEY, ROW))))
+        report = scan(consume, fields=list(fields), observe=True, late_filters=late, **options)
+        return keys_with_two_values(rows, keeps), rows, report
+
+    whole_key = [{"data_file": "late-0.parquet", "positions": list(range(5, 10)), "data_sequence_number": 2}]
+    ends = [{"data_file": "late-0.parquet", "positions": list(range(10)), "data_sequence_number": 2}]
+    gone = [{"equality_ids": [KEY], "keys": [[61]], "data_sequence_number": 2}]
+    cases = {"long": ("long", files, {}), "int": ("int", files, {}), "nulls": ("long", nulls, {}),
+             "deleted start": ("long", files, {"position_deletes": ends}),
+             "deleted gap": ("int", files, {"position_deletes": whole_key, "equality_deletes": gone})}
+    reasons = {"long": (3, 0, "none"), "int": (3, 0, "none"), "nulls": (1, 2, "null_key"),
+               "deleted start": (3, 0, "none"), "deleted gap": (1, 2, "gaps")}
+    for name, (kind, content, deletes) in cases.items():
+        scan = table(name, kind, content, **deletes)
+        want, full, report = run(scan, reduce=False)
+        assert len(want) > 100 and 1000 in want, (name, want)
+        assert report["membership"] is None and report["late"] is None, report
+        found, _, turned = run(scan, fields=(ROW, KEY))
+        assert found == want, (name, want ^ found)
+        found, kept, report = run(scan)
+        assert found == want and turned["membership"] == report["membership"], (name, want ^ found)
+        assert report["membership"]["refused"] is None, (name, report)
+        counts = report["membership"]
+        assert (counts["batches_reduced"], counts["batches_declined"], counts["first_decline"]) == reasons[name], \
+            (name, report)
+        assert (counts["live"], counts["emitted"]) == (len(full), len(kept)), (name, report)
+        assert len(kept) < len(full) and counts["peak_scratch_bytes"] > 0, (name, report)
+        # The reduction is no late filter, and leaves out no file.
+        assert report["late"] is None and report["scan"]["groups"]["examined"] == 3, report
+
+    scan = table("filters", "long", files)
+    _, full, _ = run(scan, reduce=False)
+
+    # A filter on the key: every row of a key passes, or none.
+    low = dict(keeps=lambda key, _: key is not None and key <= 90)
+    want = keys_with_two_values(full, low["keeps"])
+    found, _, report = run(scan, integer_pruning=[IntegerComparison(KEY, "le", 90)], **low)
+    assert found == want and report["membership"]["batches_reduced"] > 0, report
+    found, _, report = run(scan, lambda late: late.narrow_to_range(KEY, 0, 90), **low)
+    assert found == want and report["membership"]["batches_reduced"] > 0, report
+    assert report["late"]["files_skipped"] == 1, report
+
+    # A filter on the value: a reduction that kept 5 and 6 would lose each key.
+    high = dict(keeps=lambda _, value: value is not None and value > 5)
+    want = keys_with_two_values(full, high["keeps"])
+    assert len(want) > 100
+    for tell, options in (((), dict(integer_pruning=[IntegerComparison(ROW, "gt", 5)])),
+                          ((lambda late: late.narrow_to_range(ROW, 6, 9),), {}),
+                          ((lambda late: late.narrow_to_keys(ROW, [6, 7, 8]),), {}),
+                          # After the request, and still before the scan.
+                          ((lambda late: late.reduce_membership(KEY, ROW),
+                            lambda late: late.narrow_to_range(ROW, 6, 9)), dict(reduce=False))):
+        found, _, report = run(scan, *tell, **high, **options)
+        assert found == want and report["membership"] == {"refused": "filter"}, (report, want ^ found)
+    # A top N on the value is a filter as well, asked for before or after.
+    order = dict(descending=False, nulls_first=False)
+    for tell in ((lambda late: late.start_top(ROW, 5, **order), lambda late: late.reduce_membership(KEY, ROW)),
+                 (lambda late: late.reduce_membership(KEY, ROW), lambda late: late.start_top(ROW, 5, **order))):
+        found, rows, report = run(scan, *tell, reduce=False)
+        assert found == keys_with_two_values(full) and len(rows) == len(full), report
+        assert report["membership"] == {"refused": "filter"}, report
+    # A refused call leaves the accepted one in force.
+    found, _, report = run(scan, lambda late: late.reduce_membership(KEY, ROW),
+                           lambda late: late.reduce_membership(KEY, KEY), reduce=False)
+    assert found == keys_with_two_values(full) and report["membership"]["batches_reduced"] == 3, report
+    # Both directions in one scan: each value has many keys, and each other key many values.
+    for first, second in (((KEY, ROW), (ROW, KEY)), ((ROW, KEY), (KEY, ROW))):
+        found, rows, report = run(scan, lambda late: late.reduce_membership(*first),
+                                  lambda late: late.reduce_membership(*second), reduce=False)
+        assert sorted(rows) == sorted(full) and report["membership"] == {"refused": "second_pair"}, report
+    # Accepted where no file is left, and where no batch has enough rows, is no refusal.
+    _, rows, report = run(scan, integer_pruning=[IntegerComparison(KEY, "gt", 10**6)])
+    assert not rows and report["membership"]["refused"] is None and report["membership"]["live"] == 0, report
+    _, rows, report = run(table("short", "long", [files[0][:9]]))
+    counts = report["membership"]
+    assert (counts["refused"], counts["live"], counts["emitted"], counts["first_decline"]) == \
+        (None, 9, 9, "few_rows"), report
+
+    # The lowest three keys with two values. A key is offered once, when both were seen.
+    late, seen, offered = LateFilters(), [], set()
+    late.start_top(KEY, 3, **order)
+    late.reduce_membership(KEY, ROW)
+
+    def keep_best(batch):
+        seen.extend(zip(*(column.to_pylist() for column in batch.columns)))
+        new = keys_with_two_values(seen) - offered
+        late.offer_top(sorted(new))
+        offered.update(new)
+    report = scan(keep_best, fields=[KEY, ROW], observe=True, late_filters=late)
+    assert sorted(keys_with_two_values(seen))[:3] == sorted(keys_with_two_values(full))[:3], seen
+    assert report["late"]["files_skipped"] == 2 and report["membership"]["batches_reduced"] > 0, report
+
+    # Inside on_batch the rows are gone. Without a reduction the same call is fine.
+    # A call in there that fails was not told to the scan, and does not count as a request.
+    for field, reduce, error in ((ROW, True, True), (ROW, False, False), (KEY, True, False)):
+        late, seen = LateFilters(), []
+        if reduce:
+            late.reduce_membership(KEY, ROW)
+
+        def narrow(batch):
+            seen.append(batch.num_rows)
+            late.narrow_to_range(field, 6, 1000)
+        attempt = lambda: scan(narrow, fields=[KEY, ROW], observe=True, late_filters=late)
+        if error:
+            with raises(ValueError, "another field than the key"):
+                attempt()
+            assert len(seen) == 1, seen
+            with raises(RuntimeError, "has ended"):
+                late.reduce_membership(KEY, ROW)
+        else:
+            assert (attempt()["membership"] is not None) == reduce and len(seen) == 3, seen
+    late = LateFilters()
+
+    def ask_late(_batch):
+        with raises(RuntimeError, "before the scan starts"):
+            late.reduce_membership(KEY, ROW)
+    report = scan(ask_late, fields=[KEY, ROW], observe=True, late_filters=late)
+    assert report["membership"] is None, report
+
+    # The reader refuses, and the scan returns every row: one field, three fields, text or a date.
+    wide = local_route(root / "wide", late_table())
+    for pair, fields, reason in (((KEY, KEY), [KEY, ROW], "fields"), ((KEY, ROW), FIELDS, "fields"),
+                                 ((KEY, LABEL), [KEY, LABEL], "field_type"),
+                                 ((DAY, ROW), [DAY, ROW], "field_type")):
+        late, rows = LateFilters(), []
+        late.reduce_membership(*pair)
+        report = wide(lambda batch: rows.append(batch.num_rows), fields=fields, observe=True, late_filters=late)
+        assert sum(rows) == 19 and report["membership"] == {"refused": reason}, (pair, report)
+
+    # The example of the README as it is printed, also where no batch arrives.
+    code = printed_example("### Finding keys with more than one value\n")
+    original = pgdatalake_embedded.scan_local
+    for content, reduced in ((files, True), ([[[1, 5], [1, 6], [2, 5]]], False), (None, False)):
+        if content:
+            source = local_route(root / f"readme-{reduced}", table_of([
+                {"id": 7, "name": "customer", "type": "long", "required": False},
+                {"id": 12, "name": "region", "type": "long", "required": False}], content))
+            hints = ()
+        else:
+            hints = [IntegerComparison(7, "gt", 10**6)]
+
+        def scan_as_printed(_host, _run, *, authorize, on_batch, **options):
+            assert authorize() == 7
+            return source(on_batch, fields=[7, 12], integer_pruning=hints, **options)
+        space = dict(host=None, run=None, route={}, current_grant_generation=lambda: 7, print=lambda *_: None)
+        pgdatalake_embedded.scan_local = scan_as_printed
+        try:
+            exec(code, space)
+        finally:
+            pgdatalake_embedded.scan_local = original
+        rows = [row for file in content or [] for row in file]
+        assert set(space["moved"].to_pylist()) == keys_with_two_values(rows), space["moved"]
+        assert (space["report"]["membership"]["batches_reduced"] > 0) == reduced, space["report"]
+
+    def unexpected(*_):
+        raise AssertionError("misuse reached authorization or a batch")
+    late = LateFilters()
+    for pair, error in (((0, ROW), ValueError), ((KEY, 2**31), ValueError), ((KEY, "v"), TypeError),
+                        ((True, ROW), TypeError), ((KEY,), TypeError)):
+        with raises(error, ""):
+            late.reduce_membership(*pair)
+    for pair in ((999, ROW), (KEY, 999)):
+        late = LateFilters()
+        late.reduce_membership(*pair)
+        with raises(ValueError, "field 999 is not among the fields"):
+            scan(unexpected, authorize=unexpected, fields=[KEY, ROW], late_filters=late)
+    late = LateFilters()
+    with raises(RuntimeError, "before the scan starts"):
+        scan(lambda _: late.reduce_membership(KEY, ROW), fields=[KEY, ROW], late_filters=late)
+    return ["late_reduction"]
 
 
 def check_misuse(scan):
@@ -557,6 +778,7 @@ def check_late_filters(root):
     scan = local_route(root / "local", late_table())
     cases = check_results(scan)
     checks = check_keys(scan) + check_lost_keys(root) + check_misuse(scan) + check_readme(root / "readme")
+    checks += check_reduction(root / "reduction")
     with glue_route(root / "glue") as (glue, opened):
         assert check_results(glue, opened) == cases
     return ["late_filters_local", "late_filters_glue", *checks]

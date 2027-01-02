@@ -650,6 +650,10 @@ pub struct CompletedRunObservation {
     /// can be missing even if both counts are zero: a row group that such a
     /// condition left out counts as pruned in `scan`, and a page nowhere.
     pub late: Option<LateConditionStats>,
+    /// `None` if the host did not call [`RunStream::reduce_membership`]. With
+    /// counts, rows of the pin can be missing, and nothing else says so. With a
+    /// refusal, the reduction left out none.
+    pub membership: Option<super::MembershipOutcome>,
 }
 
 /// A serial worker stream. Refused pulls discard the scan and never deliver a
@@ -659,6 +663,8 @@ pub struct RunStream<'a> {
     filter: Option<super::FilterPruningStats>,
     /// Present once the stream took a late condition, and counted at its end.
     late: Option<LateConditionStats>,
+    /// Filled at the end.
+    membership: Option<super::MembershipOutcome>,
     completed: Option<super::ReaderScanObservation>,
     permit: Option<crate::retained_batch::StreamPermit>,
     check: Box<dyn FnMut() -> Result<(), VisibleReadError> + 'a>,
@@ -676,6 +682,7 @@ impl<'a> RunStream<'a> {
             stream: Some(stream),
             filter,
             late: None,
+            membership: None,
             completed: None,
             permit,
             check: Box::new(check),
@@ -691,6 +698,7 @@ impl<'a> RunStream<'a> {
             filter: self.filter,
             scan,
             late: self.late,
+            membership: self.membership,
         })
     }
 
@@ -733,6 +741,26 @@ impl<'a> RunStream<'a> {
         self.narrow(|stream| stream.offer_top(keys, nulls))
     }
 
+    /// The host only asks which keys have more than one distinct value, and
+    /// calls this before the first pull: see
+    /// [`VisibleBatchStream::reduce_membership`]. False starts no reduction, but
+    /// one accepted earlier can still hold. The completed observation tells
+    /// which. A late condition on another field ends the reduction, and after
+    /// the first pull also the run.
+    pub fn reduce_membership(&mut self, key_field: i64, value_field: i64) -> bool {
+        (self.stream.as_mut())
+            .is_some_and(|stream| stream.reduce_membership(key_field, value_field))
+    }
+
+    /// Why the run has failed. A refused late condition can end it: see
+    /// [`VisibleBatchStream::narrow_to_range`]. The next pull returns the same
+    /// error, unless the check of the grant or cancellation fails before it.
+    #[must_use]
+    pub fn failure(&self) -> Option<&VisibleReadError> {
+        let stream = self.stream.as_ref();
+        (self.error.as_ref()).or_else(|| stream?.terminal_error.as_ref())
+    }
+
     /// The next nonempty batch, or `None` at the end. The current grant is
     /// checked before and after each pull. A pull that passes files or batches
     /// without a row to give also checks it after each of them.
@@ -757,6 +785,7 @@ impl<'a> RunStream<'a> {
         if !matches!(&result, Ok(Some(_))) {
             if result.is_ok() {
                 self.completed = Some(stream.observation());
+                self.membership = stream.membership_outcome();
                 if let Some(late) = &mut self.late {
                     late.files_skipped = stream.files_skipped_late();
                     late.rows_skipped = stream.rows_skipped_late();

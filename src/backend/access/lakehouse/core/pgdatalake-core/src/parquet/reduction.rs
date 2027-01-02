@@ -17,7 +17,8 @@ use std::sync::Arc;
 /// Why a batch passed whole.
 /// cbindgen:prefix-with-name=true
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PgDatalakeReductionDecline {
     /// No batch was declined.
     #[default]
@@ -37,7 +38,7 @@ pub enum PgDatalakeReductionDecline {
 
 /// What reduction did with the batches of one open file.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PgDatalakeReduction {
     /// Visible rows before reduction, and those handed over.
     pub live: u64,

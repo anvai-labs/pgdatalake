@@ -907,8 +907,8 @@ every set of batches, files and tiles. It is off unless a host asks.
 
 | Who | Answers for |
 | --- | --- |
-| Host | It uses the rows for nothing else: no row count, sum or other column. NULL values do not count. It filters on nothing but the key, and adds or hides no rows between batches. An error in a row that is left out need not be seen |
-| Stream | It reads exactly these two fields, each an `int` or a `long`. A call that it refuses returns false and changes nothing: an ordinary read stays one, and a reduction accepted before stays on. A batch that cannot be reduced [safely or cheaply](06r-scan-predicates.md#rows-a-distinct-value-test-needs) comes whole. Hints, late conditions and deletes are applied first |
+| Host | It uses the rows for nothing else: no row count, sum or other column. NULL values do not count. It filters and joins on nothing but the key, and adds or hides no rows between batches. An error in a row that is left out need not be seen |
+| Stream | It reads exactly these two fields, each an `int` or a `long`. A call that it refuses returns false and changes nothing: an ordinary read stays one, and a reduction accepted before stays on. The one exception is a call with the two fields exchanged. One reduction cannot serve both questions, so it ends the first, and no later call starts one. A batch that cannot be reduced [safely or cheaply](06r-scan-predicates.md#rows-a-distinct-value-test-needs) comes whole. Hints, late conditions and deletes are applied first |
 
 A filter on the key keeps all rows of a key or none. A filter on the value could
 drop just the rows that the reduction kept. So the stream refuses a reduction
@@ -924,7 +924,10 @@ values were seen.
 
 `membership_reduction` gives the rows read and returned, the batches reduced
 and declined, the first reason for declining and the peak scratch memory, also
-after the last batch. PostgreSQL uses the same kernel for each file and proves
+after the last batch. `membership_outcome` tells apart a host that never asked, a
+refusal with its reason, and an accepted reduction with its counts.
+[Python asks for it](#python-reduction--2027-01-01) through a recorded run.
+PostgreSQL uses the same kernel for each file and proves
 the host's part from its plan. A
 [test without PostgreSQL](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/late_tests.rs)
 compares both readings over four files, several batches and deletes.
@@ -1560,8 +1563,9 @@ is not passed on: a recorded run is one stream over the whole table, so it has n
 tiles to share with.
 
 Both Python scans take `late_filters=LateFilters()`. The object has the same four
-methods. Calls before the scan hold from its start. Calls inside `on_batch` wait
-in the object, and the adapter passes them on in order before the next pull. The
+methods, and [`reduce_membership`](#python-reduction--2027-01-01). Calls before
+the scan hold from its start. Calls inside `on_batch` wait in the object, and the
+adapter passes them on in order before the next pull. The
 signature of `on_batch` is unchanged, and no call without the keyword changes.
 The adapter checks types and the moment of a call. Only the shared reader
 decides what a condition leaves out. A PyArrow array of keys crosses in one
@@ -1596,8 +1600,9 @@ observation therefore has `late`: null if the run took no late filter, and
 otherwise `files_skipped` and `rows_skipped`. Rows can be missing even where both
 are zero, because a row group or page was left out, or by `integer_pruning`. A
 host that wants a row count or a digest of the batches as a receipt for the pin
-has to read without both. The validator map still has to cover every live file, and is checked
-in full at the open. A skipped object itself is never requested, as with
+has to read without both, and without a [reduction](#python-reduction--2027-01-01).
+The validator map still has to cover every live file, and is checked in full at the
+open. A skipped object itself is never requested, as with
 `integer_pruning`.
 
 There is no resume in the middle of a run. An attempt opens the same record from
@@ -1610,6 +1615,30 @@ and [S3 runs](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/rea
 with the same run read in full. The [package fixture](../../../src/test/lakehouse/fixtures/late_filters_check.py)
 does so for the installed wheel on a directory and on loopback stand-ins for Glue
 and S3, and checks each kind of misuse. No timing is claimed.
+
+### Python reduction · 2027-01-01
+
+`RunStream::reduce_membership` and `LateFilters.reduce_membership(key_field,
+value_field)` offer [keys with two values](#keys-with-two-values-from-a-stream) to
+a recorded run. Both only pass the two field IDs on. The stream decides, by the
+rules above, and PostgreSQL's path is unchanged.
+
+| Python | Reason |
+| --- | --- |
+| The call belongs before the scan and returns nothing | The table is not open yet, so the types are unknown |
+| A refusal raises nothing | Unlike a refused late filter, it cannot lose a row, because the reduction then leaves out none |
+| `report["membership"]` tells three cases apart: `None` if nobody asked, `{"refused": reason}`, and the counts with `"refused": null` | Counts of zero alone could be a refusal, or a table where nothing can be left out. The reason comes from `membership_outcome` of the stream, also if a filter on the value has switched an accepted reduction off. An accepted one stays in force if a further call is refused, unless that call asks for the other direction |
+| A filter on the value inside `on_batch` raises the error of the stream | `RunStream::failure` gives it at once, so the adapter does not blame the type of the field |
+| Both fields have to be in the projection of the run | As for every late filter, and before the grant |
+
+The completed observation has `membership` beside `late`. A host that wants a row
+count or a digest as a receipt for the pin reads without late filters, without
+`integer_pruning` and without a reduction.
+
+The [package fixture](../../../src/test/lakehouse/fixtures/late_filters_check.py)
+compares PyArrow's answer over reduced and full scans. A
+[test without Python](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/published_reader/late_tests/recorded.rs)
+compares both readings of a recorded run. No timing is claimed.
 
 ## Superseded
 

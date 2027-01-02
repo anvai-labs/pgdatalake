@@ -231,8 +231,9 @@ raises, discard what `on_batch` has received.
 cache key depends on them. Each attempt reads the same pin from its beginning
 with a new `LateFilters` object, without the offers of the last one. The rows that
 arrive depend on what you said and when. So never take a row count or a digest of
-the batches of such a scan as a receipt for the pin. `report["late"]` is `None`
-only if the scan took no late filter.
+the batches of such a scan as a receipt for the pin. The same holds for
+`integer_pruning` and for a [reduction](#finding-keys-with-more-than-one-value).
+`report["late"]` is `None` only if the scan took no late filter.
 
 `files_skipped` counts files of which no row was read, and `rows_skipped` rows
 that the top N left out of the batches of other files. A file can also be opened
@@ -240,6 +241,78 @@ and have its row groups left out. Those count as `pruned` under
 `report["scan"]["groups"]`. `report["filter"]["files_selected"]` still counts the
 files before any late filter. Skipped files are not requested, so an enrolled S3
 validator of such a file is not checked against the object.
+
+### Finding keys with more than one value
+
+Some queries only ask which keys have more than one distinct value, as in
+`GROUP BY customer HAVING count(DISTINCT region) > 1`. Most rows then repeat what
+another row has said. Call `reduce_membership(key_field, value_field)` before the
+scan, and the reader may leave such rows out of each batch. It is off unless you
+ask. Field 7 is the customer and field 12 the region, both `long`.
+
+```python
+import pyarrow as pa
+import pyarrow.compute as pc
+from pgdatalake_embedded import LateFilters, scan_local
+
+schema = pa.schema([("customer", pa.int64()), ("region", pa.int64())])
+late = LateFilters()
+late.reduce_membership(7, 12)            # the two fields of the run, key first
+kept = []
+
+report = scan_local(host, run, **route, authorize=current_grant_generation,
+                    on_batch=kept.append, late_filters=late, observe=True)
+regions = pa.Table.from_batches(kept, schema).group_by("customer").aggregate(
+    [("region", "count_distinct", pc.CountOptions(mode="only_valid"))])
+moved = regions.filter(pc.greater(regions["region_count_distinct"], 1))["customer"]
+print(report["membership"])   # {'refused': None, 'live': ..., 'emitted': ..., ...}
+```
+
+The keys with two values are the same as over all rows. **Everything else you
+compute from these rows is wrong, without an error**: a count of rows, a sum, or
+*how many* values a key has. So you answer for this:
+
+- You ask only for keys with more than one value, and compare the count with 1.
+- NULL values do not count.
+- You filter and join on nothing but the key. A join on the value drops rows too.
+- You hide or add no rows of your own, such as your own deletes.
+
+One scan answers one question. If you also ask for the regions with more than one
+customer, `reduce_membership(12, 7)`, the scan reduces for neither. Scan once for each
+instead.
+
+Tell the scan about a filter on the value, in `integer_pruning` or `LateFilters`.
+Told before the scan, it switches the reduction off. Told in `on_batch`, it comes
+too late, and the scan raises `ValueError`. The scan cannot know of a filter that
+you keep to yourself, or of one whose call raised. So do not go on after such an
+error.
+
+The run has to return exactly these two fields, each an `int` or a `long`. Only the
+open table shows whether that holds, so the call returns nothing. If the reader
+refuses, it leaves out no row for this, and your result is the same. With
+`observe=True` the report tells the three cases apart:
+
+| `report["membership"]` | Case |
+| --- | --- |
+| `None` | You did not ask |
+| `{'refused': reason}` | You asked, and the reduction left out no row. Your filters still can. `fields`: the run does not return exactly these two fields, or the reader cannot tell one of them for certain in every file. `field_type`: one is not an `int` or a `long`. `filter`: the scan has a filter or a top N on another field than the key, told before or after you asked. `second_pair`: you asked for both directions |
+| `{'refused': None, 'live': ..., ...}` | Accepted. The counts below say what it did. If `live` equals `emitted`, no row was left out, and `first_decline` says why |
+
+| Count | Meaning |
+| --- | --- |
+| `live`, `emitted` | Rows before and after the reduction, over all batches |
+| `batches_reduced`, `batches_declined` | Batches with rows left out, and batches that came whole |
+| `first_decline` | Why the first of those came whole, or `none` |
+| `peak_scratch_bytes` | The most extra memory that one batch took |
+
+A batch comes whole if it has a NULL (`null_key`, `null_value`), fewer than 128 rows
+(`few_rows`), or a filter or delete took rows from its middle (`gaps`). The other
+reasons are too little to gain (`no_saving`), for example because equal keys do not
+stand together or the keys run neither only up nor only down,
+a file that stores a column in another type (`column_type`), and too little memory
+(`no_memory`).
+
+With `start_top` on the key, offer a key once, when you have seen two of its values.
 
 ## Sharing a process budget
 
