@@ -41,6 +41,15 @@ use funding::{Book, Receipt};
 use identity::Binding;
 use index::RangeIndex;
 
+// The same four independent-reader controls in the model, HTTP and socket tests.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PeerState {
+    Absent,
+    Matching,
+    Unrelated,
+    Evicted,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Error {
     Invalid,
