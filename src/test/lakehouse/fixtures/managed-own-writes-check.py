@@ -110,8 +110,9 @@ CURSORS = {
     "a cursor beside parallel plans": PARALLEL + COUNT + CURSOR + COUNT + SAVED + "FETCH 5 FROM c; " + COUNT + UNDO + COUNT + "FETCH ALL c",
     "an exception handler": BLOCK + "OPEN c FOR SELECT score FROM {0}; BEGIN DELETE FROM {0} WHERE score = {1}; "
                             "FETCH c INTO x; PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; " + REST,
-    # The table refuses this DELETE, and a heap undoes it.
-    "an exception handler in a loop": "DO $$DECLARE x bigint; rows bigint := 0; BEGIN FOR x IN SELECT score FROM {0} LOOP "
+    # The table refuses this DELETE, and a heap undoes it. Each round asks the
+    # catalog, so the loop takes only some rows of each file.
+    "an exception handler in a loop": "DO $$DECLARE x bigint; rows bigint := 0; BEGIN FOR x IN SELECT score FROM {0} WHERE score % 20 = 0 LOOP "
                                       "BEGIN DELETE FROM {0} WHERE score = {1}; RAISE EXCEPTION 'undone'; "
                                       "EXCEPTION WHEN OTHERS THEN rows := rows + 1; END; END LOOP; "
                                       "PERFORM set_config('own.seen', rows || ' rows', true); END$$; SELECT current_setting('own.seen')",
