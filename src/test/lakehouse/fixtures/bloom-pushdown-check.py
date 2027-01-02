@@ -36,6 +36,7 @@ import pyarrow.parquet as pq
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from publication_fixture import sql_recorded as sql  # noqa: E402
+from scan_helper_checks import managed_tables  # noqa: E402
 
 spec = spec_from_file_location("pruning", HERE / "fdw-join-pruning-check.py")
 pruning = module_from_spec(spec)
@@ -121,9 +122,10 @@ def main(db, directory):
             CREATE TABLE heap AS SELECT * FROM plain;""")
         assert sql(db, "SELECT count(*), count(t) FROM heap") == f"{len(data)}|{sum(r[0] is not None for r in data)}"
         tables = list(files)
-        if sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1":
+        cow = managed_tables(lambda query: sql(db, query))
+        if cow is not None:
             for table in tuple(tables):
-                sql(db, f"CREATE TABLE managed_{table} ({declared}) USING lakehouse WITH (write_mode = 'cow'); "
+                sql(db, f"CREATE TABLE managed_{table} ({declared}) USING lakehouse {cow}; "
                         f"SELECT lakehouse.attach_table('managed_{table}', '{db}.{table}', 'catalog');")
                 tables.append(f"managed_{table}")
         # Values of the first, second and third group, and odd ones, which none holds.

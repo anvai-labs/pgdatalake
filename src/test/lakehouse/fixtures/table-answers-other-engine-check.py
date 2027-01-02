@@ -17,7 +17,9 @@ A kept answer may delay when a read sees another engine's commit. It may not:
 
 Each table-answer case first proves that the kept answer is in play: a plain read after
 Trino's commit still shows the old count. `--stock` runs the cases the stock
-package has: no managed table, no FOR VERSION AS OF and no request ledger.
+reader package has: no FOR VERSION AS OF, and no request ledger. The cases that
+it leaves out are named in the output. Those of managed tables, which the second
+extension for PostgreSQL 19 has as well, run on the fork only.
 On stock PostgreSQL 17 and 18, which keep no answer, one case checks just that.
 The separate parquet_commit case uses a PostgreSQL writer on every version
 and asks the catalog for the current snapshot on new scans.
@@ -1472,7 +1474,8 @@ def main():
         trino(f"DROP SCHEMA IF EXISTS iceberg.{ns}")
     print(json.dumps({"case": "table-answers-other-engine", "stock": stock,
                       "elapsed_seconds": round(time.monotonic() - start, 3),
-                      "ran": [case.__name__ for case in cases], "failed": failed}), flush=True)
+                      "ran": [case.__name__ for case in cases],
+                      "left_out": [case.__name__ for case in STOCK + FORK if case not in cases], "failed": failed}), flush=True)
     assert not failed, failed
 
 

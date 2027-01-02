@@ -37,6 +37,23 @@ The publisher/recovery worker binary must be built first:
 `cargo build --release -p pgdatalake-core --example bound_publication_fixture`
 (pass it to drills as `--worker <path>`).
 
+## Say what a run covers
+
+Equal answers prove nothing of a part that did not run. Use
+`scan_helper_checks.py` for both questions:
+
+- **Does this build have it?** `has_helpers`, `managed_tables`, `is_fork`. A
+  setting exists only once the library is loaded, and an unmodified server has
+  managed tables only after `CREATE EXTENSION lakehouse_managed`, so a look at
+  `pg_settings` or `pg_am` in a fresh session finds neither and leaves the part
+  out without a word. These functions fail where PostgreSQL 19 lacks a part, or
+  an older version has one.
+- **Did the mode happen?** `happened`, or `answer` for a query and its proof.
+  Settings that ask for scan helpers or parallel workers claim that they take
+  part. The plan must show it, or the caller names why it cannot.
+  `max_parallel_workers_per_gather = 0` allows no helpers either: for a serial
+  plan with helpers, raise `parallel_setup_cost`.
+
 ## Drill index
 
 | Script | Proves |

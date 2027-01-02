@@ -33,6 +33,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, os.path.dirname(__file__))
 from embedded_reader_fixture import materialize  # noqa: E402
 from pushdown_fixture import fixture  # noqa: E402
+from scan_helper_checks import has_helpers  # noqa: E402
 
 FIRST_DAY, LAST_DAY = -2440588, 2145042905      # 4714-11-24 BC and 5874897-12-31
 FIELDS = [{"id": i, "name": name, "type": kind, "required": False} for i, (name, kind) in enumerate(
@@ -149,8 +150,7 @@ def check(db, live):
     table("beyond", "beyond", "id integer, small smallint, d date")
     table("beyond_wide", "beyond", "id integer, small bigint, d text")
     settings = [SERIAL, PARALLEL]
-    db.cursor.execute("SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'")
-    if db.cursor.fetchone() == (1,):
+    if has_helpers(lambda query: db.scalar("", query)):
         settings.append(SERIAL + "SET lakehouse.scan_helpers = 2; SET lakehouse.scan_parallelism = 32; ")
 
     assert sum(r[3] is not None and r[3] != r[3] for r in live) > 100

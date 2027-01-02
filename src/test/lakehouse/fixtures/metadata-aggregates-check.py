@@ -41,6 +41,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, os.path.dirname(__file__))
 from publication_fixture import sql_recorded as sql  # noqa: E402
 from pushdown_fixture import pruning  # noqa: E402
+from scan_helper_checks import is_fork  # noqa: E402
 
 pages = import_module("page-skipping-check")
 write = import_module("date-pushdown-check").write
@@ -477,7 +478,8 @@ def main(db, root):
             assert sql(db, settings + "SELECT count(w), max(w) FROM late_column") == f"5|{SMALL}"
             assert pruning.count_data_gets(calls, db, "late_column") > 0
             pinned = ["pinned"]
-            if sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1":
+            # Only the modified server has this clause.
+            if is_fork(lambda query: sql(db, query)):
                 sql(db, "CREATE OR REPLACE VIEW asked_for AS SELECT * FROM moved FOR VERSION AS OF 7")
                 pinned.append("asked_for")
             for table in pinned:

@@ -17,6 +17,7 @@ from uuid import uuid4
 # planner shapes the rewritten join on the metadata's rows; the rewrite is
 # checked there too, by what it removes, through `sql_default`.
 from publication_fixture import sql as sql_default, sql_recorded as sql
+from scan_helper_checks import managed_tables
 
 trino = importlib.import_module("bound-publication-restart").trino
 
@@ -365,7 +366,7 @@ def main():
                 print("other-handler decline: checked", flush=True)
             else:
                 other_controls = 0
-                print("other-handler decline: SKIP (file_fdw unavailable)", flush=True)
+                print("other-handler decline: SKIP (file_fdw is not installed; CI sets AGG_PULLUP_OTHER_FDW=required)", flush=True)
 
             # An eager grouped pass could overflow on an unprobed float key.
             float_overflow = """
@@ -498,9 +499,9 @@ def main():
             assert sql_default(name, q1_shape).splitlines() == sql(name, q1_shape).splitlines()
             assert sql_default(name, q1_multi).splitlines() == sql(name, q1_multi).splitlines() == []
 
-            # Managed tables exist only in the fork: the stock job runs this
-            # fixture without them, and the fork's CI step requires them.
-            managed_face = sql(name, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1"
+            # Every build on PostgreSQL 19 has managed tables, and older ones
+            # have none. The fork's CI step requires them by name too.
+            managed_face = managed_tables(lambda query: sql(name, query)) is not None
             if os.environ.get("AGG_PULLUP_MANAGED") == "required":
                 assert managed_face, "the fork must run the managed legs"
             managed_controls = 0

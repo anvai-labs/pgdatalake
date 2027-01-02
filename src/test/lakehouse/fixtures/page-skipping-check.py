@@ -20,6 +20,7 @@ Pins:
      in few runs: same rows, fewer requests.
 """
 
+from functools import partial
 import inspect
 import json
 import os
@@ -36,6 +37,7 @@ import pyarrow.parquet as pq
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from publication_fixture import sql_recorded as sql  # noqa: E402
+from scan_helper_checks import answer, answers_at_once, has_helpers, managed_tables  # noqa: E402
 from embedded_reader_fixture import MANIFEST_LIST_SCHEMA, MANIFEST_SCHEMA, write_avro  # noqa: E402
 spec = spec_from_file_location("pruning", HERE / "fdw-join-pruning-check.py")
 pruning = module_from_spec(spec)
@@ -139,6 +141,11 @@ def write(root, namespace, objects, name, columns, data, indexes, gone=(), group
         "metadata": json.loads((directory / "metadata.json").read_bytes())}).encode()
 
 
+def proved(db, mode, query, declines=()):
+    """The answer of a query, in a mode that its plan shows."""
+    return answer(lambda text: sql(db, text), mode, query, declines, lambda got: got == "" or got.startswith("0|"))
+
+
 def skipped(db, table, condition, mode=SERIAL, by="page"):
     """Rows left unread by the bounds of their pages, or by the filter columns."""
     text = sql(db, mode + f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM {table} WHERE {condition}")
@@ -165,7 +172,7 @@ def check_filter_columns(db, modes, faces, calls):
             for condition, pays in asked:
                 want = sql(db, f"SELECT {total} FROM run_heap WHERE {truth} AND ({condition})")
                 for mode in modes.values():
-                    got = sql(db, mode + f"SELECT {total} FROM {table} WHERE {condition}")
+                    got = proved(db, mode, f"SELECT {total} FROM {table} WHERE {condition}")
                     assert got == want, (table, mode, condition, got, want)
                     checked += 1
                 found = skipped(db, table, condition, by="filter columns")
@@ -216,8 +223,11 @@ def check_limits(db, modes, faces):
             for face in faces:
                 table = face + name
                 for name_of_mode, mode in modes.items():
-                    for limit in (1, 2, 20, 150, 1000):
-                        found = sql(db, mode + f"SELECT n FROM {table} WHERE {condition} LIMIT {limit}")
+                    limits = (1, 2, 20, 150, 1000)
+                    found_all = answers_at_once(
+                        partial(sql, db), mode, [f"SELECT n FROM {table} WHERE {condition} LIMIT {limit}" for limit in limits]
+                        + [f"SELECT * FROM {table} {where} LIMIT {limit}" for limit in ordered_limits])
+                    for limit, found in zip(limits, found_all):
                         keys = [int(row) for row in found.splitlines()]
                         assert len(keys) == min(limit, len(expected)), (
                             table, name_of_mode, condition, limit, keys, len(expected))
@@ -228,8 +238,7 @@ def check_limits(db, modes, faces):
                             assert allowed.issuperset(keys), (table, name_of_mode, condition, limit, keys)
                         checked += 1
                     # With an order, the rows are the first of it, whole.
-                    for limit in ordered_limits:
-                        got = sql(db, mode + f"SELECT * FROM {table} {where} LIMIT {limit}")
+                    for limit, got in zip(ordered_limits, found_all[len(limits):]):
                         assert got.splitlines() == ordered[:limit], (table, name_of_mode, condition, limit)
                         checked += 1
     return checked
@@ -267,20 +276,21 @@ def main(db, directory):
         assert sql(db, "SELECT count(*), sum(run) FROM run_heap") == f"{len(runs)}|{sum(r[0] for r in runs)}"
         assert sql(db, "SELECT count(*), count(gaps) FROM heap") == f"{ROWS}|{sum(r[3] is not None for r in data)}"
         tables = list(files)
-        if sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1":
+        cow = managed_tables(lambda query: sql(db, query))
+        if cow is not None:
             for table in (*files, "deleted_indexed"):
-                sql(db, f"CREATE TABLE managed_{table} ({declared}) USING lakehouse WITH (write_mode = 'cow'); "
+                sql(db, f"CREATE TABLE managed_{table} ({declared}) USING lakehouse {cow}; "
                         f"SELECT lakehouse.attach_table('managed_{table}', '{db}.{table}', 'catalog');")
                 if table in files:
                     tables.append(f"managed_{table}")
             for table in ("runs", "deleted_runs"):
-                sql(db, f"CREATE TABLE managed_{table} ({run_columns}) USING lakehouse WITH (write_mode = 'cow'); "
+                sql(db, f"CREATE TABLE managed_{table} ({run_columns}) USING lakehouse {cow}; "
                         f"SELECT lakehouse.attach_table('managed_{table}', '{db}.{table}', 'catalog');")
             for build in BUILDS:
-                sql(db, f"CREATE TABLE managed_{build} ({key_columns}) USING lakehouse WITH (write_mode = 'cow'); "
+                sql(db, f"CREATE TABLE managed_{build} ({key_columns}) USING lakehouse {cow}; "
                         f"SELECT lakehouse.attach_table('managed_{build}', '{db}.{build}', 'catalog');")
         modes = dict(MODES)
-        if sql(db, "SELECT count(*) FROM pg_settings WHERE name = 'lakehouse.scan_helpers'") != "1":
+        if not has_helpers(lambda query: sql(db, query)):
             del modes["helpers"]
         faces = ("", "managed_") if len(tables) > len(files) else ("",)
         first, first_sent = check_filter_columns(db, modes, faces, calls)
@@ -307,7 +317,7 @@ def main(db, directory):
             want = sql(db, f"SELECT {total} FROM heap WHERE {condition}")
             for table in tables:
                 for mode in modes.values():
-                    got = sql(db, mode + f"SELECT {total} FROM {table} WHERE {condition}")
+                    got = proved(db, mode, f"SELECT {total} FROM {table} WHERE {condition}")
                     assert got == want, (table, mode, condition, got, want)
                     checked += 1
                 found = skipped(db, table, condition)
@@ -323,7 +333,7 @@ def main(db, directory):
                 for build, on in (("wanted", "p.up = b.up"), ("wanted", "p.step = b.step"), ("nothing", "p.step = b.step"),
                                   ("ends", "p.step = b.step"), ("nothing", "p.up = b.up AND p.step = b.step")):
                     query = f"SELECT count(*), min(p.near) FROM {{}} p JOIN {face}{build} b ON {on}"
-                    got = sql(db, mode + query.format(table))
+                    got = proved(db, mode, query.format(table), ("no free helper",))
                     want = sql(db, query.format("heap"))
                     assert got == want, (table, name, build, got, want)
                     checked += 1
@@ -354,7 +364,7 @@ def main(db, directory):
             for condition in ("up = 15000", "near < 5000", "step = 5", "step BETWEEN 2000 AND 2100", "gaps IS NULL"):
                 for mode in modes.values():
                     want = sql(db, f"SELECT {total} FROM heap WHERE step NOT BETWEEN 0 AND 2047 AND {condition}")
-                    got = sql(db, mode + f"SELECT {total} FROM {face}deleted_indexed WHERE {condition}")
+                    got = proved(db, mode, f"SELECT {total} FROM {face}deleted_indexed WHERE {condition}")
                     assert got == want, (face, mode, condition, got, want)
                     checked += 1
             assert skipped(db, f"{face}deleted_indexed", "step = 5") > 0

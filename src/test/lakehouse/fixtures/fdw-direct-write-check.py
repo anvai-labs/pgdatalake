@@ -9,6 +9,11 @@ FDW, with pyarrow from the committed data files (the independent oracle),
 and from the metadata the catalog serves.  Run with PG* and psql pointing
 at a disposable cluster (fork build, or the stock PG19 package with
 --stock).
+
+`--stock` runs the foreign tables alone, and says so (LEFT_OUT). The package
+for PostgreSQL 19 has managed tables too, and stock-managed-check.py covers
+what they share with these cases only in part: it writes, changes and
+publishes them, and meets no conflict, no cancelled commit and no lost reply.
 """
 
 import io
@@ -2213,12 +2218,18 @@ def exercise(db, directory, stock, latin=False, only=None):
     print("fdw-direct-write: all cases green", flush=True)
 
 
+LEFT_OUT = ("managed tables: conflicts, cancel at commit, lost replies, repair, refusals, savepoint rollback, "
+            "encodings and the one snapshot of a statement run on the fork only")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the fixture requires Python assertions")
     stock = "--stock" in sys.argv[1:]
     for encoding in ("UTF8", "LATIN1"):
         run_database(stock, encoding)
+    if stock:
+        print(json.dumps({"left_out": LEFT_OUT}), flush=True)
 
 
 def run_database(stock, encoding, only=None):

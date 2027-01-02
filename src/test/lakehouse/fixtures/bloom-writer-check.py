@@ -48,6 +48,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 pruning = import_module("fdw-join-pruning-check")
 writes = import_module("fdw-direct-write-check")
 from publication_fixture import sql  # noqa: E402
+from scan_helper_checks import managed_tables  # noqa: E402
 
 # Each group holds more than 1 MiB of a column with filters: below that the
 # reader does not ask for one column's filters from among those of others.
@@ -205,19 +206,26 @@ def check_names(db, origin, name):
     assert sql(db, f"""SELECT count(*), max("a""b") FROM {name} WHERE "MiXed" = 7""") == "1|t7"
 
 
-def check_refused(db, origin):
+def check_refused(db, origin, cow):
     """What the options cannot mean fails the write and leaves no object behind."""
     before = set(origin["objects"])
+
+    def given(table, columns):
+        # Past the check of set_table_option: by ALTER TABLE, which an unmodified server refuses, or in the row.
+        if cow:
+            return f"ALTER TABLE {table} SET (parquet_bloom_columns = '{columns}')"
+        return f"UPDATE lakehouse.managed_tables SET parquet_bloom_columns = '{columns}' WHERE relid = '{table}'::regclass"
+
+    row = "SELECT lakehouse.set_table_option('local_cow', 'parquet_bloom_columns', 'k, t')"
     for table, change, back, error in (
             ("local_foreign", "ALTER FOREIGN TABLE local_foreign OPTIONS (SET parquet_bloom_columns 'k, c')",
              "ALTER FOREIGN TABLE local_foreign OPTIONS (SET parquet_bloom_columns 'k, t')", "of type character"),
             ("local_foreign", "ALTER FOREIGN TABLE local_foreign RENAME t TO u",
              "ALTER FOREIGN TABLE local_foreign RENAME u TO t", "does not have"),
-            ("local_cow", "ALTER TABLE local_cow SET (parquet_bloom_columns = 'k, gone')",
-             "ALTER TABLE local_cow RESET (parquet_bloom_columns)", "does not have"),
-            # Past the check of set_table_option.
+            ("local_cow", given("local_cow", "k, gone"),
+             "ALTER TABLE local_cow RESET (parquet_bloom_columns)" if cow else row, "does not have"),
             ("local_cow", "UPDATE lakehouse.managed_tables SET parquet_bloom_columns = 'k, c' WHERE relid = 'local_cow'::regclass",
-             "SELECT lakehouse.set_table_option('local_cow', 'parquet_bloom_columns', 'k, t')", "of type character")):
+             row, "of type character")):
         if sql(db, f"SELECT to_regclass('{table}') IS NULL") == "t":
             continue
         sql(db, change)
@@ -230,13 +238,13 @@ def check_refused(db, origin):
     if sql(db, "SELECT to_regclass('local_staged') IS NULL") == "t":
         return
     # Staged rows wait until the option is corrected.
-    sql(db, "ALTER TABLE local_staged SET (parquet_bloom_columns = 'k, c'); INSERT INTO local_staged (d) VALUES (-3)")
+    sql(db, given("local_staged", "k, c") + "; INSERT INTO local_staged (d) VALUES (-3)")
     publish = "SELECT lakehouse.publish_staged('local_staged')"
     result = subprocess.run(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db], encoding="utf-8", timeout=180,
                             input=publish, capture_output=True)
     assert result.returncode and "of type character" in result.stderr, result.stderr
     assert set(origin["objects"]) == before
-    sql(db, "ALTER TABLE local_staged SET (parquet_bloom_columns = 'k, t')")
+    sql(db, given("local_staged", "k, t"))
     sql(db, publish)
     assert set(origin["objects"]) != before
     assert sql(db, "SELECT count(*) FROM local_staged WHERE d = -3") == "1"
@@ -281,16 +289,25 @@ def main(db, root):
             local = ", parquet_bloom_columns 'k, t', parquet_bloom_fpp '0.1'" if name == "local_foreign" else ""
             sql(db, f"CREATE FOREIGN TABLE {name} ({declared}) SERVER catalog OPTIONS "
                     f"(table '{db}.{name}', writable 'true', parquet_row_group_rows '{GROUP}'{local})")
-        if sql(db, "SELECT count(*) FROM pg_am WHERE amname = 'lakehouse'") == "1":
-            for name in ("cow", "staged", "local_cow", "local_staged"):
+        cow = managed_tables(lambda query: sql(db, query))
+        if cow is not None:
+            # Each costs a large file. On an unmodified server one of each write mode, with and without options.
+            for name in ("cow", "staged", "local_cow", "local_staged") if cow else ("cow", "local_staged"):
                 # An option of the table for one, its row for the other.
-                local = ", parquet_bloom_columns = 'k, t', parquet_bloom_fpp = 0.1" if name == "local_staged" else ""
-                sql(db, f"CREATE TABLE {name} ({declared}) USING lakehouse WITH "
-                        f"(write_mode = '{name.removeprefix('local_')}', parquet_row_group_rows = {GROUP}{local}); "
+                given = {"write_mode": name.removeprefix("local_"), "parquet_row_group_rows": GROUP}
+                if name == "local_staged":
+                    given |= {"parquet_bloom_columns": "k, t", "parquet_bloom_fpp": 0.1}
+                clause = "WITH (" + ", ".join(f"{option} = '{value}'" for option, value in given.items()) + ")"
+                sql(db, f"CREATE TABLE {name} ({declared}) USING lakehouse {clause if cow else ''}; "
                         f"SELECT lakehouse.attach_table('{name}', '{db}.{name}', 'catalog')")
+                if not cow:
+                    # An unmodified server takes every option as a row.
+                    sql(db, "SELECT " + ", ".join(f"lakehouse.set_table_option('{name}', '{option}', '{value}')"
+                                                  for option, value in given.items()))
                 made.append(name)
-            sql(db, "SELECT lakehouse.set_table_option('local_cow', 'parquet_bloom_columns', 'k, t'), "
-                    "lakehouse.set_table_option('local_cow', 'parquet_bloom_fpp', '0.1')")
+            if "local_cow" in made:
+                sql(db, "SELECT lakehouse.set_table_option('local_cow', 'parquet_bloom_columns', 'k, t'), "
+                        "lakehouse.set_table_option('local_cow', 'parquet_bloom_fpp', '0.1')")
         for name in made:
             # Two statements: a small file first, then a large one.
             for begin, end, large in ((1, 10, []), (11, rows, [TOO_LARGE])):
@@ -318,7 +335,7 @@ def main(db, root):
         for name in {"foreign_", "cow"}.intersection(made):
             check_discarded(db, name)
             check_interrupted(db, origin, name)
-        check_refused(db, origin)
+        check_refused(db, origin, cow)
     return {"tables": made, "rows": rows, "column_chunks_checked": sections, "with_bounds_pyarrow_shows": bounded}
 
 
