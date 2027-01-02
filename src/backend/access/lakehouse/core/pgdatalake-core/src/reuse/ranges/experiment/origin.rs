@@ -14,6 +14,8 @@ const BODY: &[u8; 16] = b"abcdefghijklmnop";
 
 #[path = "origin/fanout.rs"]
 mod fanout;
+#[path = "origin/isolation.rs"]
+mod isolation;
 #[path = "origin/partial.rs"]
 mod partial;
 #[cfg(target_os = "linux")]
