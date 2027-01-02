@@ -321,8 +321,7 @@ fn mixed_int96_and_date_keep_independent_units() {
         let (kind, pairs) = read(&io, "mixed.parquet", None);
         assert_eq!(kind, Some(BatchKind::Date32Days));
         assert_eq!(pairs, expected);
-        let mut rows =
-            ParquetRows::open_eager_with_field_ids(&io, "mixed.parquet", None, false).unwrap();
+        let mut rows = ParquetRows::open_eager_with_field_ids(&io, "mixed.parquet", None).unwrap();
         for (_, us) in expected {
             assert!(rows.advance().unwrap());
             assert_eq!(rows.value(1), CellValue::TimestampMicros(us));
@@ -456,8 +455,7 @@ fn a_delete_file_gives_its_date() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "small.parquet", &SMALL, 1_024, true);
     let io = origin(dir.path());
-    let mut rows =
-        ParquetRows::open_eager_with_field_ids(&io, "small.parquet", None, false).unwrap();
+    let mut rows = ParquetRows::open_eager_with_field_ids(&io, "small.parquet", None).unwrap();
     for date in DATES {
         assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str(date.into()));

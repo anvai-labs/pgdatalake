@@ -1,5 +1,6 @@
 //! Main-thread handles for scan helpers. An ordinary read qualifies, a bound
 //! one only in the fixtures. The host decides whether to ask.
+use super::projection::Projection;
 use super::{
     batch_parts_for_c, panic_message, set_err, PgDatalakeBatchColumn, PgDatalakeRowBatch,
     ScanSession,
@@ -300,20 +301,25 @@ pub unsafe extern "C" fn pg_datalake_scan_helpers_begin(
         if !HelperPlan::budget_allows_start() || session.read.helper_refusal().is_some() {
             return Err(REFUSED.into());
         }
-        let names: Vec<String> = if projection.is_null() {
-            Vec::new()
+        let projection = if projection.is_null() {
+            Projection::default()
         } else {
             #[cfg(test)]
             BEGIN_STEPS.with_borrow_mut(|steps| steps.push("decode"));
-            serde_json::from_slice(CStr::from_ptr(projection).to_bytes())
-                .map_err(|_| "invalid scan helper projection")?
+            CStr::from_ptr(projection)
+                .to_str()
+                .ok()
+                .filter(|json| !json.is_empty())
+                .and_then(|json| Projection::parse(json).ok())
+                .ok_or("invalid scan helper projection")?
         };
         #[cfg(test)]
         BEGIN_STEPS.with_borrow_mut(|steps| steps.push("token"));
         let plan = HelperPlan::new(
             &session.read,
-            names,
+            projection.names,
             ReadTaskOptions {
+                as_stored: &projection.as_stored,
                 cutoff: Some(session.late.rows()),
                 ..session.read_options(None, session.late.hint())
             },

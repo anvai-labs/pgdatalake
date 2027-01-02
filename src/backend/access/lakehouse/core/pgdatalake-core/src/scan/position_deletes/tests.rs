@@ -77,7 +77,8 @@ pub(super) mod probe {
     }
 }
 
-/// The loader as it was, word for word but for its name and the probe.
+/// The loader as it was, word for word but for its name, the probe and how
+/// the file is opened.
 impl RowDeleteLoad<'_> {
     fn position_deletes_by_cell(
         &mut self,
@@ -105,7 +106,11 @@ impl RowDeleteLoad<'_> {
                 mode: ScopedFieldMode::Stable,
                 absent: &crate::parquet::NO_ABSENT_FIELDS,
             }),
-            false,
+            crate::parquet::DeleteText {
+                columns: &["file_path"],
+                only: true,
+                any_type: false,
+            },
         )?;
         let names = rows.column_names().to_vec();
         let fp_i = names.iter().position(|n| n == "file_path").ok_or_else(|| {
@@ -144,9 +149,10 @@ impl RowDeleteLoad<'_> {
                 .as_ref()
                 .is_some_and(|path| *path != fp)
             {
-                return Err(StorageError::Decode(
-                    "position delete path differs from the declared data file".into(),
-                ));
+                return Err(StorageError::Decode(format!(
+                    "delete file {}: position delete path differs from the declared data file",
+                    file.file_path
+                )));
             }
             if self.loaded.deletion_vectors.contains_key(&fp) {
                 continue;
@@ -164,9 +170,10 @@ impl RowDeleteLoad<'_> {
                 continue;
             }
             if pos >= rows {
-                return Err(StorageError::Decode(
-                    "position delete exceeds the referenced data file row count".into(),
-                ));
+                return Err(StorageError::Decode(format!(
+                    "delete file {}: position delete exceeds the referenced data file row count",
+                    file.file_path
+                )));
             }
             if !selected {
                 continue;
@@ -629,13 +636,17 @@ fn damaged(mut bytes: Vec<u8>) -> Vec<u8> {
 }
 
 /// However the read can be interrupted, a file that is damaged after its
-/// first batch gives the error of the decoder and leaves nothing behind.
+/// first batch, or has a path there that is no text, gives that error and
+/// leaves nothing behind.
 #[test]
 fn a_damaged_batch_fails_the_whole_load() {
     let schema = serde_json::json!({
         "type": "struct",
         "schema-id": 1,
-        "fields": [{ "id": 1, "name": "id", "required": false, "type": "long" }],
+        "fields": [
+            { "id": 1, "name": "id", "required": false, "type": "long" },
+            { "id": PATH_ID, "name": "file_path", "required": false, "type": "string" },
+        ],
     });
     let schema = serde_json::from_value(schema).unwrap();
     let files = Files::new();
@@ -653,19 +664,59 @@ fn a_damaged_batch_fails_the_whole_load() {
         #[cfg(feature = "host-integration")]
         Some(ReadInterrupt::Probe(probe::cancelled)),
     ];
-    for (content, bytes) in [
-        (DataContent::PositionDeletes, positions),
-        (DataContent::EqualityDeletes, keys),
+    let known = path(0);
+    let late = |column| {
+        let mut paths = vec![known.as_bytes(); 3000];
+        paths[2999] = b"s3://bucket/\xff";
+        stored_paths(column, &paths, None)
+    };
+    // Two values that share a character, in the encoding that joins them.
+    let split = || {
+        let mut paths = vec![known.as_bytes(); 3000];
+        (paths[2998], paths[2999]) = (b"s3://bucket/\xc3", b"\xa9.parquet");
+        let joined = parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+        stored_paths("binary file_path (STRING)", &paths, Some(joined))
+    };
+    let no_text = "field \"file_path\" is an Iceberg String and holds bytes that are not valid";
+    let damage = damaged(positions.clone());
+    for (content, bytes, broken) in [
+        (
+            DataContent::PositionDeletes,
+            positions,
+            vec![
+                (damage, DAMAGE),
+                (late("binary file_path"), no_text),
+                (late("binary file_path (JSON)"), no_text),
+                (late("binary file_path (STRING)"), "non UTF-8 data"),
+                (split(), no_text),
+            ],
+        ),
+        (
+            DataContent::EqualityDeletes,
+            keys.clone(),
+            vec![
+                (damaged(keys), DAMAGE),
+                (late("binary file_path"), no_text),
+                (late("binary file_path (JSON)"), no_text),
+                (late("binary file_path (STRING)"), "non UTF-8 data"),
+                (split(), no_text),
+            ],
+        ),
     ] {
-        let write = |name, bytes: &[u8]| {
+        let write = |name, bytes: &[u8], fault: &str| {
             let mut delete = files.write(name, bytes, 2);
             delete.entry.data_file.content = content;
-            delete.entry.data_file.equality_ids = Some(vec![1]);
+            let word = fault == no_text || fault == "non UTF-8 data";
+            let key = if word { PATH_ID } else { 1 };
+            delete.entry.data_file.equality_ids = Some(vec![key]);
             delete
         };
-        let intact = write("intact.parquet", &bytes);
-        let broken = write("broken.parquet", &damaged(bytes));
-        for interrupt in &interrupts {
+        let intact = write("intact.parquet", &bytes, "");
+        for (interrupt, (broken, fault)) in interrupts
+            .iter()
+            .flat_map(|by| broken.iter().map(move |file| (by, file)))
+        {
+            let broken = write("broken.parquet", broken, fault);
             let load = |deletes: &[&ScanTask]| {
                 let mut plan = plan_of_files(1, 3000);
                 plan.delete_tasks = deletes.iter().map(|&task| task.clone()).collect();
@@ -681,7 +732,8 @@ fn a_damaged_batch_fails_the_whole_load() {
             let Err(StorageError::Decode(error)) = load(&[&intact, &broken]) else {
                 panic!("a damaged file was loaded");
             };
-            assert_eq!(error, DAMAGE);
+            assert!(error.contains(fault), "{error}");
+            assert_eq!(error.matches("broken.parquet: ").count(), 1, "{error}");
             assert_eq!(load(&[&intact]).unwrap(), before);
         }
     }
@@ -795,6 +847,188 @@ fn the_first_row_that_breaks_a_rule_gives_the_error() {
         let outcome = plain(&plan).outcome();
         assert_eq!(outcome.is_err(), fails);
         assert!(outcome.is_err() || outcome.unwrap().positions_by_file.is_empty());
+    }
+}
+
+/// A delete file with one row: position 1 of the file whose path is stored
+/// as these bytes, in a column that the Parquet schema declares as `column`.
+fn stored_path(column: &str, path: &[u8]) -> Vec<u8> {
+    stored_paths(column, &[path], None)
+}
+
+/// The same with these paths, one row group for each 1,024.
+fn stored_paths(
+    column: &str,
+    paths: &[&[u8]],
+    encoding: Option<parquet::basic::Encoding>,
+) -> Vec<u8> {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::data_type::{FixedLenByteArrayType, Int32Type, Int64Type};
+    let message = format!(
+        "message deletes {{ required {column} = {PATH_ID}; required int64 pos = {POS_ID}; }}"
+    );
+    let schema = parquet::schema::parser::parse_message_type(&message).unwrap();
+    let mut properties = WriterProperties::builder().set_dictionary_enabled(encoding.is_none());
+    if let Some(encoding) = encoding {
+        properties = properties.set_column_encoding("file_path".into(), encoding);
+    }
+    let mut writer = parquet::file::writer::SerializedFileWriter::new(
+        Vec::new(),
+        Arc::new(schema),
+        Arc::new(properties.build()),
+    )
+    .unwrap();
+    let mut next = 1;
+    for paths in paths.chunks(1024) {
+        let mut group = writer.next_row_group().unwrap();
+        let mut out = group.next_column().unwrap().unwrap();
+        let bytes = paths.iter().map(|path| ByteArray::from(path.to_vec()));
+        if column.starts_with("fixed") {
+            let out = out.typed::<FixedLenByteArrayType>();
+            let bytes: Vec<_> = bytes.map(Into::into).collect();
+            out.write_batch(&bytes, None, None).unwrap();
+        } else if column.starts_with("int32") {
+            let out = out.typed::<Int32Type>();
+            out.write_batch(&vec![10_957; paths.len()], None, None)
+                .unwrap();
+        } else {
+            let out = out.typed::<ByteArrayType>();
+            let bytes: Vec<_> = bytes.collect();
+            out.write_batch(&bytes, None, None).unwrap();
+        }
+        out.close().unwrap();
+        let mut out = group.next_column().unwrap().unwrap();
+        let positions: Vec<i64> = (next..).take(paths.len()).collect();
+        next += i64::try_from(paths.len()).unwrap();
+        let typed = out.typed::<Int64Type>();
+        typed.write_batch(&positions, None, None).unwrap();
+        out.close().unwrap();
+        group.close().unwrap();
+    }
+    writer.into_inner().unwrap()
+}
+
+/// The format says that the path is a string, whether the file does or not.
+/// So a path applies or the load fails. It is never a path that no data file
+/// has.
+#[test]
+fn a_path_without_the_annotation_of_a_string_is_read_as_one() {
+    let files = Files::new();
+    let kept = path(0);
+    let known = kept.as_bytes();
+    let length = known.len();
+    let no_text = "field \"file_path\" is an Iceberg String and holds bytes that are not valid";
+    let no_type = "field \"file_path\" has incompatible physical type";
+    for (n, (column, stored, error)) in [
+        ("binary file_path (STRING)", known, None),
+        ("binary file_path (UTF8)", known, None),
+        ("binary file_path (JSON)", known, None),
+        ("binary file_path", known, None),
+        ("binary file_path (ENUM)", known, None),
+        ("binary file_path (BSON)", known, None),
+        ("binary file_path", b"s3://bucket/\xff", Some(no_text)),
+        (
+            "binary file_path (JSON)",
+            b"s3://bucket/\xff",
+            Some(no_text),
+        ),
+        (
+            "binary file_path (STRING)",
+            b"s3://bucket/\xff",
+            Some("non UTF-8 data"),
+        ),
+        ("binary file_path (UTF8)", b"\xc3", Some("non UTF-8 data")),
+        ("binary file_path (ENUM)", b"\xc3", Some(no_text)),
+        ("binary file_path (DECIMAL(9,2))", b"1", Some(no_type)),
+        (
+            &format!("fixed_len_byte_array({length}) file_path"),
+            known,
+            Some(no_type),
+        ),
+        (
+            "fixed_len_byte_array(16) file_path",
+            &known[..16],
+            Some(no_type),
+        ),
+        ("int32 file_path (DATE)", b"", Some(no_type)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = stored_path(column, stored);
+        for declared in [None, Some(kept.clone())] {
+            for mode in [None, Some(ScopedFieldMode::Stable)] {
+                let mut plan = plan_of_files(1, 9);
+                let mut delete = files.write(&format!("{n}.parquet"), &bytes, 2);
+                delete
+                    .entry
+                    .data_file
+                    .referenced_data_file
+                    .clone_from(&declared);
+                plan.delete_tasks = vec![delete];
+                let setting = Setting {
+                    mode,
+                    ..plain(&plan)
+                };
+                let what = format!("{column}, {declared:?}, by ID: {}", mode.is_some());
+                match (setting.outcome(), error) {
+                    (Ok(loaded), None) => {
+                        assert_eq!(positions(&loaded), expected(&[(0, 1)]), "{what}");
+                    }
+                    (Err(got), Some(error)) => {
+                        assert!(got.contains(error), "{what}: {got}");
+                        assert!(got.contains(&format!("{n}.parquet")), "{what}: {got}");
+                    }
+                    (outcome, _) => panic!("{what}: {outcome:?}"),
+                }
+            }
+        }
+    }
+    // Another path is still another data file.
+    let bytes = stored_path("binary file_path", path(1).as_bytes());
+    let mut plan = plan_of_files(1, 9);
+    plan.delete_tasks = vec![files.write("other.parquet", &bytes, 2)];
+    assert!(plain(&plan).outcome().unwrap().positions_by_file.is_empty());
+}
+
+/// Some writers embed an Arrow schema that asks for long offsets. The reader
+/// goes by the annotations of the file.
+#[test]
+fn a_path_of_long_offsets_is_read_with_and_without_the_annotation() {
+    use arrow::array::{LargeBinaryArray, LargeStringArray};
+    let files = Files::new();
+    let kept = path(0);
+    let bad = [&b"\xff"[..]];
+    let columns: [(ArrayRef, bool); 3] = [
+        (Arc::new(LargeStringArray::from(vec![kept.as_str()])), true),
+        (
+            Arc::new(LargeBinaryArray::from(vec![kept.as_bytes()])),
+            true,
+        ),
+        (Arc::new(LargeBinaryArray::from(bad.to_vec())), false),
+    ];
+    for (paths, text) in columns {
+        let what = format!("{}, {text}", paths.data_type());
+        let position: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        let bytes = parquet(
+            vec![("file_path", PATH_ID, paths), ("pos", POS_ID, position)],
+            WRITTEN,
+        );
+        for mode in [None, Some(ScopedFieldMode::Stable)] {
+            let mut plan = plan_of_files(1, 9);
+            plan.delete_tasks = vec![files.write("long.parquet", &bytes, 2)];
+            let setting = Setting {
+                mode,
+                ..plain(&plan)
+            };
+            match setting.outcome() {
+                Ok(loaded) => assert!(text && positions(&loaded) == expected(&[(0, 1)]), "{what}"),
+                Err(error) => assert!(
+                    !text && error.contains("not valid UTF-8"),
+                    "{what}: {error}"
+                ),
+            }
+        }
     }
 }
 
@@ -976,9 +1210,18 @@ fn random_path_column(rng: &mut Rng, paths: &[Option<String>]) -> ArrayRef {
     match rng.below(80) {
         0 => Arc::new(arrow::array::LargeStringArray::from_iter(texts())),
         1 => Arc::new(texts().collect::<DictionaryArray<Int32Type>>()),
-        2 => Arc::new(BinaryArray::from_iter(
+        // A byte array without the annotation of a string.
+        5..15 => Arc::new(BinaryArray::from_iter(
             texts().map(|path| path.map(str::as_bytes)),
         )),
+        // One value in it is no text.
+        2 => Arc::new(BinaryArray::from_iter(texts().enumerate().map(
+            |(row, path)| {
+                path.map(str::as_bytes)
+                    .filter(|_| row != 0)
+                    .or(Some(&[0xff]))
+            },
+        ))),
         3 => Arc::new(Date32Array::from(vec![10_957; paths.len()])),
         4 => Arc::new(Int64Array::from(vec![1; paths.len()])),
         _ => Arc::new(StringArray::from_iter(texts())),
@@ -1096,7 +1339,8 @@ fn columns_give_what_cells_gave_on_random_files() {
 }
 
 /// The errors that the random files must all reach.
-const KINDS: [&str; 11] = [
+const KINDS: [&str; 12] = [
+    "not valid UTF-8",
     "has no file_path column",
     "has no pos column",
     "file_path is not a string",

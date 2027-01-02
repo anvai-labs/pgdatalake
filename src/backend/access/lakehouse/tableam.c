@@ -1036,11 +1036,26 @@ prepare_remote_commit(LakehouseWriteEntry *entry)
 						}
 						else
 						{
-							Datum		v = lakehouse_input_utf8(&entry->in_funcs[k],
-																 pg_datalake_rows_col_text(rows, pcol),
-																 entry->typioparams[k],
-																 attr->atttypmod);
+							const char *cell = pg_datalake_rows_col_text(rows, pcol);
+							Datum		v;
 
+							/* namein() would cut it */
+							if (attr->atttypid == NAMEOID &&
+								strlen(pg_any_to_server(cell, strlen(cell), PG_UTF8)) >= NAMEDATALEN)
+								ereport(ERROR,
+										(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+										 errmsg("lakehouse: COW rewrite cannot keep a value of column \"%s\" in %s",
+												NameStr(attr->attname), tf->path),
+										 errdetail("The value has more than the %d bytes of type name.",
+												   NAMEDATALEN - 1)));
+
+							/*
+							 * A copied row is no assignment, so it keeps what
+							 * the file has beyond the type modifier, such as
+							 * the fraction under a timestamp(0).
+							 */
+							v = lakehouse_input_utf8(&entry->in_funcs[k], cell,
+													 entry->typioparams[k], -1);
 							lakehouse_append_cell_json(&row, attr, v, false);
 						}
 						pcol++;

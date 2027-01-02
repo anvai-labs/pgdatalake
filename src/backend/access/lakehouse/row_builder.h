@@ -23,7 +23,9 @@ typedef const char *(*LakehouseCellText) (void *reader, int column, uint32 row);
 typedef struct LakehouseRowBuilder
 {
 	MemoryContext cxt;			/* all of the builder's own memory */
-	char	   *projection;		/* JSON array of the names of the columns read */
+	char	   *projection;		/* JSON array of the names of the columns
+								 * read, a bytea column's in an array of its
+								 * own */
 	int			ncolumns;
 	int		   *attnos;			/* column read -> attribute, both from 0 */
 	int		   *slot_index;		/* attribute -> column read, or -1 */

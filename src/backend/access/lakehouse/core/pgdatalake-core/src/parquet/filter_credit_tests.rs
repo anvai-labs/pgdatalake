@@ -39,6 +39,7 @@ fn helper_holds_text_credit_until_filter_drop() {
                     binding: None,
                     columns: None,
                     guarded: None,
+                    text: None,
                 },
             )
         };

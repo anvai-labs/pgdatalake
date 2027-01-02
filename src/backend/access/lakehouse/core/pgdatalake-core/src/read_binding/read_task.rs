@@ -3,7 +3,7 @@
 #[cfg(feature = "host-integration")]
 use super::ReadError;
 use super::{BoundSnapshotPlan, ScopedReadRoot, TaskOpenError};
-use crate::catalog::metadata::Schema;
+use crate::catalog::metadata::{IcebergType, Schema};
 use crate::late_coverage::RowCutoff;
 use crate::manifest::{DataContent, DataFile};
 #[cfg(feature = "host-integration")]
@@ -174,6 +174,8 @@ pub(crate) struct ReadTaskOptions<'a> {
     pub(crate) cutoff: Option<&'a Arc<RowCutoff>>,
     /// The manifest entry holds none of the key pairs of a join.
     pub(crate) paired_out: bool,
+    /// Strings of the table that the host takes as the file stores them.
+    pub(crate) as_stored: &'a [String],
 }
 
 impl Default for ReadTaskOptions<'_> {
@@ -193,6 +195,7 @@ impl Default for ReadTaskOptions<'_> {
             row_predicate: None,
             cutoff: None,
             paired_out: false,
+            as_stored: &[],
         }
     }
 }
@@ -905,6 +908,16 @@ impl PreparedReadPlan {
         Ok(rows)
     }
 
+    /// Whether the table has a string of this name, or had one that its
+    /// equality deletes still need.
+    fn holds_text(&self, name: &str) -> bool {
+        let string = |ty: &IcebergType| *ty == IcebergType::String;
+        let mut fields = self.schema().fields.iter();
+        let dropped = self.inventory.maps.dropped.get(name);
+        fields.any(|field| field.name == name && string(&field.r#type))
+            || dropped.is_some_and(|(_, ty)| string(ty))
+    }
+
     fn open_file(
         &self,
         task_index: u64,
@@ -965,6 +978,9 @@ impl PreparedReadPlan {
         } else {
             None
         };
+        let text = |name: &str| {
+            self.holds_text(name) && !options.as_stored.iter().any(|stored| stored == name)
+        };
         match RowFileReader::resolve(&file.file_format, DataContent::Data)
             .map_err(StorageError::Decode)?
         {
@@ -977,6 +993,15 @@ impl PreparedReadPlan {
                             predicate,
                             schema: self.schema(),
                         });
+                let read = crate::parquet::FileRead {
+                    projection,
+                    deletes,
+                    predicate,
+                    binding: fields,
+                    columns,
+                    guarded,
+                    text: Some(&text),
+                };
                 // Speculative footers would bypass the recorded data lease.
                 // Start its pin at the first demanded read of each file.
                 if let Some(ahead) = lookahead.filter(|_| {
@@ -1000,25 +1025,12 @@ impl PreparedReadPlan {
                         |position| open(task_at(order, position)),
                     )? {
                         footer.io = configure_io(footer.io, options);
-                        return Ok(ParquetRows::open_with_footer(
-                            footer, projection, deletes, predicate, fields, columns, guarded,
-                        )?);
+                        return Ok(ParquetRows::open_with_footer(footer, read)?);
                     }
                 }
                 let (mut io, key) = open(index)?;
                 self.bind_ranges(&mut io, &key, file)?;
-                Ok(ParquetRows::open_with_guarded_row_groups(
-                    &io,
-                    &key,
-                    crate::parquet::FileRead {
-                        projection,
-                        deletes,
-                        predicate,
-                        binding: fields,
-                        columns,
-                        guarded,
-                    },
-                )?)
+                Ok(ParquetRows::open_with_guarded_row_groups(&io, &key, read)?)
             }
         }
     }

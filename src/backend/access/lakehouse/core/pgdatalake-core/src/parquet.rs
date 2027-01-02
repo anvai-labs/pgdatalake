@@ -108,6 +108,7 @@ pub(crate) use membership::TRUSTED_WRITER;
 pub use reduction::{PgDatalakeReduction, PgDatalakeReductionDecline};
 mod row_filter;
 mod row_positions;
+mod unmarked_text;
 use anvai_io_contracts::predicate::date_literal;
 #[cfg(feature = "host-integration")]
 pub(crate) use batch_parts::BatchParts;
@@ -3229,6 +3230,23 @@ pub(crate) struct FileRead<'a> {
     pub(crate) binding: Option<ScopedFields<'a>>,
     pub(crate) columns: Option<SchemaColumns<'a>>,
     pub(crate) guarded: Option<GuardedRowGroups<'a>>,
+    pub(crate) text: TextColumns<'a>,
+}
+
+/// Whether the host reads a column of the table as text. A file may store
+/// the text as plain bytes ([`unmarked_text`]). `None` takes each column as
+/// the file says.
+pub(crate) type TextColumns<'a> = Option<&'a dyn Fn(&str) -> bool>;
+
+/// The strings among the columns of a delete file.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeleteText<'a> {
+    pub(crate) columns: &'a [&'a str],
+    /// The format itself says so: a file with another type for one is wrong.
+    pub(crate) only: bool,
+    /// Take the other columns in any type that the reader decodes, as an
+    /// unscoped read of the data files does.
+    pub(crate) any_type: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3589,8 +3607,10 @@ fn logical_parquet_names<'a>(
         let name = expected
             .binary_search_by_key(&id, |&(key, _)| key)
             .map_or("", |index| expected[index].1);
-        if exact && !name.is_empty() {
-            validate_iceberg_type(name, arrow_field.data_type(), binding.fields)?;
+        // The read decides about the bytes of a string, where it has the column.
+        let stored = unmarked_text::meant(field, arrow_field.data_type());
+        if exact && !name.is_empty() && !unmarked_text::is_string(name, stored, binding.fields) {
+            validate_iceberg_type(name, stored, binding.fields)?;
         }
         names.push(name);
     }
@@ -3815,35 +3835,46 @@ fn validate_iceberg_type(
     }
 }
 
-/// Text and bytes look alike in Parquet but for an annotation, and the cells
-/// of the one are not those of the other: bytes are copied as the text
-/// `\x62`, and the text `\x62` as one byte. So a string has to come from text
-/// and a binary value from bytes. The stored type decides, not the values.
+/// The stored types that a rewrite copies into a column of the table. It takes
+/// the cells of a file as text, so the text of another type may be another
+/// value: bytes are copied as the text `\x62`, a fraction is cut. Each type
+/// here has only values that the table's type holds, or the host's input of the
+/// text or the writer refuses the value (integers and decimals past the range
+/// or the digits of the column, a text that is no UUID). Timestamps and times are the exception: they
+/// are stored in microseconds, whatever the file has. [`unmarked_text`] reads
+/// plain bytes as a string.
 #[cfg(feature = "host-integration")]
 fn check_copied_type(
     column: &crate::writer::WriteColumn,
     stored: &arrow::datatypes::DataType,
 ) -> Result<(), StorageError> {
-    use crate::catalog::metadata::IcebergType;
-    use arrow::datatypes::DataType;
-    let bytes = *stored == DataType::Binary;
-    let same = match column.ty {
-        IcebergType::String => *stored == DataType::Utf8,
-        IcebergType::Binary => bytes,
-        _ => true,
+    use crate::catalog::metadata::IcebergType as Table;
+    use arrow::datatypes::DataType as File;
+    let same = match (&column.ty, stored) {
+        (Table::Boolean, File::Boolean)
+        | (Table::Int | Table::Long | Table::Decimal { .. }, File::Int32 | File::Int64)
+        | (Table::Float, File::Float32)
+        | (Table::Double, File::Int32 | File::Float32 | File::Float64)
+        | (Table::Date, File::Date32)
+        | (Table::Time, File::Time32(_) | File::Time64(_))
+        | (Table::Timestamp, File::Date32 | File::Timestamp(..))
+        | (Table::Timestamptz, File::Timestamp(..))
+        | (Table::String | Table::Uuid, File::Utf8)
+        | (Table::Uuid, File::FixedSizeBinary(16))
+        | (Table::Binary, File::Binary) => true,
+        (Table::Decimal { scale, .. }, File::Decimal128(_, held)) => {
+            i64::from(*held) <= i64::from(*scale)
+        }
+        (Table::String, _) => unmarked_text::holds(stored),
+        _ => false,
     };
     if same {
         return Ok(());
     }
-    let advice = if bytes {
-        "that reads these bytes as text and writes the string annotation, or wait for a release \
-         that reads them"
-    } else {
-        "that stores the column as the table declares it"
-    };
-    Err(StorageError::Decode(format!(
+    Err(StorageError::UnsupportedTable(format!(
         "column {:?} is {:?} in the table and {stored} in this file, so a rewrite could store \
-         other values than the file holds. Rewrite the table's files with an engine {advice}",
+         other values than the file holds. Rewrite the table's files with an engine that stores \
+         the column as the table declares it",
         column.name, column.ty
     )))
 }
@@ -4093,6 +4124,8 @@ pub struct ParquetRows {
     absent_as: Vec<Absence>,
     /// The file's projected fields followed by one per absent name.
     null_schema: Option<SchemaRef>,
+    /// The columns of a decoded batch that hold text as plain bytes.
+    unmarked: Option<unmarked_text::Columns>,
     // Drop current, names, indices, defaults, private fields and the
     // schema's reference slice before refunding the cursor's credit.
     #[cfg(feature = "host-integration")]
@@ -4274,7 +4307,7 @@ fn file_reader<T: ChunkReader + 'static>(
     source: T,
 ) -> Result<ParquetRecordBatchReaderBuilder<T>, ParquetError> {
     let physical = ParquetMetaDataReader::new().parse_and_finish(&source)?;
-    let metadata = decoder_metadata(Arc::new(physical))?;
+    let metadata = decoder_metadata(Arc::new(unmarked_text::unchecked_as_bytes(physical)?))?;
     Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
         source, metadata,
     ))
@@ -4329,6 +4362,7 @@ impl ParquetRows {
             null_columns: 0,
             null_schema: None,
             absent_as: Vec::new(),
+            unmarked: None,
         }
     }
 
@@ -4395,6 +4429,7 @@ impl ParquetRows {
                 binding,
                 columns,
                 guarded: None,
+                text: None,
             },
         )
     }
@@ -4429,9 +4464,15 @@ impl ParquetRows {
             |name| logical_field_index(name, &names, builder.parquet_schema(), Some(read_columns));
         for column in columns {
             if let Some(index) = found(&column.name)? {
-                check_copied_type(column, schema.field(index).data_type())?;
+                let root = &builder.parquet_schema().root_schema().get_fields()[index];
+                let stored = schema.field(index).data_type();
+                check_copied_type(column, unmarked_text::meant(root, stored))?;
             }
         }
+        let text = |name: &str| {
+            let string = crate::catalog::metadata::IcebergType::String;
+            columns.iter().any(|c| c.name == name && c.ty == string)
+        };
         let read = FileRead {
             projection,
             deletes: RowDeletes::default(),
@@ -4439,6 +4480,7 @@ impl ParquetRows {
             binding: None,
             columns: Some(read_columns),
             guarded: None,
+            text: Some(&text),
         };
         Self::open_projected(ranged, builder, read)
     }
@@ -4454,6 +4496,8 @@ impl ParquetRows {
         projection: &[&str],
         binding: ScopedFields<'_>,
     ) -> Result<Self, StorageError> {
+        use arrow::datatypes::{DataType, Field};
+
         let mut ranged = RangedReader::new(io, crate::cache::global(), key, file_len);
         ranged.read_budget = ReadBudget::start(io.read_interrupt())?;
         let builder = ranged.finish_read(file_reader(ranged.clone()), "parquet rewrite open")?;
@@ -4474,22 +4518,36 @@ impl ParquetRows {
             Arc::clone(physical)
         };
         let names = logical_parquet_names(builder.parquet_schema(), physical, Some(binding))?;
+        let roots = builder.parquet_schema().root_schema().get_fields();
+        let differs = |root, name, field: &Field, hint: &Field| {
+            let stored = unmarked_text::meant(root, field.data_type());
+            // No hint of text leaves the bytes of a text that is marked.
+            let hinted = match hint.data_type() {
+                DataType::Binary => unmarked_text::meant(root, hint.data_type()),
+                other => other,
+            };
+            field.name() != hint.name()
+                || !(compatible_arrow_type(stored, hinted)
+                    || (*hinted == DataType::Utf8
+                        && unmarked_text::is_string(name, stored, binding.fields)))
+                || (!name.is_empty() && name != field.name())
+        };
         if hinted.fields().len() != physical.fields().len()
-            || physical
-                .fields()
-                .iter()
-                .zip(hinted.fields())
-                .zip(names)
-                .any(|((field, hint), name)| {
-                    field.name() != hint.name()
-                        || !compatible_arrow_type(field.data_type(), hint.data_type())
-                        || (!name.is_empty() && name != field.name())
-                })
+            || names
+                .into_iter()
+                .enumerate()
+                .any(|(i, name)| differs(&roots[i], name, physical.field(i), hinted.field(i)))
         {
             return Err(StorageError::Decode(
                 "ambiguous Parquet rewrite schema".into(),
             ));
         }
+        let text = |name: &str| {
+            matches!(
+                binding.fields.get(name),
+                Some((_, crate::catalog::metadata::IcebergType::String))
+            )
+        };
         Self::open_projected(
             ranged,
             builder,
@@ -4500,18 +4558,14 @@ impl ParquetRows {
                 binding: Some(binding),
                 columns: None,
                 guarded: None,
+                text: Some(&text),
             },
         )
     }
 
     pub(crate) fn open_with_footer(
         footer: crate::read_parallel::PreparedFooter,
-        projection: &[&str],
-        deletes: RowDeletes,
-        predicate: FilePredicates<'_>,
-        binding: Option<ScopedFields<'_>>,
-        columns: Option<SchemaColumns<'_>>,
-        guarded: Option<GuardedRowGroups<'_>>,
+        read: FileRead<'_>,
     ) -> Result<Self, StorageError> {
         use crate::read_parallel::PreparedFooter;
 
@@ -4527,18 +4581,7 @@ impl ParquetRows {
         // The slot guards the retained footer bytes: released once parsed.
         drop(footer);
         drop(slot);
-        Self::open_with_metadata(
-            ranged,
-            metadata,
-            FileRead {
-                projection,
-                deletes,
-                predicate,
-                binding,
-                columns,
-                guarded,
-            },
-        )
+        Self::open_with_metadata(ranged, metadata, read)
     }
 
     /// Parse a footer already read at `footer.file_len`.
@@ -4575,8 +4618,10 @@ impl ParquetRows {
                 reader
                     .try_parse_sized(&footer.bytes, footer.file_len)
                     .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
+                // Before it is cached, so that a hit needs no copy.
                 let physical = reader
                     .finish()
+                    .and_then(unmarked_text::unchecked_as_bytes)
                     .map_err(|err| StorageError::Decode(format!("parquet open: {err}")))?;
                 if scoped {
                     crate::read_profile::observe_metadata(|work| work.parsed += 1);
@@ -4630,6 +4675,7 @@ impl ParquetRows {
                 binding,
                 columns: None,
                 guarded: None,
+                text: None,
             },
             cache,
         )
@@ -4698,6 +4744,7 @@ impl ParquetRows {
             binding,
             columns,
             guarded,
+            text,
         } = read;
         prepare_deletes(&mut deletes, builder.metadata())?;
         let ruled_out = predicate.rules_out(builder.parquet_schema())?;
@@ -4714,6 +4761,9 @@ impl ParquetRows {
             binding,
             columns,
         )?;
+        let text = text.filter(|_| !ruled_out);
+        let (arrow_schema, unmarked) =
+            set.unmarked_text(&arrow_schema, builder.parquet_schema(), text)?;
         set.check_types(&arrow_schema, builder.parquet_schema(), binding)?;
         let shared = set.admit_guarded(guarded, builder.parquet_schema(), &arrow_schema)?;
         let decimal_mask = predicate.decimal_batch_mask.and_then(|mask| {
@@ -4722,16 +4772,7 @@ impl ParquetRows {
         });
         let roots = predicate.with_guarded(shared.map(|guard| guard.predicate));
         let predicate = roots.iter().next().map(|_| roots).filter(|_| !ruled_out);
-        // A funded helper already owns the read-order vector. Strictly
-        // increasing roots are also the sorted, unique physical projection.
-        #[cfg(feature = "host-integration")]
-        let reuse_roots = set.funded_helper
-            && set
-                .read_field_indices
-                .windows(2)
-                .all(|pair| pair[0] < pair[1]);
-        #[cfg(not(feature = "host-integration"))]
-        let reuse_roots = false;
+        let reuse_roots = set.reuses_roots();
         #[cfg(feature = "host-integration")]
         let roots_credit = set.roots_credit(reuse_roots)?;
         let file_roots = PhysicalRead {
@@ -4777,6 +4818,7 @@ impl ParquetRows {
             projected_fields: set.projected_fields,
             missing: &set.missing,
             projected_missing: set.projected_missing,
+            unmarked: unmarked.as_ref(),
             #[cfg(feature = "host-integration")]
             funded_helper: set.funded_helper,
             #[cfg(feature = "host-integration")]
@@ -4784,6 +4826,8 @@ impl ParquetRows {
             decimal_mask,
         };
         let layout = plan.read(ranged, &resolved)?;
+        // From here on the columns are known by their place in a batch.
+        let unmarked = unmarked.map(|columns| columns.in_batch(&file_roots.physical));
 
         // Both the augmented schema and the final delete-key ranks are
         // complete. The transferred vector still uses the read-set debit.
@@ -4800,7 +4844,9 @@ impl ParquetRows {
 
         let mut column_names = Vec::with_capacity(projection.len());
         column_names.extend(projection.iter().map(|name| (*name).to_owned()));
-        Ok(layout.into_rows(deletes, column_names))
+        let mut rows = layout.into_rows(deletes, column_names);
+        rows.unmarked = unmarked;
+        Ok(rows)
     }
 
     /// Plans the windows that read the projected chunks.
@@ -5027,16 +5073,46 @@ impl ParquetRows {
     /// decodes. Its pages are decoded as the rows are read, so damage in one
     /// of them is an error of [`Self::advance`].
     pub fn open_all(io: &StorageIo, key: &str) -> Result<Self, StorageError> {
-        Self::open_eager_with_field_ids(io, key, None, false)
+        Self::open_eager_with_field_ids(io, key, None)
     }
 
-    /// With a `binding`, only its columns are read. They must have a type that
-    /// fits the table's, unless `any_type` is set.
     pub(crate) fn open_eager_with_field_ids(
         io: &StorageIo,
         key: &str,
         binding: Option<ScopedFields<'_>>,
-        any_type: bool,
+    ) -> Result<Self, StorageError> {
+        Self::open_eager(io, key, binding, DeleteText::default())
+    }
+
+    /// Open a whole delete file whose columns `text` are strings of the table or
+    /// of the format. A byte array without the annotation of a string is read
+    /// as one. Every error of its content names the file.
+    pub(crate) fn open_deletes(
+        io: &StorageIo,
+        key: &str,
+        binding: Option<ScopedFields<'_>>,
+        text: DeleteText<'_>,
+    ) -> Result<Self, StorageError> {
+        let file = key.to_owned();
+        let named = move |error| match error {
+            StorageError::Decode(what) => {
+                StorageError::Decode(format!("delete file {file}: {what}"))
+            }
+            other => other,
+        };
+        let mut rows = Self::open_eager(io, key, binding, text).map_err(&named)?;
+        if let BatchSource::Reading(batches) = rows.batches {
+            let batches = batches.map(move |batch| batch.map_err(&named));
+            rows.batches = BatchSource::Reading(Box::new(batches));
+        }
+        Ok(rows)
+    }
+
+    fn open_eager(
+        io: &StorageIo,
+        key: &str,
+        binding: Option<ScopedFields<'_>>,
+        text: DeleteText<'_>,
     ) -> Result<Self, StorageError> {
         let raw = if crate::memory::front::enabled() {
             if let Some(interrupt) = io.read_interrupt() {
@@ -5061,24 +5137,42 @@ impl ParquetRows {
             logical_parquet_names(builder.parquet_schema(), builder.schema(), binding)?;
         let mut columns = Vec::with_capacity(logical_names.len());
         let mut names = Vec::with_capacity(logical_names.len());
+        let mut unmarked = Vec::new();
+        let roots = builder.parquet_schema().root_schema().get_fields();
         for (i, name) in logical_names.into_iter().enumerate() {
             if binding.is_some_and(|binding| !binding.fields.contains_key(name)) {
                 continue;
             }
-            let ty = builder.schema().field(i).data_type();
-            if binding.is_some() && !is_supported_arrow_type(ty) {
+            let mut ty = builder.schema().field(i).data_type();
+            let string = text.columns.contains(&name);
+            if unmarked_text::is_marked(&roots[i]) || (string && unmarked_text::holds(ty)) {
+                unmarked.push(names.len());
+                ty = &arrow::datatypes::DataType::Utf8;
+            } else if string && text.only && *ty != arrow::datatypes::DataType::Utf8 {
                 return Err(StorageError::Decode(format!(
-                    "delete key {name:?} has unsupported type {ty}"
+                    "field {name:?} has incompatible physical type {ty} for Iceberg String"
                 )));
             }
-            if let Some(binding) = binding.filter(|_| !any_type) {
-                validate_iceberg_type(name, ty, binding.fields)?;
+            if let Some(binding) = binding {
+                if !is_supported_arrow_type(ty) {
+                    return Err(StorageError::Decode(format!(
+                        "delete key {name:?} has unsupported type {ty}"
+                    )));
+                }
+                if !text.any_type {
+                    validate_iceberg_type(name, ty, binding.fields)?;
+                }
             }
             names.push(name.to_owned());
             columns.push(i);
         }
         let indices: Vec<usize> = (0..names.len()).collect();
-        let batches = file_batches(raw, builder, &PhysicalProjection::new(columns), interrupt)?;
+        let mut batches = file_batches(raw, builder, &PhysicalProjection::new(columns), interrupt)?;
+        if !unmarked.is_empty() {
+            batches = Box::new(batches.map(move |batch| {
+                unmarked_text::read(batch?, &unmarked).map_err(StorageError::Decode)
+            }));
+        }
         Ok(Self {
             footer_pin: None,
             num_rows_in_current: 0,
@@ -5109,6 +5203,7 @@ impl ParquetRows {
             null_columns: 0,
             null_schema: None,
             absent_as: Vec::new(),
+            unmarked: None,
         })
     }
 
@@ -5162,6 +5257,16 @@ impl ParquetRows {
         let Some((start, batch)) = next.map_err(|error| self.stop_after_error(error))? else {
             self.batches = BatchSource::Exhausted;
             return Ok(false);
+        };
+        let batch = match &self.unmarked {
+            None => batch,
+            Some(columns) => match unmarked_text::read(batch, &columns.roots) {
+                Ok(batch) => batch,
+                Err(what) => {
+                    let error = StorageError::Decode(format!("parquet decode mid-scan: {what}"));
+                    return Err(self.stop_after_error(error));
+                }
+            },
         };
         let batch = if self.null_columns == 0 {
             batch
@@ -5282,7 +5387,7 @@ impl ParquetRows {
                 if col.is_null(row) {
                     CellValue::Null
                 } else {
-                    cell_from_arrow(col, row).unwrap_or_else(|_| {
+                    stored_cell(col, row).unwrap_or_else(|_| {
                         beyond = true;
                         CellValue::Null
                     })
@@ -5777,7 +5882,7 @@ impl ParquetRows {
     /// bytea text rendering belongs only to the SQL reader.
     #[cfg(feature = "host-integration")]
     pub(crate) fn rewrite_value(&self, col_idx: usize) -> Result<CellValue, StorageError> {
-        use arrow::array::{Array as _, BinaryArray};
+        use arrow::array::Array as _;
         let column = self
             .current
             .as_ref()
@@ -5793,10 +5898,7 @@ impl ParquetRows {
         if column.is_null(self.row) {
             return Ok(CellValue::Null);
         }
-        if let Some(bytes) = column.as_any().downcast_ref::<BinaryArray>() {
-            return Ok(CellValue::Bytes(bytes.value(self.row).to_vec()));
-        }
-        let cell = cell_from_arrow(column, self.row)
+        let cell = stored_cell(column, self.row)
             .map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))?;
         match cell {
             CellValue::Null => Err(StorageError::Decode(
@@ -5816,6 +5918,20 @@ impl ParquetRows {
     /// by batches gives for the same row.
     pub fn checked_value(&self, col_idx: usize) -> Result<CellValue, StorageError> {
         self.value_at(col_idx, self.row)
+    }
+
+    /// [`Self::checked_value`] as a key of an equality delete, which keeps the
+    /// bytes of a binary value: they equal the text that a writer stored
+    /// without saying so.
+    pub(crate) fn delete_key(&self, col_idx: usize) -> Result<CellValue, StorageError> {
+        use arrow::array::Array as _;
+        match self.decoded_column(col_idx) {
+            Some(col) if self.row < self.num_rows_in_current && !col.is_null(self.row) => {
+                stored_cell(col, self.row)
+                    .map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))
+            }
+            _ => Ok(CellValue::Null),
+        }
     }
 
     /// [`Self::checked_value`] for row `row` of the current batch.
@@ -6100,6 +6216,45 @@ impl<'a> ReadSet<'a> {
         })
     }
 
+    /// A funded helper already owns the read-order vector. Strictly
+    /// increasing roots are also the sorted, unique physical projection.
+    #[cfg(feature = "host-integration")]
+    fn reuses_roots(&self) -> bool {
+        self.funded_helper
+            && self
+                .read_field_indices
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+    }
+
+    #[cfg(not(feature = "host-integration"))]
+    #[allow(clippy::unused_self)] // the host build asks the read set
+    const fn reuses_roots(&self) -> bool {
+        false
+    }
+
+    /// The schema as the read sees it: a column of text is text, also where
+    /// the file stores it as plain bytes. Those columns come with it.
+    fn unmarked_text(
+        &self,
+        stored: &SchemaRef,
+        parquet_schema: &parquet::schema::types::SchemaDescriptor,
+        text: TextColumns<'_>,
+    ) -> Result<(SchemaRef, Option<unmarked_text::Columns>), StorageError> {
+        let roots = parquet_schema.root_schema().get_fields();
+        unmarked_text::Columns::find(stored, |root| {
+            if unmarked_text::is_marked(&roots[root]) {
+                return true;
+            }
+            let Some(text) = text else {
+                return false;
+            };
+            let read = self.read_field_indices.iter().position(|&i| i == root);
+            let name = read.map_or(self.logical_names[root], |place| self.read_names[place]);
+            !name.is_empty() && text(name)
+        })
+    }
+
     /// Refuses a read of a type this reader does not decode.
     fn check_types(
         &self,
@@ -6313,6 +6468,8 @@ struct Resolved<'a> {
     projected_fields: usize,
     missing: &'a [&'a str],
     projected_missing: usize,
+    /// The columns whose text the file stores as plain bytes.
+    unmarked: Option<&'a unmarked_text::Columns>,
     #[cfg(feature = "host-integration")]
     funded_helper: bool,
     /// The conditions of the read, whether or not any is left to compile.
@@ -6575,6 +6732,7 @@ impl RowsLayout {
             null_columns,
             null_schema,
             absent_as,
+            unmarked: None,
         }
     }
 }
@@ -6920,6 +7078,7 @@ impl ReadPlan {
                 roots: physical.roots.clone(),
                 asked: asked.into_iter().map(|(place, _)| place).collect(),
                 filter,
+                unmarked: resolved.unmarked.map_or(&[][..], |c| &c.roots).into(),
                 kept: Self::all_or(self.row_groups_total, self.kept_groups.take()),
                 continued: continued.take(),
                 growth: self.budget.filter(|_| !self.promote_at_open),
@@ -7161,6 +7320,15 @@ fn is_supported_arrow_type(ty: &arrow::datatypes::DataType) -> bool {
         | DT::FixedSizeBinary(_) => true,
         // nested types land with the type-matrix slice (doc 05)
         _ => false,
+    }
+}
+
+/// [`cell_from_arrow`] with the bytes of a binary value, not PostgreSQL's
+/// rendering of them.
+fn stored_cell(col: &dyn arrow::array::Array, row: usize) -> Result<CellValue, TimestampOverflow> {
+    match col.as_any().downcast_ref::<arrow::array::BinaryArray>() {
+        Some(bytes) if !col.is_null(row) => Ok(CellValue::Bytes(bytes.value(row).to_vec())),
+        _ => cell_from_arrow(col, row),
     }
 }
 
@@ -8242,7 +8410,7 @@ mod tests {
             absent: &crate::parquet::NO_ABSENT_FIELDS,
         });
         let mut rows =
-            ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding, false).unwrap();
+            ParquetRows::open_eager_with_field_ids(&io, "date.parquet", binding).unwrap();
         assert!(rows.advance().unwrap());
         assert_eq!(rows.value(0), CellValue::Str("1970-01-02".into()));
         // The writer stored Date64 as plain INT64. Both APIs return that integer.
@@ -8268,8 +8436,7 @@ mod tests {
                 .unwrap();
         assert!(filtered.next_batch().unwrap().is_none());
 
-        let Err(error) =
-            ParquetRows::open_eager_with_field_ids(&io, "hint.parquet", binding, false)
+        let Err(error) = ParquetRows::open_eager_with_field_ids(&io, "hint.parquet", binding)
         else {
             panic!("an Arrow Date64 hint reinterpreted an unannotated Parquet INT64");
         };
@@ -8362,6 +8529,7 @@ mod tests {
                         predicate: guard,
                         schema: &schema,
                     }),
+                    text: None,
                 },
             )
             .unwrap();
@@ -8515,6 +8683,7 @@ mod tests {
                             predicate: &predicate,
                             schema: &schema,
                         }),
+                        text: None,
                     },
                 )
             };
@@ -8962,6 +9131,7 @@ mod tests {
                 binding: None,
                 columns: Some(&columns),
                 guarded: None,
+                text: None,
             },
         )
         .unwrap();
@@ -12927,7 +13097,6 @@ mod pos_delete_applicability_tests {
                     mode: ScopedFieldMode::Stable,
                     absent: &crate::parquet::NO_ABSENT_FIELDS,
                 }),
-                false,
             )
             .unwrap();
             for row in 0..rows.min(1024) {
@@ -15402,6 +15571,7 @@ mod pos_delete_applicability_tests {
                         binding: None,
                         columns: None,
                         guarded: None,
+                        text: None,
                     },
                 )?;
                 Ok::<_, StorageError>((rows, ahead))
@@ -15543,6 +15713,7 @@ mod pos_delete_applicability_tests {
                 binding: None,
                 columns: None,
                 guarded: None,
+                text: None,
             },
         )
         .unwrap();

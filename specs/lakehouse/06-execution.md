@@ -426,8 +426,7 @@ The rules above hold for every row, and the first row that breaks one gives
 the error. Within a row the order is: the path is a string, the position is
 a row number, the path is the declared one, the row applies, the position
 is within the row count. Rows that do not apply still need a valid path and
-position. A column of another type than string and 64-bit integer is read
-cell by cell, where a read without field IDs admits one.
+position.
 
 The file is fetched whole, under the same memory admission as before, and
 each batch is decoded when the loader asks for it. So one decoded batch is
@@ -453,6 +452,23 @@ again load them without one, so a cancel takes effect after the load.
 Equality deletes are read by the same cursor, batch by batch.
 *(Superseded 2027-01-01: a read without a token decoded the whole file
 before its first row, and was not interrupted while it did.)*
+
+The format defines `file_path` as a string, so its stored type decides only
+how it is read, with and without field IDs:
+
+- A `BYTE_ARRAY` is the path if it is valid UTF-8, whatever its annotation
+  says of it: `STRING`, `UTF8`, `JSON`, `ENUM`, `BSON` or none, since a writer
+  may leave the mark out. Every row that is loaded is checked. Other bytes are
+  an error. The Parquet library does not check `JSON`, and it checks the values
+  of a `DELTA_LENGTH_BYTE_ARRAY` page joined together, so two paths could share
+  a character. The reader takes all but the other `STRING` and `UTF8` columns as
+  bytes and checks each value itself.
+- Any other type is an error, when the file is opened. So is a decimal.
+
+Each error of such a file names it, and those of the reader about the path
+name the column as well. A path is never turned into other text, which would
+name no data file and drop the delete without a word. `pos` of another integer
+type is read cell by cell, where a read without field IDs admits one.
 
 The shared core does this for every caller: the foreign data wrapper,
 managed tables and the batch stream of the embedded reader.

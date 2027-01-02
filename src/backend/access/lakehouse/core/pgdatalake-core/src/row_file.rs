@@ -2,7 +2,7 @@
 //! have different roles and are admitted by the snapshot planner.
 
 use crate::manifest::DataContent;
-use crate::parquet::{ParquetRows, ScopedFields};
+use crate::parquet::{DeleteText, ParquetRows, ScopedFields};
 use crate::storage::{StorageError, StorageIo};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,15 +31,17 @@ impl RowFileReader {
         Err(format!("unsupported Iceberg row file format ({label})"))
     }
 
+    /// Open a delete file. Its columns `text` are strings, also where the file
+    /// does not say so.
     pub(crate) fn open_delete_rows(
         self,
         io: &StorageIo,
         key: &str,
         fields: Option<ScopedFields<'_>>,
-        any_type: bool,
+        text: DeleteText<'_>,
     ) -> Result<ParquetRows, StorageError> {
         match self {
-            Self::Parquet => ParquetRows::open_eager_with_field_ids(io, key, fields, any_type),
+            Self::Parquet => ParquetRows::open_deletes(io, key, fields, text),
         }
     }
 }

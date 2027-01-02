@@ -107,21 +107,85 @@ known upstream quirk, not a reader bug.
     returns the row. A delete that a writer keyed by the wrapped product
     therefore no longer removes it.
 
+- **2027-01-01.** A string that a file stores as plain bytes is text. The
+  Iceberg schema decides what a column is. Some writers store a string as a
+  `BYTE_ARRAY` without the annotation (`STRING` or `UTF8`) that says so in
+  Parquet, or with `ENUM` or `BSON`. Every read takes such a column for what
+  the schema says: foreign and managed tables, bound or not, the embedded
+  reader, and both rewrites. A column marked `JSON` is text for every read, as
+  the file itself says so, also where no schema does.
+  - One place converts. The reader gives the column the type of text when it
+    opens the file, and turns each decoded batch into text before a filter or
+    the host sees a value. Everything after that is the path of an annotated
+    column. Filter columns that are decoded first are converted first.
+  - The bytes must be valid UTF-8, in every value that is decoded. Otherwise
+    the read fails with an error that names the field. An annotated column
+    fails in the same reads. A value that the row groups, the pages or the
+    filter columns left out is not decoded and fails nothing. An annotated
+    column differs there in one case: it checks a whole dictionary, also the
+    entries that no row of the read needs. A zero byte is valid UTF-8 and no
+    PostgreSQL text: it fails in PostgreSQL, as in an annotated column.
+  - Two kinds of annotated column are checked here as well, since the Parquet
+    library does not do it in full. It does not check `JSON`. And it checks the
+    values of a `DELTA_LENGTH_BYTE_ARRAY` page joined together, so that two
+    neighbours could share a character. When the footer is parsed, such a
+    column becomes plain bytes that are marked as text. The chunks keep their
+    annotation, so the bounds of row groups are used as before. Other files
+    pay one look at each text chunk of the footer.
+  - What leaves rows out. The bounds of the manifest and the Bloom filters hold
+    the bytes of the text and are used. The bounds of row groups are not: old
+    writers ordered plain bytes with a sign. Page bounds cover no text at all.
+  - An equality delete compares text with bytes by the bytes, whichever of the
+    two files has the annotation.
+  - A PostgreSQL column of type `bytea` over an Iceberg string gets the stored
+    bytes, unchecked. The host says so for each column that it reads. Over an
+    annotated string it gets what the input function of `bytea` makes of the
+    text, as before, which differs for text with a backslash. A bound read
+    still refuses `bytea` over a string without the annotation.
+  - A string stored as another type, a number or bytes of a fixed length for
+    example, is outside the format. A read bound to no schema still shows such
+    a value as text. Bound reads and both rewrites refuse it.
+
 - The copy-on-write rewrite takes the rows it keeps as text, so it copies a
-  string or binary column only if that text is the value. An Iceberg string has to be stored as
-  text (`STRING`, `UTF8` or `JSON` in the Parquet schema) and a binary value as
-  plain bytes. The rewrite refuses any other stored type of such a column when
-  it opens the file, before it reads a row of it. The type decides, not the
-  values: a column of NULLs alone is refused too. That covers a `BYTE_ARRAY`
-  that the file does not mark as text, which a read bound to no schema still
-  returns as `\x` and hexadecimal digits. The `UPDATE`, `DELETE` or `MERGE`
-  fails, at `COMMIT` inside a transaction block, and no snapshot is committed.
-  Rows kept from another file of the same transaction may have been uploaded
-  by then; they stay behind as orphans, as after any failed commit. The
-  rewrite of data files binds to the schema and refuses such a file too.
-  One value is not copied as it is: a column declared `char(n)` gives its text
-  padded with blanks to `n` characters, so a shorter string from another
-  engine is stored padded, also in a row that the statement did not touch.
+  column only from a stored type whose values the table's type holds. This is
+  the whole list. `check_copied_type` in `parquet.rs` has it in the code.
+
+  | Type of the table | Stored types that are copied |
+  |---|---|
+  | `boolean` | boolean |
+  | `int`, `long` | 32-bit or 64-bit integer |
+  | `float` | float |
+  | `double` | float, double, 32-bit integer |
+  | `decimal(p, s)` | decimal with at most `s` digits after the point, 32-bit or 64-bit integer |
+  | `date` | date |
+  | `time` | time in any unit |
+  | `timestamp` | timestamp in any unit, date |
+  | `timestamptz` | timestamp in any unit |
+  | `string` | text (`STRING`, `UTF8` or `JSON` in the Parquet schema), or a byte array read as text, as above |
+  | `uuid` | 16 bytes of a fixed length, text |
+  | `binary` | byte array without one of those three marks |
+
+  The rewrite refuses any other pair with SQLSTATE `0A000` when it opens the
+  file, before it reads a row of it. The type decides, not the values: a column
+  of NULLs alone is refused too. An integer or decimal of the list can still be
+  too large for its column, and a text can be no UUID. Such a value fails the
+  statement, and no other value is stored for it. So do the bytes of a string
+  that are not valid UTF-8. The `UPDATE`, `DELETE` or `MERGE` fails, at `COMMIT`
+  inside a transaction block, and no snapshot is committed. Rows kept from
+  another file of the same transaction may have been uploaded by then; they stay
+  behind as orphans, as after any failed commit. The rewrite of data files binds
+  to the schema and takes fewer stored types.
+  Nanoseconds are the exception: the rewrite stores times and timestamps in
+  microseconds, whatever the unit of the file, and says nothing.
+- A copied row is no assignment, so the rewrite does not apply the type modifier
+  of a column to it. The new file holds the stored value: the microseconds under
+  a `timestamp(0)`, `timestamptz(3)` or `time(0)`, and a shorter string under
+  `char(n)` without blanks. Reads still show such a value rounded or padded, and
+  so do `CHECK` constraints, policies and `RETURNING`. A stored generated column
+  is copied like any other. A row that an `UPDATE` or `MERGE` changes is written
+  as it was read, also in the columns that the statement does not set.
+  Only `name` has its limit in the type. A string of more than 63 bytes fails
+  the statement: in its scan in a UTF8 database, else in the copy (`0A000`).
 
 - `timestamptz`: PG stores µs since epoch UTC. Iceberg `timestamptz` (v2) is µs;
   v3 adds `nanotimestamptz`. Read: if ns field ≠ 0 and `lakehouse.nanosecond_mode =
@@ -430,7 +494,8 @@ independence) are the 8b slice.
   array instead of comma-separated names, which broke on column names
   containing commas.
 - **typmod pass-through** — input conversions receive the attribute's
-  real `atttypmod` instead of -1.
+  real `atttypmod` instead of -1, except for the rows that a
+  copy-on-write rewrite keeps ([§2](#2-precision-rules)).
 
 Live acceptance (fixture stack): `name`/`varchar`/`bytea`/`numeric(10,3)`
 managed table written under `bytea_output=escape`, read back through

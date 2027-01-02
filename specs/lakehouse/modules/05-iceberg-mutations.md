@@ -33,8 +33,9 @@ oracle: [cow-boundary-check.py](../../../src/test/lakehouse/fixtures/cow-boundar
 | T7 | savepoint rollback of a COW mutation | row restored, no tombstone residue, no new snapshot |
 | T8 | delete-bearing snapshot refusal | `0A000` before any rewrite request |
 | T9 | committed-unpublished rows (staged append) | direct UPDATE/DELETE refuses `55000` ("cannot modify a row that is not published yet") until the publisher drains |
-| T10 | a file that stores a string column without marking it as text | each change of it fails ([spec 05 §2](../05-types.md#2-precision-rules)); same snapshot, files and rows; the session, a savepoint and the other files go on. [cow-stored-type-check.py](../../../src/test/lakehouse/fixtures/cow-stored-type-check.py), on the fork and on stock 19 |
+| T10 | a file that stores a string column without marking it as text | the rows that stay keep their text. If the bytes are no text, or the column is stored as numbers, each change fails ([spec 05 §2](../05-types.md#2-precision-rules)); same snapshot, files and rows; the session, a savepoint and the other files go on. [cow-stored-type-check.py](../../../src/test/lakehouse/fixtures/cow-stored-type-check.py), on the fork and on stock 19 |
 | T11 | a file from before a column was dropped and another added under its name, before an added column, or before a rename | the rows that stay have the values that a read gives: `NULL`, not those of the dropped column. What the read refuses changes nothing. [cow-field-id-check.py](../../../src/test/lakehouse/fixtures/cow-field-id-check.py), on the fork and on stock 19 |
+| T12 | a file of another engine with values that the declared type rounds, pads or cannot hold | the rows that stay keep the stored value, read from the new files. A value or a stored type that the column cannot hold fails the change; same snapshot and files. [cow-copied-values-check.py](../../../src/test/lakehouse/fixtures/cow-copied-values-check.py), on the fork and on stock 19 |
 
 Concurrent-conflict (`40001`) and neighboring-delete-resurrection controls
 remain in [cow-delete-guard.sh](../../../src/test/lakehouse/fixtures/cow-delete-guard.sh).

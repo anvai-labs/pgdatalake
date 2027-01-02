@@ -730,6 +730,7 @@ fn decimal_read(io: &StorageIo, projection: &[&str], predicate: &ScanPredicate) 
         }),
         columns: None,
         guarded: None,
+        text: None,
     };
     ParquetRows::open_internal_columns(io, "data", read, Box::leak(Box::new(BlockCache::new(0))))
         .unwrap()

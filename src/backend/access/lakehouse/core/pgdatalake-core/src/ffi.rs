@@ -17,6 +17,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::collections::HashSet;
 
 mod column_budget;
+mod projection;
 mod staged;
 pub use staged::*;
 mod managed_read;
@@ -71,6 +72,7 @@ pub use crate::stats_head::PgDatalakeStatsHead;
 use crate::table_reader::{names_snapshot, TableReader};
 use crate::visit_order::{task_at, VisitOrder};
 use anvai_io_plan::top_n::KeyOrder;
+use projection::Projection;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -466,6 +468,7 @@ impl ScanSession {
             row_predicate: None,
             cutoff: None,
             paired_out: false,
+            as_stored: &[],
         }
     }
 
@@ -940,12 +943,8 @@ unsafe fn observed_read(
         s3.endpoint.is_some() && s3.access_key_id.is_some() && s3.secret_access_key.is_some();
     let _scope = crate::reuse::scope::implicit();
     let projection = unsafe { borrow_string(projection_json) };
-    let columns: Vec<String> = if projection.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_str(&projection)
-            .map_err(|e| ReadError::unsupported(format!("projection JSON: {e}")))?
-    };
+    let projection = Projection::parse(&projection)
+        .map_err(|e| ReadError::unsupported(format!("projection JSON: {e}")))?;
     // An exact SQL conversion does not prove that an old file's
     // projected names still match, for example after an Iceberg
     // rename. Open the same files the producer would have opened.
@@ -959,7 +958,7 @@ unsafe fn observed_read(
         target.ns_levels,
         target.table,
         names_snapshot(target.selector),
-        &columns,
+        &projection.names,
         |observation| {
             observation.plan_interruptible(target.selector, file_predicate, target.read_interrupt)
         },
@@ -2839,18 +2838,13 @@ unsafe fn rows_open_impl(
             let projection = borrow_string(projection);
             // counted JSON ARRAY (13-review #8b): comma-separated names broke
             // on column names containing commas
-            let projection_owned: Vec<String> = if projection.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str(&projection).map_err(|e| {
-                    RowsFailure::untyped(format!("projection is not a JSON array: {e}"))
-                })?
-            };
-            let projection: Vec<&str> = projection_owned
-                .iter()
-                .map(std::string::String::as_str)
-                .collect();
+            let projection = Projection::parse(&projection).map_err(|e| {
+                RowsFailure::untyped(format!("projection is not a JSON array: {e}"))
+            })?;
+            let as_stored = &projection.as_stored[..];
+            let projection = projection.names();
             let options = ReadTaskOptions {
+                as_stored,
                 paired_out: s.paired_out.is_some_and(|out| out as u64 == task_idx),
                 cutoff: Some(s.late.rows()),
                 ..s.read_options(read_interrupt, s.late.hint())
@@ -6107,16 +6101,9 @@ pub unsafe extern "C" fn pg_datalake_rows_open_path_interruptible(
             crate::scan::ensure_within_table_root(&file_path, &w.state.location)
                 .map_err(|e| e.to_string())?;
             let projection = borrow_string(projection);
-            let projection_owned: Vec<String> = if projection.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::from_str(&projection)
-                    .map_err(|e| format!("projection is not a JSON array: {e}"))?
-            };
-            let projection: Vec<&str> = projection_owned
-                .iter()
-                .map(std::string::String::as_str)
-                .collect();
+            let projection = Projection::parse(&projection)
+                .map_err(|e| format!("projection is not a JSON array: {e}"))?;
+            let projection = projection.names();
             let (io, key) =
                 crate::scan::open_for(&file_path, Some(&w.state.s3)).map_err(|e| e.to_string())?;
             let io = io.with_read_interrupt(read_interrupt);

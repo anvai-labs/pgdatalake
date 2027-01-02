@@ -8,7 +8,7 @@ use crate::manifest::{
 };
 use crate::read_binding::BoundReadObservation;
 use crate::read_root::ScopedReadRoot;
-use arrow::array::{ArrayRef, AsArray, Int64Array, StringArray};
+use arrow::array::{ArrayRef, AsArray, BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::{Field, Int64Type, Schema};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
@@ -81,6 +81,14 @@ fn entry(content: DataContent, name: &str, sequence: i64, rows: i64, size: i64) 
 /// A stream over the three data files with these delete files, or the error
 /// of the plan.
 fn open(deletes: &[Deletes]) -> Result<(tempfile::TempDir, VisibleBatchStream), String> {
+    open_with(deletes, |paths| Arc::new(StringArray::from(paths)))
+}
+
+/// As [`open`], with the paths of the delete files stored by `store`.
+fn open_with(
+    deletes: &[Deletes],
+    store: impl Fn(Vec<String>) -> ArrayRef,
+) -> Result<(tempfile::TempDir, VisibleBatchStream), String> {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, bytes: &[u8]| {
         std::fs::write(dir.path().join(name), bytes).unwrap();
@@ -99,11 +107,7 @@ fn open(deletes: &[Deletes]) -> Result<(tempfile::TempDir, VisibleBatchStream), 
             .map(|(file, _)| format!("{ROOT}/{file}.parquet"));
         let positions = rows.iter().map(|&(_, position)| position);
         let bytes = parquet(vec![
-            (
-                "file_path",
-                2_147_483_546,
-                Arc::new(StringArray::from_iter_values(paths)),
-            ),
+            ("file_path", 2_147_483_546, store(paths.collect())),
             (
                 "pos",
                 2_147_483_545,
@@ -197,17 +201,40 @@ fn a_host_gets_the_rows_that_no_position_delete_names() {
         .collect();
     assert!(named.contains(&(2 * ROWS + 1024)) && !named.contains(&(2 * ROWS + 6)));
 
-    let (_dir, mut stream) = open(&files).unwrap();
+    let left: Vec<_> = (0..count(DATA.len()) * ROWS)
+        .filter(|row| !named.contains(row))
+        .collect();
+    assert_eq!(rows(open(&files)), left);
+    // Some writers do not mark the path as a string.
+    assert_eq!(rows(open_with(&files, unmarked)), left);
+}
+
+fn rows(stream: Result<(tempfile::TempDir, VisibleBatchStream), String>) -> Vec<i64> {
+    let (_dir, mut stream) = stream.unwrap();
     let mut rows = Vec::new();
     while let Some(batch) = stream.next_batch().unwrap() {
         let batch = batch.record_batch();
         let column = batch.column(0).as_primitive::<Int64Type>();
         rows.extend_from_slice(column.values());
     }
-    let left: Vec<_> = (0..count(DATA.len()) * ROWS)
-        .filter(|row| !named.contains(row))
-        .collect();
-    assert_eq!(rows, left);
+    rows
+}
+
+/// Paths as byte arrays without the annotation of a string.
+fn unmarked(paths: Vec<String>) -> ArrayRef {
+    Arc::new(BinaryArray::from_iter_values(paths))
+}
+
+#[test]
+fn a_host_gets_the_error_of_a_path_that_is_no_text() {
+    let error = open_with(&[(2, vec![(0, 7), (0, 8)])], |_| {
+        Arc::new(BinaryArray::from_iter_values([&b"a"[..], b"\xff"]))
+    });
+    let error = error.err().unwrap();
+    assert!(
+        error.contains("deletes-0.parquet: field") && error.contains("not valid UTF-8"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -6,7 +6,7 @@
 
 use super::{IcebergType, RowDeleteLoad, RowFileReader, ScanTask};
 use super::{ScopedFieldMode, ScopedFields};
-use crate::parquet::{CellValue, LoadedDeletes, ParquetRows, NO_ABSENT_FIELDS};
+use crate::parquet::{CellValue, DeleteText, LoadedDeletes, ParquetRows, NO_ABSENT_FIELDS};
 use crate::storage::{ReadInterrupt, StorageError, StorageIo};
 use arrow::array::{Array, AsArray, Int64Array, StringArray};
 use arrow::datatypes::Int64Type;
@@ -180,9 +180,10 @@ impl RowDeleteLoad<'_> {
         tests::probe::count(|counts| counts.lookups += 1);
         let declared = t.entry.data_file.referenced_data_file.as_ref();
         if declared.is_some_and(|declared| *declared != path) {
-            return Err(StorageError::Decode(
-                "position delete path differs from the declared data file".into(),
-            ));
+            return Err(StorageError::Decode(format!(
+                "delete file {}: position delete path differs from the declared data file",
+                t.entry.data_file.file_path
+            )));
         }
         if self.loaded.deletion_vectors.contains_key(path) {
             return Ok(None);
@@ -216,16 +217,18 @@ impl RowDeleteLoad<'_> {
                 ("pos".into(), (2_147_483_545, IcebergType::Long)),
             ])
         });
-        let mut rows = reader.open_delete_rows(
-            io,
-            key,
-            fields.as_ref().map(|fields| ScopedFields {
-                fields,
-                mode: ScopedFieldMode::Stable,
-                absent: &NO_ABSENT_FIELDS,
-            }),
-            false,
-        )?;
+        let fields = fields.as_ref().map(|fields| ScopedFields {
+            fields,
+            mode: ScopedFieldMode::Stable,
+            absent: &NO_ABSENT_FIELDS,
+        });
+        // The format says so, whether the file does or not.
+        let path = DeleteText {
+            columns: &["file_path"],
+            only: true,
+            any_type: false,
+        };
+        let mut rows = reader.open_delete_rows(io, key, fields, path)?;
         let column = |name: &str| {
             let index = rows.column_names().iter().position(|n| n == name);
             index.ok_or_else(|| {
@@ -250,9 +253,10 @@ impl RowDeleteLoad<'_> {
                 for row in row..end {
                     let position = batch.position(row)?;
                     if admitted.is_some_and(|(rows, _)| position >= rows) {
-                        return Err(StorageError::Decode(
-                            "position delete exceeds the referenced data file row count".into(),
-                        ));
+                        return Err(StorageError::Decode(format!(
+                            "delete file {file}: position delete exceeds the referenced data file \
+                             row count"
+                        )));
                     }
                     if let Some(kept) = &mut kept {
                         kept.push(position)?;

@@ -6,7 +6,8 @@ use super::*;
 use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::TimeUnit;
 use parquet::data_type::{
-    BoolType, ByteArray, ByteArrayType, FixedLenByteArrayType, Int32Type, Int64Type,
+    BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type,
+    Int64Type, Int96, Int96Type,
 };
 use std::sync::Arc;
 
@@ -37,8 +38,16 @@ fn file(column: &str, bytes: &[u8]) -> Vec<u8> {
             out.write_batch(&[bytes.into()], None, None)
         }
         "boolean" => out.typed::<BoolType>().write_batch(&[true], None, None),
+        "float" => out.typed::<FloatType>().write_batch(&[0.5], None, None),
+        "double" => out.typed::<DoubleType>().write_batch(&[0.5], None, None),
         "int32" => out.typed::<Int32Type>().write_batch(&[2], None, None),
         "int64" => out.typed::<Int64Type>().write_batch(&[2], None, None),
+        // Two nanoseconds into the day 1970-01-01.
+        "int96" => {
+            let mut value = Int96::new();
+            value.set_data(2, 0, 2_440_588);
+            out.typed::<Int96Type>().write_batch(&[value], None, None)
+        }
         other => panic!("{other}"),
     }
     .unwrap();
@@ -280,8 +289,8 @@ fn a_rewrite_goes_by_the_name_in_a_file_without_ids() {
     );
 }
 
-/// A string is copied from a column that the file marks as text, and a binary
-/// value from one that it does not.
+/// A string is copied as its text, also from a column that the file does not
+/// mark as text, and a binary value as its bytes.
 #[test]
 fn a_rewrite_copies_text_as_text_and_bytes_as_bytes() {
     for column in ["binary at (STRING)", "binary at (UTF8)", "binary at (JSON)"] {
@@ -292,9 +301,23 @@ fn a_rewrite_copies_text_as_text_and_bytes_as_bytes() {
         );
     }
     for column in ["binary at", "binary at (ENUM)", "binary at (BSON)"] {
+        for text in ["b", "", "\\x62", "Zoë"] {
+            let copy = copied("string", file(column, text.as_bytes()));
+            assert_eq!(copy, Ok(text.into()), "{column}");
+        }
+        let error = copied("string", file(column, b"b\xff")).unwrap_err();
+        assert!(
+            error.starts_with("row: ") && error.contains("\"at\" is an Iceberg String and holds"),
+            "{column}: {error}"
+        );
         let text = copied("binary", file(column, b"b\\\xff"));
         assert_eq!(text, Ok("\\x625cff".into()), "{column}");
     }
+    let error = copied("string", file("binary at (JSON)", b"b\xff")).unwrap_err();
+    assert!(
+        error.starts_with("row: ") && error.contains("not valid UTF-8"),
+        "{error}"
+    );
 }
 
 /// Some engines embed an Arrow schema of long offsets. The reader goes by the
@@ -304,9 +327,11 @@ fn a_rewrite_copies_columns_of_long_offsets() {
     use arrow::array::{LargeBinaryArray, LargeStringArray};
     let text: ArrayRef = Arc::new(LargeStringArray::from(vec!["b"]));
     let bytes: ArrayRef = Arc::new(LargeBinaryArray::from(vec![&b"b"[..]]));
-    for (held, other, at, cell) in [
-        ("string", "binary", text, "b"),
-        ("binary", "string", bytes, "\\x62"),
+    for (held, at, cell) in [
+        ("string", text.clone(), Some("b")),
+        ("string", bytes.clone(), Some("b")),
+        ("binary", bytes, Some("\\x62")),
+        ("binary", text, None),
     ] {
         let id: ArrayRef = Arc::new(Int64Array::from(vec![7]));
         let batch =
@@ -315,29 +340,25 @@ fn a_rewrite_copies_columns_of_long_offsets() {
             parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         let file = writer.into_inner().unwrap();
-        assert_eq!(copied(held, file.clone()), Ok(cell.into()), "{held}");
-        let error = copied(other, file).unwrap_err();
-        assert!(
-            error.contains(" in this file, so a rewrite could"),
-            "{error}"
-        );
+        match (copied(held, file), cell) {
+            (Ok(copy), Some(cell)) => assert_eq!(copy, cell, "{held}"),
+            (Err(error), None) => assert!(error.contains(" in this file, so a rewrite could")),
+            (got, _) => panic!("{held}: {got:?}"),
+        }
     }
 }
 
 /// Any other stored type could leave another value in the new file, for good:
-/// the bytes of `b` as the text `\x62`, or the text `\x62` as the byte of `b`.
+/// a UUID as its digits, or the text `\x62` as the byte of `b`.
 /// The rewrite goes by the type, and refuses it when it opens the file.
 #[test]
 fn a_rewrite_refuses_a_column_it_could_change() {
     let known = b"s3://b/abcdefghi";
     for (held, column, bytes, stored) in [
-        ("string", "binary at", &b"b"[..], "Binary"),
-        ("string", "binary at (ENUM)", b"b", "Binary"),
-        ("string", "binary at (BSON)", b"b", "Binary"),
         (
             "string",
             "binary at (DECIMAL(9,2))",
-            b"\x02",
+            &b"\x02"[..],
             "Decimal128(9, 2)",
         ),
         (
@@ -358,6 +379,7 @@ fn a_rewrite_refuses_a_column_it_could_change() {
         ("string", "boolean at", b"", "Boolean"),
         ("binary", "binary at (STRING)", b"\\x62", "Utf8"),
         ("binary", "binary at (UTF8)", b"\\142", "Utf8"),
+        ("binary", "binary at (JSON)", b"\\142", "Utf8"),
         (
             "binary",
             "fixed_len_byte_array(16) at",
@@ -368,22 +390,195 @@ fn a_rewrite_refuses_a_column_it_could_change() {
         let what = format!("{held} from {column}");
         let error = copied(held, file(column, bytes)).expect_err(&what);
         let held = if held == "string" { "String" } else { "Binary" };
-        let advice = if held == "String" && stored == "Binary" {
-            "that reads these bytes as text and writes the string annotation, or wait for a \
-             release that reads them"
-        } else {
-            "that stores the column as the table declares it"
-        };
         assert_eq!(
             error,
             format!(
-                "storage decode error: column \"at\" is {held} in the table and {stored} in this \
+                "unsupported table: column \"at\" is {held} in the table and {stored} in this \
                  file, so a rewrite could store other values than the file holds. Rewrite the \
-                 table's files with an engine {advice}"
+                 table's files with an engine that stores the column as the table declares it"
             ),
             "{what}"
         );
     }
+}
+
+/// How the files of the walk below declare the column.
+const STORED: [&str; 31] = [
+    "boolean at",
+    "int32 at",
+    "int64 at",
+    "int32 at (INTEGER(8,true))",
+    "int64 at (INTEGER(64,false))",
+    "float at",
+    "double at",
+    "int32 at (DECIMAL(9,1))",
+    "int32 at (DECIMAL(9,2))",
+    "int32 at (DECIMAL(9,3))",
+    "int64 at (DECIMAL(18,2))",
+    "binary at (DECIMAL(9,2))",
+    "fixed_len_byte_array(16) at (DECIMAL(38,2))",
+    "fixed_len_byte_array(16) at (DECIMAL(38,3))",
+    "int32 at (DATE)",
+    "int32 at (TIME(MILLIS,true))",
+    "int64 at (TIME(MICROS,true))",
+    "int64 at (TIME(NANOS,true))",
+    "int64 at (TIMESTAMP(MILLIS,true))",
+    "int64 at (TIMESTAMP(MICROS,true))",
+    "int64 at (TIMESTAMP(MICROS,false))",
+    "int64 at (TIMESTAMP(NANOS,false))",
+    "int96 at",
+    "binary at",
+    "binary at (STRING)",
+    "binary at (JSON)",
+    "binary at (ENUM)",
+    "fixed_len_byte_array(2) at (FLOAT16)",
+    "fixed_len_byte_array(4) at",
+    "fixed_len_byte_array(16) at",
+    "fixed_len_byte_array(16) at (UUID)",
+];
+
+const INTEGERS: &[(&str, &str)] = &[("int32 at", "2"), ("int64 at", "2")];
+const UUID: &str = "62626262-6262-6262-6262-626262626262";
+
+/// Each type of a table, the stored types that it takes, and the text that the
+/// rewrite copies from each. The module doc 05 of the specs has the same list.
+const COPIED: [(&str, &[(&str, &str)]); 13] = [
+    ("boolean", &[("boolean at", "t")]),
+    ("int", INTEGERS),
+    ("long", INTEGERS),
+    ("float", &[("float at", "0.5")]),
+    (
+        "double",
+        &[("int32 at", "2"), ("float at", "0.5"), ("double at", "0.5")],
+    ),
+    (
+        "decimal(9, 2)",
+        &[
+            ("int32 at", "2"),
+            ("int64 at", "2"),
+            ("int32 at (DECIMAL(9,1))", "0.2"),
+            ("int32 at (DECIMAL(9,2))", "0.02"),
+            ("int64 at (DECIMAL(18,2))", "0.02"),
+            ("binary at (DECIMAL(9,2))", "0.98"),
+            (
+                "fixed_len_byte_array(16) at (DECIMAL(38,2))",
+                "1307751841500077232133753393267187636.18",
+            ),
+        ],
+    ),
+    ("date", &[("int32 at (DATE)", "1970-01-03")]),
+    (
+        "time",
+        &[
+            ("int32 at (TIME(MILLIS,true))", "00:00:00.002000"),
+            ("int64 at (TIME(MICROS,true))", "00:00:00.000002"),
+            ("int64 at (TIME(NANOS,true))", "00:00:00.000000"),
+        ],
+    ),
+    (
+        "timestamp",
+        &[
+            ("int32 at (DATE)", "1970-01-03"),
+            (
+                "int64 at (TIMESTAMP(MILLIS,true))",
+                "1970-01-01 00:00:00.002000+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(MICROS,true))",
+                "1970-01-01 00:00:00.000002+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(MICROS,false))",
+                "1970-01-01 00:00:00.000002+00",
+            ),
+            // Stored in microseconds, as the release notes say.
+            (
+                "int64 at (TIMESTAMP(NANOS,false))",
+                "1970-01-01 00:00:00.000000+00",
+            ),
+            ("int96 at", "1970-01-01 00:00:00.000000+00"),
+        ],
+    ),
+    (
+        "timestamptz",
+        &[
+            (
+                "int64 at (TIMESTAMP(MILLIS,true))",
+                "1970-01-01 00:00:00.002000+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(MICROS,true))",
+                "1970-01-01 00:00:00.000002+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(MICROS,false))",
+                "1970-01-01 00:00:00.000002+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(NANOS,false))",
+                "1970-01-01 00:00:00.000000+00",
+            ),
+            ("int96 at", "1970-01-01 00:00:00.000000+00"),
+        ],
+    ),
+    (
+        "string",
+        &[
+            ("binary at", "b"),
+            ("binary at (STRING)", "b"),
+            ("binary at (JSON)", "b"),
+            ("binary at (ENUM)", "b"),
+        ],
+    ),
+    (
+        "uuid",
+        &[
+            ("fixed_len_byte_array(16) at", UUID),
+            ("fixed_len_byte_array(16) at (UUID)", UUID),
+            // The host reads it as a UUID, or fails.
+            ("binary at (STRING)", "b"),
+            ("binary at (JSON)", "b"),
+        ],
+    ),
+    (
+        "binary",
+        &[("binary at", "\\x62"), ("binary at (ENUM)", "\\x62")],
+    ),
+];
+
+/// Every pair of a table's type and a stored type: one of the list is copied,
+/// and any other is refused when the rewrite opens the file.
+#[test]
+fn a_rewrite_copies_only_from_the_types_of_the_list() {
+    let mut wrong = Vec::new();
+    for (held, takes) in COPIED {
+        for (column, _) in takes {
+            assert!(STORED.contains(column), "{column}");
+        }
+        for column in STORED {
+            let length = match column
+                .split_once('(')
+                .filter(|_| column.starts_with("fixed"))
+            {
+                Some((_, rest)) => rest.split(')').next().unwrap().parse().unwrap(),
+                None => 1,
+            };
+            let want = takes.iter().find(|(stored, _)| *stored == column);
+            let got = copied(held, file(column, &b"b".repeat(length)));
+            let right = match (&got, want) {
+                (Ok(text), Some((_, want))) => text == want,
+                (Err(error), None) => {
+                    error.starts_with("unsupported table: column \"at\" is ")
+                        && error.contains(" in this file, so a rewrite could")
+                }
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!("{held} from {column}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A file without the column, or with another name for it, is not one that

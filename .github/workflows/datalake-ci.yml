@@ -449,6 +449,7 @@ jobs:
                 python3 src/test/lakehouse/fixtures/timestamptz-footer-check.py
                 python3 src/test/lakehouse/fixtures/writer-emission-check.py
                 python3 src/test/lakehouse/fixtures/cow-stored-type-check.py
+                python3 src/test/lakehouse/fixtures/cow-copied-values-check.py
                 python3 src/test/lakehouse/fixtures/cow-field-id-check.py
                 python3 src/test/lakehouse/fixtures/rewrite-data-files-check.py
                 # the sorted rewrite: order and claims read back with PyArrow and
@@ -606,6 +607,7 @@ jobs:
                 python3 src/test/lakehouse/fixtures/fdw-decimal-virtual-slot-check.py
                 python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
                 python3 src/test/lakehouse/fixtures/equality-delete-binding-check.py
+                python3 src/test/lakehouse/fixtures/unmarked-strings-check.py
                 # the managed face takes the same runtime join filter: its twin of
                 # the fixture above, and the two faces mixed
                 python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py
@@ -852,8 +854,10 @@ jobs:
             python3 src/test/lakehouse/fixtures/fdw-decimal-virtual-slot-check.py
             python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
             python3 src/test/lakehouse/fixtures/equality-delete-binding-check.py
+            python3 src/test/lakehouse/fixtures/unmarked-strings-check.py
             python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py --stock
             python3 src/test/lakehouse/fixtures/cow-stored-type-check.py --stock
+            python3 src/test/lakehouse/fixtures/cow-copied-values-check.py --stock
             python3 src/test/lakehouse/fixtures/cow-field-id-check.py --stock
             python3 scripts/perf/parallel_window_probe.py --validated
             python3 scripts/perf/instance_cache_probe.py --identity
@@ -986,6 +990,7 @@ jobs:
             python3 $fixtures/fdw-decimal-virtual-slot-check.py
             python3 $fixtures/fdw-join-pruning-check.py
             python3 $fixtures/equality-delete-binding-check.py
+            python3 $fixtures/unmarked-strings-check.py
             python3 $fixtures/start-value-pushdown-check.py
             python3 $fixtures/bloom-pushdown-check.py
             python3 $fixtures/page-skipping-check.py
@@ -1085,6 +1090,7 @@ jobs:
             python3 $fixtures/fdw-decimal-virtual-slot-check.py
             python3 $fixtures/fdw-join-pruning-check.py
             python3 $fixtures/equality-delete-binding-check.py
+            python3 $fixtures/unmarked-strings-check.py
             python3 $fixtures/start-value-pushdown-check.py
             python3 $fixtures/bloom-pushdown-check.py
             python3 $fixtures/page-skipping-check.py

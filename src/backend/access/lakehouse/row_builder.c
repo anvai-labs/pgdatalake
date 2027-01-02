@@ -3,6 +3,7 @@
  */
 #include "postgres.h"
 
+#include "catalog/pg_type_d.h"
 #include "lib/stringinfo.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
@@ -35,6 +36,7 @@ lakehouse_row_builder_init(LakehouseRowBuilder *builder, TupleDesc desc,
 	for (int i = 0; i < desc->natts; i++)
 	{
 		Form_pg_attribute attr = TupleDescAttr(desc, i);
+		bool		as_stored;
 
 		builder->out[i] = i;
 		if (attr->attisdropped || (attrs != NULL && !bms_is_member(i + 1, attrs)))
@@ -44,7 +46,18 @@ lakehouse_row_builder_init(LakehouseRowBuilder *builder, TupleDesc desc,
 		}
 		if (builder->ncolumns > 0)
 			appendStringInfoChar(&names, ',');
+
+		/*
+		 * A bytea column takes a string as the file stores it: some writers
+		 * keep a string as plain bytes. The reader learns it from an array
+		 * around the name.
+		 */
+		as_stored = getBaseType(attr->atttypid) == BYTEAOID;
+		if (as_stored)
+			appendStringInfoChar(&names, '[');
 		escape_json(&names, NameStr(attr->attname));
+		if (as_stored)
+			appendStringInfoChar(&names, ']');
 		builder->attnos[builder->ncolumns] = i;
 		builder->slot_index[i] = builder->ncolumns++;
 		getTypeInputInfo(attr->atttypid, &builder->in_funcs[i].fn_oid,
