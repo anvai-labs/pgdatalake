@@ -2243,6 +2243,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 mod equality;
+pub(crate) use equality::ByteKey;
 
 /// One equality-delete tuple: a data row dies when every listed column
 /// matches this entry's value (slice 20, doc 07). `sequence_number` is the
@@ -2265,6 +2266,8 @@ pub struct RowDeletes {
     check_position_bounds: bool,
     /// Equality delete tuples applicable to this data file.
     pub equality: Vec<EqDeleteMatch>,
+    /// Their key columns that hold bytes.
+    byte_keys: BTreeMap<String, ByteKey>,
     /// Why the deletes of this file cannot be applied. The open reports it,
     /// unless the footer shows that the file has no row to delete from.
     refused: Option<String>,
@@ -2462,6 +2465,8 @@ pub struct LoadedDeletes {
     pub(crate) global_equality: bool,
     /// equality delete tuples (from every eq delete file of the snapshot)
     pub equality: Vec<EqDeleteMatch>,
+    /// The key columns of these tuples that hold bytes.
+    pub(crate) byte_keys: BTreeMap<String, ByteKey>,
 }
 
 impl LoadedDeletes {
@@ -2535,6 +2540,7 @@ impl LoadedDeletes {
                 .filter(|m| m.sequence_number > task_sequence_number)
                 .cloned()
                 .collect(),
+            byte_keys: self.byte_keys.clone(),
             refused: None,
         })
     }
@@ -5401,12 +5407,13 @@ impl ParquetRows {
             // this key list leaves its row live. The read fails only if it
             // projects that column; otherwise the row is returned without it.
             let mut beyond = false;
-            let matched = equality::matches(keys, &layout.indices, |index| {
+            let matched = equality::matches(keys, &layout.indices, |name, index| {
                 let col = self.current.as_ref().expect("current row").column(index);
                 if col.is_null(row) {
                     CellValue::Null
                 } else {
-                    stored_cell(col, row).unwrap_or_else(|_| {
+                    let key = self.deletes.byte_keys.get(name).copied();
+                    equality::cell(col, row, key).unwrap_or_else(|_| {
                         beyond = true;
                         CellValue::Null
                     })
@@ -5953,11 +5960,15 @@ impl ParquetRows {
     /// [`Self::checked_value`] as a key of an equality delete, which keeps the
     /// bytes of a binary value: they equal the text that a writer stored
     /// without saying so.
-    pub(crate) fn delete_key(&self, col_idx: usize) -> Result<CellValue, StorageError> {
+    pub(crate) fn delete_key(
+        &self,
+        col_idx: usize,
+        key: Option<ByteKey>,
+    ) -> Result<CellValue, StorageError> {
         use arrow::array::Array as _;
         match self.decoded_column(col_idx) {
             Some(col) if self.row < self.num_rows_in_current && !col.is_null(self.row) => {
-                stored_cell(col, self.row)
+                equality::cell(col, self.row, key)
                     .map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))
             }
             _ => Ok(CellValue::Null),

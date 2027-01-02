@@ -247,6 +247,61 @@ fn an_equality_delete_compares_binary_values() {
     assert_eq!(left, Ok(vec![2, 3]));
 }
 
+/// Each file may store the field in its own way. The value decides, on either
+/// side, and also beside another key.
+#[test]
+fn an_equality_delete_finds_bytes_in_every_storage() {
+    use arrow::array::{FixedSizeBinaryArray, StringArray};
+    for (width, ty) in [
+        (16_u8, "binary"),
+        (5, "binary"),
+        (16, "fixed[16]"),
+        (5, "fixed[5]"),
+        (16, "uuid"),
+    ] {
+        let value = |row: u8| -> Vec<u8> { (0..width).map(|at| 0xa0 + row * 16 + at).collect() };
+        let stored = |way: usize, rows: &[u8]| -> ArrayRef {
+            let values = rows.iter().map(|&row| value(row));
+            let text = || {
+                values
+                    .clone()
+                    .map(|value| crate::parquet::format_uuid16(&value))
+            };
+            match way {
+                0 => Arc::new(FixedSizeBinaryArray::try_from_iter(values).unwrap()),
+                1 => Arc::new(BinaryArray::from_iter_values(values)),
+                2 => Arc::new(StringArray::from_iter_values(text())),
+                _ => Arc::new(StringArray::from_iter_values(
+                    text().map(|text| text.to_uppercase()),
+                )),
+            }
+        };
+        let ways = if ty == "uuid" { 4 } else { 2 };
+        for (data, delete) in (0..ways).flat_map(|data| (0..ways).map(move |key| (data, key))) {
+            let left = kept_by(
+                &[(2, "a", ty)],
+                vec![("a", Some(2), stored(data, &[0, 1, 2]))],
+                vec![("a", Some(2), stored(delete, &[1]))],
+                Some(vec![2]),
+            );
+            assert_eq!(left, Ok(vec![1, 3]), "{ty} {data} {delete}");
+            let left = kept_by(
+                &[(2, "a", ty), (3, "b", "long")],
+                vec![
+                    ("a", Some(2), stored(data, &[0, 1, 1])),
+                    ("b", Some(3), longs([7, 7, 8])),
+                ],
+                vec![
+                    ("b", Some(3), longs([8, 8])),
+                    ("a", Some(2), stored(delete, &[0, 1])),
+                ],
+                Some(vec![2, 3]),
+            );
+            assert_eq!(left, Ok(vec![1, 2]), "{ty} {data} {delete}");
+        }
+    }
+}
+
 /// A delete file that does not say which columns it means fails the read.
 #[test]
 fn an_equality_delete_without_its_key_is_refused() {

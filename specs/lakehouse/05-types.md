@@ -164,7 +164,13 @@ known upstream quirk, not a reader bug.
   - Of the conditions on such a column the reader uses `IS NULL` and
     `IS NOT NULL` alone to leave rows out. PostgreSQL decides every other
     condition, join and order, and compares the bytes without a sign.
-  - An equality delete still compares the values as the two files store them.
+  - An equality delete compares the bytes of a `binary`, `fixed[L]` or `uuid`
+    key. The type of the field decides, and not how the two files store it,
+    which may differ. Before this rule the values were compared as rendered, so
+    that 16 bytes of a fixed length equalled no byte array, and deleted rows
+    stayed. A uuid that a file stores as text is compared by its value too.
+    Bound reads and tables enrolled for capture refuse a file that stores such
+    a field in another way than the format says.
   - Bound reads take `fixed[L]` too. A file from before the field was added
     gives NULL, as for other types, and bound reads refuse it. With an initial
     default the read fails.

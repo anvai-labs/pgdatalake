@@ -1,6 +1,7 @@
 use super::*;
 use crate::parquet::{
-    BatchKind, EqDeleteMatch, FilePredicates, FileRead, ParquetRows, RowDeletes, StorageIo,
+    BatchKind, ByteKey, EqDeleteMatch, FilePredicates, FileRead, LoadedDeletes, ParquetRows,
+    RowDeletes, StorageIo,
 };
 use arrow::array::{FixedSizeBinaryArray, Int64Array};
 use parquet::arrow::ArrowWriter;
@@ -133,8 +134,8 @@ fn another_host_gets_a_uuid_or_an_error() {
     }
 }
 
-/// A key is compared as both files store it, before the bytes are handed over,
-/// whether or not the query has the column.
+/// A key is compared by its bytes, before they are handed over, whether or not
+/// the query has the column. For 16 of them too, which render as a uuid.
 #[test]
 fn a_delete_finds_its_rows_in_such_a_column() {
     for width in [4, 16] {
@@ -142,11 +143,10 @@ fn a_delete_finds_its_rows_in_such_a_column() {
         let io = file(&directory, width);
         let key = |row| match value(width, row) {
             None => CellValue::Null,
-            Some(value) if width == 16 => CellValue::Str(crate::parquet::format_uuid16(&value)),
             Some(value) => CellValue::Bytes(value),
         };
         let gone = [3, 7, 20];
-        let deletes = || RowDeletes {
+        let loaded = LoadedDeletes {
             equality: gone
                 .map(|row| EqDeleteMatch {
                     columns: vec!["v".into()],
@@ -154,8 +154,10 @@ fn a_delete_finds_its_rows_in_such_a_column() {
                     sequence_number: 2,
                 })
                 .into(),
-            ..RowDeletes::default()
+            byte_keys: [("v".into(), ByteKey::Bytes)].into(),
+            ..LoadedDeletes::default()
         };
+        let deletes = || loaded.for_task("data", 1, false).unwrap();
         // Row 3 is a NULL, so that key takes every NULL.
         let left = (0..ROWS).filter(|&row| row % 5 != 3 && !gone.contains(&row));
         let left: Vec<usize> = left.collect();

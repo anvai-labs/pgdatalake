@@ -16,6 +16,8 @@ Pins:
   2. A uuid or text column over such values gives what it always gave. A text
      column over another length is refused by name.
   3. An equality delete keyed on such a column takes its rows, and no others.
+     So it does where the data files and the delete file store the field as
+     different types of Parquet.
   4. INSERT ... SELECT stores the bytes, in a heap table and in a lake table. An
      UPDATE, DELETE or MERGE on a managed table keeps those of a binary column.
      Every write on a `fixed` field is refused.
@@ -61,6 +63,13 @@ BYTES = ("b", "w", "f4", "f16")
 # A plan that is serial by its cost, since a limit of no workers allows no helper.
 HELPERS = "SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.instance_cache = off; "
 LATE = ("id", "f4", "f16", "u")
+# An Iceberg type with the length of its values, and the ways to store them.
+STORED = {"binary16": ("binary", 16, (pa.binary(16), pa.binary())), "binary5": ("binary", 5, (pa.binary(5), pa.binary())),
+          "fixed16": ("fixed[16]", 16, (pa.binary(16), pa.binary())), "fixed5": ("fixed[5]", 5, (pa.binary(5), pa.binary())),
+          "uuid": ("uuid", 16, (pa.binary(16), str.lower, str.upper))}
+# The keys of a delete file: numbers of values, or NULL, each with its `k`.
+KEYS = {"one": [(0, 7)], "null": [(0, None)], "many": [(0, n) for n in (*range(3, 90, 7), None)],
+        "pairs": [(1, 4), (2, 11), (0, None), (1, 200), (2, 7)]}
 LITERALS = {"some": 7, "high": 200, "single": 1234, "nowhere": None}
 QUERIES = """
     SELECT id, {c} FROM {t} WHERE {c} = {some} ORDER BY id
@@ -162,7 +171,9 @@ def write(root, db, origin, name, columns, data, key=None):
     finally:
         pq.write_table = plain
     if key is not None:
-        delete(directory, location, fields[columns.index(key[0])], numbers[key[0]], key[1], len(data))
+        field = fields[columns.index(key[0])]
+        keys = pa.table([pa.array([key[1]], field.type)], schema=pa.schema([field]))
+        delete(directory, location, keys, [numbers[key[0]]], len(data))
     for path in directory.iterdir():
         origin["objects"][f"/warehouse/{db}/{name}/{path.name}"] = path.read_bytes()
     origin["tables"][name] = {"route": f"/v1/enrolled/namespaces/{db}/tables/{name}",
@@ -170,17 +181,17 @@ def write(root, db, origin, name, columns, data, key=None):
     return identity
 
 
-def delete(directory, location, field, number, value, count):
-    """Add an equality delete of one value to a table."""
+def delete(directory, location, keys, numbers, count):
+    """Add an equality delete of the rows of `keys` to a table."""
     path, manifest = directory / "deletes.parquet", directory / "deletes.avro"
-    pq.write_table(pa.table([pa.array([value], field.type)], schema=pa.schema([field])), path, store_schema=False)
+    pq.write_table(keys, path, store_schema=False)
     metadata = json.loads((directory / "metadata.json").read_text())
     write_avro(manifest, MANIFEST_SCHEMA, {
         "schema": json.dumps(metadata["schemas"][0]), "schema-id": "0", "partition-spec": "[]",
         "partition-spec-id": "0", "format-version": "2", "content": "deletes",
     }, [{"status": 1, "snapshot_id": 1, "data_file": {
-        "content": 2, "file_path": f"{location}/{path.name}", "file_format": "PARQUET", "record_count": 1,
-        "partition": {}, "file_size_in_bytes": path.stat().st_size, "equality_ids": [number]}}])
+        "content": 2, "file_path": f"{location}/{path.name}", "file_format": "PARQUET", "record_count": len(keys),
+        "partition": {}, "file_size_in_bytes": path.stat().st_size, "equality_ids": numbers}}])
 
     def entry(avro, content, held):
         return {"manifest_path": f"{location}/{avro.name}", "manifest_length": avro.stat().st_size,
@@ -192,7 +203,7 @@ def delete(directory, location, field, number, value, count):
     (directory / "snap.avro").unlink()
     write_avro(directory / "snap.avro", MANIFEST_LIST_SCHEMA, {
         "snapshot-id": "1", "parent-snapshot-id": "null", "sequence-number": "2", "format-version": "2",
-    }, [entry(directory / "data.avro", 0, count), entry(manifest, 1, 1)])
+    }, [entry(directory / "data.avro", 0, count), entry(manifest, 1, len(keys))])
     metadata["last-sequence-number"] = metadata["snapshots"][0]["sequence-number"] = 2
     (directory / "metadata.json").write_text(json.dumps(metadata))
 
@@ -209,18 +220,23 @@ def faces(db, name, columns, identity, managed):
     ask(db, f"CREATE FOREIGN TABLE {name} ({declared(columns)}) SERVER catalog OPTIONS (table '{remote}')")
     if set(columns) <= set(BOUND):
         found.append(f"bound_{name}")
-        ask(db, f"""
-            CREATE SERVER bound_{name} FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
-                (endpoint '{url}', warehouse 'smoke', s3_endpoint '{url}', catalog_prefix 'enrolled',
-                 s3_region 'us-east-1', storage_root 's3://warehouse/{db}/{name}', expected_table_uuid '{identity}');
-            CREATE USER MAPPING FOR CURRENT_USER SERVER bound_{name} OPTIONS
-                (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
-            CREATE FOREIGN TABLE bound_{name} ({declared(columns)}) SERVER bound_{name}
-                OPTIONS (table '{remote}', snapshot_id '1')""")
+        bind(db, name, declared(columns), identity, url)
     if managed:
         found.append(f"managed_{name}")
         attach(db, f"managed_{name}", name, declared(columns))
     return found
+
+
+def bind(db, name, columns, identity, url):
+    remote = f"{db}.{name}"
+    ask(db, f"""
+        CREATE SERVER bound_{name} FOREIGN DATA WRAPPER lakehouse_fdw OPTIONS
+            (endpoint '{url}', warehouse 'smoke', s3_endpoint '{url}', catalog_prefix 'enrolled',
+             s3_region 'us-east-1', storage_root 's3://warehouse/{db}/{name}', expected_table_uuid '{identity}');
+        CREATE USER MAPPING FOR CURRENT_USER SERVER bound_{name} OPTIONS
+            (s3_access_key 'fixture', s3_secret_key 'fixture-secret', token 'fixture-token');
+        CREATE FOREIGN TABLE bound_{name} ({columns}) SERVER bound_{name}
+            OPTIONS (table '{remote}', snapshot_id '1')""")
 
 
 def attach(db, local, name, columns):
@@ -278,6 +294,87 @@ def deletes(db, tables, column, value):
             assert ask(db, f"SELECT {what} FROM {table}") == want, (table, what, want)
         gone = ask(db, f"SELECT count(*) FROM {table} WHERE {column} {same}")
         assert gone == "0", (table, gone)
+
+
+def column_of(way, values):
+    """These values as one file stores them."""
+    if isinstance(way, pa.DataType):
+        return pa.array(values, way)
+    return pa.array([value and way(str(UUID(bytes=value))) for value in values], pa.string())
+
+
+def apart(root, db, origin):
+    """Tables whose files store `v` in each way of its type, and a delete file
+    that stores it in one of them. Gives the identity and the rows left of each."""
+    left = {}
+    for kind, (ice, width, ways) in STORED.items():
+        data = [(n, n % 3, None if n % 9 == 5 else stored(n // len(ways) % 100, width)) for n in range(300 * len(ways))]
+        for at, way in enumerate(ways):
+            for what, keys in KEYS.items():
+                name = f"apart_{kind}_{at}_{what}"
+                directory, location, identity = root / name, f"s3://warehouse/{db}/{name}", uuid4()
+                directory.mkdir()
+                fields = [pruning.fid("id", pa.int64(), 1), pruning.fid("k", pa.int64(), 2), pruning.fid("v", pa.binary(), 3)]
+                schema = [{"id": n, "name": c, "required": False, "type": t} for n, (c, t) in
+                          enumerate((("id", "long"), ("k", "long"), ("v", ice)), 1)]
+                parts = [[list(cells) for cells in zip(*data[n::len(ways)])] for n in range(len(ways))]
+                plain = pq.write_table
+
+                def store(table, path, **options):
+                    held = column_of(ways[int(Path(path).stem.split("-")[1])], table.column("v").to_pylist())
+                    plain(table.set_column(2, pruning.fid("v", held.type, 3), held), path, **options, store_schema=False)
+
+                pq.write_table = store
+                try:
+                    pruning.write_iceberg_table(directory, location, identity, fields, schema, [
+                        (f"part-{n}.parquet", [pa.array(c, f.type) for c, f in zip(part, fields)], None)
+                        for n, part in enumerate(parts)], row_group_size=100)
+                finally:
+                    pq.write_table = plain
+                values = [None if n is None else stored(n, width) for _, n in keys]
+                held = column_of(way, values)
+                table, numbers = pa.table([held], schema=pa.schema([pruning.fid("v", held.type, 3)])), [3]
+                if what == "pairs":
+                    table, numbers = table.append_column(fields[1], pa.array([k for k, _ in keys], pa.int64())), [3, 2]
+                    gone = {(k, value) for (k, _), value in zip(keys, values)}
+                    rest = [row for row in data if row[1:] not in gone]
+                else:
+                    rest = [row for row in data if row[2] not in values]
+                assert len(rest) < len(data)
+                delete(directory, location, table, numbers, len(data))
+                for path in directory.iterdir():
+                    origin["objects"][f"/warehouse/{db}/{name}/{path.name}"] = path.read_bytes()
+                origin["tables"][name] = {"route": f"/v1/enrolled/namespaces/{db}/tables/{name}", "pointer": f"{location}/metadata.json"}
+                left[name] = identity, rest
+    return left
+
+
+def keys_apart(db, left, url, managed):
+    """A key finds its rows however either file stores it. A bound table takes
+    no file that stores a field in another way than the type does."""
+    wrong = []
+    for name, (identity, rest) in left.items():
+        kind = "uuid" if "uuid" in name else "bytea"
+        columns = f"id bigint, k bigint, v {kind}"
+        ask(db, f"CREATE FOREIGN TABLE {name} ({columns}) SERVER catalog OPTIONS (table '{db}.{name}')")
+        bind(db, name, columns, identity, url)
+        try:
+            raise AssertionError((name, ask(db, f"SELECT count(*) FROM bound_{name}")))
+        except RuntimeError as error:
+            assert 'field "v" has incompatible physical type' in str(error), error
+        tables = [name]
+        if managed:
+            attach(db, f"managed_{name}", name, columns)
+            tables.append(f"managed_{name}")
+        want = [f"{n}|{'' if v is None else UUID(bytes=v) if kind == 'uuid' else chr(92) + 'x' + v.hex()}" for n, _, v in rest]
+        for table in tables:
+            for plan in (strings.SERIAL, strings.PARALLEL, HELPERS):
+                rows_ = ask(db, f"{plan} SELECT id, v FROM {table} ORDER BY id").splitlines()
+                count = ask(db, f"{plan} SELECT count(*), sum(id) FROM {table}")
+                if rows_ != want or count != f"{len(rest)}|{sum(row[0] for row in rest)}":
+                    wrong.append((table, len(rows_), count, len(want)))
+    assert not wrong, wrong
+    return len(left)
 
 
 def added(db, tables):
@@ -444,6 +541,7 @@ def main(db, directory):
     for name, columns in {"own_cow": ("id", "w", "u"), "own_staged": ("id", "w", "u"), "own_f4": ("id", "f4"),
                           "own_f16": ("id", "f16"), "own_u": ("id", "u")}.items():
         write(root, db, origin, name, columns, data)
+    left = apart(root, db, origin)
     for name in ("late", "filled"):
         # The files have the first field, and the table got the others since.
         identities[name] = write(root, db, origin, name, ("id",), data)
@@ -490,13 +588,14 @@ def main(db, directory):
         asked = reads(db, local["whole"], tables["whole"], major) + reads(db, ["bound_bindable"], BOUND, major)
         for name, (column, value, columns) in keyed.items():
             deletes(db, faces(db, name, columns, identities[name], managed), column, value)
+        apart_checked = keys_apart(db, left, served["url"], managed)
         added(db, [faces(db, name, LATE, identities[name], managed) for name in ("late", "filled")])
         other_types(db)
         imported(db)
         writes(db, served, managed)
     for encoding in ("UTF8", "SQL_ASCII"):
         search(encoding)
-    return {"answers_checked": asked, "tables": local, "deletes": len(keyed), "managed": managed}
+    return {"answers_checked": asked, "tables": local, "deletes": len(keyed) + apart_checked, "managed": managed}
 
 
 if __name__ == "__main__":
