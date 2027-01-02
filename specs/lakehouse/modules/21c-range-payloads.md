@@ -1505,6 +1505,19 @@ owner progresses while the other is paused, and independent model
 work survives group cancellation. A host still needs to establish
 its own queue bounds, scheduling and safe takeover.
 
+**Independent routing and observation.** The [A9 preflight](21d-payload-tests.md#a9-independent-reader-controls)
+uses the same authenticated context for the group routing decision
+and a separately provisioned private grant. An independent route
+carries no group handle. Its owner has comparison disabled. A fanout
+limit of zero still permits the group to search for a donor and
+compare bytes. Keep those operations inside the enrolled group.
+
+Bind authority before any provider request. Reject stale and foreign
+registrations without probing the origin. When a current registration
+needs a conditional GET, propagate a provider denial or changed object
+even when a candidate exists. Keep group demand out of private status
+and treat aggregate counters as sensitive even after eviction.
+
 ### Approval before linking
 
 **No serving domain is approved.** Require explicit owner decisions on the

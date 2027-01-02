@@ -678,11 +678,14 @@ after a failed gate are excluded. Re-estimate at each gate.
                           |
                  C2ac fixed budgets
                    +-- C2ad prefix, retry and spill --+
-                   +-- C2ad exact grants and GETs ----+--> handoff, queues
-                                                           and enrollment
-                                                            |
-                          owner approves design and quiet window
-                                                            |
+                   +-- C2ad exact grants and GETs ----+
+                                                      |
+                           handoff, queues and enrollment
+                                         |
+                           C2ae untimed private controls
+                                         |
+                         owner approval + quiet reservation
+                                         |
                          C2ae privacy study -> C2 exit audit
                                                 | pass + shadow approval
                                                 v
@@ -713,7 +716,10 @@ after a failed gate are excluded. Re-estimate at each gate.
 **2027-01-02 UTC checkpoint.** [#949](https://github.com/anvai-labs/pgdatalake/pull/949)
 covered fixed allowances and both admission paths. The
 [follow-up controls](modules/21d-payload-tests.md#domain-interruptions-and-queue-progress)
-exercise interruptions without timing. The remaining C2 estimates
+exercise interruptions without timing. The [C2ae preflight](modules/21d-payload-tests.md#a9-independent-reader-controls)
+adds independent demand, denial and status checks. It leaves the
+[measurement decision](modules/21d-payload-tests.md#c2ae-decision-before-measurement)
+open. The remaining C2 estimates
 sum to **3–7 working hours** for a qualifying study and exit audit
 once the design, bounds and quiet window are approved. This assumes
 conclusive results and excludes new engineering if a control fails.

@@ -2,6 +2,8 @@
 //! A receipt belongs to its socket even when the numeric IDs coincide.
 #[path = "domains/restart.rs"]
 mod restart;
+#[path = "domains/status.rs"]
+mod status;
 
 use super::{table_bytes, Budget, GrantClass, Limits, ReleaseOutcome, Server, Table, SLOTS};
 

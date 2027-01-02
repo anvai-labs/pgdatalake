@@ -129,8 +129,18 @@ mod dispatch {
             bytes: u64,
             slots: usize,
         ) -> (Self, Arc<()>) {
-            assert!(N <= 256);
             let context = Arc::new(());
+            (Self::private_for(&context, files, bytes, slots), context)
+        }
+
+        // The routing decision and independent grant use one authenticated context.
+        pub(super) fn private_for<const N: usize>(
+            context: &Arc<()>,
+            files: [Binding; N],
+            bytes: u64,
+            slots: usize,
+        ) -> Self {
+            assert!(N <= 256);
             let readers = files
                 .iter()
                 .copied()
@@ -144,16 +154,13 @@ mod dispatch {
                     }
                 })
                 .collect();
-            (
-                Self {
-                    owner: Owner::explicit_hosted(bytes, slots, 0).unwrap(),
-                    grant_calls: 0,
-                    readers,
-                    policy: Policy::Private,
-                    closed: false,
-                },
-                context,
-            )
+            Self {
+                owner: Owner::explicit_hosted(bytes, slots, 0).unwrap(),
+                grant_calls: 0,
+                readers,
+                policy: Policy::Private,
+                closed: false,
+            }
         }
 
         // Issue a new registration, replacing even an identical predecessor.
@@ -263,12 +270,23 @@ mod dispatch {
             start: u64,
             bytes: &[u8],
         ) -> Result<Pending, Error> {
+            self.response_observed(owner, observed, start, bytes, |_| {})
+        }
+
+        pub(super) fn response_observed(
+            &self,
+            owner: &Owner,
+            observed: &Binding,
+            start: u64,
+            bytes: &[u8],
+            observe: impl FnMut(super::super::Operation),
+        ) -> Result<Pending, Error> {
             self.current(owner)?;
             self.confirm(observed)?;
             // A mismatched resident binding is a refusal here, as is a
             // response with invalid bounds. Neither permits a foreign fill.
             owner
-                .stage(self.scope, &self.file, start, bytes)
+                .stage_observed(self.scope, &self.file, start, bytes, observe)
                 .map_err(|err| match err {
                     Error::Invalid => Error::Denied,
                     other => other,

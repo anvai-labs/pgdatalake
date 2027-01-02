@@ -74,6 +74,16 @@ impl<'a> Lease<'a> {
         provider: &mut Provider,
         range: Range<u64>,
     ) -> Result<Vec<u8>, Error> {
+        self.read_observed(host, provider, range, |_| {})
+    }
+
+    fn read_observed(
+        &mut self,
+        host: &mut Host,
+        provider: &mut Provider,
+        range: Range<u64>,
+        mut observe: impl FnMut(super::super::Operation),
+    ) -> Result<Vec<u8>, Error> {
         if range.is_empty() || range.end > OBJECT.len() as u64 {
             return Err(Error::Invalid);
         }
@@ -102,8 +112,11 @@ impl<'a> Lease<'a> {
         // Only staging is optional. At this point the provider has
         // supplied the demanded bytes. response checks authority, the
         // exact pin and every retained intersection before staging.
-        match self.opened.response(owner, &proof, start, bytes) {
-            Ok(plan) => owner.commit(plan.compare())?,
+        match self
+            .opened
+            .response_observed(owner, &proof, start, bytes, &mut observe)
+        {
+            Ok(plan) => owner.commit(plan.compare_observed(observe))?,
             Err(Error::Full | Error::Covered) => {}
             Err(error) => return Err(error),
         }
@@ -201,6 +214,9 @@ mod fanout;
 
 #[path = "enrollment.rs"]
 mod enrollment;
+
+#[path = "isolation.rs"]
+mod isolation;
 
 #[path = "pressure.rs"]
 mod pressure;

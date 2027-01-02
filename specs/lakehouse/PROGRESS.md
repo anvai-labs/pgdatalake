@@ -106,6 +106,15 @@ Parquet in CI. No new file profile or serving adapter is enabled.
 
 ## Isolated range lifetimes
 
+**2027-01-02 UTC · C2ae untimed preflight.** Following
+[#962](https://github.com/anvai-labs/pgdatalake/pull/962), four
+[A9 controls](modules/21d-payload-tests.md#a9-independent-reader-controls)
+compare private operations, conditional GETs and internal status
+with group data absent, matching, unrelated and evicted. A common
+ledger retains release history even after admission recovers.
+The [tracker](modules/06o-portable-advice.md#cache-delivery-tracker)
+keeps timing qualification, C3 and serving on hold.
+
 **2027-01-02 UTC · C2ad follow-up.** After [#949](https://github.com/anvai-labs/pgdatalake/pull/949),
 four [interruption tests](modules/21d-payload-tests.md#domain-interruptions-and-queue-progress)
 cover clean restart in both directions, progress with one owner paused
