@@ -193,6 +193,7 @@ without closing an entire gate.
 | C2 through C2ab | [#941](https://github.com/anvai-labs/pgdatalake/pull/941) limits modeled visibility to enrolled peers. [#946](https://github.com/anvai-labs/pgdatalake/pull/946) fixes private demand. [#948](https://github.com/anvai-labs/pgdatalake/pull/948) shows why separate identities still compete | Bound credit and reclaim rights separately |
 | C2ac and C2ad offline | [#949](https://github.com/anvai-labs/pgdatalake/pull/949) covered [fixed allowances](21e-cache-sizing.md#fixed-domain-budgets) and [pressure](21d-payload-tests.md#remaining-cache-checks). [Interruption controls](21d-payload-tests.md#domain-interruptions-and-queue-progress) cover clean handoff, queue progress and interrupted group work | Review limits of separate fixtures before timing |
 | C2ae preflight, untimed | [Private operations, conditional GETs and owner status](21d-payload-tests.md#a9-independent-reader-controls) agree across four peer states with separate budgets | Preserve independent admission and restrict aggregate status. Verify privileges in C3 |
+| C2ae regression proposal | After [#964](https://github.com/anvai-labs/pgdatalake/pull/964), [36 fresh visits and synthetic scoring](21d-payload-tests.md#a9-bounded-regression-proposal) exercise the schedule and comparisons | Owner reviews the scope and sets separate queue and completion bounds. Neither has a default |
 | C2ae timing held, C2 exit open | [A9](#c2-exit-checks) lacks an approved qualifying comparison. The [diagnostic](21d-payload-tests.md#c2x-diagnostic-result) flagged controls | Owner decides [study scope and bounds](21d-payload-tests.md#c2ae-decision-before-measurement). Reserve a quiet window separately. Reconcile the RAM matrix before requesting C3 |
 | C3 held | No approved PostgreSQL observation scope | Owner authorizes shadow only after C2. Verify hosts independently |
 | C4 blocked | Requires C3 and measured net benefit | Owner records a decision and separately authorizes any trial |
@@ -241,7 +242,7 @@ Track the landed commit and any change in forecast at the next checkpoint.
                         -> C2ac fixed bytes and slots
                         -> C2ad prefix and exact replays in parallel
                         -> C2ad handoff, queue and enrollment controls
-                        -> C2ae independent reader controls
+                        -> C2ae independent reader controls and synthetic regression check
                         -> C2ae privacy qualification, held
                         -> C2 exit checks below
                         -> C3 PostgreSQL shadow -> C4 RAM decision
@@ -339,7 +340,7 @@ repeat applicable owner, privacy and adapter gates even if C4 passes.
 
 ### C2 exit checks
 
-**2027-01-02 UTC · Open after the C2ae preflight.** The untimed audit now covers the
+**2027-01-02 UTC · Open after the synthetic A9 check.** The untimed audit now covers the
 five questions raised after C2s. Scope each result to the controls
 below and the [acceptance matrix](21d-payload-tests.md#authority-and-equality).
 The isolated linked experiment and partitioned Reader are distinct.
@@ -374,20 +375,35 @@ The isolated linked experiment and partitioned Reader are distinct.
                                                         |
                                   C2ad handoff, queue and enrollment controls
                                                         |
-                                  C2ae private trace, HTTP and status
+                                  C2ae private trace, HTTP, status and synthetic pairs
                                                         |
                                   timing held pending approval and quiet time
                                                         |
                                     assess C2 before requesting C3
 ```
 
-| Controls | Reader evidence | Limit |
+Use this inventory to prepare the [RAM exit review](21d-payload-tests.md#retention-pressure-and-recovery).
+Each row links to partial evidence. The [authority matrix](21d-payload-tests.md#authority-and-equality)
+and RAM matrix still define the acceptance criteria. Check actual
+receipts against every row before recommending an exit.
+
+| ID | Evidence available at this checkpoint | Remaining verification or boundary |
 |---|---|---|
-| A1–A3, A6, A8 | Independent mapping fills, bypass and warm returns. Four excluded opener routes. Live peer checks and revocation in the delivery fixture | Host authorization, file membership and protected results remain host decisions |
-| A4–A5, A7 | A stalled 206 fails on both data and validation. Early EOF and stale replies have separate controls | Use zero age. No provider latency claim |
-| R1–R4 | Count the fixed table once and combine overlapping requested bytes. Logical limits still constrain delivery and growth | Synthetic allowance only. Qualify actual host headroom separately |
-| R5–R6 | A lost grant followed by a lost release needs proof of publication and ledger continuity in the model | The live protocol supplies no independent notice. No automatic recovery from ambiguous rows |
-| A9 | Logical documents and calculated free space match at equal load. The physical books differ. Actual partitioned socket prefix offers vary with occupancy | No approval to expose physical differences. Timing remains open |
+| A1 | [Prepared Parquet route](21d-payload-tests.md#reader-routes-and-bypass) retains across bypass and returns with a probe | Verify actual workers, leader settings, two connections and FDW and managed aliases |
+| A2 | [Each grant](21d-payload-tests.md#conditional-http-requests-with-independent-grants) fetches its own body. [Enrollment](21d-payload-tests.md#occupancy-enrollment-controls) gives outsiders no group registration | Rotate mappings and pooled roles, including reuse of a name or credential |
+| A3 | [Ineligible tasks](21d-payload-tests.md#reader-routes-and-bypass) leave the private pool empty. [Stale handles](21d-payload-tests.md#a9-independent-reader-controls) make zero requests | Authenticate scope and cut and rebuild them on every relevant catalog or authority change |
+| A4 | [Model](21d-payload-tests.md#linked-ram-controls) covers forbidden evidence, partial fills and last-byte conflicts | Reconcile every identity dimension and hostile collision case with the actual representation and source |
+| A5 | [Conditional HTTP](21d-payload-tests.md#conditional-http-requests-with-independent-grants), early EOF and [stalled bodies](21d-payload-tests.md#a-stalled-conditional-body) reject denial, replacement and incomplete responses | Confirm every exact read still requires proof after restart, eviction and changes between ranges |
+| A6 | [Expiry](21d-payload-tests.md#expiry-and-allocation-controls) and [group closure](21d-payload-tests.md#occupancy-enrollment-controls) reject held work | Verify host cancellation, statements, policy reload, paused cursors and later discovery of provider revocation |
+| A7 | [Zero-age validation](21d-payload-tests.md#conditional-http-requests-with-independent-grants) and [deadlines](21d-payload-tests.md#a-stalled-conditional-body) preserve scoped demand | Positive ages, write epochs, refusal fences, late replies and stock-version behavior require distinct evidence |
+| A8 | [Route checks](21d-payload-tests.md#reader-routes-and-bypass) describe the limit of Reader authority | PostgreSQL must check role, view, masking, RLS, protected output and unsupported paths against a heap oracle |
+| A9 | [Untimed private controls](21d-payload-tests.md#a9-independent-reader-controls) agree under separate allowances. Physical books can differ. A common ledger exposes occupancy | [Synthetic check](21d-payload-tests.md#a9-bounded-regression-proposal) only. Host status visibility, contention and unapproved observations remain open |
+| R1 | [Two fills](21d-payload-tests.md#linked-ram-controls) can retain one body with separate charges. [HTTP](21d-payload-tests.md#conditional-http-requests-with-independent-grants) preserves both first requests | Reconcile metadata and reference costs and measure net benefit separately. No first-transfer saving |
+| R2 | [Pins and delayed release](21d-payload-tests.md#expiry-and-allocation-controls) preserve charges through handoff | Verify live last-holder exit and receipt reuse across failures before adoption |
+| R3 | [Gap pricing](21d-payload-tests.md#c2a-partitioned-owner-cases) and [stale comparisons](21d-payload-tests.md#linked-ram-controls) cover partial plans and replacement | Reconcile synchronization and host races, including overlap and lock scope |
+| R4 | [Pressure](21d-payload-tests.md#remaining-cache-checks) and [socket admission](21d-payload-tests.md#a9-independent-reader-controls) exercise slots, reserve and independent credit | Qualify actual headroom, allocator costs and shrinking with held work |
+| R5 | [Continuous ledger](21d-payload-tests.md#domain-interruptions-and-queue-progress) preserves debt and distinguishes changed-shape replay | Lost replies still require proof of publication and ledger continuity. A new empty table loses evidence. Never recover ambiguous rows automatically |
+| R6 | [Clean handoff](21d-payload-tests.md#domain-interruptions-and-queue-progress) and [process loss](21d-payload-tests.md#linked-delivery-across-process-loss) exercise different recovery boundaries | Live takeover, stale replies, generation checks on bypass and cursor reset need host qualification |
 
 **Next decision.** Keep A9 open. The diagnostic under concurrent
 build load cannot qualify a quiet comparison. In C2v the cold path
@@ -443,6 +459,9 @@ Use separate private controls for both live headroom and historical
 counters. A passing untimed comparison cannot resolve the flagged
 C2x measurements.
 
+The [regression proposal](21d-payload-tests.md#a9-bounded-regression-proposal)
+tests exact arithmetic and the order of a future comparison.
+Even a clean replay cannot establish equivalence with three attempts.
 Keep the [5% screen](21d-payload-tests.md#diagnostic-bounds) diagnostic
 only. Do not repeat the pilot or replace samples. A separate timing
 study needs an approved design and
