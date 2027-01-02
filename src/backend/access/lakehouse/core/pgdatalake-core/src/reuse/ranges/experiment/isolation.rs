@@ -9,6 +9,8 @@ use Operation::{BodyComparison, BodySwap, CandidateProbe};
 mod contrast;
 #[path = "isolation/plan.rs"]
 mod plan;
+#[path = "isolation/screen.rs"]
+mod screen;
 
 const FILE: u64 = 2 * OVERHEAD + 4;
 
