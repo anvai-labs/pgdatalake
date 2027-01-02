@@ -5,9 +5,12 @@ use super::super::Arc;
 use super::{unchanged, Binding, Data, Error, Host, Lease, Provider, Validate};
 use Operation::{BodyComparison, BodySwap, CandidateProbe};
 
+#[path = "isolation/plan.rs"]
+mod plan;
+
 const FILE: u64 = 2 * OVERHEAD + 4;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Demand {
     Revoked,
     Cold,
@@ -71,6 +74,7 @@ fn independent(context: &Arc<()>, demand: Demand) {
     let file = Binding::approved();
     let mut private = Host::private_for(context, [file], 32_768, 32);
     assert_eq!(private.owner.limit, None);
+    assert_eq!(private.grant_calls, 0);
     let opened = private.issue(context, &file).unwrap();
     match demand {
         Demand::Warm => opened.acquire(&mut private.owner),
@@ -105,6 +109,17 @@ fn independent(context: &Arc<()>, demand: Demand) {
     empty(&private);
 }
 
+fn verify_private(group: &mut Host, outsider: &Arc<()>, demand: Demand) {
+    unchanged(group, |host| {
+        assert!(host
+            .route(outsider, &Binding::approved())
+            .unwrap()
+            .is_none());
+        assert!(!host.owner.grants.permits(2));
+        independent(outsider, demand);
+    });
+}
+
 #[test]
 fn a9_independent_requests_never_probe_an_enrolled_group() {
     for limit in [0, 2] {
@@ -116,14 +131,7 @@ fn a9_independent_requests_never_probe_an_enrolled_group() {
         ] {
             let (mut group, outsider) = prepare(limit, state);
             for demand in [Demand::Cold, Demand::Warm, Demand::Revoked] {
-                unchanged(&mut group, |host| {
-                    assert!(host
-                        .route(&outsider, &Binding::approved())
-                        .unwrap()
-                        .is_none());
-                    assert!(!host.owner.grants.permits(2));
-                    independent(&outsider, demand);
-                });
+                verify_private(&mut group, &outsider, demand);
             }
             group.close_group();
             empty(&group);

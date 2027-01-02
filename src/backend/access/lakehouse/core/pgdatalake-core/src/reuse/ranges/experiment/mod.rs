@@ -42,7 +42,7 @@ use identity::Binding;
 use index::RangeIndex;
 
 // The same four independent-reader controls in the model, HTTP and socket tests.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PeerState {
     Absent,
     Matching,
