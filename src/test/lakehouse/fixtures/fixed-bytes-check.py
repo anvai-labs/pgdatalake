@@ -32,6 +32,7 @@ import inspect
 import io
 import json
 import os
+import re
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -353,6 +354,9 @@ def keys_apart(db, left, url, managed):
     """A key finds its rows however either file stores it. A bound table takes
     no file that stores a field in another way than the type does."""
     wrong = []
+    modes = {strings.PARALLEL: "Workers Launched"}
+    if "lakehouse.scan_helpers" in strings.KNOWN:
+        modes[HELPERS] = "Lakehouse Helpers Started"
     for name, (identity, rest) in left.items():
         kind = "uuid" if "uuid" in name else "bytea"
         columns = f"id bigint, k bigint, v {kind}"
@@ -368,11 +372,14 @@ def keys_apart(db, left, url, managed):
             tables.append(f"managed_{name}")
         want = [f"{n}|{'' if v is None else UUID(bytes=v) if kind == 'uuid' else chr(92) + 'x' + v.hex()}" for n, _, v in rest]
         for table in tables:
-            plan = json.loads(ask(db, HELPERS + f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT id, v FROM {table}"))[0]["Plan"]
-            assert plan.get("Lakehouse Helpers Started", 0) > 0, (table, plan)
-            for plan in (strings.SERIAL, strings.PARALLEL, HELPERS):
-                rows_ = ask(db, f"{plan} SELECT id, v FROM {table} ORDER BY id").splitlines()
-                count = ask(db, f"{plan} SELECT count(*), sum(id) FROM {table}")
+            whole, counted = f"SELECT id, v FROM {table} ORDER BY id", f"SELECT count(*), sum(id) FROM {table}"
+            for plan, proof in modes.items():
+                for query in (whole, counted):
+                    shown = ask(db, f"{plan} EXPLAIN (ANALYZE, COSTS OFF) {query}")
+                    assert re.search(f"{proof}: [1-9]", shown), (query, shown)
+            for plan in (strings.SERIAL, *modes):
+                rows_ = ask(db, f"{plan} {whole}").splitlines()
+                count = ask(db, f"{plan} {counted}")
                 if rows_ != want or count != f"{len(rest)}|{sum(row[0] for row in rest)}":
                     wrong.append((table, len(rows_), count, len(want)))
     assert not wrong, wrong
