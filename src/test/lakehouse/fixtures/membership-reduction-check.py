@@ -475,16 +475,16 @@ def main(db, root):
                     delays.update(dict.fromkeys(paths, 2))
 
                     def cancel_read():
-                        """Cancel once the read has begun: its files are asked for, and its session is found."""
+                        """Cancel once a page is asked for: a file is open then, and its session is found."""
                         for _ in range(600):
-                            if delays.seen and "t" in sql(db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() "
+                            if any(delays.seen.get(path, 0) > delays.spare for path in paths) and "t" in sql(db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() "
                                                               "AND query LIKE 'EXECUTE q%' AND state = 'active' AND backend_type = 'client backend'"):
                                 return
                             time.sleep(0.1)
 
                     for failing, reason in (("SET statement_timeout = '400ms'; EXECUTE q", "statement timeout"), ("EXECUTE q", "user request")):
                         delays.seen.clear()
-                        delays.spare = 1
+                        delays.spare = 2    # both belong to the open
                         if reason == "user request":
                             with ThreadPoolExecutor(1) as other_session:
                                 cancelled = other_session.submit(cancel_read)
