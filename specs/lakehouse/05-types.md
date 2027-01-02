@@ -177,9 +177,15 @@ known upstream quirk, not a reader bug.
   to the schema and takes fewer stored types.
   Nanoseconds are the exception: the rewrite stores times and timestamps in
   microseconds, whatever the unit of the file, and says nothing.
-- Two declared types do not keep a value as it is, also in a row that the
-  statement did not touch. `char(n)` pads a shorter string from another engine
-  with blanks to `n` characters, and `name` cuts a string at 63 bytes.
+- A copied row is no assignment, so the rewrite does not apply the type modifier
+  of a column to it. The new file holds the stored value: the microseconds under
+  a `timestamp(0)`, `timestamptz(3)` or `time(0)`, and a shorter string under
+  `char(n)` without blanks. Reads still show such a value rounded or padded, and
+  so do `CHECK` constraints, policies and `RETURNING`. A stored generated column
+  is copied like any other. A row that an `UPDATE` or `MERGE` changes is written
+  as it was read, also in the columns that the statement does not set.
+  Only `name` has its limit in the type. A string of more than 63 bytes fails
+  the statement: in its scan in a UTF8 database, else in the copy (`0A000`).
 
 - `timestamptz`: PG stores µs since epoch UTC. Iceberg `timestamptz` (v2) is µs;
   v3 adds `nanotimestamptz`. Read: if ns field ≠ 0 and `lakehouse.nanosecond_mode =
@@ -488,7 +494,8 @@ independence) are the 8b slice.
   array instead of comma-separated names, which broke on column names
   containing commas.
 - **typmod pass-through** — input conversions receive the attribute's
-  real `atttypmod` instead of -1.
+  real `atttypmod` instead of -1, except for the rows that a
+  copy-on-write rewrite keeps ([§2](#2-precision-rules)).
 
 Live acceptance (fixture stack): `name`/`varchar`/`bytea`/`numeric(10,3)`
 managed table written under `bytea_output=escape`, read back through
