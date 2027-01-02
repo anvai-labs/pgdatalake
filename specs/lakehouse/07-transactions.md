@@ -119,13 +119,16 @@ appear: a function called by an `INSERT` can have the cursor, whose snapshot the
 includes that `INSERT`. And a rollback can undo a row that the cursor has given: the
 query of a `LANGUAGE sql` function that returns a set begins at the first `FETCH`, so
 it can see a change that is younger than the cursor. One counter goes up when write
-state is made or freed and at each rollback of a subtransaction. When it has changed,
-a scan looks its write state up again and goes on behind the last own row that it
-gave. Each staged row has a number that rises and is never used again, so the scan
-finds the place also if that row is undone and others are in its place. In a bound
-scan own writes never appear. The readers' filters, scan helpers and parallel
-workers are for a scan whose snapshot sees no change of its transaction. Changes that
-it does not see do not count: an `INSERT` that reads its own table may have helpers.
+state is made or freed, when it gets a record of the deletions in one more file, and
+at each rollback of a subtransaction. When it has changed, a scan looks its write
+state up again and goes on behind the last own row that it gave. Each staged row has
+a number that rises and is never used again, so the scan finds the place also if that
+row is undone and others are in its place. The scan also keeps the record of the
+deletions in the file that it reads. It looks that up again at each batch, and
+whenever the counter has changed. In a bound scan own writes never appear. The
+readers' filters, scan helpers and parallel workers are for a scan whose snapshot sees
+no change of its transaction. Changes that it does not see do not count: an `INSERT`
+that reads its own table may have helpers.
 At PRE-COMMIT, before the staged-row push:
 
 1. **Rewrite pass** — each tombstoned file is re-read FROM THE BASE SNAPSHOT
