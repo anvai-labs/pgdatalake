@@ -110,7 +110,7 @@ implied by landing this band.
 *Executed 2026-12-08.* Spec 18 §3c and spec 22's DML row carry dated
 supersession entries (RULES §7), F1–F11 sit in module 05's boundary-contract
 table next to T6, and the T6 control itself still passes on a non-writable
-table (the Trino-backed `cow-boundary-check.py` and the fake-origin fixture
+table (`cow-boundary-check.py`, which PyIceberg backs, and the fake-origin fixture
 both pin it).
 
 ## 7. Where the landed band differs from the proposal

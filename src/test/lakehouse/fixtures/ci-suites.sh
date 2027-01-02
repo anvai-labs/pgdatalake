@@ -62,7 +62,7 @@ start_publisher() {
     # Reload and deadline tests change these settings through ALTER SYSTEM.
     # Command-line overrides would prevent reloads from taking effect.
     local settings=""
-    if [[ "$1" == scope ]]; then
+    if [[ "$1" == scope || "$1" == discovery ]]; then
         settings="-c lakehouse.publish_max_lag=$3 -c lakehouse.publish_max_delay=$4"
     else
         printf '%s\n' "lakehouse.publish_max_lag = $3" "lakehouse.publish_max_delay = $4" >> "$PGHOST/data/postgresql.conf"
@@ -80,6 +80,11 @@ stop_publisher() {
 publisher_checks() {
     start_publisher scope 52596 2 5
     sh src/test/lakehouse/fixtures/publisher-scope-check.sh
+    stop_publisher
+
+    # a table opts out while the worker waits on another one
+    start_publisher discovery 52603 1 5
+    python3 src/test/lakehouse/fixtures/publisher-discovery-check.py
     stop_publisher
 
     start_publisher reload 52600 600 300
