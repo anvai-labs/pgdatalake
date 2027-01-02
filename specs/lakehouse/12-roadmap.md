@@ -678,7 +678,8 @@ after a failed gate are excluded. Re-estimate at each gate.
                           |
                  C2ac fixed budgets
                    +-- C2ad prefix, retry and spill --+
-                   +-- C2ad exact grants and GETs ----+--> review gaps
+                   +-- C2ad exact grants and GETs ----+--> handoff, queues
+                                                           and enrollment
                                                             |
                           owner approves design and quiet window
                                                             |
@@ -708,6 +709,15 @@ after a failed gate are excluded. Re-estimate at each gate.
 | Operator controls | 1–2 days | Install, limits, reload, status privileges and rollback |
 | Integration after the parallel checks | 1–2 days | Repeat host gates on stock and fork builds |
 | C4 after C3 | 2–5 days | Review privacy and revocation, measure memory and CPU net of proof costs, compare provider requests, verify observability and rollback. Record the owner's RAM decision |
+
+**2027-01-02 UTC checkpoint.** [#949](https://github.com/anvai-labs/pgdatalake/pull/949)
+covered fixed allowances and both admission paths. The
+[follow-up controls](modules/21d-payload-tests.md#domain-interruptions-and-queue-progress)
+exercise interruptions without timing. The remaining C2 estimates
+sum to **3–7 working hours** for a qualifying study and exit audit
+once the design, bounds and quiet window are approved. This assumes
+conclusive results and excludes new engineering if a control fails.
+Live takeover and scheduler qualification remain C3 work.
 
 The baseline spans **7–15 working days through the RAM decision**.
 There is no serving date. A positive decision still needs explicit

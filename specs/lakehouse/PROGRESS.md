@@ -106,6 +106,13 @@ Parquet in CI. No new file profile or serving adapter is enabled.
 
 ## Isolated range lifetimes
 
+**2027-01-02 UTC · C2ad follow-up.** After [#949](https://github.com/anvai-labs/pgdatalake/pull/949),
+four [interruption tests](modules/21d-payload-tests.md#domain-interruptions-and-queue-progress)
+cover clean restart in both directions, progress with one owner paused
+and private work during cancellation, expiry or roster replacement.
+The socket tests and enrollment model remain separate. [A9](modules/06o-portable-advice.md#c2-exit-checks)
+is open. Timing, C3 and serving remain on hold.
+
 **2027-01-01 · C2ac and C2ad, test only.** Following
 [#946](https://github.com/anvai-labs/pgdatalake/pull/946) and
 [#948](https://github.com/anvai-labs/pgdatalake/pull/948), the Linux
