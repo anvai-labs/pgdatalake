@@ -682,7 +682,7 @@ after a failed gate are excluded. Re-estimate at each gate.
                                                       |
                            handoff, queues and enrollment
                                          |
-                           C2ae untimed private controls
+                           C2ae private controls + synthetic pairs
                                          |
                          owner approval + quiet reservation
                                          |
@@ -717,7 +717,12 @@ after a failed gate are excluded. Re-estimate at each gate.
 covered fixed allowances and both admission paths. The
 [follow-up controls](modules/21d-payload-tests.md#domain-interruptions-and-queue-progress)
 exercise interruptions without timing. The [C2ae preflight](modules/21d-payload-tests.md#a9-independent-reader-controls)
-adds independent demand, denial and status checks. It leaves the
+adds independent demand, denial and status checks. After
+[#964](https://github.com/anvai-labs/pgdatalake/pull/964) a
+[synthetic check](modules/21d-payload-tests.md#a9-bounded-regression-proposal)
+exercises the order and scoring of a bounded comparison. The
+[exit inventory](modules/06o-portable-advice.md#c2-exit-checks) now
+separates the remaining evidence by ID. Both leave the
 [measurement decision](modules/21d-payload-tests.md#c2ae-decision-before-measurement)
 open. The remaining C2 estimates
 sum to **3–7 working hours** for a qualifying study and exit audit

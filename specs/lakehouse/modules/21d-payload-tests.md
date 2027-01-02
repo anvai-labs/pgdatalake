@@ -1662,12 +1662,12 @@ through both failures and verify the returned bytes after success.
 Exclude group setup from the private trace. Each resident group holds
 two logical four-byte ranges and one physical copy plus metadata.
 
-From the core workspace the Linux default profile runs four tests.
+These filters select the four original preflight tests on Linux with default features.
 The standalone profile runs the issued model only.
 
 ```sh
-cargo test --locked -p pgdatalake-core --lib a9_
-cargo test --locked -p pgdatalake-core --lib --no-default-features a9_
+cargo test --locked -p pgdatalake-core --lib -- a9_independent_requests_ a9_private_ a9_common_
+cargo test --locked -p pgdatalake-core --lib --no-default-features -- a9_independent_requests_ a9_private_ a9_common_
 ```
 
 The [status boundary](21e-cache-sizing.md#fixed-domain-budgets) matters
@@ -1675,6 +1675,79 @@ even at equal free capacity. Internal socket documents include holder
 information. These tests compare them in process. They do not test SQL
 privileges, collect latency or establish privacy on a shared scheduler.
 Keep [the decision](#c2ae-decision-before-measurement) open.
+
+### A9 bounded regression proposal
+
+**2027-01-02 UTC · C2ae, synthetic inputs only.** After
+[#964](https://github.com/anvai-labs/pgdatalake/pull/964) the
+[issued model](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/isolation.rs)
+still checks 24 combinations at group limits zero and two. The
+[replay](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/isolation/plan.rs)
+fixes the group limit at two. Create both owners afresh for each visit.
+Only the two enrolled members accept mutual occupancy visibility.
+The outsider has no group grant. It has a separate private allowance
+of 32,768 bytes and 32 slots with comparisons disabled.
+
+```text
+ A absent    M matching    U unrelated    E matched then evicted
+
+ Attempt    Private demand order        Peer order for each demand
+    1       cold    warm    revoked           A M U E
+    2       warm    revoked cold              E U M A
+    3       revoked cold    warm              M E A U
+
+ 36 visits --> validate sequence and marks --> split by demand
+                                                 |
+                                  queue and completion separately
+                                                 |
+                              M/U path      A/E eviction history
+                              A/M A/U M/E U/E load and history
+```
+
+M and U hold the same bytes under different paths at equal charge
+and reclaimability. Each member fetches its own bytes before the
+private request. The group stays idle during private demand. Check
+the same private calls, results, zero foreign work and full refunds as
+in the [preflight](#a9-independent-reader-controls). A failure stops
+the test. A functional replay supplies no durations.
+
+The [screen](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/isolation/screen.rs)
+uses invented marks. Keep the original input. Missing, extra, swapped
+or duplicate visits, missing evidence, overlapping visits or marks
+that fail strict ordering invalidate the entire result. For each
+demand, restore peer labels before pairing within an attempt.
+Each pair occurs in both orders, unevenly. The six contrasts for
+each metric and demand yield 36 cells with three pairs each.
+The 108 checks reuse observations and are dependent.
+
+For queue use dispatch minus submission. For completion use return
+minus submission. Supply two explicit integer budgets in basis points
+from 0 through 10,000. One basis point is 0.01%. The
+[comparison](../../../src/backend/access/lakehouse/core/pgdatalake-core/src/reuse/ranges/experiment/isolation/contrast.rs)
+widens before multiplication. Flag either direction on any attempt
+where the following inequality holds.
+
+```text
+ 10,000 * abs(left - right) > budget_bps * min(left, right)
+```
+
+Equality is inside. Check every attempt even when the median signed
+difference is zero. Test values of 100 and 200 basis points distinguish
+the two metrics. Neither supplies a default or an approved bound.
+Run `cargo test --locked -p pgdatalake-core --lib issued::requests::isolation`
+with defaults and again with `--no-default-features` before the filter.
+
+**Future collection remains held.** Before any measurement obtain the
+[decision](#c2ae-decision-before-measurement) and verify the clock can
+resolve both bounds. Keep setup, checks, same-lease repeat and refunds
+outside the interval. Mark only the first read from submission to a
+fixed worker through return, with dispatch recorded before the read.
+Keep peer state out of the control message. Use one monotonic clock
+and retain the ordered raw marks, counts, per-arm medians and ranges,
+paired deltas, failures, drift and uncertainty. No replacement samples.
+A flag or an inconclusive control blocks progress. Even a complete
+within-budget result would describe only those visits. It cannot
+qualify privacy, concurrent churn, scheduling or SQL visibility.
 
 ### C2ae decision before measurement
 

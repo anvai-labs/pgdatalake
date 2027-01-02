@@ -1518,6 +1518,13 @@ needs a conditional GET, propagate a provider denial or changed object
 even when a candidate exists. Keep group demand out of private status
 and treat aggregate counters as sensitive even after eviction.
 
+**Limits of a regression check.** Hold the group idle and vary its
+resident paths separately from its occupancy. A difference at equal
+charge and reclaimability needs investigation even if gross capacity
+is unchanged. The [A9 proposal](21d-payload-tests.md#a9-bounded-regression-proposal)
+separates those comparisons. Its synthetic inputs exercise arithmetic
+only. No timing budget grants the right to observe a private reader.
+
 ### Approval before linking
 
 **No serving domain is approved.** Require explicit owner decisions on the

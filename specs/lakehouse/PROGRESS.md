@@ -106,6 +106,16 @@ Parquet in CI. No new file profile or serving adapter is enabled.
 
 ## Isolated range lifetimes
 
+**2027-01-02 UTC · C2ae regression proposal.** After
+[#964](https://github.com/anvai-labs/pgdatalake/pull/964) the
+[untimed check](modules/21d-payload-tests.md#a9-bounded-regression-proposal)
+replays 36 fresh model visits and separately tests synthetic pairs.
+The tests caught a repeated third order and tied event marks. Both
+Rust profiles preserve the original private preflight. The
+[exit inventory](modules/06o-portable-advice.md#c2-exit-checks)
+tracks A1–A9 and R1–R6 individually. No accepted numeric bounds,
+measurement, C3 shadow or serving changes.
+
 **2027-01-02 UTC · C2ae untimed preflight.** Following
 [#962](https://github.com/anvai-labs/pgdatalake/pull/962), four
 [A9 controls](modules/21d-payload-tests.md#a9-independent-reader-controls)
