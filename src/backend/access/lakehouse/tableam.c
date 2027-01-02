@@ -3941,6 +3941,24 @@ lakehouse_table_needs_serial_read(Oid relid)
 }
 
 /*
+ * lakehouse_scan_parallel_capable for a caller that has the entry of the scan
+ * from scan_write_entry, asked in the same call: nothing that runs inside one
+ * call can free it.  The scan function decides this for every row.
+ */
+static inline bool
+scan_is_shareable(LakehouseTableScanDesc scan, LakehouseWriteEntry *entry)
+{
+	if ((scan->session == NULL && !scan->staged_lazy) || scan->capture_bound)
+		return false;
+	if (entry != NULL &&
+		(entry->truncate_pending ||
+		 ((entry->staged_rows > 0 || entry->n_tomb_files > 0) &&
+		  own_write_visible(scan, entry->oldest_change))))
+		return false;
+	return true;
+}
+
+/*
  * Can this scan be served by several processes right now (spec 22 follow-up
  * Slice 2)?  Every process claims whole tasks of the leader's exported plan,
  * and whole segments of a staged table's ledger.  A capture-bound read plans
@@ -3956,16 +3974,8 @@ bool
 lakehouse_scan_parallel_capable(TableScanDesc bscan)
 {
 	LakehouseTableScanDesc scan = (LakehouseTableScanDesc) bscan;
-	LakehouseWriteEntry *entry = scan_write_entry(scan);
 
-	if ((scan->session == NULL && !scan->staged_lazy) || scan->capture_bound)
-		return false;
-	if (entry != NULL &&
-		(entry->truncate_pending ||
-		 ((entry->staged_rows > 0 || entry->n_tomb_files > 0) &&
-		  own_write_visible(scan, entry->oldest_change))))
-		return false;
-	return true;
+	return scan_is_shareable(scan, scan_write_entry(scan));
 }
 
 /*
@@ -4349,7 +4359,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 		 * DELETE and MERGE refuse a table that another scan reads
 		 * (lookup_scan_for_dml), and TRUNCATE one that is open.
 		 */
-		if (scan->staged_lazy || !lakehouse_scan_parallel_capable(bscan))
+		if (scan->staged_lazy || !scan_is_shareable(scan, entry))
 			lakehouse_join_filter_retire(scan->join);
 		else
 			lakehouse_join_filter_pull(scan->join, tupdesc);
