@@ -20,6 +20,9 @@ Trino's commit still shows the old count. `--stock` runs the cases the stock
 reader package has: no FOR VERSION AS OF, and no request ledger. The cases that
 it leaves out are named in the output. Those of managed tables, which the second
 extension for PostgreSQL 19 has as well, run on the fork only.
+Give it a server that has not seen a commit of unknown outcome in the last ten
+minutes, as fdw-direct-write-check.py makes them: until then no backend keeps an
+answer, and these cases fail because every read is fresh.
 On stock PostgreSQL 17 and 18, which keep no answer, one case checks just that.
 The separate parquet_commit case uses a PostgreSQL writer on every version
 and asks the catalog for the current snapshot on new scans.
@@ -598,18 +601,20 @@ def event_trigger(t):
     t.run(f"CREATE FUNCTION {fn}() RETURNS event_trigger LANGUAGE plpgsql AS $$ DECLARE v bigint; BEGIN "
           f"v := {top}(); INSERT INTO {t.name} VALUES (v + 1); END $$")
     t.run(f"CREATE EVENT TRIGGER {fn} ON ddl_command_end EXECUTE FUNCTION {fn}()")
-    # creating the view fires the trigger as well, so the rows are not counted here
-    t.run(f"CREATE MATERIALIZED VIEW {t.name}_mv AS SELECT 1 AS k")
-    t.keep()
-    t.commit("20")
-    t.run(f"CREATE TEMP TABLE {t.name}_copy AS SELECT 1 AS k")
-    assert t.catalog_rows()[-2:] == [20, 21], ("an event trigger of CREATE TABLE AS", t.catalog_rows())
-    t.keep()
-    t.commit("30")
-    t.run(f"REFRESH MATERIALIZED VIEW {t.name}_mv")
-    assert t.catalog_rows()[-2:] == [30, 31], ("an event trigger of REFRESH", t.catalog_rows())
-    # or it would write at every later DDL, and so end what later cases keep
-    t.run(f"DROP EVENT TRIGGER {fn}")
+    try:
+        # creating the view fires the trigger as well, so the rows are not counted here
+        t.run(f"CREATE MATERIALIZED VIEW {t.name}_mv AS SELECT 1 AS k")
+        t.keep()
+        t.commit("20")
+        t.run(f"CREATE TEMP TABLE {t.name}_copy AS SELECT 1 AS k")
+        assert t.catalog_rows()[-2:] == [20, 21], ("an event trigger of CREATE TABLE AS", t.catalog_rows())
+        t.keep()
+        t.commit("30")
+        t.run(f"REFRESH MATERIALIZED VIEW {t.name}_mv")
+        assert t.catalog_rows()[-2:] == [30, 31], ("an event trigger of REFRESH", t.catalog_rows())
+    finally:
+        # or it would write at every later DDL, and so end what later cases keep
+        t.run(f"DROP EVENT TRIGGER {fn}")
 
 
 def rule_actions(t):
@@ -1466,6 +1471,7 @@ def main():
                         case(Case(ns, run, f"t{n}", stock))
                     except AssertionError as error:
                         failed[case.__name__] = str(error)[:300]
+                        print(f"failed: {case.__name__}: {failed[case.__name__]}", file=sys.stderr, flush=True)
         finally:
             sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
     finally:
