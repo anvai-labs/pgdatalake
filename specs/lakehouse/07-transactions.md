@@ -115,7 +115,9 @@ rows (`managed-own-writes-check.py`). A cursor starts its scan at its first
 `FETCH`, and that can be after a savepoint. If the transaction's first write to
 the table came after the savepoint too, `ROLLBACK TO` frees the whole write state
 under the cursor. The scan notices it by a counter of freed states, and gives the
-rows of its snapshot as before. At PRE-COMMIT, before the staged-row push:
+rows of its snapshot as before. Scan helpers do not read a table with uncommitted
+changes. If the rollback took the last of them away, a cursor that scans the table
+again may have helpers for that pass. At PRE-COMMIT, before the staged-row push:
 
 1. **Rewrite pass** — each tombstoned file is re-read FROM THE BASE SNAPSHOT
    (never the catalog's current snapshot: that would race a concurrent

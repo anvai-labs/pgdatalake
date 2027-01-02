@@ -16,9 +16,11 @@ Runs on a fork build, or with --stock where lakehouse_managed is installed.
 
 from importlib import import_module
 import json
+import subprocess
 import sys
 
-from publication_fixture import sql
+from publication_fixture import PSQL, sql
+from scan_helper_checks import helpers
 
 writes = import_module("fdw-direct-write-check")
 STOCK = "--stock" in sys.argv[1:]
@@ -64,6 +66,8 @@ UNDO = ("ROLLBACK TO s; SELECT count(*) FROM (SELECT repeat(md5(g::text), 20) FR
 COUNT = "SELECT 'rows', count(*), sum(score) FROM {0}; "
 PARALLEL = ("SET LOCAL max_parallel_workers_per_gather = 4; SET LOCAL parallel_setup_cost = 0; "
             "SET LOCAL parallel_tuple_cost = 0; SET LOCAL min_parallel_table_scan_size = 0; ")
+HELPERS = ("SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; "
+           "SET lakehouse.scan_parallelism = 32; SET lakehouse.instance_cache = off; ")
 SECOND = CURSOR.replace(" c ", " d ")
 # The rows of cursor c as a setting, with the row x that came before.
 BLOCK = "DO $$DECLARE c refcursor := 'c'; x bigint; rows bigint := 1; seen numeric; BEGIN "
@@ -93,16 +97,17 @@ CURSORS = {
                                       + "FETCH ALL c; CLOSE c; DELETE FROM {0} WHERE score = {1} + 1",
     "two cursors": CURSOR + SECOND + SAVED + "FETCH 5 FROM c; FETCH 7 FROM d; " + UNDO + "FETCH 9 FROM c; FETCH ALL d; FETCH ALL c",
     "a second cursor declared under the savepoint": CURSOR + SAVED + SECOND + "FETCH 5 FROM c; FETCH ALL d; " + UNDO + "FETCH ALL c",
+    # The state of one table goes, and that of the other may stay.
+    "writes to two tables undone": CURSOR + "SAVEPOINT s; INSERT INTO direct VALUES (-1, 'undone'); INSERT INTO staged VALUES (-1, 'undone'); "
+                                   "FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
+    "writes to two tables undone, one made again": CURSOR + "SAVEPOINT s; DELETE FROM direct WHERE score = {1}; DELETE FROM staged WHERE score = {1}; "
+                                                   "FETCH 5 FROM c; " + UNDO + "INSERT INTO {0} VALUES (-1, 'undone'); "
+                                                   "FETCH 5 FROM c; ROLLBACK TO s; FETCH ALL c",
     "a cursor that reads the table again and again":
         "SET LOCAL enable_seqscan = on; DECLARE c CURSOR FOR SELECT k, score FROM generate_series(1, 3) k, "
         "LATERAL (SELECT score FROM {0} WHERE score % 3 = k - 1 OFFSET 0) a; " + SAVED + "FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
-    "a cursor of a parallel plan": PARALLEL + COUNT + CURSOR + COUNT + SAVED + "FETCH 5 FROM c; " + COUNT + UNDO + COUNT + "FETCH ALL c",
-    "a cursor of a parallel plan that runs again": PARALLEL + "DECLARE c CURSOR FOR SELECT k, score FROM generate_series(1, 3) k, "
-                                                   "(SELECT score FROM {0} WHERE score > 2 OFFSET 0) a; "
-                                                   + SAVED + "FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
-    "a cursor with scan helpers": "SET LOCAL max_parallel_workers_per_gather = 2; SET LOCAL parallel_setup_cost = 1e12; "
-                                  "SET LOCAL lakehouse.scan_helpers = 2; SET LOCAL lakehouse.scan_parallelism = 32; "
-                                  "SET LOCAL lakehouse.instance_cache = off; " + CURSOR + SAVED + "FETCH 5 FROM c; " + UNDO + "FETCH ALL c",
+    # The queries beside the cursor have workers. A cursor never has (see cursor_plans).
+    "a cursor beside parallel plans": PARALLEL + COUNT + CURSOR + COUNT + SAVED + "FETCH 5 FROM c; " + COUNT + UNDO + COUNT + "FETCH ALL c",
     "an exception handler": BLOCK + "OPEN c FOR SELECT score FROM {0}; BEGIN DELETE FROM {0} WHERE score = {1}; "
                             "FETCH c INTO x; PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; " + REST,
     # The table refuses this DELETE, and a heap undoes it.
@@ -114,6 +119,22 @@ CURSORS = {
                                         + "BEGIN DELETE FROM {0} WHERE score = {1}; FETCH c INTO x; "
                                         "PERFORM pg_sleep(0.05) FROM {0}; RAISE 'not cancelled'; "
                                         "EXCEPTION WHEN query_canceled THEN NULL; END; " + REST,
+}
+# The state is older than the savepoint. The rollback cuts from it the rows and
+# the deletions made since, and new rows take their places. The cursor stands
+# after {3} rows: in a file, in the transaction's own rows, or in the segments
+# of a staged table, for which it has passed all its own rows.
+OLDER = (OTHER + "INSERT INTO {0} SELECT 3000 + g, 'own' FROM generate_series(1, 50) g; " + CURSOR + "SAVEPOINT s; "
+         "DELETE FROM {0} WHERE score = {1}; INSERT INTO {0} SELECT 4000 + g, 'undone' FROM generate_series(1, 400) g; ")
+NEW = "INSERT INTO {0} SELECT 5000 + g, 'new' FROM generate_series(1, 700) g; "
+CUT = {
+    "rows cut": OLDER + "FETCH {3} FROM c; " + UNDO + "FETCH ALL c",
+    "rows cut, and new ones in their places": OLDER + "FETCH {3} FROM c; " + UNDO + NEW + "FETCH ALL c",
+    "rows cut twice": OLDER + "SAVEPOINT r; DELETE FROM {0} WHERE score = {1} + 2; "
+                      "INSERT INTO {0} SELECT 4500 + g, 'undone' FROM generate_series(1, 400) g; FETCH {3} FROM c; ROLLBACK TO r; "
+                      "INSERT INTO {0} SELECT 4500 + g, 'undone' FROM generate_series(1, 90) g; FETCH 3 FROM c; " + UNDO + NEW + "FETCH ALL c",
+    "the first deletions of the transaction cut": "INSERT INTO {0} VALUES (3001, 'own'); " + CURSOR + "SAVEPOINT s; DELETE FROM {0} "
+                                                  "WHERE score < 1300; FETCH {3} FROM c; " + UNDO + NEW + "FETCH ALL c",
 }
 # A commit reads a cursor that is held from its start once more.
 HELD = ("DECLARE c CURSOR WITH HOLD FOR SELECT score FROM {0}; " + SAVED + "FETCH 5 FROM c; " + UNDO
@@ -159,6 +180,33 @@ def compare(db, table, cases, failing=False):
         heap, managed = (outcome(db, name_, body, "ROLLBACK") for name_ in ("heap", table))
         assert failing == isinstance(heap, str), (name, heap)
         assert managed == heap, (table, name, managed, heap)
+
+
+def cursor_plans(db):
+    """What the scans of a cursor run with.
+
+    DECLARE asks for no parallel plan, so a cursor has no workers. Helpers do
+    not read a table with uncommitted changes, so a cursor over such a table has
+    none, until a rollback takes the changes away and the scan starts again.
+    """
+    query = "SELECT score FROM direct WHERE score > 2"
+    assert "Workers Launched: 0" not in (plan := sql(db, PARALLEL.replace("LOCAL ", "") + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + query)), plan
+    assert "Workers Launched: " in plan, plan
+    plan = sql(db, PARALLEL.replace("LOCAL ", "") + "EXPLAIN (COSTS OFF) DECLARE c CURSOR FOR " + query)
+    assert "Gather" not in plan and "Parallel" not in plan, plan
+    if STOCK:
+        return
+    # auto_explain sends the plan of the cursor to the client as it closes.
+    passes = ("LOAD 'auto_explain'; SET auto_explain.log_min_duration = 0; SET auto_explain.log_analyze = on; "
+              "SET auto_explain.log_level = 'notice'; " + HELPERS + "BEGIN; "
+              "DECLARE c CURSOR FOR SELECT k, score FROM generate_series(1, 3) k, LATERAL (SELECT score FROM direct WHERE k > 0 OFFSET 0) a; "
+              "SAVEPOINT s; DELETE FROM direct WHERE score = 20; FETCH 5 FROM c; {} FETCH ALL c; CLOSE c; ROLLBACK")
+    wanted = sql(db, "SELECT k, score FROM generate_series(1, 3) k, direct").splitlines()
+    for end, started in (("ROLLBACK TO s;", True), ("", False)):
+        result = subprocess.run(PSQL + ["-d", db], input=passes.format(end), capture_output=True, text=True, timeout=35)
+        assert result.returncode == 0 and sorted(result.stdout.splitlines()) == sorted(wanted), (end, result)
+        plan = result.stderr[result.stderr.index("DECLARE c CURSOR"):]
+        assert (helpers(plan)[1] > 0) == started, (end, helpers(plan), plan)
 
 
 def check(c):
@@ -212,6 +260,14 @@ def check(c):
             writes.expect_error(c.db, "BEGIN; " + body.format(table, 20), "55000", "cannot determine which managed scan produced the row")
         for body in IN_USE:
             writes.expect_error(c.db, f"BEGIN; {CURSOR.format(table)}SAVEPOINT s; {body.format(table)}", "55006", "being used by active queries")
+    cursor_plans(c.db)
+    # Rows of committed, unpublished segments, which a scan of a staged table
+    # reads last. The direct table reads them from a file.
+    for table in ("heap", "direct", "staged"):
+        c.sql(f"INSERT INTO {table} SELECT 2000 + g, 'segment' FROM generate_series(1, 300) g")
+    for table in ("direct", "staged"):
+        compare(c.db, table, {f"{name}, near {row}, after {n}": body.format("{0}", row, other, n) for name, body in CUT.items()
+                              for row, other in ((20, 1003), (1020, 3)) for n in (5, 620, 700, 920)})
     for name, body in held.items():
         heap, *managed = (outcome(c.db, table, body, "") for table in ("heap", "direct", "staged"))
         assert isinstance(heap, list) and managed == [heap, heap], (name, managed, heap)
@@ -225,7 +281,7 @@ def check(c):
         heap, *managed = (c.sql(f"SELECT score, label FROM {table} ORDER BY 1, 2") for table in ("heap", "direct", "staged"))
         assert managed == [heap, heap], (body, managed, heap)
     print(json.dumps({"case": "managed-own-writes", "own rows": list(INSERTS), "changes": list(CHANGES),
-                      "cursors": [*CURSORS, "held over a commit"], "errors": list(ERRORS), "refused": TWO_PARTS}))
+                      "cursors": [*CURSORS, *CUT, "held over a commit"], "errors": list(ERRORS), "refused": TWO_PARTS}))
 
 
 if __name__ == "__main__":
