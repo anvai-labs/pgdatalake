@@ -196,7 +196,9 @@ def finds(db, tables, *, stock):
                 (4, 'b'), (5, 'Zo\ufffd'), (6, 'x62'), (7, '\\x6g'), (8, NULL), (9, ''), (10, 'a\\x62'),
                 (11, '\\x{"6a" * 31}')""")
             digits = "[0-9a-f]*" if column == "name" else "([0-9a-f]{2})*"
-            for search, want in ((rf"val::text ~ '^\\x{digits}$'", "4"), ("strpos(val::text, U&'\\FFFD') > 0", "1")):
+            # By the bytes, as SQL_ASCII knows no character U+FFFD.
+            replaced = r"position('\xefbfbd'::bytea IN convert_to(val::text, 'UTF8')) > 0"
+            for search, want in ((rf"val::text ~ '^\\x{digits}$'", "4"), (replaced, "1")):
                 found = sql(db, f"SELECT count(*) FROM {name} WHERE {search}")
                 assert found == want, (column, found, search)
 
