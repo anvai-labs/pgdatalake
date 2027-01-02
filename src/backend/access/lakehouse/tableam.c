@@ -821,11 +821,11 @@ pg_noreturn static void published_base_behind(Oid relid);
 static HTAB *write_entries = NULL;
 
 /*
- * The serial of the newest entry, and how often an entry was freed.  A scan
- * keeps a pointer to an entry and checks it with them (scan_write_entry).
+ * Goes up whenever a scan that is open must look at the writes of its
+ * transaction anew (scan_write_entry): an entry was made or freed, or a
+ * rollback took rows or deletions from one.
  */
-static uint64 write_entry_serial = 0;
-static uint64 write_entries_freed = 0;
+static uint64 own_writes_changed = 0;
 
 /* This transaction's remote commits have begun: it takes no cancel. */
 static bool cancels_held = false;
@@ -1491,7 +1491,7 @@ lakehouse_xact_callback(XactEvent event, void *arg)
 		}
 		hash_destroy(write_entries);
 		write_entries = NULL;
-		write_entries_freed++;
+		own_writes_changed++;
 		pg_datalake_core_table_answers_ask(false);
 	}
 }
@@ -2714,7 +2714,7 @@ get_write_entry(Relation rel)
 		 */
 		entry->ws = NULL;
 		entry->created_subid = GetCurrentSubTransactionId();
-		entry->serial = ++write_entry_serial;
+		own_writes_changed++;
 		entry->mcxt = AllocSetContextCreate(TopTransactionContext,
 											"lakehouse managed write",
 
@@ -2731,6 +2731,7 @@ get_write_entry(Relation rel)
 		entry->staged_capacity = 0;
 		entry->staged_cids = NULL;
 		entry->staged_rows = 0;
+		entry->oldest_change = InvalidCommandId;
 		entry->natts = 0;
 		entry->tupdesc = NULL;
 		entry->tomb_index = NULL;
@@ -2943,6 +2944,7 @@ tomb_file_add_row(LakehouseWriteEntry *entry, LakehouseTombFile *tf,
 	tf->row_subids[lo] = GetCurrentSubTransactionId();
 	tf->row_cids[lo] = cid;
 	tf->nrows++;
+	entry->oldest_change = Min(entry->oldest_change, cid);
 	MemoryContextSwitchTo(old);
 	return InvalidCommandId;
 }
@@ -3047,12 +3049,13 @@ typedef struct LakehouseTableScanDescData
 	/*
 	 * own-writes overlay: staged rows of THIS txn (entry == NULL when the
 	 * relation has no open write state).  Only scan_write_entry reads entry:
-	 * a rollback to a savepoint can free it under an open cursor.
+	 * it can be made, and a rollback to a savepoint can free it, under an
+	 * open cursor.
 	 */
 	LakehouseWriteEntry *entry;
-	uint64		entry_serial;
-	uint64		entry_checked;	/* write_entries_freed when entry was valid */
-	uint64		staged_pos;
+	uint64		own_writes_seen;	/* own_writes_changed as of entry */
+	uint64		staged_pos;		/* the staged row to look at next */
+	uint64		staged_given;	/* and the one after the last row given */
 
 	/* The next live row of source.batch (typed: no per-row renderer here). */
 	uint64		batch_cursor;
@@ -3141,25 +3144,57 @@ typedef struct LakehouseTableScanDescData
 typedef LakehouseTableScanDescData *LakehouseTableScanDesc;
 
 /*
- * This transaction's writes to the table of the scan, or NULL.
+ * Look at the writes of this transaction anew.
  *
- * A cursor begins to scan a table when a FETCH first reads it.  That can be
- * after a savepoint, with an entry that a write since then created.  A rollback
- * to the savepoint frees the entry, and the cursor lives on.  What that entry
- * held is newer than the cursor's snapshot, and so is all in a later entry.
+ * What the snapshot of a scan can see is never undone while the scan lives: a
+ * rollback that undoes it ends the scan too.  So no row that the scan has given
+ * is gone, and all that a rollback took behind those was unseen.  Other rows can
+ * be in those places now, and the scan may have to give them: a function called
+ * by an INSERT can have the cursor, and the snapshot then includes that INSERT.
+ *
+ * Two readers have no MVCC snapshot and see everything: ANALYZE, and logical
+ * replication that looks for the row to change.  No rollback falls into their
+ * scans, in which at most the equality functions of the types run.  If a place
+ * were wrong after all, the scan could miss a row or give one again.  It could
+ * not read beyond the entry: the entry is looked up here, and every read compares
+ * the place with the number of rows.
+ */
+static pg_noinline void
+renew_write_entry(LakehouseTableScanDesc scan)
+{
+	/* A bound cursor must never acquire rows staged after its admission. */
+	if (!scan->capture_bound)
+		scan->entry = lakehouse_find_write_entry(RelationGetRelid(scan->rs_base.rs_rd));
+	Assert(scan->staged_given == 0 || scan->rs_base.rs_snapshot == NULL ||
+		   !IsMVCCSnapshot(scan->rs_base.rs_snapshot) ||
+		   (scan->entry != NULL && scan->staged_given <= scan->entry->staged_rows));
+	scan->staged_pos = scan->staged_given;
+	scan->own_writes_seen = own_writes_changed;
+}
+
+/*
+ * This transaction's writes to the table of the scan, or NULL.  Valid until the
+ * scan returns to its caller.
  */
 static inline LakehouseWriteEntry *
 scan_write_entry(LakehouseTableScanDesc scan)
 {
-	if (scan->entry != NULL && scan->entry_checked != write_entries_freed)
-	{
-		LakehouseWriteEntry *entry = lakehouse_find_write_entry(RelationGetRelid(scan->rs_base.rs_rd));
-
-		if (entry == NULL || entry->serial != scan->entry_serial)
-			scan->entry = NULL;
-		scan->entry_checked = write_entries_freed;
-	}
+	if (unlikely(scan->own_writes_seen != own_writes_changed))
+		renew_write_entry(scan);
 	return scan->entry;
+}
+
+/*
+ * Does this scan see what command "cid" of this transaction wrote or deleted?
+ * As for a heap: only what was done before its snapshot was taken. So a
+ * statement does not read its own rows, and an open cursor stays as it was.
+ */
+static inline bool
+own_write_visible(LakehouseTableScanDesc scan, CommandId cid)
+{
+	Snapshot	snapshot = scan->rs_base.rs_snapshot;
+
+	return snapshot == NULL || !IsMVCCSnapshot(snapshot) || cid < snapshot->curcid;
 }
 
 /* SPI commands can share a portal while using independent EStates. */
@@ -3753,14 +3788,7 @@ lakehouse_scan_begin_common(Relation rel, Snapshot snapshot, int nkeys,
 		return (TableScanDesc) scan;
 	}
 
-	/* A bound cursor must never acquire rows staged after its admission. */
-	if (!scan->capture_bound)
-		scan->entry = lakehouse_find_write_entry(RelationGetRelid(rel));
-	if (scan->entry != NULL)
-	{
-		scan->entry_serial = scan->entry->serial;
-		scan->entry_checked = write_entries_freed;
-	}
+	renew_write_entry(scan);
 	register_scan_for_dml(RelationGetRelid(rel), scan);
 	return (TableScanDesc) scan;
 }
@@ -3903,9 +3931,10 @@ lakehouse_table_needs_serial_read(Oid relid)
  * its cut through admission, and this transaction's own staged rows,
  * tombstones or truncate intent live only in the leader, so any of those keeps
  * the statement out of parallel mode altogether (the ExecutorRun hook decides
- * that before the run).  This predicate is the guard at DSM initialization and
- * at every rescan: anything else arriving here would be read two different
- * ways.
+ * that before the run).  Changes that the snapshot of the scan does not see do
+ * not count here: an INSERT that reads its own table keeps its helpers.  This
+ * predicate is the guard at DSM initialization and at every rescan: anything
+ * else arriving here would be read two different ways.
  */
 bool
 lakehouse_scan_parallel_capable(TableScanDesc bscan)
@@ -3916,8 +3945,9 @@ lakehouse_scan_parallel_capable(TableScanDesc bscan)
 	if ((scan->session == NULL && !scan->staged_lazy) || scan->capture_bound)
 		return false;
 	if (entry != NULL &&
-		(entry->staged_rows > 0 || entry->n_tomb_files > 0 ||
-		 entry->truncate_pending))
+		(entry->truncate_pending ||
+		 ((entry->staged_rows > 0 || entry->n_tomb_files > 0) &&
+		  own_write_visible(scan, entry->oldest_change))))
 		return false;
 	return true;
 }
@@ -4182,23 +4212,11 @@ lakehouse_scan_rescan(TableScanDesc bscan, ScanKey key, bool set_params,
 	lakehouse_batch_source_rewind(&scan->source);
 	scan->batch_cursor = 0;
 	scan->staged_pos = 0;
+	scan->staged_given = 0;
 	if (scan->segments.next != NULL)
 		lakehouse_delta_clear(scan->delta);
 	else
 		lakehouse_delta_rewind(scan->delta);
-}
-
-/*
- * Does this scan see what command "cid" of this transaction wrote or deleted?
- * As for a heap: only what was done before its snapshot was taken. So a
- * statement does not read its own rows, and an open cursor stays as it was.
- */
-static inline bool
-own_write_visible(LakehouseTableScanDesc scan, CommandId cid)
-{
-	Snapshot	snapshot = scan->rs_base.rs_snapshot;
-
-	return snapshot == NULL || !IsMVCCSnapshot(snapshot) || cid < snapshot->curcid;
 }
 
 /*
@@ -4295,6 +4313,10 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 		 * A cursor can acquire transaction-local rows or tombstones after
 		 * ExecutorStart. Check the descriptor before it produces build keys
 		 * or accepts a bound.
+		 *
+		 * A filter judges rows of files that own tombstones can hide.  None
+		 * appears under a scan that has given a row: UPDATE, DELETE and MERGE
+		 * are refused then (lookup_scan_for_dml), as is TRUNCATE.
 		 */
 		if (scan->staged_lazy || !lakehouse_scan_parallel_capable(bscan))
 			lakehouse_join_filter_retire(scan->join);
@@ -4327,6 +4349,7 @@ lakehouse_scan_getnextslot(TableScanDesc bscan, ScanDirection direction,
 
 					if (!own_write_visible(scan, entry->staged_cids[scan->staged_pos++]))
 						continue;
+					scan->staged_given = scan->staged_pos;
 					ExecClearTuple(slot);
 					lakehouse_overlay_tid(scan, slot);
 					slot_start = lakehouse_slot_profile_start();
@@ -6391,6 +6414,7 @@ stage_slot(LakehouseWriteEntry *entry, TupleTableSlot *slot, TupleDesc tupdesc,
 			slot->tts_isnull[j];
 	}
 	entry->staged_rows++;
+	entry->oldest_change = Min(entry->oldest_change, writer);
 	MemoryContextSwitchTo(old);
 }
 
@@ -8287,6 +8311,9 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 
 	if (event != SUBXACT_EVENT_ABORT_SUB || write_entries == NULL)
 		return;
+
+	/* Whatever is undone below, open scans look again. */
+	own_writes_changed++;
 	hash_seq_init(&seq, write_entries);
 	while ((entry = hash_seq_search(&seq)) != NULL)
 	{
@@ -8303,7 +8330,6 @@ lakehouse_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 				pg_datalake_write_free(entry->ws);
 			MemoryContextDelete(entry->mcxt);
 			hash_search(write_entries, &relid, HASH_REMOVE, NULL);
-			write_entries_freed++;
 			continue;
 		}
 

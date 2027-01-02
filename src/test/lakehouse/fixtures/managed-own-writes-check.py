@@ -11,11 +11,17 @@ CURSORS read on after a rollback to a savepoint, which can free all that the
 transaction knew of its writes to the table. A server with assertions overwrites
 freed memory. Other work after the rollback does so in any server.
 
+STEPS are for a cursor that belongs to a function of the running statement. Its
+snapshot includes that statement, whose rows it gives as they come. A heap gives
+those of them that are there when it reads a page, so the rows expected here
+are listed, not read from a heap.
+
 Runs on a fork build, or with --stock where lakehouse_managed is installed.
 """
 
 from importlib import import_module
 import json
+import re
 import subprocess
 import sys
 
@@ -143,6 +149,50 @@ CUT = {
     "the first deletions of the transaction cut": "INSERT INTO {0} VALUES (3001, 'own'); " + CURSOR + "SAVEPOINT s; DELETE FROM {0} "
                                                   "WHERE score < 1300; FETCH {3} FROM c; " + UNDO + NEW + "FETCH ALL c",
 }
+# Runs steps of a cursor c and returns the rows that it gave: {"open": query},
+# a number of rows to FETCH, {"run": command}, {"undo": steps} in a block that
+# fails, and {"deep": steps} in a function one level further down.
+PLAY = """
+CREATE FUNCTION play(t text, steps jsonb) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE c refcursor := 'c'; s jsonb; x bigint; seen text := ''; BEGIN
+  FOR s IN SELECT jsonb_array_elements(steps) LOOP
+    IF jsonb_typeof(s) = 'number' THEN
+      FOR i IN 1 .. s::int LOOP FETCH c INTO x; EXIT WHEN NOT FOUND; seen := seen || ' ' || x; END LOOP;
+    ELSIF s ? 'undo' THEN
+      BEGIN seen := seen || play(t, s -> 'undo'); RAISE 'undone'; EXCEPTION WHEN raise_exception THEN NULL; END;
+    ELSIF s ? 'deep' THEN EXECUTE format('SELECT %L || play(%L, %L)', seen, t, s -> 'deep') INTO seen;
+    ELSIF s ? 'open' THEN OPEN c FOR EXECUTE format(s ->> 'open', t);
+    ELSE EXECUTE format(s ->> 'run', t); END IF;
+  END LOOP; RETURN seen; END$$;
+CREATE FUNCTION play_at(t text, n bigint, steps jsonb) RETURNS text LANGUAGE plpgsql AS $$ BEGIN
+  PERFORM set_config('own.seen', current_setting('own.seen') || play(t, steps -> n::text), true) WHERE steps ? n::text; RETURN 'run'; END$$;
+CREATE FUNCTION play_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+  IF NEW.score > 5000 THEN PERFORM play_at(TG_TABLE_NAME, NEW.score - 5000, TG_ARGV[0]::jsonb); END IF; RETURN NEW; END$$"""
+# Each adds the rows 5001 to 5020 and runs the steps of n before it adds 5000 + n.
+RUNNING = {
+    "INSERT": "INSERT INTO {0} SELECT 5000 + g, play_at('{0}', g, '{1}') FROM generate_series(1, 20) g",
+    "MERGE": "MERGE INTO {0} a USING generate_series(1, 20) g ON false WHEN NOT MATCHED THEN INSERT VALUES (5000 + g, play_at('{0}', g, '{1}'))",
+    "COPY": "CREATE TRIGGER play BEFORE INSERT ON {0} FOR EACH ROW EXECUTE FUNCTION play_row('{1}'); COPY {0} FROM STDIN;\n"
+            + "".join(f"{5000 + n}\tcopied\n" for n in range(1, 21)) + "\\.\n",
+}
+OPEN, UNDONE = {"open": "SELECT score FROM %I"}, {"run": "INSERT INTO %I SELECT -g, NULL FROM generate_series(1, 4) g"}
+PASSES = {"open": "SELECT a.score FROM generate_series(1, 3) k, LATERAL (SELECT score FROM %I WHERE k > 0 OFFSET 0) a"}
+# The tables have 600 rows in files and 300 in a segment. The scan of a staged
+# table gives the transaction's own rows between them.
+STEPS = {
+    "the first change of the transaction": {1: [OPEN, 1], 20: [2000]},
+    "after an INSERT that was undone": {1: [{"undo": [UNDONE]}, OPEN, 1], 20: [2000]},
+    "the write state freed, and made again": {1: [OPEN, {"undo": [UNDONE, 1]}], 20: [2000]},
+    "freed twice": {1: [OPEN, {"undo": [UNDONE, {"undo": [UNDONE, 1]}, 1]}], 20: [2000]},
+    "two levels deep": {1: [{"deep": [OPEN, 1]}], 20: [{"deep": [2000]}]},
+    "every pass over the table": {1: [PASSES, {"undo": [UNDONE, 905]}], 20: [5000]},
+    **{f"rows cut after {n}": {1: [OPEN, n], 3: [{"undo": [UNDONE, 5]}], 20: [2000]} for n in (1, 598, 602, 604, 700)},
+    "rows cut twice": {1: [OPEN, 601], 3: [{"undo": [UNDONE, {"undo": [UNDONE, 2]}, 3]}], 5: [{"undo": [UNDONE, 3]}], 20: [2000]},
+}
+# A cursor whose reader leaves out rows that its query does not need, by the
+# rows of the file. The DELETE that opens it takes one of those that are left.
+GROUPED = ("SET LOCAL enable_hashagg = off; SET LOCAL max_parallel_workers_per_gather = 0; ",
+           "SELECT k FROM keys WHERE k IS NOT NULL GROUP BY k HAVING count(DISTINCT v) > 1")
 # A commit reads a cursor that is held from its start once more.
 HELD = ("DECLARE c CURSOR WITH HOLD FOR SELECT score FROM {0}; " + SAVED + "FETCH 5 FROM c; " + UNDO
         + "FETCH 3 FROM c; COMMIT; FETCH ALL c; CLOSE c")
@@ -193,9 +243,9 @@ def cursor_plans(db):
     """What the scans of a cursor run with.
 
     DECLARE asks for no parallel plan, so a cursor has no workers. A scan has no
-    helpers while it holds write state with changes. After a rollback has freed
-    that, the next pass of the scan may have them, also beside a later change,
-    which the cursor does not see.
+    helpers in a pass that begins when its snapshot sees a change of the
+    transaction. It may have them beside other changes: after a rollback, before
+    a later change, and in an INSERT that reads the table it writes.
     """
     query = "SELECT score FROM direct WHERE score > 2"
     assert "Workers Launched: 0" not in (plan := sql(db, PARALLEL.replace("LOCAL ", "") + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + query)), plan
@@ -206,16 +256,50 @@ def cursor_plans(db):
         return
     # auto_explain sends the plan of the cursor to the client as it closes.
     passes = ("LOAD 'auto_explain'; SET auto_explain.log_min_duration = 0; SET auto_explain.log_analyze = on; "
-              "SET auto_explain.log_level = 'notice'; " + HELPERS + "BEGIN; "
+              "SET auto_explain.log_level = 'notice'; " + HELPERS + "BEGIN; {} "
               "DECLARE c CURSOR FOR SELECT k, score FROM generate_series(1, 3) k, LATERAL (SELECT score FROM direct WHERE k > 0 OFFSET 0) a; "
               "SAVEPOINT s; DELETE FROM direct WHERE score = 20; FETCH 5 FROM c; {} FETCH ALL c; CLOSE c; ROLLBACK")
     wanted = sql(db, "SELECT k, score FROM generate_series(1, 3) k, direct").splitlines()
-    for end, started in (("ROLLBACK TO s;", True), ("", False),
-                         ("ROLLBACK TO s; INSERT INTO direct VALUES (-1, 'later');", True)):
-        result = subprocess.run(PSQL + ["-d", db], input=passes.format(end), capture_output=True, text=True, timeout=35)
-        assert result.returncode == 0 and sorted(result.stdout.splitlines()) == sorted(wanted), (end, result)
+    for first, end in (("", ""), ("", "ROLLBACK TO s;"), ("", "ROLLBACK TO s; INSERT INTO direct VALUES (-1, 'later');"),
+                       ("DELETE FROM direct WHERE score = 30;", "")):
+        result = subprocess.run(PSQL + ["-d", db], input=passes.format(first, end), capture_output=True, text=True, timeout=35)
+        assert result.returncode == 0 and sorted(result.stdout.splitlines()) == sorted(
+            row for row in wanted if not first or not row.endswith("|30")), (first, end, result)
         plan = result.stderr[result.stderr.index("DECLARE c CURSOR"):]
-        assert (helpers(plan)[1] > 0) == started, (end, helpers(plan), plan)
+        assert (helpers(plan)[1] == 0) == bool(first), (first, end, helpers(plan), plan)
+    explain = HELPERS + "BEGIN; EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "
+    passes = "SELECT score, 'copy' FROM generate_series(1, 3) k, LATERAL (SELECT score FROM direct WHERE k > 0 OFFSET 0) a; ROLLBACK"
+    alone, copied = (helpers(sql(db, explain + command + passes)) for command in ("", "INSERT INTO direct "))
+    assert alone[1] > 0 and copied == alone, (alone, copied)
+
+
+def running_statements(c):
+    """A cursor in a function of the statement that changes its table."""
+    c.sql(PLAY)
+    own = "INSERT INTO {0} SELECT 3000 + g, 'own' FROM generate_series(1, 3) g; "
+    added = list(range(5001, 5020))
+    for table in ("direct", "staged"):
+        rows = [int(x) for x in c.sql(f"SELECT score FROM {table}").split()]
+        assert len(rows) == 900, (table, len(rows))
+        for name, steps in STEPS.items():
+            for first in ("", own):
+                old = rows + ([3001, 3002, 3003] if first else [])
+                # The first pass ends before the statement adds a row.
+                want = sorted((old * 3 + added * 2) if name.startswith("every pass") else old + added)
+                for command, body in RUNNING.items():
+                    seen = sql(c.db, "BEGIN; SET LOCAL own.seen = ''; " + (first + body).format(table, json.dumps(steps))
+                               + "; SELECT current_setting('own.seen'); ROLLBACK")
+                    seen = sorted(map(int, seen.splitlines()[-1].split()))
+                    assert seen == want, (table, name, command, first, len(seen), len(want), sorted(set(want) ^ set(seen)))
+
+    c.sql(f"CREATE TABLE keys (k bigint, v bigint) USING lakehouse; SELECT lakehouse.attach_table('keys', '{c.db}.events_keys', 'fdwcat'); "
+          "INSERT INTO keys SELECT k, v FROM generate_series(1, 500) k, generate_series(1, 6) v ORDER BY 1, 2; "
+          "CREATE FUNCTION open_keys(x bigint) RETURNS bigint LANGUAGE plpgsql AS $$DECLARE c refcursor := 'c'; BEGIN "
+          f"IF NOT EXISTS (SELECT FROM pg_cursors WHERE name = 'c') THEN OPEN c FOR {GROUPED[1]}; END IF; RETURN x; END$$")
+    plan = sql(c.db, "BEGIN; " + GROUPED[0] + "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + GROUPED[1] + "; ROLLBACK")
+    assert re.search("membership batches reduced: [1-9]", plan), plan
+    groups = sql(c.db, "BEGIN; " + GROUPED[0] + "DELETE FROM keys WHERE open_keys(v) = 1; FETCH ALL c; ROLLBACK").split()
+    assert sorted(map(int, groups)) == list(range(1, 501)), len(groups)
 
 
 def check(c):
@@ -277,6 +361,7 @@ def check(c):
     for table in ("direct", "staged"):
         compare(c.db, table, {f"{name}, near {row}, after {n}": body.format("{0}", row, other, n) for name, body in CUT.items()
                               for row, other in ((20, 1003), (1020, 3)) for n in (5, 620, 700, 920)})
+    running_statements(c)
     for name, body in held.items():
         heap, *managed = (outcome(c.db, table, body, "") for table in ("heap", "direct", "staged"))
         assert isinstance(heap, list) and managed == [heap, heap], (name, managed, heap)
@@ -290,7 +375,7 @@ def check(c):
         heap, *managed = (c.sql(f"SELECT score, label FROM {table} ORDER BY 1, 2") for table in ("heap", "direct", "staged"))
         assert managed == [heap, heap], (body, managed, heap)
     print(json.dumps({"case": "managed-own-writes", "own rows": list(INSERTS), "changes": list(CHANGES),
-                      "cursors": [*CURSORS, *CUT, "held over a commit"], "errors": list(ERRORS), "refused": TWO_PARTS}))
+                      "cursors": [*CURSORS, *CUT, "held over a commit"], "running": [list(RUNNING), list(STEPS), "a grouped cursor"], "errors": list(ERRORS), "refused": TWO_PARTS}))
 
 
 if __name__ == "__main__":

@@ -122,7 +122,6 @@ typedef struct LakehouseWriteEntry
 	 */
 	Oid			relid;
 	SubTransactionId created_subid; /* owns cached destination and layout */
-	uint64		serial;			/* no other entry of this backend has it */
 
 	/*
 	 * The relation's name as it was in the statement that created this entry,
@@ -149,6 +148,7 @@ typedef struct LakehouseWriteEntry
 	int			staged_capacity;
 	CommandId  *staged_cids;	/* the command that wrote it */
 	int			staged_rows;
+	CommandId	oldest_change;	/* no staged row or tombstone is older */
 	int			natts;
 	TupleDesc	tupdesc;
 	/* identity, resolved at first insert */

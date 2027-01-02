@@ -114,11 +114,17 @@ part whose every row the first had already deleted; before, it skipped those
 rows (`managed-own-writes-check.py`). A cursor starts the scan of a table when a
 `FETCH` first reads that table, and that can be after a savepoint. If the
 transaction's first write to the table came after the savepoint too, `ROLLBACK TO`
-frees the whole write state under the cursor. The scan notices it by a counter of
-freed states, and gives the rows of its snapshot as before. A scan has no helpers
-while it holds write state of its transaction that has changes. A scan that started
-before the first change, or whose write state was freed by a rollback, may have
-them: it sees none of the later changes. At PRE-COMMIT, before the staged-row push:
+frees the whole write state under the cursor. An open scan can also see write state
+appear: a function called by an `INSERT` can have the cursor, whose snapshot then
+includes that `INSERT`. One counter goes up when write state is made or freed and at
+each rollback of a subtransaction. When it has changed, a scan looks its write state
+up again and goes back to the place after the last own row that it gave. All own rows
+behind that were unseen, and a rollback may have put other rows in their places. It
+cannot have undone a row that the cursor gave, as that ends the cursor too. In a
+bound scan own writes never appear. The readers' filters, scan helpers and parallel
+workers are for a scan whose snapshot sees no change of its transaction. Changes that
+it does not see do not count: an `INSERT` that reads its own table may have helpers.
+At PRE-COMMIT, before the staged-row push:
 
 1. **Rewrite pass** — each tombstoned file is re-read FROM THE BASE SNAPSHOT
    (never the catalog's current snapshot: that would race a concurrent
