@@ -1,5 +1,5 @@
 -- From 0.9 to 0.10 (2026-12-25): a publish deletes the ledger rows it
--- published (spec 15 §4.3), so an empty ledger no longer shows that nothing
+-- published (spec 15 section 4.3), so an empty ledger no longer shows that nothing
 -- was published. The enrollment that requires that asks for the published
 -- base as well.
 
