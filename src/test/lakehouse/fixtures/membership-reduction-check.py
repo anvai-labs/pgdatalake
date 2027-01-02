@@ -43,6 +43,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from unittest.mock import patch
+from uuid import uuid4
 
 import pyarrow as pa
 
@@ -484,21 +485,26 @@ def main(db, root):
                     ends(f"SELECT 1 / (k - k) FROM ({query}) q", "division by zero")
                     delays.update(dict.fromkeys(paths, 2))
 
-                    def cancel_read():
-                        """Cancel once a page is asked for: a file is open then, and its session is found."""
+                    def cancel_read(app):
+                        """Cancel this round's session once it has opened the file and requested a page."""
                         for _ in range(600):
-                            if any(delays.seen.get(path, 0) > delays.spare for path in paths) and "t" in sql(db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() "
-                                                              "AND query LIKE 'EXECUTE q%' AND state = 'active' AND backend_type = 'client backend'"):
-                                return
+                            if any(delays.seen.get(path, 0) > delays.spare for path in paths):
+                                sent = sql(db, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                                               f"WHERE datname = current_database() AND application_name = '{app}' "
+                                               "AND query LIKE 'EXECUTE q%' AND state = 'active' AND backend_type = 'client backend'")
+                                if sent == "t":
+                                    return
                             time.sleep(0.1)
+                        raise AssertionError(("no active reader to cancel", app))
 
                     for failing, reason in (("SET statement_timeout = '400ms'; EXECUTE q", "statement timeout"), ("EXECUTE q", "user request")):
                         delays.seen.clear()
                         delays.spare = 2    # both belong to the open
                         if reason == "user request":
                             with ThreadPoolExecutor(1) as other_session:
-                                cancelled = other_session.submit(cancel_read)
-                                ends(failing, reason)
+                                app = "reduce_" + uuid4().hex
+                                cancelled = other_session.submit(cancel_read, app)
+                                ends(f"SET application_name = '{app}'; {failing}", reason)
                                 cancelled.result()
                         else:
                             ends(failing, reason)
