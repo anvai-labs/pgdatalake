@@ -106,11 +106,27 @@ twice therefore changes it once, `MERGE` raises `21000`, and all three raise
 `27000` when the row was changed before the statement opened its scan, as by a
 statement trigger. A function that changes the table while the scan is open,
 called for each row or in `score = (SELECT f())`, is refused with `55000`, as
-before. Two parts of one statement that change the same
+before. So is an `UPDATE` or `DELETE` of a table under an open cursor that has
+fetched from it, which a heap allows. Two parts of one statement that change the same
 table (`WITH d AS (DELETE …) DELETE …`) are refused with `55000` too, because
 two scans could have found the row. Since this change that includes a second
 part whose every row the first had already deleted; before, it skipped those
-rows (`managed-own-writes-check.py`). At PRE-COMMIT, before the staged-row push:
+rows (`managed-own-writes-check.py`). A cursor starts the scan of a table when a
+`FETCH` first reads that table, and that can be after a savepoint. If the
+transaction's first write to the table came after the savepoint too, `ROLLBACK TO`
+frees the whole write state under the cursor. An open scan can also see write state
+appear: a function called by an `INSERT` can have the cursor, whose snapshot then
+includes that `INSERT`. And a rollback can undo a row that the cursor has given: the
+query of a `LANGUAGE sql` function that returns a set begins at the first `FETCH`, so
+it can see a change that is younger than the cursor. One counter goes up when write
+state is made or freed and at each rollback of a subtransaction. When it has changed,
+a scan looks its write state up again and goes on behind the last own row that it
+gave. Each staged row has a number that rises and is never used again, so the scan
+finds the place also if that row is undone and others are in its place. In a bound
+scan own writes never appear. The readers' filters, scan helpers and parallel
+workers are for a scan whose snapshot sees no change of its transaction. Changes that
+it does not see do not count: an `INSERT` that reads its own table may have helpers.
+At PRE-COMMIT, before the staged-row push:
 
 1. **Rewrite pass** — each tombstoned file is re-read FROM THE BASE SNAPSHOT
    (never the catalog's current snapshot: that would race a concurrent

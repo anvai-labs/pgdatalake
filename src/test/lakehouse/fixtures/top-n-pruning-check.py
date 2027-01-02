@@ -19,12 +19,14 @@ Pins:
      and, in a build with assertions, with no key left over from a parallel pass.
   5. Workers share the tightest cutoff, and take none where the leader has none.
   6. Managed tables of the fork: a scan that projects or filters takes the
-     cutoff, one with a row this transaction staged does not.
+     cutoff. One that sees a change of its transaction does not, and one beside a
+     change that it does not see does.
   7. A cursor and a cached plan keep their answers; the setting is off by default.
   8. NULLS FIRST: a NULL takes one of the n places, and a file or row group that
      may hold one is read. Once NULLs fill the places, only those are. A file
      without the column is one of them.
 """
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from functools import partial
@@ -761,10 +763,57 @@ def main(db, root):
                             "SELECT i, u FROM m_down ORDER BY i DESC NULLS LAST, u LIMIT 2; ROLLBACK", "down")
             assert got == ["7000|9002", text(ordered(live("down"), "i", True), "i")[0]], got
             assert read == list(range(PARTS)), read
-            # Rows staged after the cursor was declared.
-            got, read = run(MODES["serial"] + ON, "BEGIN; DECLARE c CURSOR FOR SELECT i, u FROM m_down ORDER BY i DESC NULLS LAST, u "
-                            "LIMIT 2; INSERT INTO m_down VALUES (7000, 0, '2000-01-01', 9002); FETCH ALL FROM c; ROLLBACK", "down")
-            assert got == text(ordered(live("down"), "i", True), "i")[:2] and read == list(range(PARTS)), (got, read)
+            # A change that the cursor does not see leaves it its cutoff. The rows that set
+            # the cutoff are in its answer, whatever the transaction did to them later.
+            best = text(ordered(live("down"), "i", True), "i")[:2]
+            top = "SELECT i, u FROM m_down ORDER BY i DESC NULLS LAST, u LIMIT 2"
+            insert = "INSERT INTO m_down VALUES (7000, 0, '2000-01-01', 9002); "
+            first = f"WHERE i = {best[0].split('|')[0]}; "
+
+            def requests(statements):
+                before = len(calls)
+                got = sql(db, COLD + MODES["serial"] + statements).splitlines()
+                return got, Counter(path for _, path in calls[before:] if "/down/part-" in path)
+
+            for change in (insert, f"DELETE FROM m_down {first}", f"UPDATE m_down SET i = -7000 {first}",
+                           f"SAVEPOINT s; {insert}ROLLBACK TO s; ", f"SAVEPOINT s; DELETE FROM m_down {first}ROLLBACK TO s; {insert}"):
+                # A DELETE and an UPDATE read every file themselves. The others are the cursor's.
+                _, own = requests(f"BEGIN; {change}ROLLBACK")
+                for setting, parts in ((ON, 1), ("", PARTS)):
+                    got, read = requests(setting + f"BEGIN; DECLARE c CURSOR FOR {top}; {change}FETCH ALL FROM c; ROLLBACK")
+                    assert got == best and len(read - own) == parts, (setting, change, got, own, read)
+            # A staged table takes no cutoff at all: rows that are not published have no bounds.
+            sql(db, f"CREATE TABLE s_down ({declared}) USING lakehouse WITH (write_mode='staged'); "
+                    f"SELECT lakehouse.attach_table('s_down', '{db}.down', 'catalog'); SELECT lakehouse.adopt_base('s_down')")
+            for change in ("", insert, f"SAVEPOINT s; {insert}ROLLBACK TO s; "):
+                got, read = run(MODES["serial"] + ON, f"BEGIN; DECLARE c CURSOR FOR {top}; {change}FETCH ALL FROM c; ROLLBACK"
+                                .replace("m_down", "s_down"), "down")
+                assert got == best and read == list(range(PARTS)), (change, got, read)
+            # One that it sees ends the cutoff: from before the cursor, or from before its first
+            # FETCH if a function runs the query. Each pass may take its own view of an undone one.
+            twice = top.replace("LIMIT 2", "LIMIT 2 + 0 * k")
+            sql(db, f"""CREATE FUNCTION best() RETURNS SETOF text LANGUAGE sql VOLATILE AS
+                'SELECT i || ''|'' || u FROM generate_series(1, 2) k, LATERAL ({twice}) q'""")
+            new = ["7000|9002", best[0]]
+            for query, want_seen in ((f"{insert}DECLARE c CURSOR FOR {top}; ", new), (f"DECLARE c CURSOR FOR SELECT best(); {insert}", new * 2),
+                                     (f"DECLARE c CURSOR FOR SELECT best(); SAVEPOINT s; {insert}FETCH 1 FROM c; ROLLBACK TO s; ", new + best)):
+                got, read = run(MODES["serial"] + ON, f"BEGIN; {query}FETCH ALL FROM c; ROLLBACK", "down")
+                assert got == want_seen and read == list(range(PARTS)), (query, got, read)
+            # A row can appear after the first pass has used a cutoff: the one before in a running INSERT.
+            sql(db, f"""CREATE FUNCTION peek() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE c refcursor := 'c'; r record; BEGIN
+                IF NEW.u = 9001 THEN OPEN c FOR SELECT q.* FROM generate_series(1, 2) k, LATERAL ({twice}) q; END IF;
+                FOR n IN 1..2 LOOP
+                    FETCH c INTO r;
+                    PERFORM set_config('peek.seen', current_setting('peek.seen', true) || r.i || '|' || r.u || ' ', true);
+                END LOOP;
+                RETURN NEW; END$$;
+                CREATE TRIGGER peek BEFORE INSERT ON m_down FOR EACH ROW WHEN (NEW.u > 9000) EXECUTE FUNCTION peek()""")
+            for rows, seen, parts in ((1, best, [0]), (2, [*best, "7000|9001", best[0]], list(range(PARTS)))):
+                got, read = run(MODES["serial"] + ON, "BEGIN; SET LOCAL peek.seen = ''; INSERT INTO m_down SELECT 7000, 0, '2000-01-01', 9000 + g "
+                                f"FROM generate_series(1, {rows}) g; SELECT current_setting('peek.seen'); ROLLBACK", "down")
+                assert got[-1].split() == seen and read == parts, (rows, got, read)
+            sql(db, "DROP TRIGGER peek ON m_down")
             got, _ = run(MODES["serial"] + ON, "SELECT id, q.* FROM loc, LATERAL (SELECT i, u FROM m_up ORDER BY i, u "
                          "LIMIT n OFFSET o) q ORDER BY id, i, u", "up")
             assert len(got) == 98 and got[0] == f"1|{want[0]}" and got[-1] == f"4|{want[2]}", got
