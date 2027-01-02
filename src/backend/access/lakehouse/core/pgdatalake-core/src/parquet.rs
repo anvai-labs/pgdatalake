@@ -3835,33 +3835,38 @@ fn validate_iceberg_type(
     }
 }
 
-/// The cells of another stored type may be other values: bytes are copied as
-/// the text `\x62`, and the text `\x62` as one byte. So a string has to come
-/// from text, or from plain bytes that are read as text ([`unmarked_text`]),
-/// and a binary value from bytes. A type that holds more than the table's
-/// loses the rest: digits of a decimal or a float, the time of a date. The
-/// stored type decides, not the values. Timestamps and times are the
-/// exception: they are stored in microseconds, whatever the file has.
+/// The stored types that a rewrite copies into a column of the table. It takes
+/// the cells of a file as text, so the text of another type may be another
+/// value: bytes are copied as the text `\x62`, a fraction is cut. Each type
+/// here has only values that the table's type holds, or the host's input of the
+/// text or the writer refuses the value (integers and decimals past the range
+/// or the digits of the column, a text that is no UUID). Timestamps and times are the exception: they
+/// are stored in microseconds, whatever the file has. [`unmarked_text`] reads
+/// plain bytes as a string.
 #[cfg(feature = "host-integration")]
 fn check_copied_type(
     column: &crate::writer::WriteColumn,
     stored: &arrow::datatypes::DataType,
 ) -> Result<(), StorageError> {
-    use crate::catalog::metadata::IcebergType;
-    use arrow::datatypes::DataType;
-    let same = match column.ty {
-        IcebergType::String => *stored == DataType::Utf8 || unmarked_text::holds(stored),
-        IcebergType::Binary => *stored == DataType::Binary,
-        IcebergType::Decimal { scale, .. } => match *stored {
-            DataType::Decimal128(_, held) | DataType::Decimal256(_, held) => {
-                i64::from(held) <= i64::from(scale)
-            }
-            DataType::Float32 | DataType::Float64 => false,
-            _ => true,
-        },
-        IcebergType::Float => *stored != DataType::Float64,
-        IcebergType::Date => !matches!(stored, DataType::Timestamp(..)),
-        _ => true,
+    use crate::catalog::metadata::IcebergType as Table;
+    use arrow::datatypes::DataType as File;
+    let same = match (&column.ty, stored) {
+        (Table::Boolean, File::Boolean)
+        | (Table::Int | Table::Long | Table::Decimal { .. }, File::Int32 | File::Int64)
+        | (Table::Float, File::Float32)
+        | (Table::Double, File::Int32 | File::Float32 | File::Float64)
+        | (Table::Date, File::Date32)
+        | (Table::Time, File::Time32(_) | File::Time64(_))
+        | (Table::Timestamp, File::Date32 | File::Timestamp(..))
+        | (Table::Timestamptz, File::Timestamp(..))
+        | (Table::String | Table::Uuid, File::Utf8)
+        | (Table::Uuid, File::FixedSizeBinary(16))
+        | (Table::Binary, File::Binary) => true,
+        (Table::Decimal { scale, .. }, File::Decimal128(_, held)) => {
+            i64::from(*held) <= i64::from(*scale)
+        }
+        (Table::String, _) => unmarked_text::holds(stored),
+        _ => false,
     };
     if same {
         return Ok(());

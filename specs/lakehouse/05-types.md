@@ -147,23 +147,37 @@ known upstream quirk, not a reader bug.
     a value as text. Bound reads and both rewrites refuse it.
 
 - The copy-on-write rewrite takes the rows it keeps as text, so it copies a
-  string or binary column only if that text is the value. An Iceberg string
-  has to be stored as text (`STRING`, `UTF8` or `JSON` in the Parquet schema)
-  or as the bytes of a text, as above, and a binary value as plain bytes.
-  Three types lose what the table's type cannot hold: a decimal of a larger
-  scale or a floating-point number in a decimal column, a double in a float
-  column, and a timestamp in a date column. The rewrite refuses any other stored
-  type of a string or binary column, and these three, with SQLSTATE `0A000` when
-  it opens the file, before it reads a row of it. The type decides, not the
-  values: a column of NULLs alone is refused too. Bytes that are not valid UTF-8
-  fail it when it reads them. The `UPDATE`, `DELETE` or `MERGE` fails, at
-  `COMMIT` inside a transaction block, and no snapshot is committed. Rows kept
-  from another file of the same transaction may have been uploaded by then; they
-  stay behind as orphans, as after any failed commit. The rewrite of data files
-  binds to the schema and refuses such a file too.
-  Times and timestamps are no such case: the rewrite stores microseconds,
-  whatever the unit of the file, and says nothing.
-  Two declared types do not keep a value as it is, also in a row that the
+  column only from a stored type whose values the table's type holds. This is
+  the whole list. `check_copied_type` in `parquet.rs` has it in the code.
+
+  | Type of the table | Stored types that are copied |
+  |---|---|
+  | `boolean` | boolean |
+  | `int`, `long` | 32-bit or 64-bit integer |
+  | `float` | float |
+  | `double` | float, double, 32-bit integer |
+  | `decimal(p, s)` | decimal with at most `s` digits after the point, 32-bit or 64-bit integer |
+  | `date` | date |
+  | `time` | time in any unit |
+  | `timestamp` | timestamp in any unit, date |
+  | `timestamptz` | timestamp in any unit |
+  | `string` | text (`STRING`, `UTF8` or `JSON` in the Parquet schema), or a byte array read as text, as above |
+  | `uuid` | 16 bytes of a fixed length, text |
+  | `binary` | byte array without one of those three marks |
+
+  The rewrite refuses any other pair with SQLSTATE `0A000` when it opens the
+  file, before it reads a row of it. The type decides, not the values: a column
+  of NULLs alone is refused too. An integer or decimal of the list can still be
+  too large for its column, and a text can be no UUID. Such a value fails the
+  statement, and no other value is stored for it. So do the bytes of a string
+  that are not valid UTF-8. The `UPDATE`, `DELETE` or `MERGE` fails, at `COMMIT`
+  inside a transaction block, and no snapshot is committed. Rows kept from
+  another file of the same transaction may have been uploaded by then; they stay
+  behind as orphans, as after any failed commit. The rewrite of data files binds
+  to the schema and takes fewer stored types.
+  Nanoseconds are the exception: the rewrite stores times and timestamps in
+  microseconds, whatever the unit of the file, and says nothing.
+- Two declared types do not keep a value as it is, also in a row that the
   statement did not touch. `char(n)` pads a shorter string from another engine
   with blanks to `n` characters, and `name` cuts a string at 63 bytes.
 

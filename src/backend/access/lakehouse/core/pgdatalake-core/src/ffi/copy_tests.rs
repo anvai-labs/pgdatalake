@@ -7,7 +7,7 @@ use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::TimeUnit;
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type,
-    Int64Type,
+    Int64Type, Int96, Int96Type,
 };
 use std::sync::Arc;
 
@@ -42,6 +42,12 @@ fn file(column: &str, bytes: &[u8]) -> Vec<u8> {
         "double" => out.typed::<DoubleType>().write_batch(&[0.5], None, None),
         "int32" => out.typed::<Int32Type>().write_batch(&[2], None, None),
         "int64" => out.typed::<Int64Type>().write_batch(&[2], None, None),
+        // Two nanoseconds into the day 1970-01-01.
+        "int96" => {
+            let mut value = Int96::new();
+            value.set_data(2, 0, 2_440_588);
+            out.typed::<Int96Type>().write_batch(&[value], None, None)
+        }
         other => panic!("{other}"),
     }
     .unwrap();
@@ -396,43 +402,183 @@ fn a_rewrite_refuses_a_column_it_could_change() {
     }
 }
 
-/// A type that holds more than the table's would lose the rest in the copy.
-/// One that holds as much or less is copied.
-#[test]
-fn a_rewrite_refuses_a_type_that_holds_more() {
-    for (held, column, copy) in [
-        ("decimal(9, 2)", "int32 at (DECIMAL(9,2))", Some("0.02")),
-        ("decimal(9, 2)", "int32 at (DECIMAL(9,1))", Some("0.2")),
-        ("decimal(9, 2)", "int64 at", Some("2")),
-        ("decimal(9, 2)", "int32 at (DECIMAL(9,3))", None),
-        ("decimal(9, 2)", "int64 at (DECIMAL(18,3))", None),
-        ("decimal(9, 2)", "float at", None),
-        ("decimal(9, 2)", "double at", None),
-        ("float", "float at", Some("0.5")),
-        ("float", "double at", None),
-        ("double", "float at", Some("0.5")),
-        ("double", "double at", Some("0.5")),
-        ("date", "int32 at (DATE)", Some("1970-01-03")),
-        ("date", "int64 at (TIMESTAMP(MICROS,true))", None),
-        ("date", "int64 at (TIMESTAMP(NANOS,false))", None),
-        // Stored in microseconds, as the release notes say.
-        (
-            "timestamp",
-            "int64 at (TIMESTAMP(NANOS,false))",
-            Some("1970-01-01 00:00:00.000000+00"),
-        ),
-    ] {
-        let what = format!("{held} from {column}");
-        match (copied(held, file(column, b"")), copy) {
-            (Ok(text), Some(copy)) => assert_eq!(text, copy, "{what}"),
-            (Err(error), None) => assert!(
-                error.starts_with("unsupported table: column \"at\" is ")
-                    && error.contains(" in this file, so a rewrite could"),
-                "{what}: {error}"
+/// How the files of the walk below declare the column.
+const STORED: [&str; 31] = [
+    "boolean at",
+    "int32 at",
+    "int64 at",
+    "int32 at (INTEGER(8,true))",
+    "int64 at (INTEGER(64,false))",
+    "float at",
+    "double at",
+    "int32 at (DECIMAL(9,1))",
+    "int32 at (DECIMAL(9,2))",
+    "int32 at (DECIMAL(9,3))",
+    "int64 at (DECIMAL(18,2))",
+    "binary at (DECIMAL(9,2))",
+    "fixed_len_byte_array(16) at (DECIMAL(38,2))",
+    "fixed_len_byte_array(16) at (DECIMAL(38,3))",
+    "int32 at (DATE)",
+    "int32 at (TIME(MILLIS,true))",
+    "int64 at (TIME(MICROS,true))",
+    "int64 at (TIME(NANOS,true))",
+    "int64 at (TIMESTAMP(MILLIS,true))",
+    "int64 at (TIMESTAMP(MICROS,true))",
+    "int64 at (TIMESTAMP(MICROS,false))",
+    "int64 at (TIMESTAMP(NANOS,false))",
+    "int96 at",
+    "binary at",
+    "binary at (STRING)",
+    "binary at (JSON)",
+    "binary at (ENUM)",
+    "fixed_len_byte_array(2) at (FLOAT16)",
+    "fixed_len_byte_array(4) at",
+    "fixed_len_byte_array(16) at",
+    "fixed_len_byte_array(16) at (UUID)",
+];
+
+const INTEGERS: &[(&str, &str)] = &[("int32 at", "2"), ("int64 at", "2")];
+const UUID: &str = "62626262-6262-6262-6262-626262626262";
+
+/// Each type of a table, the stored types that it takes, and the text that the
+/// rewrite copies from each. The module doc 05 of the specs has the same list.
+const COPIED: [(&str, &[(&str, &str)]); 13] = [
+    ("boolean", &[("boolean at", "t")]),
+    ("int", INTEGERS),
+    ("long", INTEGERS),
+    ("float", &[("float at", "0.5")]),
+    (
+        "double",
+        &[("int32 at", "2"), ("float at", "0.5"), ("double at", "0.5")],
+    ),
+    (
+        "decimal(9, 2)",
+        &[
+            ("int32 at", "2"),
+            ("int64 at", "2"),
+            ("int32 at (DECIMAL(9,1))", "0.2"),
+            ("int32 at (DECIMAL(9,2))", "0.02"),
+            ("int64 at (DECIMAL(18,2))", "0.02"),
+            ("binary at (DECIMAL(9,2))", "0.98"),
+            (
+                "fixed_len_byte_array(16) at (DECIMAL(38,2))",
+                "1307751841500077232133753393267187636.18",
             ),
-            (got, _) => panic!("{what}: {got:?}"),
+        ],
+    ),
+    ("date", &[("int32 at (DATE)", "1970-01-03")]),
+    (
+        "time",
+        &[
+            ("int32 at (TIME(MILLIS,true))", "00:00:00.002000"),
+            ("int64 at (TIME(MICROS,true))", "00:00:00.000002"),
+            ("int64 at (TIME(NANOS,true))", "00:00:00.000000"),
+        ],
+    ),
+    (
+        "timestamp",
+        &[
+            ("int32 at (DATE)", "1970-01-03"),
+            (
+                "int64 at (TIMESTAMP(MILLIS,true))",
+                "1970-01-01 00:00:00.002000+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(MICROS,true))",
+                "1970-01-01 00:00:00.000002+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(MICROS,false))",
+                "1970-01-01 00:00:00.000002+00",
+            ),
+            // Stored in microseconds, as the release notes say.
+            (
+                "int64 at (TIMESTAMP(NANOS,false))",
+                "1970-01-01 00:00:00.000000+00",
+            ),
+            ("int96 at", "1970-01-01 00:00:00.000000+00"),
+        ],
+    ),
+    (
+        "timestamptz",
+        &[
+            (
+                "int64 at (TIMESTAMP(MILLIS,true))",
+                "1970-01-01 00:00:00.002000+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(MICROS,true))",
+                "1970-01-01 00:00:00.000002+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(MICROS,false))",
+                "1970-01-01 00:00:00.000002+00",
+            ),
+            (
+                "int64 at (TIMESTAMP(NANOS,false))",
+                "1970-01-01 00:00:00.000000+00",
+            ),
+            ("int96 at", "1970-01-01 00:00:00.000000+00"),
+        ],
+    ),
+    (
+        "string",
+        &[
+            ("binary at", "b"),
+            ("binary at (STRING)", "b"),
+            ("binary at (JSON)", "b"),
+            ("binary at (ENUM)", "b"),
+        ],
+    ),
+    (
+        "uuid",
+        &[
+            ("fixed_len_byte_array(16) at", UUID),
+            ("fixed_len_byte_array(16) at (UUID)", UUID),
+            // The host reads it as a UUID, or fails.
+            ("binary at (STRING)", "b"),
+            ("binary at (JSON)", "b"),
+        ],
+    ),
+    (
+        "binary",
+        &[("binary at", "\\x62"), ("binary at (ENUM)", "\\x62")],
+    ),
+];
+
+/// Every pair of a table's type and a stored type: one of the list is copied,
+/// and any other is refused when the rewrite opens the file.
+#[test]
+fn a_rewrite_copies_only_from_the_types_of_the_list() {
+    let mut wrong = Vec::new();
+    for (held, takes) in COPIED {
+        for (column, _) in takes {
+            assert!(STORED.contains(column), "{column}");
+        }
+        for column in STORED {
+            let length = match column
+                .split_once('(')
+                .filter(|_| column.starts_with("fixed"))
+            {
+                Some((_, rest)) => rest.split(')').next().unwrap().parse().unwrap(),
+                None => 1,
+            };
+            let want = takes.iter().find(|(stored, _)| *stored == column);
+            let got = copied(held, file(column, &b"b".repeat(length)));
+            let right = match (&got, want) {
+                (Ok(text), Some((_, want))) => text == want,
+                (Err(error), None) => {
+                    error.starts_with("unsupported table: column \"at\" is ")
+                        && error.contains(" in this file, so a rewrite could")
+                }
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!("{held} from {column}: {got:?}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A file without the column, or with another name for it, is not one that
