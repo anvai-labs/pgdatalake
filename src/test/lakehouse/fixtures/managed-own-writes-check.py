@@ -11,6 +11,10 @@ CURSORS read on after a rollback to a savepoint, which can free all that the
 transaction knew of its writes to the table. A server with assertions overwrites
 freed memory. Other work after the rollback does so in any server.
 
+LAZY queries call a function LANGUAGE sql that returns a set. It runs as far as the
+cursor asks, and begins at the first FETCH. So it can see a change that came
+after the cursor and is undone under it.
+
 STEPS are for a cursor that belongs to a function of the running statement. Its
 snapshot includes that statement, whose rows it gives as they come. A heap gives
 those of them that are there when it reads a page, so the rows expected here
@@ -187,7 +191,23 @@ STEPS = {
     "two levels deep": {1: [{"deep": [OPEN, 1]}], 20: [{"deep": [2000]}]},
     "every pass over the table": {1: [PASSES, {"undo": [UNDONE, 905]}], 20: [5000]},
     **{f"rows cut after {n}": {1: [OPEN, n], 3: [{"undo": [UNDONE, 5]}], 20: [2000]} for n in (1, 598, 602, 604, 700)},
+    "a younger query, rows given and cut": {1: [{"open": "SELECT every_%I()"}], 3: [{"undo": [UNDONE, 906]}], 20: [2000]},
+    "a younger query, write state freed": {1: [{"open": "SELECT every_%I()"}, {"undo": [UNDONE, 904]}], 20: [2000]},
     "rows cut twice": {1: [OPEN, 601], 3: [{"undo": [UNDONE, {"undo": [UNDONE, 2]}, 3]}], 5: [{"undo": [UNDONE, 3]}], 20: [2000]},
+}
+# Queries of functions: {name: (body, times a row comes, passes, column)}.
+LAZY = {
+    "every": ("SETOF bigint", "SELECT score FROM {0}", 1, 1, 0),
+    "deep": ("SETOF bigint", "SELECT every_{0}()", 1, 1, 0),
+    "thrice": ("SETOF text", "SELECT a.label FROM {0} a, LATERAL generate_series(1, 3 + 0 * length(a.label))", 3, 1, 1),
+    "passes": ("SETOF bigint", "SELECT coalesce(a.score, 0) FROM generate_series(1, 2) k LEFT JOIN LATERAL (SELECT score FROM {0} WHERE k > 0 OFFSET 0) a ON true", 1, 2, 0),
+}
+LATER = "INSERT INTO {0} SELECT -900 - g, 'later ' || g FROM generate_series(1, 9) g; "
+LAZY_CHANGES = {
+    "INSERT": "INSERT INTO {0} SELECT -g, 'undone ' || g FROM generate_series(1, 4) g",
+    "UPDATE": "UPDATE {0} SET score = -score, label = 'undone ' || score WHERE score IN (3, 20, 1003, 1020)",
+    "DELETE": "DELETE FROM {0} WHERE score IN (3, 20, 1003, 1020)",
+    "TRUNCATE": "TRUNCATE {0}",
 }
 # A cursor whose reader leaves out rows that its query does not need, by the
 # rows of the file. The DELETE that opens it takes one of those that are left.
@@ -273,6 +293,56 @@ def cursor_plans(db):
     assert alone[1] > 0 and copied == alone, (alone, copied)
 
 
+def given(before, after, n, times, passes, column):
+    """What a scan gives if its view changes from before to after behind n results.
+
+    Both are lists of ((place, number), (score, label)) in the order of a scan."""
+    view, results = before, []
+    for _ in range(passes):
+        last, found = (-1, 0), False
+        while row := next((row for row in view if row[0] > last), None):
+            last, found = row[0], True
+            for _ in range(times):
+                results.append(row[1][column])
+                view = after if len(results) == n else view
+        if passes > 1 and not found:
+            results.append("0")
+            view = after if len(results) == n else view
+    return results
+
+
+def lazy_functions(db):
+    """A change that the query of a cursor sees, undone under the cursor."""
+    own = "INSERT INTO {0} SELECT 3000 + g, 'own ' || g FROM generate_series(1, 3) g; "
+    for table in ("direct", "staged"):
+        for name, (kind, body, *_) in LAZY.items():
+            sql(db, f"CREATE FUNCTION {name}_{table}() RETURNS {kind} LANGUAGE sql VOLATILE AS $$ {body.format(table)} $$")
+        rows = [tuple(row.split("|")) for row in sql(db, f"SELECT score, label FROM {table}").splitlines()]
+        number = {row: (2 if table == "staged" and row[1] == "segment" else 0, i) for i, row in enumerate(rows)}
+        for command, change in LAZY_CHANGES.items():
+            for first in ("",) if command == "TRUNCATE" else ("", own):
+                begin = "BEGIN; SET LOCAL enable_material = off; " + first.format(table)
+                seen = sql(db, begin + change.format(table) + f"; SELECT score, label FROM {table}; ROLLBACK").splitlines()
+                seen = [tuple(row.split("|")) for row in seen]
+                place = {**number, **{row: (1, i) for i, row in enumerate(seen) if row not in number}}
+                after = rows + [row for row in seen if row[0].startswith("300") and row not in number]
+                before, after = (sorted((place[row], row) for row in view) for view in (seen, after))
+                assert before != after, (table, command)
+                for name, (_, _, *how) in LAZY.items():
+                    whole = len(given(before, after, 0, *how))
+                    for n in (1, 2, 5, 598, 602, 604, 607, 700, 902, 1804, 1811, 1820):
+                        if n >= whole:
+                            continue
+                        for query, lazy in ((f"SELECT {name}_{table}()", True), (f"SELECT * FROM {name}_{table}()", False)):
+                            if not lazy and n != 5:
+                                continue
+                            got = sql(db, begin + f"DECLARE c CURSOR FOR {query}; SAVEPOINT s; " + change.format(table) + f"; FETCH {n} FROM c; "
+                                      "ROLLBACK TO s; " + (LATER.format(table) if n % 2 else "") + "FETCH ALL c; ROLLBACK").splitlines()
+                            want = given(before, after if lazy else before, n, *how)
+                            assert got == want, (table, command, first, query, n, len(got), len(want),
+                                                 next(((i, *pair) for i, pair in enumerate(zip(got, want)) if pair[0] != pair[1]), None))
+
+
 def running_statements(c):
     """A cursor in a function of the statement that changes its table."""
     c.sql(PLAY)
@@ -289,7 +359,10 @@ def running_statements(c):
                 for command, body in RUNNING.items():
                     seen = sql(c.db, "BEGIN; SET LOCAL own.seen = ''; " + (first + body).format(table, json.dumps(steps))
                                + "; SELECT current_setting('own.seen'); ROLLBACK")
-                    seen = sorted(map(int, seen.splitlines()[-1].split()))
+                    seen = list(map(int, seen.splitlines()[-1].split()))
+                    undone = [score for score in seen if score < 0]
+                    assert (undone != []) == ("younger" in name), (table, name, command, first, undone)
+                    seen = sorted(score for score in seen if score > 0)
                     assert seen == want, (table, name, command, first, len(seen), len(want), sorted(set(want) ^ set(seen)))
 
     c.sql(f"CREATE TABLE keys (k bigint, v bigint) USING lakehouse; SELECT lakehouse.attach_table('keys', '{c.db}.events_keys', 'fdwcat'); "
@@ -361,6 +434,7 @@ def check(c):
     for table in ("direct", "staged"):
         compare(c.db, table, {f"{name}, near {row}, after {n}": body.format("{0}", row, other, n) for name, body in CUT.items()
                               for row, other in ((20, 1003), (1020, 3)) for n in (5, 620, 700, 920)})
+    lazy_functions(c.db)
     running_statements(c)
     for name, body in held.items():
         heap, *managed = (outcome(c.db, table, body, "") for table in ("heap", "direct", "staged"))
@@ -375,7 +449,7 @@ def check(c):
         heap, *managed = (c.sql(f"SELECT score, label FROM {table} ORDER BY 1, 2") for table in ("heap", "direct", "staged"))
         assert managed == [heap, heap], (body, managed, heap)
     print(json.dumps({"case": "managed-own-writes", "own rows": list(INSERTS), "changes": list(CHANGES),
-                      "cursors": [*CURSORS, *CUT, "held over a commit"], "running": [list(RUNNING), list(STEPS), "a grouped cursor"], "errors": list(ERRORS), "refused": TWO_PARTS}))
+                      "cursors": [*CURSORS, *CUT, "held over a commit"], "lazy": [list(LAZY), list(LAZY_CHANGES)], "running": [list(RUNNING), list(STEPS), "a grouped cursor"], "errors": list(ERRORS), "refused": TWO_PARTS}))
 
 
 if __name__ == "__main__":

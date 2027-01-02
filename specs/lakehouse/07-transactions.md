@@ -116,12 +116,14 @@ rows (`managed-own-writes-check.py`). A cursor starts the scan of a table when a
 transaction's first write to the table came after the savepoint too, `ROLLBACK TO`
 frees the whole write state under the cursor. An open scan can also see write state
 appear: a function called by an `INSERT` can have the cursor, whose snapshot then
-includes that `INSERT`. One counter goes up when write state is made or freed and at
-each rollback of a subtransaction. When it has changed, a scan looks its write state
-up again and goes back to the place after the last own row that it gave. All own rows
-behind that were unseen, and a rollback may have put other rows in their places. It
-cannot have undone a row that the cursor gave, as that ends the cursor too. In a
-bound scan own writes never appear. The readers' filters, scan helpers and parallel
+includes that `INSERT`. And a rollback can undo a row that the cursor has given: the
+query of a `LANGUAGE sql` function that returns a set begins at the first `FETCH`, so
+it can see a change that is younger than the cursor. One counter goes up when write
+state is made or freed and at each rollback of a subtransaction. When it has changed,
+a scan looks its write state up again and goes on behind the last own row that it
+gave. Each staged row has a number that rises and is never used again, so the scan
+finds the place also if that row is undone and others are in its place. In a bound
+scan own writes never appear. The readers' filters, scan helpers and parallel
 workers are for a scan whose snapshot sees no change of its transaction. Changes that
 it does not see do not count: an `INSERT` that reads its own table may have helpers.
 At PRE-COMMIT, before the staged-row push:

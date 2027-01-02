@@ -147,6 +147,7 @@ typedef struct LakehouseWriteEntry
 	struct LakehouseStageRun *staged_run;	/* newest contiguous owner */
 	int			staged_capacity;
 	CommandId  *staged_cids;	/* the command that wrote it */
+	uint64	   *staged_ids;		/* rising, and never used again */
 	int			staged_rows;
 	CommandId	oldest_change;	/* no staged row or tombstone is older */
 	int			natts;
