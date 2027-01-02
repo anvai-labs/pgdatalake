@@ -23,6 +23,8 @@ pub(crate) fn arrow_type(ty: &IcebergType) -> Option<DataType> {
             DataType::Decimal128(precision, scale.cast_signed())
         }
         IT::Uuid => DataType::FixedSizeBinary(16),
+        // For reads alone. The writer refuses such a field.
+        IT::Fixed(length) => DataType::FixedSizeBinary(i32::try_from(*length).ok()?),
         _ => return None,
     })
 }
@@ -30,6 +32,13 @@ pub(crate) fn arrow_type(ty: &IcebergType) -> Option<DataType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fixed_length_past_what_arrow_holds_has_no_type() {
+        let fixed = |length| arrow_type(&IcebergType::Fixed(length));
+        assert_eq!(fixed(4), Some(DataType::FixedSizeBinary(4)));
+        assert_eq!(fixed(1 << 31), None);
+    }
 
     /// A decimal whose precision or scale is past what Arrow holds is not
     /// refused here: each number keeps its low eight bits.

@@ -55,12 +55,12 @@ COLUMNS = {"id": ("long", pa.int64(), "bigint"), "k": ("long", pa.int64(), "bigi
            "b": ("uuid", pa.binary(16), "bytea"), "w": ("binary", pa.binary(16), "bytea"),
            "u": ("uuid", pa.binary(16), "uuid"), "f4": ("fixed[4]", pa.binary(4), "bytea"),
            "f16": ("fixed[16]", pa.binary(16), "bytea")}
-# A table with an identity takes no binary value of a fixed length, and no
-# `fixed` field yet.
-BOUND = ("id", "k", "b", "u")
+# A bound table takes no `binary` field whose values have a fixed length.
+BOUND = ("id", "k", "b", "u", "f4", "f16")
 BYTES = ("b", "w", "f4", "f16")
 # A plan that is serial by its cost, since a limit of no workers allows no helper.
 HELPERS = "SET parallel_setup_cost = 1e12; SET lakehouse.scan_helpers = 2; SET lakehouse.instance_cache = off; "
+LATE = ("id", "f4", "f16", "u")
 LITERALS = {"some": 7, "high": 200, "single": 1234, "nowhere": None}
 QUERIES = """
     SELECT id, {c} FROM {t} WHERE {c} = {some} ORDER BY id
@@ -246,7 +246,7 @@ def reads(db, tables, columns, major):
     uuid = UUID(bytes=stored(7, 16))
     whole = [q.strip().format(all=", ".join(columns), t="{t}", uuid=uuid) for q in WHOLE.strip().splitlines()]
     queries = expand(QUERIES, kinds, major) + (whole if "u" in columns else whole[:1])
-    settings = [name for name in strings.SETTINGS if name != "helpers"] if len(kinds) > 1 else ["as shipped", "every reduction"]
+    settings = [name for name in strings.SETTINGS if name != "helpers"] if "w" in kinds else ["as shipped", "every reduction"]
     asked = compare(db, queries, "heap", tables, settings)
     if "lakehouse.scan_helpers" in strings.KNOWN:
         want = strings.each(db, "", queries, "heap")
@@ -278,6 +278,26 @@ def deletes(db, tables, column, value):
             assert ask(db, f"SELECT {what} FROM {table}") == want, (table, what, want)
         gone = ask(db, f"SELECT count(*) FROM {table} WHERE {column} {same}")
         assert gone == "0", (table, gone)
+
+
+def added(db, tables):
+    """A file from before a field was added has NULL there. A default is refused.
+    So is every such file in a bound table, whatever the type of the field."""
+    for name, column in (("late", "f4"), ("late", "u"), ("filled", "u")):
+        kind, text = outcome(db, f"SELECT {column} FROM bound_{name}")
+        assert kind == "error" and f'column "{column}" not in parquet schema' in text, text
+    late, filled = ([name for name in names if "bound" not in name] for names in tables)
+    for table in late:
+        want = ask(db, "SELECT id, NULL, NULL, NULL FROM heap ORDER BY id")
+        for prefix in (strings.SERIAL, strings.PARALLEL):
+            assert ask(db, f"{prefix} SELECT {', '.join(LATE)} FROM {table} ORDER BY id") == want, table
+        found = ask(db, f"SELECT count(*), count(f4), count(f16), count(u) FROM {table} WHERE f4 IS NULL AND f16 IS NULL")
+        assert found == f"{FILES * ROWS}|0|0|0", (table, found)
+        assert ask(db, f"SELECT count(*) FROM {table} WHERE f16 = {literal(stored(7, 16))} OR f4 IS NOT NULL") == "0"
+    for table in filled:
+        kind, text = outcome(db, f"SELECT f4 FROM {table}")
+        assert kind == "error" and 'column "f4" not in parquet schema' in text, text
+        assert ask(db, f"SELECT count(*), sum(id) FROM {table}") == ask(db, "SELECT count(*), sum(id) FROM heap")
 
 
 def other_types(db):
@@ -373,6 +393,11 @@ def writes(db, origin, managed):
                        f"UPDATE own_{column} SET id = -1 WHERE id = 1", f"DELETE FROM own_{column} WHERE id = 1"):
             kind, text = outcome(db, change)
             assert kind == "error" and "in its current schema; the definition writes Binary" in text, (change, text)
+        pin = json.loads(state[f"own_{column}"]["metadata"])["current-snapshot-id"]
+        for dry in ("true", "false"):
+            kind, text = outcome(db, f"SELECT status FROM lakehouse.rewrite_data_files('own_{column}', {pin}, min_input_files => 2, dry_run => {dry})")
+            assert kind == "error", (column, dry, text)
+        assert json.loads(state[f"own_{column}"]["metadata"])["current-snapshot-id"] == pin
         assert ask(db, f"SELECT id, {column} FROM own_{column} ORDER BY id") == ask(db, f"SELECT id, {column} FROM heap ORDER BY id")
     attach(db, "own_u", "own_u", "id bigint, u uuid")
     ask(db, "UPDATE own_u SET id = -1 WHERE id = 1; DELETE FROM own_u WHERE id = 7")
@@ -419,6 +444,17 @@ def main(db, directory):
     for name, columns in {"own_cow": ("id", "w", "u"), "own_staged": ("id", "w", "u"), "own_f4": ("id", "f4"),
                           "own_f16": ("id", "f16"), "own_u": ("id", "u")}.items():
         write(root, db, origin, name, columns, data)
+    for name in ("late", "filled"):
+        # The files have the first field, and the table got the others since.
+        identities[name] = write(root, db, origin, name, ("id",), data)
+        place = f"/warehouse/{db}/{name}/metadata.json"
+        metadata = json.loads(origin["objects"][place])
+        fields = [{"id": number, "name": c, "required": False, "type": COLUMNS[c][0]}
+                  for number, c in enumerate(COLUMNS, 1) if c in LATE]
+        if name == "filled":
+            next(field for field in fields if field["name"] == "f4")["initial-default"] = "00ff00ff"
+        metadata["schemas"][0]["fields"] = fields
+        origin["objects"][place] = json.dumps(metadata).encode()
     location = f"s3://warehouse/{db}/target"
     metadata = json.loads(origin["objects"][f"/warehouse/{db}/own_cow/metadata.json"])
     metadata |= {"table-uuid": str(uuid4()), "location": location, "last-sequence-number": 0,
@@ -451,9 +487,10 @@ def main(db, directory):
         local = {name: faces(db, name, columns, identities[name], managed) for name, columns in tables.items()}
         strings.KNOWN.update(ask(db, "SELECT count(*) FROM whole WHERE id < 0;"
                                      " SELECT name FROM pg_settings WHERE name LIKE 'lakehouse.%'").split())
-        asked = sum(reads(db, local[name], columns, major) for name, columns in tables.items())
+        asked = reads(db, local["whole"], tables["whole"], major) + reads(db, ["bound_bindable"], BOUND, major)
         for name, (column, value, columns) in keyed.items():
             deletes(db, faces(db, name, columns, identities[name], managed), column, value)
+        added(db, [faces(db, name, LATE, identities[name], managed) for name in ("late", "filled")])
         other_types(db)
         imported(db)
         writes(db, served, managed)

@@ -165,8 +165,11 @@ known upstream quirk, not a reader bug.
     `IS NOT NULL` alone to leave rows out. PostgreSQL decides every other
     condition, join and order, and compares the bytes without a sign.
   - An equality delete still compares the values as the two files store them.
-  - Bound reads refuse `fixed[L]`, and managed tables refuse every write on it.
-    The copy-on-write rewrite copies a `binary` field that a file stores at a
+  - Bound reads take `fixed[L]` too. A file from before the field was added
+    gives NULL, as for other types, and bound reads refuse it. With an initial
+    default the read fails.
+  - Managed tables refuse every write on `fixed[L]`.
+  - The copy-on-write rewrite copies a `binary` field that a file stores at a
     fixed length, since it gets the bytes now, and stores them as plain binary.
     The rewrite of data files still refuses such a file.
 
