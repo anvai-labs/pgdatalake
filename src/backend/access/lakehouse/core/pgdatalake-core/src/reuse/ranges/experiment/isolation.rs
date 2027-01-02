@@ -5,6 +5,8 @@ use super::super::Arc;
 use super::{unchanged, Binding, Data, Error, Host, Lease, Provider, Validate};
 use Operation::{BodyComparison, BodySwap, CandidateProbe};
 
+#[path = "isolation/contrast.rs"]
+mod contrast;
 #[path = "isolation/plan.rs"]
 mod plan;
 
