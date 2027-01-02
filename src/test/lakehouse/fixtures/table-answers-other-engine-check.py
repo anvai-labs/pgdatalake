@@ -22,7 +22,7 @@ it leaves out are named in the output. Those of managed tables, which the second
 extension for PostgreSQL 19 has as well, run on the fork only.
 Give it a server that has not seen a commit of unknown outcome in the last ten
 minutes, as fdw-direct-write-check.py makes them: until then no backend keeps an
-answer, and these cases fail because every read is fresh.
+answer. The run then stops at once and says so.
 On stock PostgreSQL 17 and 18, which keep no answer, one case checks just that.
 The separate parquet_commit case uses a PostgreSQL writer on every version
 and asks the catalog for the current snapshot on new scans.
@@ -1417,6 +1417,16 @@ def nothing_is_kept(t):
         assert t.run(f"SELECT max(k) FROM {t.name}") == [str(value)], ("a fresh answer", value)
 
 
+def answers_are_kept(t):
+    """One line in place of thirty failed cases, on a server that keeps no answer now."""
+    count = f"SELECT count(k) FROM {t.foreign().name}"
+    before = t.run(count)
+    trino(f"INSERT INTO {t.remote} VALUES 4")
+    if t.run(count) != before:
+        raise SystemExit("this server keeps no answer: has it seen a commit of unknown outcome in the last ten "
+                         "minutes (spec 23 section 4), as fdw-direct-write-check.py makes them? Restart it, or run this first")
+
+
 STOCK = [parquet_commit, new_column, expired_files, insert_missing_rows, triggers, analyze, replaced_column,
          rollback_keeps, execute_select_asks, execute_params, execute_params_cte,
          explain_execute_params, cursor_asks, routine_asks, deferred_trigger_loop, rule_through_utility,
@@ -1462,6 +1472,12 @@ def main():
                 CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS
                     (s3_access_key '{S3_AK}', s3_secret_key '{S3_SK}');
             """)
+            if nothing_is_kept not in cases:
+                with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
+                    if stock:
+                        run("LOAD 'anvai_lake_fdw'")
+                    run("SET lakehouse.catalog_table_ttl_sec = '5min'")
+                    answers_are_kept(Case(ns, run, "first", stock))
             for n, case in enumerate(cases):
                 with provider.login(name, os.environ.get("PGUSER", "postgres")) as run:
                     if stock:
@@ -1475,8 +1491,8 @@ def main():
         finally:
             sql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
     finally:
-        for n in range(len(cases)):
-            trino(f"DROP TABLE IF EXISTS iceberg.{ns}.t{n}")
+        for table in ("first", *(f"t{n}" for n in range(len(cases)))):
+            trino(f"DROP TABLE IF EXISTS iceberg.{ns}.{table}")
         trino(f"DROP SCHEMA IF EXISTS iceberg.{ns}")
     print(json.dumps({"case": "table-answers-other-engine", "stock": stock,
                       "elapsed_seconds": round(time.monotonic() - start, 3),
