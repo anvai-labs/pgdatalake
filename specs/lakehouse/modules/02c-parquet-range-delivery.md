@@ -26,6 +26,8 @@ anything else (a value outside `int64`, a declared precision above 18, another
 scale, a value the precision excludes) is rendered and goes through
 `numeric_in`, so rounding and the `22003` error stay those of the text path.
 *(Superseded 2026-12-23: every row of the batch counted, live or not.)*
+*(Superseded 2027-01-01: a value outside `int64` or a precision above 18
+[no longer needs text](../23-reader-reuse.md#uuid-time-and-wide-decimals-as-values).)*
 Row, batch and equality-delete readers use the
 [Parquet type policy](02-iceberg-reader.md#physical-field-binding).
 A Parquet `DATE` stays in days even with a `Date64` hint. An unannotated

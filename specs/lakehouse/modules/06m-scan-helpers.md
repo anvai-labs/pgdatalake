@@ -937,11 +937,12 @@ live index. Check each allocation size and the sum for overflow.
   booleans and timestamp conversions. Count binary spans while borrowing
   their bytes. Already funded Arrow backing and the live index keep their
   existing charge.
-* Include spans, and for a decimal column in text form its string
-  descriptors and rendered bytes. Count the text form if any non-null value
-  of the batch cannot fit the narrow representation. The conversion looks at
-  live rows only, so it may still take the narrow form. Release the
-  speculative integer vector before allocating the larger representation.
+* Include spans, and 8 bytes a row for a decimal column. The conversion
+  releases that vector if it finds a live value beyond 64 bits, and shares
+  the Arrow buffer.
+  *(Superseded 2027-01-01: a decimal column with such a value was text, and
+  counted its string descriptors and rendered bytes. A uuid or a time had no
+  bound and was refused.)*
   *(Superseded 2026-12-23: a text column also counted a string descriptor
   and a copy of its UTF-8 bytes for each row. A text value is read from the
   Arrow batch since then.)*

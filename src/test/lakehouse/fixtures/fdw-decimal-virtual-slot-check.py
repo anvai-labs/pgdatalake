@@ -3,13 +3,13 @@
 
 Exercises an in-process Iceberg Parquet table with:
   * numeric(7,2) (TPC-DS ss_sales_price shape: 0.00, -0.01, 123.45, -99999.99, NULL)
-  * numeric(18,4) (the widest declared precision the fast path admits: P <= 18)
-  * numeric(19,2), numeric(19,5) and numeric(38,10) (declared P > 18: always
-    numeric_in, even where scale matches and every value fits in int64)
+  * numeric(18,4) (the widest declared precision whose values are checked)
+  * numeric(19,2) and numeric(38,10) (declared P > 18 at the scale of the
+    file: typed in 64 or 128 bits), numeric(19,5) (another scale: numeric_in)
   * unconstrained numeric
   * C-side DEBUG1 fast-path engagement pins distinguishing admit
-    (numeric(7,2), numeric(18,4), unconstrained numeric) from decline
-    (numeric(19,2), numeric(10,3), numeric(38,10))
+    (numeric(7,2), numeric(18,4), numeric(19,2), numeric(38,10) in the scale
+    of the file, unconstrained numeric) from decline (another scale)
   * scale mismatch (Parquet scale 2 -> PG numeric(10,3) fallback)
   * typmod overflow (Parquet decimal(7,2) value -99999.99 -> PG numeric(5,2)):
     numeric_in's SQLSTATE 22003 and message
@@ -251,26 +251,29 @@ def exercise(db, directory):
         rescaled = sql(db, "SELECT price7::text FROM dec_rescaled WHERE id = 2")
         assert rescaled == "-0.010", rescaled
 
-        # 3b. A declared precision above 18 always takes numeric_in, and reads
-        #     exactly (the value -99999.99 fits in int64 but P > 18 declines,
-        #     including when scale matches).
+        # 3b. A declared precision above 18 reads exactly, as typed values at
+        #     the scale of the file and through numeric_in at another.
         assert sql(db, "SELECT price7::text FROM dec_p19 WHERE id IN (1, 3) ORDER BY id"
                        ).splitlines() == ["0.00000", "-99999.99000"]
         assert sql(db, "SELECT price7::text FROM dec_p19_same WHERE id IN (1, 3) ORDER BY id"
                        ).splitlines() == ["0.00", "-99999.99"]
         assert sql(db, "SELECT price7::text FROM dec_p38 WHERE id = 3") == "-99999.9900000000"
 
-        # 3c. Pin C-side LAKE_FAST_DECIMAL64 engagement (admit vs decline):
+        # 3c. Pin C-side LAKE_FAST_DECIMAL64 and 128 engagement (admit vs decline):
         #     an always-decline mutation in batch_fill.c must fail here.
         admit_typed = debug_stderr(db, "SELECT sum(price7), sum(amt18) FROM dec_typed")
         assert "decimal64 fast path for price7 (scale=2)" in admit_typed, admit_typed
         assert "decimal64 fast path for amt18 (scale=4)" in admit_typed, admit_typed
         admit_uncon = debug_stderr(db, "SELECT sum(price7) FROM dec_unconstrained")
         assert "decimal64 fast path for price7 (scale=2)" in admit_uncon, admit_uncon
-        for tbl, col in [("dec_typed", "big38"), ("dec_p19_same", "price7"),
-                         ("dec_rescaled", "price7")]:
-            decl = debug_stderr(db, f"SELECT sum({col}) FROM {tbl}")
-            assert "decimal64 fast path" not in decl, (tbl, col, decl)
+        admit_p19 = debug_stderr(db, "SELECT sum(price7) FROM dec_p19_same")
+        assert "decimal64 fast path for price7 (scale=2)" in admit_p19, admit_p19
+        for tbl in ("dec_typed", "dec_unconstrained"):
+            admit_wide = debug_stderr(db, f"SELECT sum(big38) FROM {tbl}")
+            assert "decimal128 fast path for big38 (scale=10)" in admit_wide, (tbl, admit_wide)
+        for tbl in ("dec_rescaled", "dec_p19", "dec_p38"):
+            decl = debug_stderr(db, f"SELECT sum(price7) FROM {tbl}")
+            assert "fast path for" not in decl, (tbl, decl)
 
         # 4. Typmod overflow fallback emits numeric_in's SQLSTATE and message.
         sql(db, "SELECT price7 FROM dec_overflow WHERE id = 3", error="22003")

@@ -1,10 +1,10 @@
 //! Additional Rust view storage for the selected columns, including
 //! repeated fields. Excludes the input Arrow buffers and live indices.
-use super::{decimal128_len, BatchColumnView, BatchSpan};
+use super::{BatchColumnView, BatchSpan};
 use crate::memory::front::{self, ExecutionPermit};
 use crate::storage::StorageError;
-use arrow::array::{ArrayRef, Decimal128Array};
-use arrow::datatypes::DataType;
+use arrow::array::ArrayRef;
+use arrow::datatypes::{DataType, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use std::alloc::Layout;
 
@@ -16,11 +16,6 @@ impl Required {
         let bytes = Layout::array::<T>(count).ok()?.size();
         self.0 = self.0.checked_add(bytes)?;
         Some(())
-    }
-
-    fn strings(&mut self, rows: usize) -> Option<()> {
-        self.add::<String>(rows)?;
-        self.add::<BatchSpan>(rows)
     }
 }
 
@@ -43,25 +38,19 @@ pub(crate) fn required(
             | DataType::Float64
             | DataType::Int32
             | DataType::Float32
-            | DataType::Date32 => {}
+            | DataType::Date32
+            | DataType::FixedSizeBinary(16)
+            | DataType::Time64(TimeUnit::Microsecond) => {}
             DataType::Boolean => bytes.add::<u8>(rows)?,
-            DataType::Timestamp(_, _) => bytes.add::<i64>(rows)?,
+            DataType::Timestamp(_, _) | DataType::Time32(_) | DataType::Time64(_) => {
+                bytes.add::<i64>(rows)?;
+            }
             DataType::Binary | DataType::LargeBinary | DataType::Utf8 | DataType::LargeUtf8 => {
                 bytes.add::<BatchSpan>(rows)?;
             }
-            DataType::Decimal128(_, scale) if *scale >= 0 => {
-                let values = col.as_any().downcast_ref::<Decimal128Array>()?;
-                if values.iter().flatten().all(|v| i64::try_from(v).is_ok()) {
-                    bytes.add::<i64>(rows)?;
-                } else {
-                    // The speculative i64 vector is smaller and is freed
-                    // before the rendered representation is allocated.
-                    bytes.strings(rows)?;
-                    for value in values.iter().flatten() {
-                        bytes.add::<u8>(decimal128_len(value, *scale))?;
-                    }
-                }
-            }
+            // 64 bits of its own, or shared from the first value beyond them
+            // on, when the former is dropped.
+            DataType::Decimal128(_, scale) if *scale >= 0 => bytes.add::<i64>(rows)?,
             _ => return None,
         }
     }

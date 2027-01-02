@@ -2191,16 +2191,20 @@ impl RowDeleteLoad<'_> {
                         t.entry.data_file.file_path, field.id, name
                     ))
                 })?;
-                Ok((index, name.clone()))
+                let bytes = crate::parquet::ByteKey::of(&field.r#type);
+                if let Some(bytes) = bytes {
+                    loaded.byte_keys.insert(name.clone(), bytes);
+                }
+                Ok((index, name.clone(), bytes))
             })
             .collect::<Result<Vec<_>, StorageError>>()?;
         while rows.advance()? {
             let values = key_cols
                 .iter()
-                .map(|(i, _)| rows.delete_key(*i))
+                .map(|(i, _, bytes)| rows.delete_key(*i, *bytes))
                 .collect::<Result<Vec<CellValue>, StorageError>>()?;
             loaded.equality.push(EqDeleteMatch {
-                columns: key_cols.iter().map(|(_, n)| n.clone()).collect(),
+                columns: key_cols.iter().map(|(_, n, _)| n.clone()).collect(),
                 values,
                 sequence_number: t.sequence_number,
             });

@@ -30,7 +30,7 @@
 //! - `ColumnViews::charge` reads the buffers of a view for their sizes. It
 //!   gives PostgreSQL no value and has tests of its own.
 
-use super::{decimal_text, Cell};
+use super::{decimal_text, time_text, uuid_text, Cell};
 use crate::ffi::{batch_parts_for_c, render_batch_cell, PgDatalakeBatchColumn};
 use crate::parquet::{BatchColumnView, BatchKind, ParquetRows};
 use std::fmt::Write as _;
@@ -90,12 +90,18 @@ unsafe fn decode(column: &PgDatalakeBatchColumn, row: usize) -> Cell {
             7 => Cell::DateDays(value(column, row)),
             8 => Cell::Rendered(text()),
             9 => Cell::Decimal {
+                unscaled: value::<i64>(column, row).into(),
+                scale: column.decimal_scale,
+            },
+            13 => Cell::Decimal {
                 unscaled: value(column, row),
                 scale: column.decimal_scale,
             },
             10 => Cell::I64(i64::from(value::<i32>(column, row))),
             11 => Cell::F64(f64::from(value::<f32>(column, row)).to_bits()),
             12 => Cell::DateDays(i64::from(value::<i32>(column, row))),
+            14 => Cell::TimeUs(value(column, row)),
+            15 => Cell::Bytes16(value(column, row)),
             other => panic!("kind {other} is not one C knows"),
         }
     }
@@ -177,7 +183,9 @@ fn fallback_text(cell: &Cell) -> String {
             (date, true) => format!("{date} BC"),
             (date, false) => date,
         },
-        Cell::Decimal { unscaled, scale } => decimal_text(i128::from(*unscaled), *scale),
+        Cell::Decimal { unscaled, scale } => decimal_text(*unscaled, *scale),
+        Cell::Bytes16(bytes) => uuid_text(bytes),
+        Cell::TimeUs(micros) => time_text(*micros),
     }
 }
 

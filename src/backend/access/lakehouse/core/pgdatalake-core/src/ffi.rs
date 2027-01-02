@@ -2572,10 +2572,12 @@ pub(crate) fn batch_parts_for_c(
 
 /// C view of one materialized batch column (M3-R1). `kind` selects the
 /// buffer: Bool → `values` as *const u8 (0/1 per row); Int64/TimestampUs/
-/// Date32 → `values` as *const i64; Float64 → `values` as *const f64;
+/// Date32/Time64Us → `values` as *const i64; Float64 → `values` as *const f64;
 /// Int32/Date32Days → `values` as *const i32; Float32 → `values` as *const
 /// f32; Decimal64 → `values` as *const i64 unscaled, with `decimal_scale`
-/// the power of ten to divide by (0 or more); Text/Bytes/Rendered → `spans`.
+/// the power of ten to divide by (0 or more); Decimal128 → the same with
+/// `values` as *const i128; Bytes16 → `values` as *const u8,
+/// 16 bytes per row; Text/Bytes/Rendered → `spans`.
 /// `nulls` is a byte per batch row (1 = NULL). All pointers are valid until
 /// the next advance or close.
 #[repr(C)]
@@ -2619,6 +2621,9 @@ pub const PG_DATALAKE_BATCH_KIND_DECIMAL64: i32 = 9;
 pub const PG_DATALAKE_BATCH_KIND_INT32: i32 = 10;
 pub const PG_DATALAKE_BATCH_KIND_FLOAT32: i32 = 11;
 pub const PG_DATALAKE_BATCH_KIND_DATE32_DAYS: i32 = 12;
+pub const PG_DATALAKE_BATCH_KIND_DECIMAL128: i32 = 13;
+pub const PG_DATALAKE_BATCH_KIND_TIME64_US: i32 = 14;
+pub const PG_DATALAKE_BATCH_KIND_BYTES16: i32 = 15;
 
 // The batch interface is fixed: C was compiled against these numbers and
 // this layout. A new kind takes a new number; none of these may move.
@@ -2637,6 +2642,9 @@ const _: () = {
     assert!(BatchKind::Int32 as i32 == 10 && PG_DATALAKE_BATCH_KIND_INT32 == 10);
     assert!(BatchKind::Float32 as i32 == 11 && PG_DATALAKE_BATCH_KIND_FLOAT32 == 11);
     assert!(BatchKind::Date32Days as i32 == 12 && PG_DATALAKE_BATCH_KIND_DATE32_DAYS == 12);
+    assert!(BatchKind::Decimal128 as i32 == 13 && PG_DATALAKE_BATCH_KIND_DECIMAL128 == 13);
+    assert!(BatchKind::Time64Us as i32 == 14 && PG_DATALAKE_BATCH_KIND_TIME64_US == 14);
+    assert!(BatchKind::Bytes16 as i32 == 15 && PG_DATALAKE_BATCH_KIND_BYTES16 == 15);
     assert!(size_of::<BatchKind>() == 4);
 
     assert!(size_of::<BatchSpan>() == 16 && align_of::<BatchSpan>() == 8);
@@ -3067,6 +3075,12 @@ pub(crate) unsafe fn render_batch_cell(
         // 32 bits reads 0.10000000149011612.
         ColumnData::Float32(values) => crate::parquet::format_f64(f64::from(values[r])),
         ColumnData::Date32Days(values) => crate::parquet::format_date32(values[r]),
+        ColumnData::Bytes16(_) => crate::parquet::format_uuid16(&cview.bytes16()[r]),
+        ColumnData::Time64Us(values) => crate::parquet::format_time(values[r]),
+        ColumnData::Decimal128 { unscaled, scale } => {
+            let [scale, ..] = scale.to_le_bytes();
+            crate::parquet::format_decimal128(unscaled[r], scale.cast_signed())
+        }
         ColumnData::Text(spans) | ColumnData::Rendered { spans, .. } => {
             let sp = &spans[r];
             let len = usize::try_from(sp.len).unwrap_or(0);
@@ -9155,8 +9169,8 @@ mod tests {
         let cols =
             unsafe { std::slice::from_raw_parts(rb.cols, usize::try_from(rb.n_cols).unwrap()) };
 
-        // kinds: bool, i32, i64, f64, text, ts_us, bytes, date in i32 days, rendered(time)
-        let expect_kinds = [1i32, 10, 2, 3, 5, 4, 6, 12, 8];
+        // kinds: bool, i32, i64, f64, text, ts_us, bytes, date in i32 days, time in us
+        let expect_kinds = [1i32, 10, 2, 3, 5, 4, 6, 12, 14];
         for (i, k) in expect_kinds.iter().enumerate() {
             assert_eq!(cols[i].kind, *k, "column {i} kind");
         }
@@ -9203,16 +9217,15 @@ mod tests {
             &[0x00u8, 0x7f]
         );
 
-        // rendered time spans match the per-row path exactly
-        let tspans = unsafe { std::slice::from_raw_parts(cols[8].spans, 3) };
-        assert_eq!(
-            unsafe { std::slice::from_raw_parts(tspans[0].ptr, 15) },
-            b"01:00:00.000000"
-        );
-        assert_eq!(
-            unsafe { std::slice::from_raw_parts(tspans[2].ptr, 15) },
-            b"23:59:59.000000"
-        );
+        // times in microseconds, and the text of the per-row path
+        let times = unsafe { std::slice::from_raw_parts(cols[8].values.cast::<i64>(), 3) };
+        assert_eq!(times, &[3_600_000_000, 0, 86_399_000_000]);
+        for (row, spelled) in [(0, c"01:00:00.000000"), (2, c"23:59:59.000000")] {
+            let text = unsafe {
+                pg_datalake_rows_batch_cell_text(rows, 8, row, err.as_mut_ptr(), err.len())
+            };
+            assert_eq!(unsafe { CStr::from_ptr(text) }, spelled);
+        }
 
         // second call: EOF
         let st =

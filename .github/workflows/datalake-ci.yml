@@ -622,6 +622,7 @@ jobs:
                 python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
                 python3 src/test/lakehouse/fixtures/equality-delete-binding-check.py
                 python3 src/test/lakehouse/fixtures/unmarked-strings-check.py
+                python3 src/test/lakehouse/fixtures/fixed-bytes-check.py
                 # the managed face takes the same runtime join filter: its twin of
                 # the fixture above, and the two faces mixed
                 python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py
@@ -870,6 +871,7 @@ jobs:
             python3 src/test/lakehouse/fixtures/fdw-join-pruning-check.py
             python3 src/test/lakehouse/fixtures/equality-delete-binding-check.py
             python3 src/test/lakehouse/fixtures/unmarked-strings-check.py
+            python3 src/test/lakehouse/fixtures/fixed-bytes-check.py
             python3 src/test/lakehouse/fixtures/managed-join-pruning-check.py --stock
             python3 src/test/lakehouse/fixtures/cow-stored-type-check.py --stock
             python3 src/test/lakehouse/fixtures/cow-copied-values-check.py --stock
@@ -1006,6 +1008,7 @@ jobs:
             python3 $fixtures/fdw-join-pruning-check.py
             python3 $fixtures/equality-delete-binding-check.py
             python3 $fixtures/unmarked-strings-check.py
+            python3 $fixtures/fixed-bytes-check.py
             python3 $fixtures/start-value-pushdown-check.py
             python3 $fixtures/bloom-pushdown-check.py
             python3 $fixtures/page-skipping-check.py
@@ -1106,6 +1109,7 @@ jobs:
             python3 $fixtures/fdw-join-pruning-check.py
             python3 $fixtures/equality-delete-binding-check.py
             python3 $fixtures/unmarked-strings-check.py
+            python3 $fixtures/fixed-bytes-check.py
             python3 $fixtures/start-value-pushdown-check.py
             python3 $fixtures/bloom-pushdown-check.py
             python3 $fixtures/page-skipping-check.py

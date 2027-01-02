@@ -13,7 +13,7 @@ rejected at DDL with a suggestion.
 | `long` | `bigint` | `bigint` | |
 | `float` | `real` | `real` | IEEE754 both sides; NaN payloads not preserved |
 | `double` | `double precision` | `double precision` | |
-| `decimal(P,S)` | `numeric(P,S)` | `numeric(P,S)` | Iceberg max P=38 = PG numeric unscaled base-10000 compatible; enforce precision match, reject unconstrained `numeric` (suggest explicit P,S). On read, an Arrow `Decimal128` column with `scale >= 0` whose non-null values in the batch's live rows (those the reader's row filter and the deletes leave) all fit in `int64` is delivered as `BatchKind::Decimal64` (unscaled `int64` plus the scale). It becomes a `numeric` through `int64_div_fast_to_numeric` when the column is an unconstrained `numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the column's scale and every value in the live rows below `10^P` in absolute value. *(Superseded 2026-12-23: every row of the batch counted, live or not.)* A value outside `int64`, a declared precision above 18, another scale, or a value the precision excludes goes through `numeric_in` instead, which keeps rounding and the `22003` error identical to the text path |
+| `decimal(P,S)` | `numeric(P,S)` | `numeric(P,S)` | Iceberg max P=38 = PG numeric unscaled base-10000 compatible; enforce precision match, reject unconstrained `numeric` (suggest explicit P,S). On read, an Arrow `Decimal128` column with `scale >= 0` whose non-null values in the batch's live rows (those the reader's row filter and the deletes leave) all fit in `int64` is delivered as `BatchKind::Decimal64` (unscaled `int64` plus the scale). It becomes a `numeric` through `int64_div_fast_to_numeric` when the column is an unconstrained `numeric`, or a declared `numeric(P,S)` with `1 <= P <= 18`, `S` equal to the column's scale and every value in the live rows below `10^P` in absolute value. *(Superseded 2026-12-23: every row of the batch counted, live or not.)* Since 2027-01-01 a declared precision above 18 takes the same way, and a batch with a live value outside `int64` is `BatchKind::Decimal128`, whose values reach an unconstrained `numeric` or one with `P > 18` and the same scale [without text](23-reader-reuse.md#uuid-time-and-wide-decimals-as-values). Another scale, or a value that a precision of 18 or less excludes, goes through `numeric_in` instead, which keeps rounding and the `22003` error identical to the text path |
 | `date` | `date` | `date` | days-from-epoch both sides |
 | `time` | `time without time zone` | `time` | micros-from-midnight |
 | `timestamp` | `timestamp without time zone` | `timestamp` | |
@@ -51,8 +51,8 @@ value, which no Iceberg type maps to.
 primitive types decode to their PG input-function-compatible TEXT on the
 read path, verified live against PyIceberg-written fixtures
 (`scripts/gen_conformance_fixtures.py`): decimal → canonical unscaled/scale
-text, uuid → canonical lowercase hyphenated text (parquet FLBA(16); other
-sizes render as raw bytes for `fixed[L]`), date → ISO `YYYY-MM-DD`, time →
+text, uuid → canonical lowercase hyphenated text (parquet FLBA(16); for
+`fixed[L]` see the amendment of 2027-01-01 in §2), date → ISO `YYYY-MM-DD`, time →
 `HH:MM:SS.ffffff`, binary → `\x`-prefixed bytea hex. Interop caveat:
 PyIceberg 0.12 writes Iceberg `fixed[L]` values as ASCII hex STRINGS (2L
 bytes) rather than spec-compliant FLBA(L); Trino/Spark write FLBA, so
@@ -146,6 +146,46 @@ known upstream quirk, not a reader bug.
     example, is outside the format. A read bound to no schema still shows such
     a value as text. Bound reads and both rewrites refuse it.
 
+- **2027-01-01.** A `bytea` column gets the bytes of a value of fixed length
+  as the file stores them, whatever the length. The type of the PostgreSQL
+  column decides, and not the file: a `FIXED_LEN_BYTE_ARRAY` of 16 bytes is an
+  Iceberg `uuid` or a `fixed[16]`, and writers leave out the annotation that
+  tells them apart. Before this rule 16 bytes became the text of a uuid for
+  every column. A `bytea` column held the 36 characters of that text, without
+  an error, and any other length stopped the query, also in a NULL.
+  - It covers `fixed[L]`, and a `uuid` or `binary` field that the table declares
+    as `bytea`. The host names the columns it has bytes for, as it does for a
+    string. Once the deletes and the row filter have decided the rows of a
+    batch, the reader hands such a column over as plain binary, which shares
+    the decoded values.
+  - A `uuid` column, and a text column over 16 bytes, get the text of a uuid as
+    before. Any other column over another length is an error that names the
+    column and the type of the file.
+  - Of the conditions on such a column the reader uses `IS NULL` and
+    `IS NOT NULL` alone to leave rows out. PostgreSQL decides every other
+    condition, join and order, and compares the bytes without a sign.
+  - An equality delete compares the bytes of a `binary`, `fixed[L]` or `uuid`
+    key. The type of the field decides, and not how the two files store it,
+    which may differ. Before this rule the values were compared as rendered, so
+    that 16 bytes of a fixed length equalled no byte array, and deleted rows
+    stayed. A uuid that a file stores as text, marked so or not, is compared by
+    its value too, in every spelling that PostgreSQL reads. Text that is no uuid
+    equals the same text only, and not the uuid that has the same 16 bytes.
+    Bound reads and tables enrolled for capture refuse a file that stores such
+    a field in another way than the format says.
+  - Bound reads take `fixed[L]` too. A file from before the field was added
+    gives NULL, as for other types, and bound reads refuse it. With an initial
+    default the read fails.
+  - Managed tables refuse every write on `fixed[L]`.
+  - The copy-on-write rewrite copies a `binary` field that a file stores at a
+    fixed length, since it gets the bytes now, and stores them as plain binary.
+    The rewrite of data files still refuses such a file.
+
+- No negative decimal scale reaches the reader. Parquet requires a scale of zero
+  or more ([logical types](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#decimal)),
+  the Parquet library refuses a footer with another one, and the type
+  strings of Iceberg metadata are parsed as digits only.
+
 - The copy-on-write rewrite takes the rows it keeps as text, so it copies a
   column only from a stored type whose values the table's type holds. This is
   the whole list. `check_copied_type` in `parquet.rs` has it in the code.
@@ -163,7 +203,7 @@ known upstream quirk, not a reader bug.
   | `timestamptz` | timestamp in any unit |
   | `string` | text (`STRING`, `UTF8` or `JSON` in the Parquet schema), or a byte array read as text, as above |
   | `uuid` | 16 bytes of a fixed length, text |
-  | `binary` | byte array without one of those three marks |
+  | `binary` | byte array without one of those three marks, bytes of a fixed length |
 
   The rewrite refuses any other pair with SQLSTATE `0A000` when it opens the
   file, before it reads a row of it. The type decides, not the values: a column

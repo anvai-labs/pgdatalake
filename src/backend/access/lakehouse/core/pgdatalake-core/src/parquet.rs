@@ -58,6 +58,7 @@ mod decoded_tests;
 mod delete_mask_tests;
 mod direct;
 mod filter_first;
+mod fixed_bytes;
 #[cfg(all(test, feature = "host-integration"))]
 mod helper_view_tests;
 pub mod publication;
@@ -2242,6 +2243,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 mod equality;
+pub(crate) use equality::ByteKey;
 
 /// One equality-delete tuple: a data row dies when every listed column
 /// matches this entry's value (slice 20, doc 07). `sequence_number` is the
@@ -2264,6 +2266,8 @@ pub struct RowDeletes {
     check_position_bounds: bool,
     /// Equality delete tuples applicable to this data file.
     pub equality: Vec<EqDeleteMatch>,
+    /// Their key columns that hold bytes.
+    byte_keys: BTreeMap<String, ByteKey>,
     /// Why the deletes of this file cannot be applied. The open reports it,
     /// unless the footer shows that the file has no row to delete from.
     refused: Option<String>,
@@ -2461,6 +2465,8 @@ pub struct LoadedDeletes {
     pub(crate) global_equality: bool,
     /// equality delete tuples (from every eq delete file of the snapshot)
     pub equality: Vec<EqDeleteMatch>,
+    /// The key columns of these tuples that hold bytes.
+    pub(crate) byte_keys: BTreeMap<String, ByteKey>,
 }
 
 impl LoadedDeletes {
@@ -2534,6 +2540,7 @@ impl LoadedDeletes {
                 .filter(|m| m.sequence_number > task_sequence_number)
                 .cloned()
                 .collect(),
+            byte_keys: self.byte_keys.clone(),
             refused: None,
         })
     }
@@ -2562,7 +2569,7 @@ pub enum BatchKind {
     /// `Date32Days`; it keeps its number, and C still reads it.
     Date32 = 7,
     /// input-function-compatible text spans, rendered once per batch
-    /// (date/time/decimal/uuid) — identical bytes to the per-row path
+    /// (decimal) — identical bytes to the per-row path
     Rendered = 8,
     /// i64 unscaled decimal value per row with `decimal_scale >= 0`
     /// (value = `i64 * 10^(-decimal_scale)`), matching `Decimal128` cells that
@@ -2574,6 +2581,13 @@ pub enum BatchKind {
     Float32 = 11,
     /// i32 days-since-1970 per row (Arrow Date32 as stored)
     Date32Days = 12,
+    /// i128 unscaled decimal value per row with `decimal_scale >= 0`, for a
+    /// batch with a live value that does not fit `Decimal64`
+    Decimal128 = 13,
+    /// i64 microseconds since midnight per row (any time unit)
+    Time64Us = 14,
+    /// 16 bytes per row (`FixedSizeBinary(16)` as stored, which is a uuid)
+    Bytes16 = 15,
 }
 
 /// A length-delimited byte range pointing INTO the current arrow batch.
@@ -3842,7 +3856,7 @@ fn validate_iceberg_type(
 /// text or the writer refuses the value (integers and decimals past the range
 /// or the digits of the column, a text that is no UUID). Timestamps and times are the exception: they
 /// are stored in microseconds, whatever the file has. [`unmarked_text`] reads
-/// plain bytes as a string.
+/// plain bytes as a string, and [`fixed_bytes`] a value of fixed length as bytes.
 #[cfg(feature = "host-integration")]
 fn check_copied_type(
     column: &crate::writer::WriteColumn,
@@ -3861,7 +3875,7 @@ fn check_copied_type(
         | (Table::Timestamptz, File::Timestamp(..))
         | (Table::String | Table::Uuid, File::Utf8)
         | (Table::Uuid, File::FixedSizeBinary(16))
-        | (Table::Binary, File::Binary) => true,
+        | (Table::Binary, File::Binary | File::FixedSizeBinary(_)) => true,
         (Table::Decimal { scale, .. }, File::Decimal128(_, held)) => {
             i64::from(*held) <= i64::from(*scale)
         }
@@ -4126,6 +4140,8 @@ pub struct ParquetRows {
     null_schema: Option<SchemaRef>,
     /// The columns of a decoded batch that hold text as plain bytes.
     unmarked: Option<unmarked_text::Columns>,
+    /// The projected columns whose stored bytes the host wants.
+    bytes: fixed_bytes::Columns,
     // Drop current, names, indices, defaults, private fields and the
     // schema's reference slice before refunding the cursor's credit.
     #[cfg(feature = "host-integration")]
@@ -4363,6 +4379,7 @@ impl ParquetRows {
             null_schema: None,
             absent_as: Vec::new(),
             unmarked: None,
+            bytes: fixed_bytes::Columns::default(),
         }
     }
 
@@ -4482,7 +4499,14 @@ impl ParquetRows {
             guarded: None,
             text: Some(&text),
         };
-        Self::open_projected(ranged, builder, read)
+        let bytes = |column: &&crate::writer::WriteColumn| {
+            column.ty == crate::catalog::metadata::IcebergType::Binary
+        };
+        let bytes = columns.iter().filter(bytes).map(|c| c.name.clone());
+        let bytes: Vec<String> = bytes.collect();
+        let mut rows = Self::open_projected(ranged, builder, read)?;
+        rows.take_as_bytes(&bytes)?;
+        Ok(rows)
     }
 
     /// Decode physical types as in an ordinary scan. For a rewrite, also
@@ -5204,6 +5228,7 @@ impl ParquetRows {
             null_schema: None,
             absent_as: Vec::new(),
             unmarked: None,
+            bytes: fixed_bytes::Columns::default(),
         })
     }
 
@@ -5382,12 +5407,13 @@ impl ParquetRows {
             // this key list leaves its row live. The read fails only if it
             // projects that column; otherwise the row is returned without it.
             let mut beyond = false;
-            let matched = equality::matches(keys, &layout.indices, |index| {
+            let matched = equality::matches(keys, &layout.indices, |name, index| {
                 let col = self.current.as_ref().expect("current row").column(index);
                 if col.is_null(row) {
                     CellValue::Null
                 } else {
-                    stored_cell(col, row).unwrap_or_else(|_| {
+                    let key = self.deletes.byte_keys.get(name).copied();
+                    equality::cell(col, row, key).unwrap_or_else(|_| {
                         beyond = true;
                         CellValue::Null
                     })
@@ -5406,6 +5432,13 @@ impl ParquetRows {
         let batch = self.current.as_ref().expect("just set");
         let filter = self.row_filter.as_ref()?;
         filter.keeps(batch, &self.column_indices[..self.projection_len])
+    }
+
+    /// Hand over these columns as the file stores them, where it stores values
+    /// of a fixed width. Call it before the first row is read.
+    pub(crate) fn take_as_bytes(&mut self, names: &[String]) -> Result<(), StorageError> {
+        self.bytes = fixed_bytes::Columns::named(names, &self.column_names)?;
+        Ok(())
     }
 
     /// Leave out the rows that the newest cutoff rules out, from the next
@@ -5746,6 +5779,10 @@ impl ParquetRows {
             // Every row above was decided. Nothing below asks which are left.
             self.reduce_live(&mut live_idx)
                 .map_err(|error| self.stop_after_error(error))?;
+            // A delete compares the values as the two files store them.
+            let batch = self.current.take().expect("just set");
+            let batch = self.bytes.read(batch, &self.column_indices);
+            self.current = Some(batch.map_err(|error| self.stop_after_error(error))?);
             return Ok(Some(LiveIndices {
                 rows: live_idx,
                 credit,
@@ -5923,11 +5960,15 @@ impl ParquetRows {
     /// [`Self::checked_value`] as a key of an equality delete, which keeps the
     /// bytes of a binary value: they equal the text that a writer stored
     /// without saying so.
-    pub(crate) fn delete_key(&self, col_idx: usize) -> Result<CellValue, StorageError> {
+    pub(crate) fn delete_key(
+        &self,
+        col_idx: usize,
+        key: Option<ByteKey>,
+    ) -> Result<CellValue, StorageError> {
         use arrow::array::Array as _;
         match self.decoded_column(col_idx) {
             Some(col) if self.row < self.num_rows_in_current && !col.is_null(self.row) => {
-                stored_cell(col, self.row)
+                equality::cell(col, self.row, key)
                     .map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))
             }
             _ => Ok(CellValue::Null),
@@ -5942,6 +5983,9 @@ impl ParquetRows {
         };
         if row >= self.num_rows_in_current || col.is_null(row) {
             return Ok(CellValue::Null);
+        }
+        if let Some(bytes) = self.bytes.cell(col_idx, col, row) {
+            return Ok(bytes);
         }
         cell_from_arrow(col, row).map_err(|beyond| beyond.refusal(self.column_names.get(col_idx)))
     }
@@ -6733,6 +6777,7 @@ impl RowsLayout {
             null_schema,
             absent_as,
             unmarked: None,
+            bytes: fixed_bytes::Columns::default(),
         }
     }
 }
@@ -7536,7 +7581,7 @@ fn timestamp_cell(
 }
 
 /// Exact UTF-8 length, including sign, leading zero and decimal point.
-pub(crate) fn decimal128_len(v: i128, scale: i8) -> usize {
+fn decimal128_len(v: i128, scale: i8) -> usize {
     let digits = v.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
     let scale = usize::from(scale.max(0).unsigned_abs());
     digits.max(scale + 1) + usize::from(scale > 0) + usize::from(v < 0)
@@ -7562,7 +7607,7 @@ pub(crate) fn format_decimal128(v: i128, scale: i8) -> String {
 /// `HH:MM:SS.ffffff` from a time of day in microseconds. The fraction always
 /// has six digits: a narrower one would drop the leading zeros of a value
 /// under a tenth of a second.
-fn format_time(us: i64) -> String {
+pub(crate) fn format_time(us: i64) -> String {
     let h = us / 3_600_000_000;
     let mi = (us / 60_000_000) % 60;
     let s = (us / 1_000_000) % 60;
@@ -7571,7 +7616,7 @@ fn format_time(us: i64) -> String {
 }
 
 /// Canonical lowercase hyphenated UUID from 16 big-endian bytes.
-fn format_uuid16(b: &[u8]) -> String {
+pub(crate) fn format_uuid16(b: &[u8]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-\
          {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -8295,9 +8340,9 @@ mod tests {
         let fast = convert(&[0, 2]);
         assert_eq!((fast.kind(), fast.i64s()[0]), (BatchKind::Decimal64, 125));
         assert_eq!(fast.nulls, [0, 0, 1]);
-        let rendered = convert(&[0, 1]);
-        assert_eq!(rendered.kind(), BatchKind::Rendered);
-        assert_eq!(rendered.rendered()[1], "92233720368547758.08");
+        let stored = convert(&[0, 1]);
+        assert_eq!(stored.kind(), BatchKind::Decimal128);
+        assert_eq!((stored.decimal_scale(), stored.i128s()[1]), (2, wide));
     }
 
     #[test]
@@ -18465,10 +18510,10 @@ mod pos_delete_applicability_tests {
 
     /// Gap 2c: `Decimal128` columns whose values fit in `i64` with `scale >= 0`
     /// emit `BatchKind::Decimal64` directly (zero `format_decimal128` `String`
-    /// allocations), while wide >18-digit values exceeding `i64` fall back to
-    /// `BatchKind::Rendered` cleanly.
+    /// allocations), and a batch with a value beyond `i64` emits
+    /// `BatchKind::Decimal128`, without a `String` either.
     #[test]
-    fn decimal128_batch_emits_decimal64_fast_path_and_falls_back_on_wide_values() {
+    fn decimal128_batch_emits_decimal64_and_keeps_wide_values_as_stored() {
         use arrow::array::{ArrayRef, Decimal128Array};
         use arrow::record_batch::RecordBatch;
         use parquet::arrow::ArrowWriter;
@@ -18519,12 +18564,11 @@ mod pos_delete_applicability_tests {
         assert_eq!(view.cols[0].i64s(), vec![0, -1, 12_345, 0, -9_999_999]);
         assert_eq!(view.cols[0].nulls, vec![0, 0, 0, 1, 0]);
 
-        assert_eq!(view.cols[1].kind(), BatchKind::Rendered);
-        assert_eq!(
-            view.cols[1].rendered()[0],
-            "12345678901234567890123456.7890"
-        );
-        assert_eq!(view.cols[1].rendered()[1], "-0.0001");
+        assert_eq!(view.cols[1].kind(), BatchKind::Decimal128);
+        assert_eq!(view.cols[1].decimal_scale(), 4);
+        assert_eq!(view.cols[1].rendered().len(), 0);
+        let big = view.cols[1].i128s();
+        assert_eq!(big[..3], [123_456_789_012_345_678_901_234_567_890, -1, 0]);
         assert_eq!(view.cols[1].nulls[3], 1);
     }
 }

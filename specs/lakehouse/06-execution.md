@@ -357,8 +357,10 @@ consumers.)*
   typed per-column views (`Bool` u8, `Int64`/`TimestampUs`/`Date32` i64,
   `Float64` f64, since 2027-01-01 `Int32`/`Date32Days` i32 and `Float32`
   f32 ([32-bit values as stored](23-reader-reuse.md#32-bit-values-as-stored)),
-  zero-copy `Text`/`Bytes` spans, `Rendered` spans for
-  date/time/decimal/uuid) plus a live-row list and a byte-per-row null
+  and `Decimal128` i128, `Time64Us` i64 and `Bytes16` for a uuid
+  ([as values](23-reader-reuse.md#uuid-time-and-wide-decimals-as-values)),
+  zero-copy `Text`/`Bytes` spans, `Rendered` spans for a type without a kind
+  of its own) plus a live-row list and a byte-per-row null
   map. Deletes (position/equality/DV) stay applied in Rust via the live
   list; the C side never sees dead rows.
 - `batch_fill.c` maps each `(kind, atttypid, typmod)` to an exact fast

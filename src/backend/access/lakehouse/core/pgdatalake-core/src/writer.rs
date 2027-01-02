@@ -75,7 +75,9 @@ enum Builder {
 }
 
 fn arrow_type(ty: &IcebergType) -> Result<DataType, StorageError> {
-    crate::physical_type::arrow_type(ty).ok_or_else(|| {
+    let fixed = matches!(ty, IcebergType::Fixed(_));
+    let known = crate::physical_type::arrow_type(ty).filter(|_| !fixed);
+    known.ok_or_else(|| {
         StorageError::Config(format!(
             "write path: unsupported type {ty:?} (nested types land with managed-table slices)"
         ))
@@ -698,6 +700,18 @@ mod tests {
                 field_id: None,
             },
         ]
+    }
+
+    /// A read has a type for it. The builder of a UUID would take its values.
+    #[test]
+    fn a_value_of_fixed_length_is_not_written() {
+        for length in [4, 16] {
+            let error = arrow_type(&IcebergType::Fixed(length)).unwrap_err();
+            assert!(
+                error.to_string().contains("unsupported type Fixed("),
+                "{error}"
+            );
+        }
     }
 
     /// 13-review #8b: decimal text reconciles to the COLUMN's scale —

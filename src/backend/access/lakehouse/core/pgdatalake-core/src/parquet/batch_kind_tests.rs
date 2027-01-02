@@ -88,6 +88,16 @@ fn every_kind() -> (RecordBatch, Vec<String>) {
             "time",
             column::<_, Time64MicrosecondArray>(|row| i64::try_from(row).unwrap() * 3_723_000_001),
         ),
+        (
+            "uuid",
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    (0..ROWS).map(|row| (row != 2).then(|| [u8::try_from(row).unwrap(); 16])),
+                    16,
+                )
+                .unwrap(),
+            ),
+        ),
     ];
     let names = columns
         .iter()
@@ -134,6 +144,8 @@ fn describe(live: &[u32]) -> Vec<String> {
             view.rendered().len(),
             view.i32s().len(),
             view.f32s().len(),
+            view.bytes16().len(),
+            view.i128s().len(),
         ];
         out.push(format!(
             "{name}: {:?} scale {} filled {filled:?}",
@@ -149,10 +161,13 @@ fn describe(live: &[u32]) -> Vec<String> {
                     BatchKind::Int64
                     | BatchKind::TimestampUs
                     | BatchKind::Date32
-                    | BatchKind::Decimal64 => view.i64s()[row].to_string(),
+                    | BatchKind::Decimal64
+                    | BatchKind::Time64Us => view.i64s()[row].to_string(),
                     BatchKind::Float64 => view.f64s()[row].to_string(),
                     BatchKind::Int32 | BatchKind::Date32Days => view.i32s()[row].to_string(),
                     BatchKind::Float32 => view.f32s()[row].to_string(),
+                    BatchKind::Decimal128 => view.i128s()[row].to_string(),
+                    BatchKind::Bytes16 => format!("{:02x?}", view.bytes16()[row]),
                     BatchKind::Rendered => {
                         spanned(view, row, view.rendered()[row].as_bytes());
                         view.rendered()[row].clone()
@@ -172,29 +187,30 @@ fn describe(live: &[u32]) -> Vec<String> {
     out
 }
 
-const KINDS: [&str; 18] = [
-    "bool: Bool scale 0 filled [8, 0, 0, 0, 0, 0, 0]",
-    "int32: Int32 scale 0 filled [0, 0, 0, 0, 0, 8, 0]",
-    "int64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
-    "date64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
-    "float32: Float32 scale 0 filled [0, 0, 0, 0, 0, 0, 8]",
-    "float64: Float64 scale 0 filled [0, 0, 8, 0, 0, 0, 0]",
-    "decimal: Decimal64 scale 2 filled [0, 8, 0, 0, 0, 0, 0]",
-    "wide_decimal: Rendered scale 0 filled [0, 0, 0, 8, 8, 0, 0]",
-    "ts_s: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
-    "ts_ms: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
-    "ts_us: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
-    "ts_ns: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0]",
-    "date32: Date32Days scale 0 filled [0, 0, 0, 0, 0, 8, 0]",
-    "utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0]",
-    "large_utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0]",
-    "binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0]",
-    "large_binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0]",
-    "time: Rendered scale 0 filled [0, 0, 0, 8, 8, 0, 0]",
+const KINDS: [&str; 19] = [
+    "bool: Bool scale 0 filled [8, 0, 0, 0, 0, 0, 0, 0, 0]",
+    "int32: Int32 scale 0 filled [0, 0, 0, 0, 0, 8, 0, 0, 0]",
+    "int64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "date64: Int64 scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "float32: Float32 scale 0 filled [0, 0, 0, 0, 0, 0, 8, 0, 0]",
+    "float64: Float64 scale 0 filled [0, 0, 8, 0, 0, 0, 0, 0, 0]",
+    "decimal: Decimal64 scale 2 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "wide_decimal: Decimal128 scale 2 filled [0, 0, 0, 0, 0, 0, 0, 0, 8]",
+    "ts_s: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "ts_ms: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "ts_us: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "ts_ns: TimestampUs scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "date32: Date32Days scale 0 filled [0, 0, 0, 0, 0, 8, 0, 0, 0]",
+    "utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0, 0]",
+    "large_utf8: Text scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0, 0]",
+    "binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0, 0]",
+    "large_binary: Bytes scale 0 filled [0, 0, 0, 8, 0, 0, 0, 0, 0]",
+    "time: Time64Us scale 0 filled [0, 8, 0, 0, 0, 0, 0, 0, 0]",
+    "uuid: Bytes16 scale 0 filled [0, 0, 0, 0, 0, 0, 0, 8, 0]",
 ];
 
 /// Row 5 of every column, in column order: `small(5)` is 10.
-const ROW_FIVE: [&str; 18] = [
+const ROW_FIVE: [&str; 19] = [
     "0",
     "10",
     "10000030",
@@ -202,7 +218,7 @@ const ROW_FIVE: [&str; 18] = [
     "2.5",
     "1.25",
     "10000030",
-    "118059516249227345565791027.20",
+    "11805951624922734556579102720",
     "10000030000000",
     "10000030000",
     "10000030",
@@ -212,7 +228,8 @@ const ROW_FIVE: [&str; 18] = [
     "large 5",
     "[0, 5]",
     "[5, 0, 7]",
-    "05:10:15.000005",
+    "18615000005",
+    "[05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05, 05]",
 ];
 
 #[test]
@@ -221,8 +238,8 @@ fn every_arrow_type_converts_to_its_kind_for_dense_and_sparse_live_rows() {
     // the pass over the live rows only.
     let dense = describe(&[0, 1, 2, 3, 4, 5, 6, 7]);
     let sparse = describe(&[5]);
-    assert_eq!(dense.len(), 18 * 9);
-    assert_eq!(sparse.len(), 18 * 2);
+    assert_eq!(dense.len(), 19 * 9);
+    assert_eq!(sparse.len(), 19 * 2);
     for (column, (kind, value)) in KINDS.iter().zip(ROW_FIVE).enumerate() {
         let name = kind.split(':').next().unwrap();
         assert_eq!(dense[column * 9], *kind);
@@ -237,7 +254,7 @@ fn every_arrow_type_converts_to_its_kind_for_dense_and_sparse_live_rows() {
     assert_eq!(dense[6 * 9 + 8], "decimal[7] = 16000048");
     assert_eq!(
         dense[7 * 9 + 1],
-        "wide_decimal[0] = -59029758124613672782895513.60"
+        "wide_decimal[0] = -5902975812461367278289551360"
     );
     assert_eq!(dense[8 * 9 + 1], "ts_s[0] = -5000015000000");
     assert_eq!(dense[9 * 9 + 1], "ts_ms[0] = -5000015000");
@@ -245,7 +262,7 @@ fn every_arrow_type_converts_to_its_kind_for_dense_and_sparse_live_rows() {
     assert_eq!(dense[11 * 9 + 1], "ts_ns[0] = -5000");
     assert_eq!(dense[15 * 9 + 8], "binary[7] = [0, 7]");
     assert_eq!(dense[16 * 9 + 1], "large_binary[0] = [0, 0, 7]");
-    assert_eq!(dense[17 * 9 + 1], "time[0] = 00:00:00.000000");
+    assert_eq!(dense[17 * 9 + 1], "time[0] = 0");
 }
 
 #[test]
@@ -257,13 +274,15 @@ fn a_cell_that_does_not_render_as_text_stops_the_batch() {
     let error = ParquetRows::batch_columns(&batch, 0..1, &["fixed".into()], &[1]).unwrap_err();
     assert!(
         matches!(&error, StorageError::Decode(text)
-            if text == "batch render: unexpected cell Bytes([4, 5, 6]) for column \"fixed\""),
+            if text == "column \"fixed\" is stored as FixedSizeBinary(3), which is read into a \
+                        column of type bytea only"),
         "{error:?}"
     );
     let unnamed = ParquetRows::batch_columns(&batch, 0..1, &[], &[0]).unwrap_err();
     assert!(
         matches!(&unnamed, StorageError::Decode(text)
-            if text == "batch render: unexpected cell Bytes([1, 2, 3]) for column \"\""),
+            if text == "column \"\" is stored as FixedSizeBinary(3), which is read into a column \
+                        of type bytea only"),
         "{unnamed:?}"
     );
 }

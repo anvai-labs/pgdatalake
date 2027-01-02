@@ -795,11 +795,10 @@ fn shared_batch_builder_preserves_scaled_and_rendered_values() {
             (cols[1].decimal_scale, *cols[1].values.cast::<i64>()),
             (2, 789)
         );
-        assert_eq!(cols[2].kind, BatchKind::Rendered as i32);
-        let span = *cols[2].spans;
+        assert_eq!(cols[2].kind, BatchKind::Decimal128 as i32);
         assert_eq!(
-            std::slice::from_raw_parts(span.ptr, usize::try_from(span.len).unwrap()),
-            b"100000000000000000000.00"
+            (cols[2].decimal_scale, *cols[2].values.cast::<i128>()),
+            (2, 10_i128.pow(22))
         );
     }
 }

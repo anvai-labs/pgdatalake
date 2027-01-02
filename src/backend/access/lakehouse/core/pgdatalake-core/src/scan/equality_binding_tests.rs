@@ -247,6 +247,151 @@ fn an_equality_delete_compares_binary_values() {
     assert_eq!(left, Ok(vec![2, 3]));
 }
 
+/// Each file may store the field in its own way. The value decides, on either
+/// side, and also beside another key.
+#[test]
+fn an_equality_delete_finds_bytes_in_every_storage() {
+    use arrow::array::{FixedSizeBinaryArray, StringArray};
+    for (width, ty) in [
+        (16_u8, "binary"),
+        (5, "binary"),
+        (16, "fixed[16]"),
+        (5, "fixed[5]"),
+        (16, "uuid"),
+    ] {
+        let value = |row: u8| -> Vec<u8> { (0..width).map(|at| 0xa0 + row * 16 + at).collect() };
+        let stored = |way: usize, rows: &[u8]| -> ArrayRef {
+            let values = rows.iter().map(|&row| value(row));
+            let text = || {
+                values
+                    .clone()
+                    .map(|value| crate::parquet::format_uuid16(&value))
+            };
+            match way {
+                0 => Arc::new(FixedSizeBinaryArray::try_from_iter(values).unwrap()),
+                1 => Arc::new(BinaryArray::from_iter_values(values)),
+                2 => Arc::new(StringArray::from_iter_values(text())),
+                _ => Arc::new(StringArray::from_iter_values(
+                    text().map(|text| text.to_uppercase()),
+                )),
+            }
+        };
+        let ways = if ty == "uuid" { 4 } else { 2 };
+        for (data, delete) in (0..ways).flat_map(|data| (0..ways).map(move |key| (data, key))) {
+            let left = kept_by(
+                &[(2, "a", ty)],
+                vec![("a", Some(2), stored(data, &[0, 1, 2]))],
+                vec![("a", Some(2), stored(delete, &[1]))],
+                Some(vec![2]),
+            );
+            assert_eq!(left, Ok(vec![1, 3]), "{ty} {data} {delete}");
+            let left = kept_by(
+                &[(2, "a", ty), (3, "b", "long")],
+                vec![
+                    ("a", Some(2), stored(data, &[0, 1, 1])),
+                    ("b", Some(3), longs([7, 7, 8])),
+                ],
+                vec![
+                    ("b", Some(3), longs([8, 8])),
+                    ("a", Some(2), stored(delete, &[0, 1])),
+                ],
+                Some(vec![2, 3]),
+            );
+            assert_eq!(left, Ok(vec![1, 2]), "{ty} {data} {delete}");
+        }
+    }
+}
+
+/// One uuid, in every way that a file may store it: as its 16 bytes, or as
+/// text in any spelling, with the annotation of text or without.
+#[test]
+fn an_equality_delete_finds_a_uuid_in_every_storage() {
+    use arrow::array::{FixedSizeBinaryArray, StringArray};
+    let value = |row: u8| -> Vec<u8> { (0..16).map(|at| 0xa0 + row * 16 + at).collect() };
+    let spell: [fn(String) -> String; 4] = [
+        |text| text,
+        |text| text.to_uppercase(),
+        |text| text.replace('-', ""),
+        |text| format!("{{{text}}}"),
+    ];
+    let mut ways: Vec<Vec<ArrayRef>> = Vec::new();
+    for rows in [&[0, 1, 2][..], &[1]] {
+        let values = || rows.iter().map(|&row| value(row));
+        let mut stored: Vec<ArrayRef> = vec![
+            Arc::new(FixedSizeBinaryArray::try_from_iter(values()).unwrap()),
+            Arc::new(BinaryArray::from_iter_values(values())),
+        ];
+        for spell in spell {
+            let text = || values().map(|value| spell(crate::parquet::format_uuid16(&value)));
+            let fixed = text().map(String::into_bytes);
+            stored.push(Arc::new(StringArray::from_iter_values(text())));
+            stored.push(Arc::new(BinaryArray::from_iter_values(text())));
+            stored.push(Arc::new(
+                FixedSizeBinaryArray::try_from_iter(fixed).unwrap(),
+            ));
+        }
+        ways.push(stored);
+    }
+    let mut wrong = Vec::new();
+    for (at, data) in ways[0].iter().enumerate() {
+        for (by, delete) in ways[1].iter().enumerate() {
+            let left = kept_by(
+                &[(2, "a", "uuid")],
+                vec![("a", Some(2), Arc::clone(data))],
+                vec![("a", Some(2), Arc::clone(delete))],
+                Some(vec![2]),
+            );
+            if left != Ok(vec![1, 3]) {
+                wrong.push((at, by, left));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Text that is no uuid equals itself, and never a uuid, not even the one
+/// that has the same bytes.
+#[test]
+fn an_equality_delete_keeps_text_that_is_no_uuid_apart() {
+    use arrow::array::{FixedSizeBinaryArray, StringArray};
+    const SHORT: &str = "ABCDEFGHIJKLMNOP";
+    const LONG: &str = "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaX";
+    let text = |values: &[&str]| -> ArrayRef { Arc::new(StringArray::from(values.to_vec())) };
+    let bytes = |values: &[&str]| -> ArrayRef {
+        Arc::new(BinaryArray::from_iter_values(
+            values.iter().map(|v| v.as_bytes()),
+        ))
+    };
+    let fixed = |values: &[&str]| -> ArrayRef {
+        let values = values.iter().map(|v| v.as_bytes());
+        Arc::new(FixedSizeBinaryArray::try_from_iter(values).unwrap())
+    };
+    let left = |data: ArrayRef, delete: ArrayRef| {
+        let (data, delete) = (vec![("a", Some(2), data)], vec![("a", Some(2), delete)]);
+        kept_by(&[(2, "a", "uuid")], data, delete, Some(vec![2])).unwrap()
+    };
+    let (none, gone) = (vec![1, 2, 3], vec![1, 3]);
+    // Of 16 characters: these bytes are a uuid, unless the file says text.
+    let data = ["QRSTUVWXYZABCDEF", SHORT, "GHIJKLMNOPQRSTUV"];
+    assert_eq!(left(fixed(&data), text(&[SHORT])), none);
+    assert_eq!(left(bytes(&data), text(&[SHORT])), none);
+    assert_eq!(left(text(&data), fixed(&[SHORT])), none);
+    assert_eq!(left(text(&data), bytes(&[SHORT])), none);
+    assert_eq!(left(text(&data), text(&[SHORT])), gone);
+    assert_eq!(left(fixed(&data), bytes(&[SHORT])), gone);
+    // Of 36, the same text with the annotation or without.
+    let other = LONG.replace('X', "Y");
+    let data = [other.as_str(), LONG, "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf"];
+    for data in [text(&data), bytes(&data), fixed(&data)] {
+        for delete in [text(&[LONG]), bytes(&[LONG]), fixed(&[LONG])] {
+            assert_eq!(left(Arc::clone(&data), delete), gone);
+        }
+        let uuid: Vec<u8> = (0xa0..0xb0).collect();
+        let uuid = FixedSizeBinaryArray::try_from_iter([uuid].into_iter()).unwrap();
+        assert_eq!(left(data, Arc::new(uuid)), vec![1, 2]);
+    }
+}
+
 /// A delete file that does not say which columns it means fails the read.
 #[test]
 fn an_equality_delete_without_its_key_is_refused() {
