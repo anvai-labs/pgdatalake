@@ -72,6 +72,7 @@ jobs:
               - 'scripts/*shared_sources.py'
               - 'scripts/*reader_conformance.py'
               - 'scripts/check_core_symbol_bindings.py'
+              - 'scripts/check_extension_ascii.py'
               # The read-planning guard: its clang-AST fallback runs after ninja.
               - 'scripts/*read_planning*'
               - 'scripts/requirements-read-planning-ast.txt'
@@ -91,6 +92,15 @@ jobs:
               - 'scripts/perf/tpcds/queries99/*.sql'
               - 'scripts/perf/read_policy_preference.py'
               - 'scripts/perf/parallel_window_probe.py'
+              # The Q35 layout check, and what its writer imports.
+              - 'scripts/perf/q35_*.py'
+              - 'scripts/perf/tpcds/ddl.sql'
+              - 'scripts/perf/compaction/layout_experiment.py'
+              # protected_reads.py runs in the fork lane.
+              - 'scripts/perf/memory_budget/**'
+              # Read by catalog-config-age.py and scan-stats-policy-check.py.
+              - 'scripts/perf/analytics_data_age.sql'
+              - 'scripts/perf/prune_scan_stats.sql'
               - 'scripts/perf/instance_cache_probe.py'
               # External inputs to cte-pivot-parity and live Reader checks.
               - 'scripts/perf/tpcds/queries99/query4.sql'
@@ -555,6 +565,10 @@ jobs:
               sh src/test/lakehouse/fixtures/staged-publish-check.sh
               # the number of manifests stays bounded, PyIceberg the judge
               sh src/test/lakehouse/fixtures/manifest-bound-check.sh
+              # the copy-on-write boundary (module 05): PyIceberg makes the tables and judges each commit
+              "$PDI_VENV/bin/python" src/test/lakehouse/fixtures/cow-boundary-check.py
+              # the Q35 layout writer, on small tables: grants, file counts and rows
+              python3 src/test/lakehouse/fixtures/q35-layout-check.py
               ;;
             reader)
               reader_checks() {
@@ -700,6 +714,7 @@ jobs:
             ${{ runner.temp }}/marker-smoke/server.log
             ${{ runner.temp }}/scoped-smoke/server.log
             ${{ runner.temp }}/scope-smoke/server.log
+            ${{ runner.temp }}/discovery-smoke/server.log
             ${{ runner.temp }}/reload-smoke/server.log
             ${{ runner.temp }}/deadline-smoke/server.log
           if-no-files-found: ignore

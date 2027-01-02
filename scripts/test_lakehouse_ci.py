@@ -15,7 +15,37 @@ import lakehouse_fixture_images as fixture_images
 
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "src/test/lakehouse"
+# Checks that CI does not run, each with the reason. test_every_check_runs wants
+# a call for every other *-check.py and *-check.sh below src/test/lakehouse. It
+# reads the commands only: a job that is switched off or a shell function that
+# nobody calls counts as a call, as does a call in quoted text, and files with other names are not looked at.
+MANUAL_CHECKS = {
+    "governed-rewrite-check.py": "red until the governed rewrite exists; the module that proposes it says to run it by hand",
+    "pinned-reader-io-check.py": "a measurement: needs a loaded TPC-DS date_dim and its snapshot ID",
+}
 JOBS = yaml.safe_load((ROOT / ".github/workflows/datalake-ci.yml").read_text())["jobs"]
+
+
+def suite_cases(suite):
+    """What fixture_suite.py runs, without the live services or client packages."""
+    script = """
+from contextlib import nullcontext
+import fixture_suite
+fixture_suite.events = lambda name: nullcontext(name)
+fixture_suite.run = lambda name, *args: print(name, *args)
+fixture_suite.main()
+"""
+    result = subprocess.run(["python3", "-B", "-c", script, suite], cwd=FIXTURES / "fixtures",
+                            check=True, capture_output=True, text=True)
+    return result.stdout.splitlines()
+
+
+def integration_commands():
+    """The shell commands of the lanes that the path filter selects, without comments."""
+    texts = [step.get("run", "") for job in JOBS.values() if job.get("needs") == "changes" for step in job["steps"]]
+    texts.append((FIXTURES / "fixtures/ci-suites.sh").read_text())
+    return re.sub(r"(?m)(^|\s)#.*$", "", "\n".join(texts))
 
 
 def run(step, **env):
@@ -270,6 +300,35 @@ class Qualification(unittest.TestCase):
                 self.assertIn("$examples/" + helper, commands)
             self.assertIn('examples="$RUNNER_TEMP/examples"', commands)
 
+    def test_lanes_start_for_every_script_they_run(self):
+        # A change of such a file alone has to start a lane. This sees the names that
+        # the commands and the fixtures hold, so an import of a new module goes into
+        # the list below by hand, and it does not tell one filter group from another.
+        filters, = (yaml.safe_load(step["with"]["filters"]) for step in JOBS["changes"]["steps"]
+                    if step.get("id") == "filter")
+        # Inside a name "**" is a plain "*" for the action.
+        self.assertEqual([one for group in filters.values() for one in group
+                          if "**" in re.sub(r"(^|/)\*\*(?=/|$)", "", one)], [])
+        patterns = [re.escape(one).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+                    for group in filters.values() for one in group]
+        texts = [integration_commands(), *(path.read_text() for path in FIXTURES.rglob("*")
+                                           if path.suffix in (".py", ".sh"))]
+        named = set(re.findall(r"\bscripts/[\w/.-]+\.\w+\b", "\n".join(texts)))
+        # Imported by these, so no command names them.
+        named |= {"scripts/perf/q35_emit.py", "scripts/perf/q35_layouts.py", "scripts/perf/compaction/layout_experiment.py",
+                  "scripts/perf/memory_budget/cgroup.py", "scripts/perf/memory_budget/matrix.py"}
+        self.assertIn("scripts/perf/memory_budget/protected_reads.py", named)
+        missed = sorted(name for name in named if (ROOT / name).exists()
+                        and not any(re.fullmatch(one, name) for one in patterns))
+        self.assertEqual(missed, [], "add them to a filter of the changes job")
+
+    def test_publisher_logs_are_kept(self):
+        servers = re.findall(r"(?m)^\s+start_publisher (\w+) \d", (FIXTURES / "fixtures/ci-suites.sh").read_text())
+        self.assertIn("discovery", servers)
+        upload, = (step for step in JOBS["fork-tests"]["steps"] if "upload-artifact" in step.get("uses", ""))
+        for name in servers:
+            self.assertIn(f"/{name}-smoke/server.log", upload["with"]["path"])
+
     def test_system_packages_follow_the_postgres_build(self):
         action = yaml.safe_load((ROOT / ".github/actions/lakehouse-setup/action.yml").read_text())
         install = next(s for s in action["runs"]["steps"] if "apt-get install" in s.get("run", ""))
@@ -439,23 +498,27 @@ run_fixture_pair true predicate_checks "$VERSION"
             if version == "fork":
                 self.assertEqual(re.findall(r"fixture_suite\.py (\w+)", commands), ["planner", "counters"])
 
-        # Exercise suite dispatch without the live services or client packages.
-        script = """
-from contextlib import nullcontext
-import fixture_suite
-fixture_suite.events = lambda name: nullcontext(name)
-fixture_suite.run = lambda name, *args: print(name, *args)
-fixture_suite.main()
-"""
         for suite, cases in (
             ("pushdown", ["date-pushdown-check", "timestamp-pushdown-check", "decimal-pushdown-check"]),
             ("planner", ["relsize-check planner", "analyze-check planner"]),
             ("counters", ["cache-counters-check counters", "origin-stats-check counters"]),
         ):
-            result = subprocess.run(["python3", "-B", "-c", script, suite],
-                                    cwd=ROOT / "src/test/lakehouse/fixtures",
-                                    check=True, capture_output=True, text=True)
-            self.assertEqual(result.stdout.splitlines(), cases)
+            self.assertEqual(suite_cases(suite), cases)
+
+    def test_every_check_runs(self):
+        found = {path.name for path in FIXTURES.rglob("*-check.*") if path.suffix in (".py", ".sh")}
+        self.assertIn("cow-boundary-check.py", found)
+        commands = [step.get("run", "") for path in (ROOT / ".github/workflows").glob("*.yml")
+                    for job in yaml.safe_load(path.read_text())["jobs"].values() for step in job.get("steps", ())]
+        commands.append((FIXTURES / "fixtures/ci-suites.sh").read_text())
+        # A comment that names a check does not run it, nor does any command but these.
+        text = re.sub(r"(?m)(^|\s)#.*$", "", "\n".join(commands))
+        calls = r"""(?:\b(?:python[\d.]*|sh|bash)|\$r1)["']?\s+(?:-\w\s+)*["']?[^\s"']*?([\w-]+-check\.(?:py|sh))\b"""
+        run = set(re.findall(calls, text))
+        # fixture_suite.py has the names without the extension.
+        for suite in re.findall(r"""fixture_suite\.py["']? (\w+)""", text):
+            run.update(case.split()[0] + ".py" for case in suite_cases(suite))
+        self.assertEqual(found - run, set(MANUAL_CHECKS), "run it in CI, or give the reason in MANUAL_CHECKS")
 
     def test_fork_lanes(self):
         job = JOBS["fork-tests"]
@@ -489,10 +552,10 @@ fixture_suite.main()
                 (root / "src/test").mkdir()
                 (root / "src/test/lakehouse").symlink_to(ROOT / "src/test/lakehouse")
                 for name in ("build/tmp_install/usr/local/pgsql/bin/pg_config",
-                             "pdi-venv/bin/pip"):
+                             "pdi-venv/bin/pip", "pdi-venv/bin/python"):
                     stub = root / name
-                    stub.parent.mkdir(parents=True)
-                    stub.write_text("#!/bin/sh\nexit 0\n")
+                    stub.parent.mkdir(parents=True, exist_ok=True)
+                    stub.write_text("#!/bin/sh\n" + ('echo "$*"\n' if name.endswith("python") else "exit 0\n"))
                     stub.chmod(0o700)
                 prelude = r"""
 docker() { :; }
@@ -551,6 +614,7 @@ sh() {
         expected.remove("src/test/lakehouse/fixtures/ci-suites.sh")
         expected.extend("src/test/lakehouse/fixtures/" + name for name in (
             "publisher-scope-check.sh",
+            "publisher-discovery-check.py",
             "publisher-reload-check.sh",
             "publisher-deadline-check.sh",
             "publisher-standby-check.sh",
